@@ -386,10 +386,12 @@ def main():
             b.run('alt rar5 <- nestedset', 'rar5', ['nestedset'], fail=f)
             b.run('alt nestedset <- rar5', 'nestedset', ['rar5'], fail=f)
             b.run('alt nestedset <- nested', 'nestedset', ['nested'], fail=f)
-        # an archive inside an encrypted archive, as donor
+        # an archive inside an encrypted archive, as donor and as target
         if 'nestedenc' in b.packs:
             b.run('alt rar5 <- nestedenc', 'rar5', ['nestedenc'], fail=f)
             b.run('alt bare <- nestedenc', 'bare', ['nestedenc'], fail=f)
+            b.run('alt nestedenc <- rar5', 'nestedenc', ['rar5'], fail=f)
+            b.run('alt nestedenc <- 7zenc', 'nestedenc', ['7zenc'], fail=f)
         # no duplicate at all: what the damage costs without borrowing
         b.run('no alt rar5 (fails)', 'rar5', [], fail=f)
     finally:

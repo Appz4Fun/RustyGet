@@ -5643,6 +5643,96 @@ impl ContentSource for DonorInnerPlaintextSource<'_> {
     }
 }
 
+/// The media file of a target that lies in a plain archive stored inside an encrypted one.
+/// The repair set's map is then the encrypted archive's (its "inner file" is the whole
+/// nested archive), and this says where in that plaintext the media file sits. Donors
+/// supply the media file; the few bytes of the nested archive that share a cipher block
+/// with its first and last byte were read from the target itself.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PayloadWindow {
+    pub name: Vec<u8>,
+    /// Offset of the media file in the encrypted archive's plaintext.
+    pub base: i64,
+    pub size: i64,
+    /// Plaintext from the start of the cipher block that holds `base` up to `base`, when
+    /// the target still has it.
+    pub head: Option<Vec<u8>>,
+    /// Plaintext from the end of the media file to the end of its cipher block.
+    pub tail: Option<Vec<u8>>,
+}
+
+impl PayloadWindow {
+    fn end(&self) -> i64 {
+        self.base + self.size
+    }
+
+    /// The part of the window made of whole cipher blocks of media bytes only.
+    fn whole_blocks(&self) -> NzbgetRsByteRange {
+        const BLOCK: i64 = RarCryptoContext::CRYPTO_BLOCK_SIZE as i64;
+        let from = (self.base + BLOCK - 1) / BLOCK * BLOCK;
+        let to = self.end() / BLOCK * BLOCK;
+        NzbgetRsByteRange {
+            offset: from,
+            size: (to - from).max(0),
+        }
+    }
+}
+
+/// The plaintext of an encrypted archive as far as a [`PayloadWindow`] knows it: the media
+/// file from a donor, and the neighbouring bytes of its first and last cipher block.
+struct WindowPlaintext<'a> {
+    window: &'a PayloadWindow,
+    payload: &'a dyn ContentSource,
+    archive_size: i64,
+}
+
+impl ContentSource for WindowPlaintext<'_> {
+    fn size(&self) -> i64 {
+        self.archive_size
+    }
+
+    fn read(&self, offset: i64, buf: &mut [u8]) -> bool {
+        let w = self.window;
+        let end = offset + buf.len() as i64;
+        let mut pos = offset;
+        while pos < end {
+            let at = (pos - offset) as usize;
+            if pos < w.base {
+                // Before the media file: only the tail of the bytes kept in `head`.
+                let Some(head) = &w.head else {
+                    return false;
+                };
+                let head_from = w.base - head.len() as i64;
+                if pos < head_from {
+                    return false;
+                }
+                let n = (w.base.min(end) - pos) as usize;
+                let rel = (pos - head_from) as usize;
+                buf[at..at + n].copy_from_slice(&head[rel..rel + n]);
+                pos += n as i64;
+            } else if pos < w.end() {
+                let n = (w.end().min(end) - pos) as usize;
+                if !self.payload.read(pos - w.base, &mut buf[at..at + n]) {
+                    return false;
+                }
+                pos += n as i64;
+            } else {
+                let Some(tail) = &w.tail else {
+                    return false;
+                };
+                let rel = (pos - w.end()) as usize;
+                let n = (end - pos) as usize;
+                if rel + n > tail.len() {
+                    return false;
+                }
+                buf[at..at + n].copy_from_slice(&tail[rel..rel + n]);
+                pos += n as i64;
+            }
+        }
+        true
+    }
+}
+
 /// One target-side set the repair stage can work on (`RepairSetData` in `ContentMap.h`).
 pub struct RepairSetData {
     pub set: MemberSet,
@@ -5650,11 +5740,55 @@ pub struct RepairSetData {
     pub inner_holes: Vec<NzbgetRsByteRange>,
     pub original_inner_holes: Vec<NzbgetRsByteRange>,
     pub skip_reason: String,
+    /// Set when the media file lies in an archive inside the encrypted archive `map` maps.
+    pub window: Option<PayloadWindow>,
 }
 
 impl RepairSetData {
     pub const PROBE_COUNT: i32 = 2;
     pub const MIN_PROBE_COMPARE_BYTES: i64 = 16 * 1024;
+
+    /// Size of the media file a duplicate must hold to repair this set.
+    pub fn payload_size(&self) -> i64 {
+        match &self.window {
+            Some(w) => w.size,
+            None => self.map.as_ref().map_or(0, ContentMap::inner_size),
+        }
+    }
+
+    /// Name of the media file.
+    pub fn payload_name(&self) -> Vec<u8> {
+        match &self.window {
+            Some(w) => w.name.clone(),
+            None => self
+                .map
+                .as_ref()
+                .map_or_else(Vec::new, |m| m.inner_name_bytes().to_vec()),
+        }
+    }
+
+    /// Probe windows for an encrypted target. With a [`PayloadWindow`] only whole cipher
+    /// blocks of media bytes prove anything: outside them the "donor" bytes are the
+    /// target's own, which always match.
+    fn encrypted_probe_windows(&self) -> Vec<NzbgetRsByteRange> {
+        let windows = self.build_probe_windows();
+        let Some(w) = &self.window else {
+            return windows;
+        };
+        let keep = w.whole_blocks();
+        let keep_end = range_end(keep);
+        windows
+            .into_iter()
+            .filter_map(|win| {
+                let from = win.offset.max(keep.offset);
+                let to = range_end(win).min(keep_end);
+                (to > from).then_some(NzbgetRsByteRange {
+                    offset: from,
+                    size: to - from,
+                })
+            })
+            .collect()
+    }
 
     /// Builds probe windows hugging each current hole, clipped against `original_inner_holes`
     /// (`StreamRepairController::BuildProbeWindows` in `StreamRepair.cpp`).
@@ -5876,6 +6010,16 @@ impl RepairSetData {
         let Some(target_map) = &self.map else {
             return false;
         };
+        if let Some(window) = &self.window {
+            let payload = DonorInnerPlaintextSource::new(donor_map, donor_sources);
+            let plaintext = WindowPlaintext {
+                window,
+                payload: &payload,
+                archive_size: target_map.inner_size(),
+            };
+            let windows = self.encrypted_probe_windows();
+            return self.verify_encrypted_from_source(&plaintext, target_files, &windows);
+        }
         let windows = self.build_probe_windows();
         if target_map.encrypted() {
             return self.verify_donor_set_encrypted(
@@ -6070,6 +6214,23 @@ impl RepairSetData {
         let Some(target_map) = self.map.clone() else {
             return (0, false);
         };
+        if let Some(window) = self.window.clone() {
+            let payload = DonorInnerPlaintextSource::new(donor_map, donor_sources);
+            let plaintext = WindowPlaintext {
+                window: &window,
+                payload: &payload,
+                archive_size: target_map.inner_size(),
+            };
+            let written = self.patch_encrypted_from_source(
+                &plaintext,
+                target_files,
+                target_holes,
+                member_targets,
+                set_members,
+                donor_name,
+            );
+            return (written, written > 0);
+        }
         if target_map.encrypted() {
             let plaintext = DonorInnerPlaintextSource::new(donor_map, donor_sources);
             let written = self.patch_encrypted_from_source(
@@ -6177,10 +6338,18 @@ impl RepairSetData {
         let Some(target_map) = &self.map else {
             return false;
         };
-        if !target_map.encrypted() || donor_inner_size != target_map.inner_size() {
+        if !target_map.encrypted() || donor_inner_size != self.payload_size() {
             return false;
         }
-        let windows = self.build_probe_windows();
+        let windows = self.encrypted_probe_windows();
+        if let Some(window) = &self.window {
+            let plaintext = WindowPlaintext {
+                window,
+                payload: donor_inner,
+                archive_size: target_map.inner_size(),
+            };
+            return self.verify_encrypted_from_source(&plaintext, target_files, &windows);
+        }
         self.verify_encrypted_from_source(donor_inner, target_files, &windows)
     }
 
@@ -6269,14 +6438,34 @@ impl RepairSetData {
         donor_name: &str,
     ) -> (i64, i32, bool) {
         let before = self.inner_holes.clone();
-        let written = self.patch_encrypted_from_source(
-            donor_inner,
-            target_files,
-            target_holes,
-            member_targets,
-            set_members,
-            donor_name,
-        );
+        let written = match (
+            self.window.clone(),
+            self.map.as_ref().map(ContentMap::inner_size),
+        ) {
+            (Some(window), Some(archive_size)) => {
+                let plaintext = WindowPlaintext {
+                    window: &window,
+                    payload: donor_inner,
+                    archive_size,
+                };
+                self.patch_encrypted_from_source(
+                    &plaintext,
+                    target_files,
+                    target_holes,
+                    member_targets,
+                    set_members,
+                    donor_name,
+                )
+            }
+            _ => self.patch_encrypted_from_source(
+                donor_inner,
+                target_files,
+                target_holes,
+                member_targets,
+                set_members,
+                donor_name,
+            ),
+        };
         let mut holes_filled: i32 = 0;
         if written > 0 {
             for hole in before {
@@ -7883,14 +8072,21 @@ impl ContentMapper {
                 inner_holes: Vec::new(),
                 original_inner_holes: Vec::new(),
                 skip_reason: String::new(),
+                window: None,
             };
-            match Self::build_map_with_tls(members, &set, sources, password, tls_enabled) {
-                Ok(map) if map.inside_encrypted() => {
-                    // Such a file can be read but not patched in place: writing a range
-                    // means re-encrypting blocks that also hold bytes of the archive
-                    // around it.
-                    data.skip_reason = "nested archive inside an encrypted archive".to_string();
-                }
+            let built = Self::build_map_with_tls(members, &set, sources, password, tls_enabled)
+                .and_then(|map| {
+                    if !map.inside_encrypted() {
+                        return Ok(map);
+                    }
+                    // The media file lies in an archive inside an encrypted one: repair
+                    // works on the encrypted archive, with the media file as a window
+                    // into its plaintext.
+                    let (archive_map, window) = Self::payload_window(&map)?;
+                    data.window = Some(window);
+                    Ok(archive_map)
+                });
+            match built {
                 Ok(map) => {
                     if sources.aborted() {
                         break;
@@ -7905,10 +8101,21 @@ impl ContentMapper {
                     }
                     data.inner_holes =
                         content_mapper_collect_inner_holes(map.runs(), &hole_members, &hole_ranges);
+                    if let Some(window) = &mut data.window {
+                        Self::fit_holes_to_window(&mut data.inner_holes, window, &map, sources);
+                    }
                     data.original_inner_holes = data.inner_holes.clone();
-                    if data.inner_holes.is_empty() {
+                    let repairable = match &data.window {
+                        None => !data.inner_holes.is_empty(),
+                        Some(w) => data
+                            .inner_holes
+                            .iter()
+                            .any(|h| h.offset < w.end() && range_end(*h) > w.base),
+                    };
+                    if !repairable {
                         data.skip_reason =
                             "holes lie outside the mappable inner stream".to_string();
+                        data.window = None;
                     } else {
                         data.map = Some(map);
                     }
@@ -7927,6 +8134,101 @@ impl ContentMapper {
 
     pub fn coalesce_ranges(ranges: &[NzbgetRsByteRange]) -> Vec<NzbgetRsByteRange> {
         content_mapper_coalesce_ranges(ranges)
+    }
+
+    /// For a target whose media file lies in an archive inside ONE encrypted archive, as
+    /// one unbroken stretch of its plaintext: the encrypted archive's own map and where
+    /// the media file sits in it. Other layouts (several encrypted volumes holding parts
+    /// of the nested archive) cannot be written in place.
+    fn payload_window(map: &ContentMap) -> Result<(ContentMap, PayloadWindow), String> {
+        const REFUSED: &str = "nested archive inside an encrypted archive";
+        let [layer] = map.plain_layers.as_slice() else {
+            return Err(REFUSED.to_string());
+        };
+        if map.run_layers.len() != map.runs.len() || map.runs.is_empty() {
+            return Err(REFUSED.to_string());
+        }
+        let base = map.run_layers[0].1 - map.runs[0].inner_offset;
+        let unbroken = map
+            .runs
+            .iter()
+            .zip(&map.run_layers)
+            .all(|(run, &(l, at))| l == 0 && at == base + run.inner_offset);
+        if !unbroken || base < 0 || base + map.inner_size() > layer.inner_size() {
+            return Err(REFUSED.to_string());
+        }
+        Ok((
+            (**layer).clone(),
+            PayloadWindow {
+                name: map.inner_name_bytes().to_vec(),
+                base,
+                size: map.inner_size(),
+                head: None,
+                tail: None,
+            },
+        ))
+    }
+
+    /// Cuts the holes of the encrypted archive at the edges of the media file, so the part
+    /// of a hole inside it is worked on by itself, and reads the neighbouring bytes of the
+    /// media file's first and last cipher block from the target where no hole touches them.
+    fn fit_holes_to_window(
+        holes: &mut Vec<NzbgetRsByteRange>,
+        window: &mut PayloadWindow,
+        archive_map: &ContentMap,
+        sources: &dyn ContentSourceSet,
+    ) {
+        const BLOCK: i64 = RarCryptoContext::CRYPTO_BLOCK_SIZE as i64;
+        let mut cut = Vec::with_capacity(holes.len() + 2);
+        for &hole in holes.iter() {
+            let mut from = hole.offset;
+            let end = range_end(hole);
+            for edge in [window.base, window.end()] {
+                if from < edge && edge < end {
+                    cut.push(NzbgetRsByteRange {
+                        offset: from,
+                        size: edge - from,
+                    });
+                    from = edge;
+                }
+            }
+            if from < end {
+                cut.push(NzbgetRsByteRange {
+                    offset: from,
+                    size: end - from,
+                });
+            }
+        }
+        *holes = cut;
+
+        let read_edge = |from: i64, to: i64| -> Option<Vec<u8>> {
+            if to <= from {
+                return Some(Vec::new());
+            }
+            // The cipher block before is needed to decrypt, so it must be whole as well.
+            let need_from = (from - BLOCK).max(0);
+            let touched = holes
+                .iter()
+                .any(|h| h.offset < to && range_end(*h) > need_from);
+            if touched {
+                return None;
+            }
+            let mut bytes = vec![0u8; (to - from) as usize];
+            archive_map
+                .read_inner_decrypted(
+                    sources,
+                    NzbgetRsByteRange {
+                        offset: from,
+                        size: to - from,
+                    },
+                    &mut bytes,
+                )
+                .then_some(bytes)
+        };
+        let head_from = window.base / BLOCK * BLOCK;
+        window.head = read_edge(head_from, window.base);
+        let tail_to = ((window.end() + BLOCK - 1) / BLOCK * BLOCK).min(archive_map.inner_size());
+        window.tail = read_edge(window.end(), tail_to);
     }
 }
 
@@ -9249,10 +9551,7 @@ impl CrossPackRepairSession {
                     donor_sources.set_fetch_budget(None);
                 }
 
-                let target_inner_size = self.repair_sets[repair_set_idx]
-                    .map
-                    .as_ref()
-                    .map_or(0, ContentMap::inner_size);
+                let target_inner_size = self.repair_sets[repair_set_idx].payload_size();
                 let size_matches = set_maps[set_index]
                     .as_ref()
                     .is_some_and(|dm| dm.inner_size() == target_inner_size);
@@ -10050,10 +10349,11 @@ impl CrossPackRepairSession {
         }
 
         let (target_inner_size, target_inner_name) = {
-            let Some(map) = &self.repair_sets[repair_set_idx].map else {
+            let set = &self.repair_sets[repair_set_idx];
+            if set.map.is_none() {
                 return;
-            };
-            (map.inner_size(), map.inner_name_bytes().to_vec())
+            }
+            (set.payload_size(), set.payload_name())
         };
         let (inner_path_bytes, found_symlink) =
             select_extracted_inner(&extract_dir_bytes, target_inner_size, &target_inner_name);
@@ -11435,6 +11735,132 @@ mod tests {
             cipher_size: 208,
         });
         assert!(ContentMapper::compose_nested(std::slice::from_ref(&outer), &enc_inner).is_err());
+    }
+
+    #[test]
+    fn payload_window_feeds_the_encrypted_archive_plaintext() {
+        // The media file is 200 bytes at 60 of an archive of 300: its first cipher block
+        // starts at 48, its last ends at 272.
+        let window = PayloadWindow {
+            name: b"movie.mkv".to_vec(),
+            base: 60,
+            size: 200,
+            head: Some((48u8..60).collect()),
+            tail: Some((0..12).map(|i| 200 + i as u8).collect()),
+        };
+        assert_eq!(
+            window.whole_blocks(),
+            NzbgetRsByteRange {
+                offset: 64,
+                size: 192
+            }
+        );
+        let movie = MemoryContentSource((0..200u32).map(|i| (i % 97) as u8).collect());
+        let plain = WindowPlaintext {
+            window: &window,
+            payload: &movie,
+            archive_size: 300,
+        };
+        assert_eq!(plain.size(), 300);
+        // A block range over the start: 12 kept bytes, then the movie.
+        let mut buf = [0u8; 32];
+        assert!(plain.read(48, &mut buf));
+        assert_eq!(&buf[..12], &(48u8..60).collect::<Vec<u8>>()[..]);
+        assert_eq!(&buf[12..], &movie.0[..20]);
+        // Over the end: the movie's last bytes, then 12 kept bytes.
+        let mut buf = [0u8; 32];
+        assert!(plain.read(240, &mut buf));
+        assert_eq!(&buf[..20], &movie.0[180..]);
+        assert_eq!(buf[20], 200);
+        assert_eq!(buf[31], 211);
+        // Bytes of the archive that were not kept cannot be supplied.
+        assert!(!plain.read(40, &mut [0u8; 16]));
+        assert!(!plain.read(256, &mut [0u8; 32]));
+        let lost = PayloadWindow {
+            head: None,
+            ..window.clone()
+        };
+        let plain = WindowPlaintext {
+            window: &lost,
+            payload: &movie,
+            archive_size: 300,
+        };
+        assert!(!plain.read(48, &mut [0u8; 16]));
+        assert!(plain.read(64, &mut [0u8; 16]));
+    }
+
+    #[test]
+    fn payload_window_of_a_target_inside_an_encrypted_archive() {
+        let archive: Vec<u8> = (0..300u32).map(|i| ((i * 11 + 5) % 253) as u8).collect();
+        let crypto = RarCryptoContext::from_key_iv(&[9u8; 32], [3u8; 16]).unwrap();
+        let mut padded = archive.clone();
+        padded.resize(304, 0);
+        let mut cipher = vec![0u8; 304];
+        assert!(crypto.encrypt_range(None, &padded, &mut cipher, 19));
+        let mut sources = MemorySourceSet::default();
+        sources.push(cipher);
+        let mut outer = ContentMap::default();
+        outer.set_inner_name_bytes(b"inner.rar");
+        outer.set_inner_size(300);
+        *outer.runs_mut() = vec![run(0, 0, 0, 300)];
+        outer.run_cryptos_mut().push(RunCrypto {
+            crypto: Some(std::sync::Arc::new(crypto)),
+            cipher_data_offset: 0,
+            cipher_size: 304,
+        });
+        let mut inner = ContentMap::default();
+        inner.set_inner_name_bytes(b"movie.mkv");
+        inner.set_inner_size(200);
+        *inner.runs_mut() = vec![run(0, 0, 60, 200)];
+        let map = ContentMapper::compose_nested(std::slice::from_ref(&outer), &inner).unwrap();
+
+        let (archive_map, mut window) = ContentMapper::payload_window(&map).unwrap();
+        assert!(archive_map.encrypted());
+        assert_eq!(archive_map.inner_size(), 300);
+        assert_eq!((window.base, window.size), (60, 200));
+        assert_eq!(window.name, b"movie.mkv");
+
+        // A hole over the end of the movie and past it is cut at the movie's end; the
+        // bytes before the movie are intact and are kept, the ones after are in the hole.
+        let mut holes = vec![
+            NzbgetRsByteRange {
+                offset: 100,
+                size: 20,
+            },
+            NzbgetRsByteRange {
+                offset: 250,
+                size: 30,
+            },
+        ];
+        ContentMapper::fit_holes_to_window(&mut holes, &mut window, &archive_map, &sources);
+        assert_eq!(
+            holes,
+            vec![
+                NzbgetRsByteRange {
+                    offset: 100,
+                    size: 20
+                },
+                NzbgetRsByteRange {
+                    offset: 250,
+                    size: 10
+                },
+                NzbgetRsByteRange {
+                    offset: 260,
+                    size: 20
+                },
+            ]
+        );
+        assert_eq!(window.head.as_deref(), Some(&archive[48..60]));
+        assert_eq!(window.tail, None);
+
+        // Two encrypted layers, or a media file in pieces, cannot be written in place.
+        let mut two = map.clone();
+        two.plain_layers.push(two.plain_layers[0].clone());
+        assert!(ContentMapper::payload_window(&two).is_err());
+        let mut broken = map.clone();
+        // (here: one that would run past the end of the archive)
+        broken.run_layers[0].1 = 150;
+        assert!(ContentMapper::payload_window(&broken).is_err());
     }
 
     #[test]
@@ -15598,6 +16024,7 @@ mod tests {
             inner_holes: vec![hole],
             original_inner_holes: vec![hole],
             skip_reason: String::new(),
+            window: None,
         };
 
         let mut donor_map = ContentMap::default();

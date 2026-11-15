@@ -102,7 +102,9 @@ article "missing" on the active server, so no real Usenet access is needed):
   a 7z, as donor for, and as target repaired from, a BARE posting.
 * xcrypt_nestedin7zenc / xcrypt_nestedinrarenc - the movie in a plain
   archive inside an ENCRYPTED one, as donor for a BARE target.
-* xcrypt_nestedinenctarget - the same layout as target: left alone.
+* xcrypt_nestedinenctarget - the same layout as target, repaired in place.
+* xcrypt_nestedinencedge - its negative: a hole over the archives' own
+  bytes at the start of the movie; nothing may be written.
 * xcrypt_enc7ztarget - a stored 7z target with encrypted headers and data
   (password in its NZB), split in volumes, repaired from a BARE donor.
 * xcrypt_enc7zdonor - a BARE target repaired by range from a stored 7z donor
@@ -2729,12 +2731,12 @@ def scenario_xcrypt_nestedinrarenc(daemon, t):
 
 
 def scenario_xcrypt_nestedinenctarget(daemon, t):
-    """The negative for the target side: the TARGET holds the movie in a rar
-    inside an encrypted 7z and has a data hole; the donor is the movie posted
-    bare. A range of such a file cannot be written in place (the cipher blocks
-    at its edges also hold bytes of the rar around it), so cross-packing must
-    leave the target alone: nothing is written and the download stays
-    FAILURE/HEALTH for par2 or a twin."""
+    """The TARGET holds the movie in a rar inside an encrypted 7z (password in
+    its NZB), cut into volumes, with a data hole in the middle volume; the
+    donor is the movie posted bare. The repair works on the encrypted 7z: the
+    movie is a window into its plaintext, donor bytes fill the window, and the
+    cipher blocks are rebuilt in place. Byte-identical encrypted volumes
+    afterwards prove it."""
     if not generators.HAVE_7Z:
         return ('xcrypt_nestedinenctarget', None, 'SKIP: 7z not installed')
     size = 6_000_000
@@ -2757,12 +2759,45 @@ def scenario_xcrypt_nestedinenctarget(daemon, t):
 
     h, integ, c = _xpack_run(daemon, t, 'Xcnt', members, donor_members, payloads,
                              primary_password=password)
-    refused = _grep_log(t, 'nested archive inside an encrypted archive')
-    intact = list(integ.values())
-    ok = c['recov'] == 0 and refused >= 1 and intact.count(False) == 1
+    ok = all(integ.values()) and c['recov'] >= 1 and c['xpack'] >= 1 and c['repaired'] >= 1
     return ('xcrypt_nestedinenctarget', ok,
-            'status=%s recovered=%d refused_logs=%d intact=%s'
-            % (h['Status'], c['recov'], refused, intact))
+            'status=%s recovered=%d xpack=%d repaired=%d integ=%s'
+            % (h['Status'], c['recov'], c['xpack'], c['repaired'], all(integ.values())))
+
+
+def scenario_xcrypt_nestedinencedge(daemon, t):
+    """The same target, but the hole covers the START of the movie inside the
+    rar: the first article of the first volume holds the 7z start header, the
+    rar's own headers and the movie's first bytes. Bytes of the archives
+    themselves cannot come from a duplicate, and without them the target
+    cannot even be mapped, so nothing may be written: the volumes stay as
+    they were and the download ends FAILURE/HEALTH for par2 or a twin."""
+    if not generators.HAVE_7Z:
+        return ('xcrypt_nestedinencedge', None, 'SKIP: 7z not installed')
+    size = 6_000_000
+    data = _payload(size, 8040)
+    password = 'outer-7z-pw'
+    rar = generators.rar3_store_volumes('movie.mkv', data, size + 4096)
+    with tempfile.TemporaryDirectory(prefix='xcne-') as workdir:
+        archive = generators.seven_zip_copy_encrypted([('inner.rar', rar[0])], workdir, password)
+    pieces = generators.split_bytes(archive, [2_000_003, 2_000_003])
+    payloads, members = {}, []
+    missing = [{1}, set(), set()]
+    for i, (piece, miss) in enumerate(zip(pieces, missing), 1):
+        rel = 'xcneA/rel.7z.%03d' % i
+        name = 'Rel.7z.%03d' % i
+        t.write_file(os.path.join('data', rel), piece)
+        payloads[name] = piece
+        members.append((rel, name, len(piece), 500_000, miss))
+    dp = _place_copy(t, 'xcneB', data, 'movie.mkv')
+    donor_members = [(dp, 'movie.mkv', size, 300_000, set())]
+
+    h, integ, c = _xpack_run(daemon, t, 'Xcne', members, donor_members, payloads,
+                             primary_password=password)
+    intact = list(integ.values())
+    ok = c['recov'] == 0 and intact == [False, True, True]
+    return ('xcrypt_nestedinencedge', ok,
+            'status=%s recovered=%d intact=%s' % (h['Status'], c['recov'], intact))
 
 
 def scenario_xpacknesteddonor(daemon, t):
@@ -10125,6 +10160,7 @@ SCENARIOS = {
     'xcrypt_nestedin7zenc': scenario_xcrypt_nestedin7zenc,
     'xcrypt_nestedinrarenc': scenario_xcrypt_nestedinrarenc,
     'xcrypt_nestedinenctarget': scenario_xcrypt_nestedinenctarget,
+    'xcrypt_nestedinencedge': scenario_xcrypt_nestedinencedge,
     'xpacknestedsamename': scenario_xpacknestedsamename,
     'xpacknestedsetdonor': scenario_xpacknestedsetdonor,
     'xpacknestedsettarget': scenario_xpacknestedsettarget,
@@ -10406,7 +10442,7 @@ EXPECTED_HISTORY_STATUS = {
     'xcrypt_enc7ztarget': 'SUCCESS/HEALTH', 'xcrypt_enc7zdonor': 'SUCCESS/HEALTH',
     'xpacknesteddonor': 'SUCCESS/HEALTH', 'xpacknestedtarget': 'SUCCESS/HEALTH',
     'xcrypt_nestedin7zenc': 'SUCCESS/HEALTH', 'xcrypt_nestedinrarenc': 'SUCCESS/HEALTH',
-    'xcrypt_nestedinenctarget': 'FAILURE/HEALTH',
+    'xcrypt_nestedinenctarget': 'SUCCESS/HEALTH', 'xcrypt_nestedinencedge': 'FAILURE/HEALTH',
     'xpacknestedsamename': 'SUCCESS/HEALTH',
     'xpacknestedsetdonor': 'SUCCESS/HEALTH', 'xpacknestedsettarget': 'SUCCESS/HEALTH',
     'xcrypt_plainenc': 'SUCCESS/HEALTH', 'xcrypt_diffpass': 'SUCCESS/HEALTH',
@@ -10516,6 +10552,7 @@ SCENARIO_OPTIONS = {
     'xcrypt_nestedin7zenc': ['DupeArticleFallback=stream', 'ParCheck=auto'] + _SEVENZIP_OPTION,
     'xcrypt_nestedinrarenc': ['DupeArticleFallback=stream', 'ParCheck=auto'],
     'xcrypt_nestedinenctarget': ['DupeArticleFallback=stream', 'ParCheck=auto'] + _SEVENZIP_OPTION,
+    'xcrypt_nestedinencedge': ['DupeArticleFallback=stream', 'ParCheck=auto'] + _SEVENZIP_OPTION,
     'xpacknestedsamename': ['DupeArticleFallback=stream', 'ParCheck=auto'],
     'xpacknestedsetdonor': ['DupeArticleFallback=stream', 'ParCheck=auto'],
     'xpacknestedsettarget': ['DupeArticleFallback=stream', 'ParCheck=auto'],

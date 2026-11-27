@@ -578,6 +578,99 @@ where
     extract_recording(req, feed, log_cb, is_cancelled, None)
 }
 
+/// The highest RAR5 `kdf_count` (log2 of the PBKDF2 iterations) tried with a password: zipfast's
+/// own progressive default (`kdf_exponent`). WinRAR writes 15 (about 15 ms per derivation); UnRAR
+/// accepts up to 24, which costs 11-23 s of CPU for every candidate password. A crafted or broken
+/// archive with 21 to 24, tried with a password list, would burn minutes of CPU per job, so such
+/// an archive is refused before any password is derived.
+pub(crate) const MAX_RAR5_KDF_COUNT: u8 = 20;
+
+fn read_vint(b: &[u8], at: &mut usize) -> Option<u64> {
+    let mut v = 0u64;
+    for shift in (0..64).step_by(7) {
+        let byte = *b.get(*at)?;
+        *at += 1;
+        v |= u64::from(byte & 0x7f) << shift;
+        if byte & 0x80 == 0 {
+            return Some(v);
+        }
+    }
+    None
+}
+
+/// The highest `kdf_count` a RAR5 volume asks for, read from its encryption header or its file
+/// headers' encryption records without deriving any key. None for RAR4, plain archives and
+/// anything unreadable (the extractor then reports its own error).
+pub(crate) fn rar5_max_kdf_count(first: &Path) -> Option<u8> {
+    use std::io::Read;
+    let mut head = [0u8; 128];
+    let mut n = 0;
+    let mut f = std::fs::File::open(first).ok()?;
+    while n < head.len() {
+        match f.read(&mut head[n..]) {
+            Ok(0) | Err(_) => break,
+            Ok(k) => n += k,
+        }
+    }
+    drop(f);
+    let head = &head[..n];
+    let sig = zipfast::rar5::SIGNATURE;
+    if !head.starts_with(sig) {
+        return None;
+    }
+    // First block: crc32, size vint, type vint (4 = HEAD_CRYPT), flags vint, optional extra and
+    // data sizes, then version vint, flags vint, kdf_count.
+    let mut at = sig.len() + 4;
+    let _size = read_vint(head, &mut at)?;
+    let kind = read_vint(head, &mut at)?;
+    if kind == 4 {
+        let hflags = read_vint(head, &mut at)?;
+        if hflags & 1 != 0 {
+            read_vint(head, &mut at)?;
+        }
+        if hflags & 2 != 0 {
+            read_vint(head, &mut at)?;
+        }
+        read_vint(head, &mut at)?; // version
+        read_vint(head, &mut at)?; // flags
+        return head.get(at).copied();
+    }
+    use zipfast::rar5::reader::{Block, Volume};
+    let mut vol = Volume::open(first).ok()?;
+    let mut max: Option<u8> = None;
+    for _ in 0..100_000 {
+        match vol.next_block() {
+            Ok(Some(Block::File(h))) => {
+                if let Some(c) = h.crypt_record {
+                    max = Some(max.map_or(c.kdf_count, |m| m.max(c.kdf_count)));
+                }
+            }
+            Ok(Some(Block::End { .. })) | Ok(None) | Err(_) => break,
+            Ok(Some(_)) => {}
+        }
+    }
+    max
+}
+
+/// Refuses a RAR5 volume whose key derivation costs more than a password attempt may
+/// ([`MAX_RAR5_KDF_COUNT`]); only when a password is given, as nothing is derived without one.
+fn kdf_refusal(req: &Request<'_>) -> Option<String> {
+    if req.password.is_empty() {
+        return None;
+    }
+    let count = rar5_max_kdf_count(req.first_volume)?;
+    (count > MAX_RAR5_KDF_COUNT).then(|| {
+        format!(
+            "Unrar: {} asks for {} PBKDF2 iterations (kdf_count {count}, above the limit {MAX_RAR5_KDF_COUNT}; WinRAR writes 15): not trying passwords",
+            req.first_volume
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy(),
+            1u64 << count,
+        )
+    })
+}
+
 /// Where each member was written: (name, occurrence of that name, path). Only outputs copied
 /// into place are recorded.
 type Outputs = Vec<(Vec<u8>, u32, PathBuf)>;
@@ -592,6 +685,10 @@ fn extract_recording<F>(
 where
     F: FnMut(i32, &str),
 {
+    if let Some(why) = kdf_refusal(req) {
+        log_cb(1, &why);
+        return Err(Error::Failed(Failure::Other(why)));
+    }
     // A complete set is declared to zipfast up front when its estimated cost fits. Should a
     // declared session still run out of one of zipfast's limits, the set is extracted again
     // undeclared (copied into place), as before declarations: never a failed unpack.

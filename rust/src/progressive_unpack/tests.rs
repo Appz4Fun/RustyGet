@@ -888,6 +888,131 @@ fn rar5_encrypted_headers_missing_password_is_typed() {
     }
 }
 
+/// A RAR5 volume with only an encryption header asking for `kdf_count`.
+fn rar5_crypt_header_only(kdf_count: u8) -> Vec<u8> {
+    let mut v = SIG.to_vec();
+    let mut params = vec![0, 0, kdf_count];
+    params.extend(RAR5_SALT);
+    v.extend(block(4, 0, &params, &[], false));
+    v
+}
+
+/// One stored member with an AES record (`kdf_count`), headers in the clear, the header
+/// checksums rewritten after the count was patched in.
+fn rar5_member_kdf_volume(kdf_count: u8) -> Vec<u8> {
+    let data = pattern(64);
+    let mut v = SIG.to_vec();
+    v.extend(main_block(false, None));
+    v.extend(rar5_enc_file_header(
+        "movie.mkv",
+        data.len() as u64,
+        data.len() as u64,
+        crc32fast::hash(&data),
+        false,
+        false,
+    ));
+    v.extend_from_slice(&data);
+    v.extend(end_block(false));
+    let at = v
+        .windows(5 + 16)
+        .position(|w| w[..5] == [36, 1, 0, 0, 1] && w[5..] == RAR5_SALT)
+        .unwrap();
+    v[at + 4] = kdf_count;
+    // Rewrite each header's CRC32 (from its size field on), skipping data areas.
+    let mut pos = 8;
+    while pos + 4 < v.len() {
+        let mut p = pos + 4;
+        let size = rar5_vint_at(&v, &mut p) as usize;
+        let end = p + size;
+        let crc = crc32fast::hash(&v[pos + 4..end]);
+        v[pos..pos + 4].copy_from_slice(&crc.to_le_bytes());
+        let _kind = rar5_vint_at(&v, &mut p);
+        let flags = rar5_vint_at(&v, &mut p);
+        if flags & 1 != 0 {
+            rar5_vint_at(&v, &mut p);
+        }
+        let data = if flags & 2 != 0 {
+            rar5_vint_at(&v, &mut p) as usize
+        } else {
+            0
+        };
+        pos = end + data;
+    }
+    v
+}
+
+fn rar5_vint_at(v: &[u8], at: &mut usize) -> u64 {
+    let mut value = 0u64;
+    for shift in (0..64).step_by(7) {
+        let b = v[*at];
+        *at += 1;
+        value |= u64::from(b & 0x7f) << shift;
+        if b & 0x80 == 0 {
+            break;
+        }
+    }
+    value
+}
+
+#[test]
+fn rar5_kdf_count_is_read_without_a_password() {
+    let t = TestDir::new("kdfread");
+    for kdf in [1u8, 15, 20, 21, 24] {
+        let hdr = write_set(&t.dl(), &[rar5_crypt_header_only(kdf)]);
+        assert_eq!(rar5_max_kdf_count(&hdr), Some(kdf), "encrypted headers {kdf}");
+        let mem = write_set(&t.dl(), &[rar5_member_kdf_volume(kdf)]);
+        assert_eq!(rar5_max_kdf_count(&mem), Some(kdf), "encrypted member {kdf}");
+    }
+    let plain = write_set(&t.dl(), &[rar5_plain_volume_for_kdf()]);
+    assert_eq!(rar5_max_kdf_count(&plain), None);
+}
+
+fn rar5_plain_volume_for_kdf() -> Vec<u8> {
+    let data = pattern(64);
+    let mut v = SIG.to_vec();
+    v.extend(main_block(false, None));
+    v.extend(file_block(
+        "a.bin",
+        data.len() as u64,
+        &data,
+        crc32fast::hash(&data),
+        false,
+        false,
+    ));
+    v.extend(end_block(false));
+    v
+}
+
+/// A crafted RAR5 with kdf_count 24 (2^24 PBKDF2 rounds, 11-23 s a derivation) is refused in
+/// well under a second for every candidate password, headers encrypted or member encrypted.
+#[test]
+fn rar5_high_kdf_count_is_refused_fast_for_every_candidate() {
+    let t = TestDir::new("kdfcap");
+    let mut sets = vec![write_set(&t.dl(), &[rar5_crypt_header_only(24)])];
+    let d2 = t.dl().join("member");
+    std::fs::create_dir_all(&d2).unwrap();
+    sets.push(write_set(&d2, &[rar5_member_kdf_volume(23)]));
+    for first in sets {
+        let start = std::time::Instant::now();
+        for pw in ["one", "two", "three", "four", "five"] {
+            let (r, log) = run_pw(&first, &t.out(), pw, Box::new(CompleteSet));
+            match r {
+                Err(Error::Failed(Failure::Other(what))) => {
+                    assert!(what.contains("kdf_count"), "{what}");
+                    assert!(what.contains(&first.file_name().unwrap().to_string_lossy().to_string()));
+                    assert!(log.iter().any(|l| l.contains("not trying passwords")), "{log:?}");
+                }
+                _ => panic!("a high kdf_count must be refused: {log:?}"),
+            }
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "five candidates took {:?}",
+            start.elapsed()
+        );
+    }
+}
+
 #[test]
 fn rar5_encrypted_store_holes_patched() {
     let t = TestDir::new("rar5hpholes");

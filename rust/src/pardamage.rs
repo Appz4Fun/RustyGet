@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{LazyLock, Mutex};
 
-use crate::dupefallback::{blocks_touched, list_par2_files, project_par_damage, NzbgetRsByteRange};
+use crate::dupefallback::{blocks_touched, list_par2_files_counted, project_par_damage, NzbgetRsByteRange};
 
 pub const MAX_PAR2_BLOCK_SIZE: u64 = 256 * 1024 * 1024;
 
@@ -26,6 +26,8 @@ pub struct ParDamageState {
     pub par_files_done: i32,
     pub par_files_read: i32,
     pub par2: Vec<(Vec<u8>, u64, u64)>,
+    /// Bytes the par2 listings for this job read (`list_par2_files_counted`).
+    pub par2_scan_bytes: u64,
     pub reported: bool,
 }
 
@@ -37,6 +39,7 @@ impl ParDamageState {
             par_files_done: 0,
             par_files_read: -1,
             par2: Vec::new(),
+            par2_scan_bytes: 0,
             reported: false,
         }
     }
@@ -184,6 +187,15 @@ pub fn has_damage(nzb_id: i32) -> bool {
 }
 
 /// Evaluates `ParDamage::Judge` for download `nzb_id`.
+/// Bytes the par2 listings of job `nzb_id`'s damage judge read so far (0 without damage).
+pub fn par2_scan_bytes(nzb_id: i32) -> u64 {
+    STATES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&nzb_id)
+        .map_or(0, |state| state.par2_scan_bytes)
+}
+
 pub fn judge(
     nzb_id: i32,
     dest_dir: &Path,
@@ -202,7 +214,9 @@ pub fn judge(
     }
 
     if state.par_files_read != state.par_files_done {
-        state.par2 = list_par2_files(dest_dir);
+        let (par2, read) = list_par2_files_counted(dest_dir);
+        state.par2 = par2;
+        state.par2_scan_bytes = state.par2_scan_bytes.saturating_add(read);
         state.par_files_read = state.par_files_done;
     }
 

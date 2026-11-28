@@ -540,25 +540,78 @@ pub struct Par2FileSums {
 /// packet is skipped unread; a later file's description of a file id replaces
 /// an earlier one's.
 pub fn load_par2_sums(dir: &Path) -> BTreeMap<[u8; 32], Par2FileSums> {
-    use par_rs::packet::{load_par2_file, ScanOptions, MAGIC};
+    load_par2_sums_counted(dir).0
+}
+
+/// A DirectWrite file still downloading (`<id>.out.tmp` in the download's folder): as long
+/// as the whole file, but only its arrived articles are there. A recovery volume paused
+/// after its first article starts with a PAR2 packet and is zeros after it, so scanning it
+/// for packets reads the whole length for nothing; its packets are in the finished par2
+/// files under their own names.
+fn is_direct_write_partial(path: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    path.file_name()
+        .and_then(|leaf| leaf.as_bytes().strip_suffix(b".out.tmp"))
+        .is_some_and(|id| !id.is_empty() && id.iter().all(u8::is_ascii_digit))
+}
+
+/// A PAR2 file read through par-rs's positional scan, counting the bytes read.
+struct CountedPar2File {
+    file: File,
+    len: u64,
+    read: std::cell::Cell<u64>,
+}
+
+impl par_rs::packet::PacketSource for CountedPar2File {
+    fn source_len(&self) -> u64 {
+        self.len
+    }
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+        use std::os::unix::fs::FileExt;
+        self.read.set(self.read.get() + buf.len() as u64);
+        self.file.read_exact_at(buf, offset)
+    }
+}
+
+/// [`load_par2_sums`], and the bytes it read: the 8-byte probe of each file plus what the
+/// packet scan read of the PAR2 files. DirectWrite files still downloading are skipped
+/// unread ([`is_direct_write_partial`]).
+pub fn load_par2_sums_counted(dir: &Path) -> (BTreeMap<[u8; 32], Par2FileSums>, u64) {
+    use par_rs::packet::{PacketSet, ScanOptions, MAGIC};
+    let mut read_bytes = 0u64;
     let mut files: BTreeMap<[u8; 32], Par2FileSums> = BTreeMap::new();
     // a set's block size from whichever of its files has a Main packet
     let mut set_block_sizes: BTreeMap<[u8; 32], u64> = BTreeMap::new();
     let Ok(rd) = std::fs::read_dir(dir) else {
-        return files;
+        return (files, read_bytes);
     };
     for entry in rd.flatten() {
         let path = entry.path();
-        let mut head = [0u8; 8];
-        let is_par2 = File::open(&path)
-            .and_then(|mut f| f.read_exact(&mut head))
-            .is_ok_and(|()| head == MAGIC);
-        if !is_par2 {
+        if is_direct_write_partial(&path) {
             continue;
         }
-        let Ok(set) = load_par2_file(&path, ScanOptions::UNVERIFIED) else {
+        let mut head = [0u8; 8];
+        let Ok(mut file) = File::open(&path) else {
             continue;
         };
+        if file.read_exact(&mut head).is_err() || head != MAGIC {
+            continue;
+        }
+        read_bytes += head.len() as u64;
+        let Ok(len) = file.metadata().map(|m| m.len()) else {
+            continue;
+        };
+        let src = CountedPar2File {
+            file,
+            len,
+            read: std::cell::Cell::new(0),
+        };
+        let mut set = PacketSet::new();
+        let loaded = set.load_source(&src, 0, ScanOptions::UNVERIFIED);
+        read_bytes += src.read.get();
+        if loaded.is_err() {
+            continue;
+        }
         let set_id = set.set_id.map(|id| hex_lower(&id.0)).unwrap_or([0; 32]);
         if let Some(block_size) = set.slice_size() {
             set_block_sizes.insert(set_id, block_size);
@@ -579,7 +632,7 @@ pub fn load_par2_sums(dir: &Path) -> BTreeMap<[u8; 32], Par2FileSums> {
     for sums in files.values_mut() {
         sums.block_size = set_block_sizes.get(&sums.set_id).copied().unwrap_or(0);
     }
-    files
+    (files, read_bytes)
 }
 
 /// The IEEE CRC-32 of `bytes` (par-rs's).
@@ -593,10 +646,17 @@ pub fn hash16k_of(path: &Path) -> [u8; 32] {
 
 /// `DupeArticleFallback::ListPar2Files`: returns `(name, length, block_size)` for all PAR2 entries in `dir`.
 pub fn list_par2_files(dir: &Path) -> Vec<(Vec<u8>, u64, u64)> {
-    load_par2_sums(dir)
+    list_par2_files_counted(dir).0
+}
+
+/// [`list_par2_files`], and the bytes it read ([`load_par2_sums_counted`]).
+pub fn list_par2_files_counted(dir: &Path) -> (Vec<(Vec<u8>, u64, u64)>, u64) {
+    let (sums, read) = load_par2_sums_counted(dir);
+    let list = sums
         .into_values()
         .map(|s| (s.name, s.length, s.block_size))
-        .collect()
+        .collect();
+    (list, read)
 }
 
 /// `DupeArticleFallback::BorrowedPar2Mismatches`: the borrowed articles whose fully arrived PAR2
@@ -2826,6 +2886,53 @@ pub(crate) fn try_fallback_host(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// prybar m0-dmg (#774): recovery volumes paused after their first article stay on disk
+    /// as `<id>.out.tmp`, as long as the whole volume and zeros past that article. The damage
+    /// judge's par2 listing scanned each of them whole for packets on every par2 completion
+    /// (about 1 GB read on a 4 GiB set). They are skipped unread; the finished par2 files
+    /// carry the same descriptions.
+    #[test]
+    fn par2_listing_never_scans_a_direct_write_file_still_downloading() {
+        use par_rs::create::{build_set, SetOptions, VolumeScheme};
+        let dir = std::env::temp_dir().join(format!("rustyget-par2-listing-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let data: Vec<u8> = (0..64 * 1024u32).map(|i| (i * 7 + 3) as u8).collect();
+        let built = build_set(
+            "Rel",
+            &[("Rel.part01.rar", &data)],
+            &SetOptions {
+                slice_size: 4096,
+                recovery_blocks: 4,
+                first_exponent: 0,
+                volumes: VolumeScheme::Single,
+                creator: "rustyget-test".to_string(),
+                unicode_names: false,
+                kernel: par_rs::Kernel::detect(),
+            },
+        )
+        .unwrap();
+        std::fs::write(dir.join("Rel.par2"), &built.index).unwrap();
+        // A paused volume: its first article (a PAR2 packet) and 32 MiB of nothing after it.
+        let (_, volume) = &built.volumes[0];
+        let probe = &volume[..volume.len().min(2048)];
+        let partial = std::fs::File::create(dir.join("47.out.tmp")).unwrap();
+        std::io::Write::write_all(&mut &partial, probe).unwrap();
+        partial.set_len(32 << 20).unwrap();
+        drop(partial);
+        let (sums, read) = load_par2_sums_counted(&dir);
+        assert_eq!(sums.len(), 1);
+        let sums = sums.values().next().unwrap();
+        assert_eq!(sums.name, b"Rel.part01.rar");
+        assert_eq!(sums.block_size, 4096);
+        assert!(read <= built.index.len() as u64 + 8, "read {read} bytes");
+        // A finished file named so is read as before.
+        std::fs::rename(dir.join("47.out.tmp"), dir.join("47.out.tmp.par2")).unwrap();
+        let (_, read) = load_par2_sums_counted(&dir);
+        assert!(read > 32 << 20, "read {read} bytes");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn par_index_name_is_the_par2_without_volume_blocks() {

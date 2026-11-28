@@ -202,6 +202,9 @@ struct ActiveStreamingSession {
     /// captures failed, not only the first failure.
     refusals: Mutex<Vec<(String, u64)>>,
     stop_logged: AtomicBool,
+    /// Staging took part of the snapshot queue's loan (`shift_snapshot_loan_to_staging`);
+    /// logged once.
+    staging_shift_logged: AtomicBool,
     /// Where each file's bytes are written and the articles that wait for theirs to get
     /// there; see [`CommittedSources`].
     committed: Mutex<CommittedSources>,
@@ -830,6 +833,7 @@ fn build_streaming_session_with(
         warning_reported: AtomicBool::new(false),
         refusals: Mutex::new(Vec::new()),
         stop_logged: AtomicBool::new(false),
+        staging_shift_logged: AtomicBool::new(false),
         committed: Mutex::new(CommittedSources::default()),
         admission_progress: AtomicU64::new(0),
         queue_bindings: Mutex::new(HashMap::new()),
@@ -1672,7 +1676,8 @@ impl ActiveStreamingSession {
         };
         let units = lease.grow_by_units(unit, wanted.min(room), pool.saturating_sub(keep_free));
         if units == 0 {
-            return false;
+            drop(lease);
+            return staging && self.shift_snapshot_loan_to_staging(wanted, unit, *required_bytes);
         }
         let grant = units * unit;
         let lent = before + grant;
@@ -1698,6 +1703,45 @@ impl ActiveStreamingSession {
             crate::log::log_active_bytes(crate::queuesubsys_host::MK_DETAIL, msg.as_bytes());
         }
         limit >= *required_bytes
+    }
+
+    /// No ParBuffer is left to lend (loans reached half of the pool) while RAM staging is
+    /// short: move part of the snapshot queue's loan that the queue does not use to staging.
+    /// A staging refusal drops a partial slice's bytes, so its slice can no longer verify
+    /// from RAM and live repair may never run. Headroom of the snapshot limit is only a
+    /// bound: with the hashing hold the queue stays near `hold_bytes`, so the limit keeps
+    /// `hold_bytes` above what is queued now and never falls below where it started (also
+    /// at most `hold_bytes`). Staging needs at most one partial slice per file downloading
+    /// at once, far less than the startup backlog the snapshot loans grew for. The total
+    /// lent does not change. Returns whether staging now holds `required_bytes`.
+    fn shift_snapshot_loan_to_staging(&self, wanted: u64, unit: u64, required_bytes: u64) -> bool {
+        if wanted == 0 || unit == 0 {
+            return false;
+        }
+        let shifted = {
+            // Under the queue lock: snapshot admission reads the limit under it.
+            let queue = self.articles.lock().unwrap_or_else(|e| e.into_inner());
+            let limit = self.article_byte_limit.load(Ordering::Acquire);
+            let floor = queue.bytes.saturating_add(self.hold_bytes);
+            let units = (limit.saturating_sub(floor) / unit).min(wanted);
+            if units == 0 {
+                return false;
+            }
+            self.article_byte_limit.fetch_sub(units * unit, Ordering::AcqRel);
+            units * unit
+        };
+        let staging = self.session.max_staging_bytes().saturating_add(shifted);
+        self.session.set_max_staging_bytes(staging);
+        if !self.staging_shift_logged.swap(true, Ordering::Relaxed) {
+            let name = self.par_name.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let msg = format!(
+                "Live PAR for {}: staging took {} MB of the hashing queue's unused loan (no ParBuffer left to lend)",
+                String::from_utf8_lossy(&name),
+                shifted.div_ceil(1024 * 1024),
+            );
+            crate::log::log_active_bytes(crate::queuesubsys_host::MK_DETAIL, msg.as_bytes());
+        }
+        staging >= required_bytes
     }
 
     /// Articles queued for the drain.
@@ -7383,6 +7427,103 @@ mod tests {
         // after arrival one more slot is needed and the turned-away block is
         // absorbed again.
         grow_live_slots_case(0x6a0f_0002, 3, 6, 4);
+    }
+
+    /// prybar m3-dmg (#774): the snapshot queue's loans took half of ParBuffer during the
+    /// startup backlog, and staging, one slice short later, was refused 139 times (live
+    /// repair never ran). Staging takes the loan the queue no longer uses, keeping the
+    /// queue `hold_bytes` above what it holds; nothing is lent beyond half of the pool.
+    #[test]
+    fn staging_takes_the_snapshot_queues_unused_loan_when_none_is_left_to_lend() {
+        use par_rs::create::{build_set, SetOptions, VolumeScheme};
+
+        let nzb_id = 0x6a0f_0012;
+        let dir = std::env::temp_dir().join(format!(
+            "rustyget-parchecker-shift-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let f0 = make_deterministic_bytes(8 * 4096, 406);
+        let built = build_set(
+            "shift",
+            &[("part01.rar", &f0)],
+            &SetOptions {
+                slice_size: 4096,
+                recovery_blocks: 2,
+                first_exponent: 0,
+                volumes: VolumeScheme::Single,
+                creator: "rustyget-test".to_string(),
+                unicode_names: false,
+                kernel: Kernel::detect(),
+            },
+        )
+        .unwrap();
+        let index_path = dir.join("shift.par2");
+        std::fs::write(&index_path, &built.index).unwrap();
+        let pool = Arc::new(crate::parlive::BudgetPool::with_size(500 << 20));
+        streaming_session_start_in_pool(
+            &pool,
+            nzb_id,
+            &index_path,
+            &dir,
+            SessionOptions {
+                preallocated_syndrome_slots: 1,
+                max_syndrome_slots: 1,
+                max_syndrome_bytes: 4096,
+                max_working_bytes: 4 << 20,
+                max_staging_bytes: 4096,
+                solve_mem_limit_bytes: 16 << 20,
+                ..SessionOptions::default()
+            },
+        )
+        .unwrap();
+        let entry = active_streaming_session(nzb_id).unwrap();
+        let unit = entry.session.slice_size();
+        // Loans already at half of the pool; the queue's limit grew far past what it holds.
+        entry
+            .lent_memory
+            .store(pool.size().unwrap() / 2, Ordering::Relaxed);
+        let queued = 3 * unit;
+        entry.articles.lock().unwrap().bytes += queued;
+        let queue_limit = queued + entry.hold_bytes + 5 * unit;
+        entry.article_byte_limit.store(queue_limit, Ordering::Release);
+        let staging = entry.session.max_staging_bytes();
+        let reserved = entry.budget.lock().unwrap().reserved_bytes();
+        let _ = entry.record::<()>(Err(RepairError::StreamingMemoryLimit {
+            context: "RAM-only partial staging",
+            required_bytes: staging + 2 * unit - 100,
+            limit_bytes: staging,
+        }));
+        assert_eq!(entry.session.max_staging_bytes(), staging + 2 * unit);
+        assert_eq!(entry.article_byte_limit.load(Ordering::Relaxed), queue_limit - 2 * unit);
+        // Moved, not lent: the budget and the loan total are unchanged.
+        assert_eq!(entry.budget.lock().unwrap().reserved_bytes(), reserved);
+        assert_eq!(
+            entry.lent_memory.load(Ordering::Relaxed),
+            pool.size().unwrap() / 2
+        );
+        // Never below `hold_bytes` above what is queued: 3 more units can move, not 10.
+        let _ = entry.record::<()>(Err(RepairError::StreamingMemoryLimit {
+            context: "RAM-only partial staging",
+            required_bytes: staging + 12 * unit,
+            limit_bytes: staging + 2 * unit,
+        }));
+        assert_eq!(entry.session.max_staging_bytes(), staging + 5 * unit);
+        assert_eq!(
+            entry.article_byte_limit.load(Ordering::Relaxed),
+            queued + entry.hold_bytes
+        );
+        let _ = entry.record::<()>(Err(RepairError::StreamingMemoryLimit {
+            context: "RAM-only partial staging",
+            required_bytes: staging + 6 * unit,
+            limit_bytes: staging + 5 * unit,
+        }));
+        assert_eq!(entry.session.max_staging_bytes(), staging + 5 * unit);
+        entry.articles.lock().unwrap().bytes -= queued;
+        streaming_session_cancel(nzb_id);
+        drop(entry);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

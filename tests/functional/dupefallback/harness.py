@@ -2438,8 +2438,11 @@ def scenario_recatmovecrash(daemon, t):
 def _small_fs_mount(t, mnt, size_mb):
     """Mounts a small file system of its own at ``mnt`` (Linux: an ext4 image through
     sudo, which frees a truncated file's blocks only at the next journal commit, as the
-    NVMe on 6790 did; macOS: an HFS+ disk image). Returns the unmount command, or None
-    with the reason when this machine cannot."""
+    NVMe on 6790 did; macOS: an APFS disk image, sparse as ext4 and the system's own APFS
+    volume are: HFS+ has no sparse files, so a DirectWrite output took its whole size at
+    once and a disk-full scenario never saw a write fail, cachecommitfull "Could not commit
+    cached article" never came). Returns the unmount command, or None with the reason when
+    this machine cannot."""
     os.makedirs(mnt, exist_ok=True)
     img = t.path('smallfs.img')
     if sys.platform.startswith('linux'):
@@ -2457,7 +2460,7 @@ def _small_fs_mount(t, mnt, size_mb):
         return ['sudo', '-n', 'umount', mnt], None
     if sys.platform == 'darwin':
         dmg = img + '.dmg'
-        made = subprocess.run(['hdiutil', 'create', '-quiet', '-size', '%dm' % size_mb, '-fs', 'HFS+',
+        made = subprocess.run(['hdiutil', 'create', '-quiet', '-size', '%dm' % size_mb, '-fs', 'APFS',
                                '-volname', 'rgfull', dmg], capture_output=True)
         if made.returncode != 0:
             return None, 'hdiutil create failed'

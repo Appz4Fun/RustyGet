@@ -2258,6 +2258,55 @@ fn live_repeated_capture_of_a_ram_article_reads_nothing_back() {
     streaming_session_forget(id);
 }
 
+/// One article captured twice while the cache still holds it: the session start's replay
+/// of finished articles and the article's own completion both copy it from the cache.
+/// Before, both copies went to par-rs; the second could arrive while the first one's slice
+/// was being hashed, start a second completion of that slice and have par-rs read the
+/// slice's other articles back from the file (liveparflushrace: 0.5 MB, one slice, about one
+/// run in 30). Now the repeat is skipped before any copy is taken.
+#[test]
+fn live_repeated_capture_from_the_cache_queues_one_copy() {
+    let fx = Fixture::new();
+    let set = fx.set();
+    let id = -1909018; // unique: sessions are process-wide
+    streaming_session_start_bounded(id, &fx.0.join("testfile.par2"), &fx.0, 500 * 1024 * 1024)
+        .unwrap();
+    let files = written_copies(&fx, &set);
+    let mut articles = 0u64;
+    let mut copies = 0u64;
+    for (name, path, bytes) in &files {
+        for (i, chunk) in bytes.chunks(1000).enumerate() {
+            for _ in 0..2 {
+                streaming_session_defer_committed_article(
+                    id,
+                    (None, name, &[]),
+                    (i * 1000) as u64,
+                    chunk.len() as u64,
+                    crc32fast::hash(chunk),
+                    Some(path),
+                    || {
+                        copies += 1;
+                        Some(chunk.to_vec())
+                    },
+                )
+                .unwrap()
+                .unwrap();
+            }
+            articles += 1;
+        }
+    }
+    let entry = active_streaming_session(id).unwrap();
+    assert_eq!(copies, articles, "the repeat takes no copy from the cache");
+    assert_eq!(entry.metrics.repeated_captures.load(Ordering::Relaxed), articles);
+    assert_eq!(entry.metrics.captured_articles.load(Ordering::Relaxed), articles);
+    streaming_session_drain_articles(id).unwrap().unwrap();
+    let status = streaming_session_status(id).unwrap();
+    assert_eq!(status.verified, status.total);
+    assert_eq!(streaming_session_io_stats(id).unwrap().source_bytes_read, 0);
+    drop(entry);
+    streaming_session_forget(id);
+}
+
 /// Obfuscated names and no 16k hash known (DirectRename off): before, live PAR matched
 /// no article and every file was read back whole at its completion, and the job went to a
 /// batch repair. Now the first article binds its file by its 16k hash from RAM, and the

@@ -318,6 +318,9 @@ struct LiveArticleLease {
     article: Option<DeferredArticle>,
     source_slices: u64,
     entry: Arc<ActiveStreamingSession>,
+    /// par-rs took the article (a fold returned `Ok`). One dropped without that leaves no
+    /// RAM copy behind, so a later capture of it is not a repeat (see `DeferredArticles::taken`).
+    folded: AtomicBool,
 }
 
 fn take_live_article(entry: &Arc<ActiveStreamingSession>) -> Option<LiveArticleLease> {
@@ -338,11 +341,20 @@ fn take_live_article(entry: &Arc<ActiveStreamingSession>) -> Option<LiveArticleL
         article: Some(article),
         source_slices,
         entry: Arc::clone(entry),
+        folded: AtomicBool::new(false),
     })
 }
 
 impl LiveArticleLease {
     fn fold(&self) -> Result<ArticleOutcome, RepairError> {
+        let result = self.fold_inner();
+        if result.is_ok() {
+            self.folded.store(true, Ordering::Relaxed);
+        }
+        result
+    }
+
+    fn fold_inner(&self) -> Result<ArticleOutcome, RepairError> {
         let article = self.article.as_ref().unwrap();
         match &article.bytes {
             // In the file as well: par-rs takes the bytes, and may read a slice's gaps there.
@@ -379,6 +391,8 @@ impl Drop for LiveArticleLease {
     fn drop(&mut self) {
         let article = self.article.take().unwrap();
         let bytes = article.bytes.as_ref().map_or(0, |data| data.len() as u64);
+        let key = (article.file_id, article.offset);
+        let copy = (article.size, article.crc32);
         drop(article);
         let mut queue = self
             .entry
@@ -386,6 +400,10 @@ impl Drop for LiveArticleLease {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         queue.bytes -= bytes;
+        // Not taken by par-rs: a later capture of the same bytes must not be skipped.
+        if bytes > 0 && !self.folded.load(Ordering::Relaxed) && queue.taken.get(&key) == Some(&copy) {
+            queue.taken.remove(&key);
+        }
         queue.active_upper_bound -= self.source_slices;
     }
 }
@@ -2317,6 +2335,19 @@ pub(crate) fn streaming_session_defer_committed_article(
             entry.note_written(id, path);
         }
         let mut queue = entry.articles.lock().unwrap_or_else(|e| e.into_inner());
+        // Queued from RAM already: a repeated capture of the same bytes (the session start's
+        // replay of finished articles and the article's own completion both capture it).
+        // Skipped whether or not the cache still holds it: a second RAM copy would reach
+        // par-rs while the first one's slice is being hashed, start a second completion of
+        // that slice and have it read the slice's other articles back from the file
+        // (liveparflushrace: 0.5 MB, one slice). A rewrite (another CRC32) is not skipped.
+        if crc32 != 0 && queue.taken.get(&(id, offset)) == Some(&(size, crc32)) {
+            entry
+                .metrics
+                .repeated_captures
+                .fetch_add(1, Ordering::Relaxed);
+            return Ok(());
+        }
         // Written before this capture: its bytes were kept aside then, already charged.
         if queue.pending.len() < 4096 {
             if let Some(bytes) = ActiveStreamingSession::take_stashed(&mut queue, id, offset, size) {
@@ -2391,14 +2422,6 @@ pub(crate) fn streaming_session_defer_committed_article(
                 .fetch_add(1, Ordering::Relaxed);
         }
         let Some(bytes) = snapshot else {
-            // Queued from RAM already (a repeated capture of the same bytes): nothing to read.
-            if crc32 != 0 && queue.taken.get(&(id, offset)) == Some(&(size, crc32)) {
-                entry
-                    .metrics
-                    .repeated_captures
-                    .fetch_add(1, Ordering::Relaxed);
-                return Ok(());
-            }
             entry.metrics.cache_misses.fetch_add(1, Ordering::Relaxed);
             // Not in the cache any more: the article reached its file. par-rs reads it
             // there once its slice is complete.

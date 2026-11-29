@@ -1127,7 +1127,6 @@ pub fn candidate_unrepairable(
     alive: i32,
     h: &DonorHealthResult,
 ) -> bool {
-    let password = summary_password_known(summary);
     let head = summary.heads.iter().max_by_key(|h| h.bytes).map(|h| h.name.as_slice()).unwrap_or(&[]);
     // every file named `.par2`, as failover counts them (the queued copy's
     // par size): their articles' bytes, whatever the data files' geometry
@@ -1141,11 +1140,8 @@ pub fn candidate_unrepairable(
         sample: (h.present.max(0), h.present.max(0).saturating_add(h.missing.max(0))),
         twin,
         kind: crate::donorkind::DonorKind::of(twin, packing) as u8,
-        ease: crate::donorkind::primary_ease(packing, head, password),
-        encrypted_7z: packing == crate::donorkind::Packing::Encrypted7z
-            || (packing == crate::donorkind::Packing::Unborrowable
-                && password
-                && crate::donorkind::is_7z_name(head)),
+        ease: crate::donorkind::primary_ease(packing, head),
+        encrypted_7z: packing == crate::donorkind::Packing::Encrypted7z,
         par_size,
         size: summary.total_bytes,
         ..Default::default()
@@ -2602,12 +2598,13 @@ fn probe_one_copy(
                 if art.success {
                     packing = crate::donorkind::packing_of_head(&art.data, &head.name, summary_password(info));
                 } else if summary_password_known(info) && crate::donorkind::is_7z_name(&head.name) {
-                    // a 7-Zip whose nzb carries a password is
-                    // unborrowable whatever its head holds (as
-                    // packing_of_head rules for a read head), so an
-                    // unread head (missing, or no time left) gives the
-                    // same answer instead of "unknown", which ranked
-                    // such a copy ahead of whole encrypted copies
+                    // an unread head (missing, or no time left) of a
+                    // file named as a 7-Zip, password in the nzb, is
+                    // taken for an encrypted 7-Zip by its name, as
+                    // packing_of_head rules for a head without a
+                    // signature, instead of "unknown", which ranked such
+                    // a copy ahead of whole encrypted copies (a RAR
+                    // misnamed .7z is told apart only by a read head)
                     packing = Packing::Encrypted7z;
                 }
             }
@@ -8423,7 +8420,6 @@ pub unsafe fn fleet_append(
                         else {
                             if let (None, Some(((_, packing, _), _))) = (health.get(&cand.index), kind) {
                                 if id > 0 && !failed_leads.contains(&i) {
-                                    let pw = summary_password_known(&cand.summary);
                                     let head = cand
                                         .summary
                                         .heads
@@ -8431,7 +8427,7 @@ pub unsafe fn fleet_append(
                                         .max_by_key(|h| h.bytes)
                                         .map(|h| h.name.as_slice())
                                         .unwrap_or(&[]);
-                                    let ease = crate::donorkind::primary_ease(packing, head, pw);
+                                    let ease = crate::donorkind::primary_ease(packing, head);
                                     pending_ease = Some(pending_ease.map_or(ease, |e| e.min(ease)));
                                 }
                             }
@@ -8462,7 +8458,7 @@ pub unsafe fn fleet_append(
                             .max_by_key(|h| h.bytes)
                             .map(|h| h.name.as_slice())
                             .unwrap_or(&[]);
-                        let ease = crate::donorkind::primary_ease(packing, head, pw);
+                        let ease = crate::donorkind::primary_ease(packing, head);
                         let alive = lead_alive_permille(alive);
                         let unrepairable = candidate_unrepairable(&cand.summary, packing, false, alive, &h);
                         views.push(LeadView {
@@ -8772,11 +8768,7 @@ pub unsafe fn fleet_append(
                         .max_by_key(|h| h.bytes)
                         .map(|h| h.name.as_slice())
                         .unwrap_or(&[]);
-                    crate::donorkind::primary_ease(
-                        *packing,
-                        head,
-                        summary_password_known(&candidates[i].summary),
-                    )
+                    crate::donorkind::primary_ease(*packing, head)
                 }
                 None => 2,
             })
@@ -9365,8 +9357,8 @@ mod tests {
         m3.meta.insert(b"password".to_vec(), b"pw".to_vec());
         assert!(summary_password_known(&m3), "the fixture carries a password");
         assert!(!candidate_unrepairable(&m3, Packing::Encrypted7z, false, 980, &sample), "encrypted 7-Zip");
-        // (the older name test, for a caller's own Unborrowable guess)
-        assert!(!candidate_unrepairable(&m3, Packing::Unborrowable, false, 980, &sample), "by its name");
+        // a RAR header in a file named .7z is a compressed RAR, judged like one
+        assert!(candidate_unrepairable(&m3, Packing::Unborrowable, false, 980, &sample), "not by its name");
         // under obfuscated names it is known by the 7-Zip signature its probe read
         m3.heads = vec![head(b"a8f3k2q9z", 50 * MB)];
         assert!(!candidate_unrepairable(&m3, Packing::Encrypted7z, false, 980, &sample), "signature");

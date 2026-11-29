@@ -76,7 +76,7 @@ pub enum Packing {
     EncryptedBorrowable { headers_encrypted: bool },
     /// Not known: 7-Zip without a password (its headers are at the end), an
     /// unrecognised start, or the first article could not be read (except a
-    /// 7-Zip whose nzb carries a password, which is unborrowable either way).
+    /// 7-Zip whose nzb carries a password: [`Packing::Encrypted7z`]).
     Unknown,
     /// Compressed, or encrypted without a known password.
     Unborrowable,
@@ -421,13 +421,11 @@ pub fn packing_of_head(data: &[u8], name: &[u8], password: Option<&[u8]>) -> Pac
 /// user's rule, 2026-11-23): bare or split media (0), then a stored archive
 /// (1), then a compressed archive, a 7-Zip or an unknown packing (2), then an
 /// encrypted one (3: encrypted headers or data, or a 7-Zip whose nzb carries a
-/// password). `head_name` is the name of the file whose first article gave
+/// password, [`Packing::Encrypted7z`]). `head_name` is the name of the file whose first article gave
 /// `packing`.
-pub fn primary_ease(packing: Packing, head_name: &[u8], password_known: bool) -> u8 {
+pub fn primary_ease(packing: Packing, head_name: &[u8]) -> u8 {
     match packing {
         Packing::HeadersEncrypted | Packing::EncryptedBorrowable { .. } | Packing::Encrypted7z => 3,
-        // (a caller's own 7-Zip guess from the name, as before)
-        Packing::Unborrowable if password_known && is_7z_name(head_name) => 3,
         Packing::Unborrowable | Packing::Unknown => 2,
         Packing::Borrowable => {
             // borrowable and not an archive: bare media, a raw split, or a
@@ -596,6 +594,11 @@ mod tests {
             packing_of_head(b"Rar!\x1a\x07\x00\x00", b"a.rar", None),
             Packing::Unknown
         );
+        // a RAR head under a .7z name is read as a RAR: the signature wins over the name
+        assert_ne!(
+            packing_of_head(b"Rar!\x1a\x07\x00\x00", b"x.7z", Some(b"pw")),
+            Packing::Encrypted7z
+        );
     }
 
     fn fixture(dir: &str, name: &str) -> Vec<u8> {
@@ -612,19 +615,20 @@ mod tests {
     /// encrypted.
     #[test]
     fn primary_ease_orders_bare_stored_compressed_encrypted() {
-        assert_eq!(primary_ease(Packing::Borrowable, b"movie.mkv", false), 0);
-        assert_eq!(primary_ease(Packing::Borrowable, b"movie.mkv.001", false), 0);
-        assert_eq!(primary_ease(Packing::Borrowable, b"aGVsbG8", false), 0);
-        assert_eq!(primary_ease(Packing::Borrowable, b"movie.part01.rar", false), 1);
-        assert_eq!(primary_ease(Packing::Borrowable, b"movie.r00", false), 1);
-        assert_eq!(primary_ease(Packing::Borrowable, b"movie.zip", false), 1);
-        assert_eq!(primary_ease(Packing::Unborrowable, b"movie.rar", false), 2);
-        assert_eq!(primary_ease(Packing::Unknown, b"movie.7z", false), 2);
-        assert_eq!(primary_ease(Packing::Unborrowable, b"movie.7z.001", true), 3);
-        assert_eq!(primary_ease(Packing::Encrypted7z, b"a8f3k2q9z", true), 3);
-        assert_eq!(primary_ease(Packing::HeadersEncrypted, b"movie.rar", false), 3);
+        assert_eq!(primary_ease(Packing::Borrowable, b"movie.mkv"), 0);
+        assert_eq!(primary_ease(Packing::Borrowable, b"movie.mkv.001"), 0);
+        assert_eq!(primary_ease(Packing::Borrowable, b"aGVsbG8"), 0);
+        assert_eq!(primary_ease(Packing::Borrowable, b"movie.part01.rar"), 1);
+        assert_eq!(primary_ease(Packing::Borrowable, b"movie.r00"), 1);
+        assert_eq!(primary_ease(Packing::Borrowable, b"movie.zip"), 1);
+        assert_eq!(primary_ease(Packing::Unborrowable, b"movie.rar"), 2);
+        assert_eq!(primary_ease(Packing::Unknown, b"movie.7z"), 2);
+        // an encrypted 7-Zip is known as such (`Packing::Encrypted7z`), not by its name here
+        assert_eq!(primary_ease(Packing::Unborrowable, b"movie.7z.001"), 2);
+        assert_eq!(primary_ease(Packing::Encrypted7z, b"a8f3k2q9z"), 3);
+        assert_eq!(primary_ease(Packing::HeadersEncrypted, b"movie.rar"), 3);
         assert_eq!(
-            primary_ease(Packing::EncryptedBorrowable { headers_encrypted: false }, b"movie.rar", true),
+            primary_ease(Packing::EncryptedBorrowable { headers_encrypted: false }, b"movie.rar"),
             3
         );
     }

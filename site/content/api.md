@@ -134,6 +134,9 @@ RustyGet also stores its findings as NZB parameters, which the API returns in `P
 | `DupeFleetMember` | `yes` on every copy a fleet of copies grouped by name added, from the moment it is added. |
 | `DupeFleetOrder`, `DupeFleetPrimary` | The copy's place in its fleet (`0` the primary, `1` the copy failover takes next; a copy still being probed is never `1`), and the primary's NZBID. |
 | `DupeEase` | How easy the copy is to borrow into: `0` bare or split files, `1` stored archive, `2` compressed, `3` encrypted. |
+| `DupeCopyKind` | The copy's kind as the fleet classified it: `twin`, `borrowable`, `borrowable-encrypted`, `unknown`, or `unborrowable`. |
+| `DupeLocked` | `yes` on a copy whose archive headers are encrypted; it is locked while no password is at hand. |
+| `DupeEncrypted7z` | `yes` on a copy the probe found to be an encrypted 7-Zip (password in the nzb), by its signature or its name. Failover never judges such a copy unrepairable. |
 
 The `Health` field keeps NZBGet's meaning, so existing clients keep working:
 it counts every article not tried yet as good, which is why a held copy of a

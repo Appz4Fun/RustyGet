@@ -2483,23 +2483,20 @@ fn native_commit_nzb(scanner: &NzbgetRsScanner, nzb: &CommitNzb<'_>) -> c_int {
         host.file_set_int(mf.file_ptr, FILE_INT_PAUSED, paused_val);
     }
 
-    let added = if nzb.ok {
-        crate::ffi::active_queue_coord_and_host().map_or(NzbRef::NONE, |(qc, qh)| {
+    // the id is read under the queue lock: the collection may be freed (sent
+    // straight to history and purged, or deleted) as soon as it is released
+    if nzb.ok {
+        crate::ffi::active_queue_coord_and_host().map_or(0, |(qc, qh)| {
             qc.add_nzb_file_to_queue(&qh, parsed.uptr_addr, url_ptr, nzb.add_top)
         })
     } else if url_ptr.is_some() {
         host.nzb_copy_cached_messages_silent(url_ptr, nzb_ptr);
-        NzbRef::NONE
+        0
     } else {
         host.nzb_set_delete_status(nzb_ptr, DeleteStatus::Scan);
-        crate::ffi::active_queue_coord_and_host().map_or(NzbRef::NONE, |(qc, qh)| {
+        crate::ffi::active_queue_coord_and_host().map_or(0, |(qc, qh)| {
             qc.add_nzb_file_to_queue(&qh, parsed.uptr_addr, url_ptr, nzb.add_top)
         })
-    };
-    if added.is_some() {
-        host.nzb_snap(added, false).id
-    } else {
-        0
     }
 }
 

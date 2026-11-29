@@ -2941,23 +2941,26 @@ impl NzbgetRsQueueCoordinator {
         );
     }
 
+    /// Adds the collection the handle at `uptr_addr` owns and returns its id
+    /// (0 when it went to history and is not kept there). The id is read
+    /// under the queue lock: once the lock is released another thread may
+    /// free the collection, so the caller must not touch it afterwards.
     pub(crate) fn add_nzb_file_to_queue(
         &self,
         host: &crate::queuesubsys_host::QueueSubsysHost,
         uptr_addr: usize,
         url_ptr: NzbRef,
         add_first: bool,
-    ) -> NzbRef {
+    ) -> i32 {
         host.log(
             crate::queuesubsys_host::MK_DEBUG,
             b"Adding NZBFile to queue",
         );
-        let mut out_ptr = NzbRef::NONE;
         host.with_locked_queue(|dq_ptr| {
             let opts = host.opts();
             // Read raw NzbInfo* from std::unique_ptr<NzbInfo>* at uptr_addr
             let raw_nzb_ptr = unsafe { *(uptr_addr as *const usize) };
-            let mut added_nzb_ptr = NzbRef::from_addr(raw_nzb_ptr);
+            let added_nzb_ptr = NzbRef::from_addr(raw_nzb_ptr);
 
             host.dq_notify(
                 dq_ptr,
@@ -3023,18 +3026,21 @@ impl NzbgetRsQueueCoordinator {
                 );
             }
 
+            let mut added_id = if added_nzb_ptr.is_some() {
+                cur_nzb.id
+            } else {
+                0
+            };
             if delete_status != DeleteStatus::None {
-                let check_id = cur_nzb.id;
                 host.queue_remove(dq_ptr, added_nzb_ptr);
-                if host.history_find_by_id(dq_ptr, check_id) == 0 {
-                    added_nzb_ptr = NzbRef::NONE;
+                if host.history_find_by_id(dq_ptr, cur_nzb.id) == 0 {
+                    added_id = 0;
                 }
             }
 
             host.dq_save(dq_ptr);
-            out_ptr = added_nzb_ptr;
-        });
-        out_ptr
+            added_id
+        })
     }
 
     pub(crate) fn check_dupe_file_infos(
@@ -8569,6 +8575,51 @@ type CopiesByKey = std::collections::HashMap<Vec<u8>, Vec<usize>>;
 
 #[cfg(test)]
 mod tests {
+
+    /// The scanner reads the id of the collection it added. Another thread
+    /// may take the collection out of the queue and free it (sent straight to
+    /// history and purged, or deleted) the moment the queue lock is released,
+    /// so the id is read under the lock and nothing touches the collection
+    /// after it.
+    #[cfg(unix)]
+    #[test]
+    fn added_collection_id_is_read_before_another_thread_frees_it() {
+        use crate::qqueue;
+        use crate::queuesubsys_host::{NzbRef, QueueSubsysHost};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        const ROUNDS: usize = 300;
+        fn reap(dq: usize) {
+            while qqueue::queue_len(dq) > 0 {
+                // (frees the collection)
+                qqueue::queue_remove(dq, qqueue::queue_at(dq, 0));
+            }
+        }
+        let _s = qqueue::tests::serial();
+        qqueue::daemon_queue_init();
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let reaper = {
+            let stop = stop.clone();
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::SeqCst) {
+                    qqueue::with_current_locked(reap);
+                    std::thread::yield_now();
+                }
+            })
+        };
+        let host = QueueSubsysHost::active();
+        let qc = super::NzbgetRsQueueCoordinator::new();
+        for _ in 0..ROUNDS {
+            let (h, n) = qqueue::new_nzb_handle();
+            let want = host.nzb_snap(NzbRef::from_addr(n), false).id;
+            let got = qc.add_nzb_file_to_queue(&host, h, NzbRef::NONE, false);
+            assert_eq!(got, want);
+            unsafe { qqueue::free_nzb_handle(h) };
+        }
+        stop.store(true, Ordering::SeqCst);
+        reaper.join().unwrap();
+        qqueue::with_current_locked(reap);
+        qqueue::daemon_queue_final();
+    }
 
     #[test]
     fn the_budget_counts_download_bytes_only_on_the_measured_disk() {

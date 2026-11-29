@@ -9799,6 +9799,52 @@ pub(crate) fn rar_part_number(name: &[u8]) -> Option<(Vec<u8>, u32, usize, Vec<u
     Some((prefix.to_vec(), n, digits, name[name.len() - 4..].to_vec()))
 }
 
+/// [`rar_part_number`], and old-style volume names as well (`name.rar` is 1, `name.r00` 2 up
+/// to `name.r99` 101, `name.s00` 102 up to `name.s99` 201): their prefix is the name up to and
+/// including its last dot, their digit count 0 and their suffix empty (see [`rar_part_name`]).
+/// A bare `name.rar` is no proof of a set (an obfuscated name or a single volume ends so too):
+/// the dead-volume map takes an old-style set only with its `name.r00` beside it. Soak r0029:
+/// a `.rNN` volume that lost its first article was never mapped, so its holes were never
+/// borrowed and the download failed over to another copy.
+pub(crate) fn rar_set_number(name: &[u8]) -> Option<(Vec<u8>, u32, usize, Vec<u8>)> {
+    if let Some(part) = rar_part_number(name) {
+        return Some(part);
+    }
+    let lower = name.to_ascii_lowercase();
+    let dot = name.iter().rposition(|&b| b == b'.')?;
+    if dot == 0 {
+        return None;
+    }
+    let ext = &lower[dot + 1..];
+    if ext == b"rar" {
+        return Some((name[..=dot].to_vec(), 1, 0, Vec::new()));
+    }
+    if ext.len() != 3 || !(ext[0] == b'r' || ext[0] == b's') || !ext[1..].iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let nn = u32::from(ext[1] - b'0') * 10 + u32::from(ext[2] - b'0');
+    let n = if ext[0] == b'r' { 2 + nn } else { 102 + nn };
+    Some((name[..=dot].to_vec(), n, 0, Vec::new()))
+}
+
+/// The name of volume `n` of the set [`rar_set_number`] split a name of into `prefix`,
+/// `width` and `suffix`. None for an old-style number past `.s99`.
+pub(crate) fn rar_part_name(prefix: &[u8], n: u32, width: usize, suffix: &[u8]) -> Option<Vec<u8>> {
+    let mut v = prefix.to_vec();
+    if width > 0 {
+        v.extend_from_slice(format!("{n:0width$}").as_bytes());
+        v.extend_from_slice(suffix);
+        return Some(v);
+    }
+    match n {
+        1 => v.extend_from_slice(b"rar"),
+        2..=101 => v.extend_from_slice(format!("r{:02}", n - 2).as_bytes()),
+        102..=201 => v.extend_from_slice(format!("s{:02}", n - 102).as_bytes()),
+        _ => return None,
+    }
+    Some(v)
+}
+
 /// `name`'s exact length as a par2 file in `dest_dir` lists it, from the smallest par2 files
 /// there (lost articles leave gaps, which the parser skips). `None` when none names it.
 fn par2_length_of(dest_dir: &[u8], name: &[u8]) -> Option<i64> {
@@ -9880,7 +9926,7 @@ fn plan_dead_fills(
     let any_unmapped_holes = set_members
         .iter()
         .enumerate()
-        .any(|(m, member)| rar_part_number(&member.name).is_some() && unmapped_holes(m));
+        .any(|(m, member)| rar_set_number(&member.name).is_some() && unmapped_holes(m));
     if dead_jobs.is_empty() && !any_unmapped_holes {
         return Vec::new();
     }
@@ -9891,7 +9937,7 @@ fn plan_dead_fills(
     type PartKey = (Vec<u8>, usize, Vec<u8>);
     let mut buckets: Vec<(PartKey, std::collections::BTreeMap<u32, i32>)> = Vec::new();
     for (m, member) in original_members.iter().enumerate() {
-        let Some((prefix, n, width, suffix)) = rar_part_number(&member.name) else {
+        let Some((prefix, n, width, suffix)) = rar_set_number(&member.name) else {
             continue;
         };
         // A dead file may be on disk all the same (written ahead, holding nothing).
@@ -9921,7 +9967,7 @@ fn plan_dead_fills(
         // Dead volumes at the download's front come after the last one on disk.
         let max = dead_jobs
             .iter()
-            .filter_map(|t| rar_part_number(&t.filename))
+            .filter_map(|t| rar_set_number(&t.filename))
             .filter(|(p, _, w, s)| {
                 p.eq_ignore_ascii_case(&prefix) && *w == width && s.eq_ignore_ascii_case(&suffix)
             })
@@ -9929,17 +9975,22 @@ fn plan_dead_fills(
             .chain(numbered.keys().next_back().copied())
             .max()
             .unwrap_or(1);
+        // An old-style set (`x.rar`, `x.r00`, ...) is planned here only for volumes on disk
+        // that lost their headers: a missing one is left to the whole-file recreation (even
+        // when another volume of the set lost its headers: an OPEN ITEM). A bare `x.rar`
+        // (obfuscated, or a single volume) is no set: `x.r00` must be there.
+        if width == 0 && (max < 2 || (1..=max).any(|n| !numbered.contains_key(&n))) {
+            continue;
+        }
         // Names are matched case-blind but opened by exact path: use a volume's own name when it
         // is on disk, the dead job's name when one matches, and part 1's spelling otherwise.
-        let (prefix, suffix) = rar_part_number(&original_members[numbered[&1] as usize].name)
+        let (prefix, suffix) = rar_set_number(&original_members[numbered[&1] as usize].name)
             .map_or((prefix, suffix), |(p, _, _, s)| (p, s));
         let volume_name = |n: u32| -> Vec<u8> {
             if let Some(&m) = numbered.get(&n) {
                 return original_members[m as usize].name.clone();
             }
-            let mut v = prefix.clone();
-            v.extend_from_slice(format!("{n:0width$}").as_bytes());
-            v.extend_from_slice(&suffix);
+            let v = rar_part_name(&prefix, n, width, &suffix).unwrap_or_default();
             dead_jobs
                 .iter()
                 .find(|t| t.filename.eq_ignore_ascii_case(&v))
@@ -14634,6 +14685,31 @@ mod tests {
 
     fn r(offset: i64, size: i64) -> NzbgetRsByteRange {
         NzbgetRsByteRange { offset, size }
+    }
+
+    #[test]
+    fn rar_part_number_counts_old_style_volumes_and_names_them_again() {
+        for (name, n) in [
+            ("Show.rar", 1),
+            ("Show.r00", 2),
+            ("Show.R07", 9),
+            ("Show.r99", 101),
+            ("Show.s00", 102),
+            ("Show.s99", 201),
+        ] {
+            assert!(rar_part_number(name.as_bytes()).is_none(), "{name}");
+            let (prefix, k, width, suffix) = rar_set_number(name.as_bytes()).unwrap();
+            assert_eq!((prefix.as_slice(), k, width), (b"Show.".as_slice(), n, 0), "{name}");
+            let again = rar_part_name(&prefix, k, width, &suffix).unwrap();
+            assert!(again.eq_ignore_ascii_case(name.as_bytes()), "{name}");
+        }
+        let (prefix, k, width, suffix) = rar_set_number(b"Show.part007.rar").unwrap();
+        assert_eq!((prefix.as_slice(), k, width, suffix.as_slice()), (b"Show.part".as_slice(), 7, 3, b".rar".as_slice()));
+        assert_eq!(rar_part_name(&prefix, 12, width, &suffix).unwrap(), b"Show.part012.rar");
+        assert_eq!(rar_part_name(b"Show.", 202, 0, b""), None);
+        for name in ["Show.mkv", "Show.r0", "Show.r001", "Show.t00", ".r00", ".rar", "Show.rxx"] {
+            assert!(rar_set_number(name.as_bytes()).is_none(), "{name}");
+        }
     }
 
     #[test]

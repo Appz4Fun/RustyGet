@@ -4472,6 +4472,11 @@ fn a_parked_copy_path_ends_at_a_stand_in_the_repair_gave_up() {
         .expect("the parked session never woke after the give-up");
     runner.join().unwrap();
     assert!(!ok, "a volume given up cannot complete the set: {log:?}");
+    let name = dead.file_name().unwrap().to_string_lossy().into_owned();
+    assert!(
+        log.iter().any(|l| l.contains("missing volume") && l.contains(&name)),
+        "it ended at the given-up stand-in {name}: {log:?}"
+    );
 }
 
 fn geometry_of(bytes: &[u8]) -> crate::deadvolume::Geometry {

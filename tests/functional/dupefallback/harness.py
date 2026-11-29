@@ -6440,7 +6440,7 @@ def scenario_failcont_aescontainer(daemon, t):
                backup_unpacks, integ))
 
 
-def _headlost_volume(daemon, t, name, rar5, par=False):
+def _headlost_volume(daemon, t, name, rar5, par=False, old_style=False):
     """A plain stored rar set without par2 loses the first articles of one
     middle volume (its headers and the start of its data) and a few in its
     middle; the rest of that volume arrives. Its backup in history holds the
@@ -6462,8 +6462,13 @@ def _headlost_volume(daemon, t, name, rar5, par=False):
             vols = generators.rar3_store_volumes_valid('movie.mkv', movie, 1_000_000)
     lost = {1, 2, 3, 20, 21}
     members = []
+
+    def vol_name(i):
+        if old_style:
+            return 'Show.rar' if i == 0 else 'Show.r%02d' % (i - 1)
+        return 'Show.part%02d.rar' % (i + 1)
     for i, data in enumerate(vols):
-        vname = 'Show.part%02d.rar' % (i + 1)
+        vname = vol_name(i)
         rel = '%sA/%s' % (tag, vname)
         t.write_file(os.path.join('data', rel), data)
         members.append((rel, vname, len(data), seg, set(lost) if i == 6 else set()))
@@ -6472,7 +6477,7 @@ def _headlost_volume(daemon, t, name, rar5, par=False):
         # An index without recovery blocks, as a par set whose volumes are paused: par
         # verification sees the damage but cannot repair it.
         work = t.path('data', '%sA' % tag)
-        names = ['Show.part%02d.rar' % (i + 1) for i in range(len(vols))]
+        names = [vol_name(i) for i in range(len(vols))]
         _sp.run(['par2', 'create', '-q', '-q', '-s65536', '-c2', '-n1', '-a', 'Show', 'Show.par2'] + names,
                 cwd=work, check=True, capture_output=True)
         members.append(('%sA/Show.par2' % tag, 'Show.par2',
@@ -6497,14 +6502,14 @@ def _headlost_volume(daemon, t, name, rar5, par=False):
     failed_over = _grep_log(t, 'Failing over Primary')
     cancelled = _grep_log(t, 'Cancelling direct unpack')
     # From a sibling volume, or (RAR5) from the volume's own quick-open record as it arrives.
-    from_sibling = _grep_log(t, 'Volume Show.part07.rar lost its headers')
-    quick_open = _grep_log(t, 'Rebuilt the headers of Show.part07.rar')
+    from_sibling = _grep_log(t, 'Volume %s lost its headers' % vol_name(6))
+    quick_open = _grep_log(t, 'Rebuilt the headers of %s' % vol_name(6))
     rebuilt = from_sibling + quick_open
     # Rebuilt from a sibling, the volume is written back over the file on disk, byte for
     # byte, so par verification finds it whole (RAR5 only: RAR 1.5-4 headers are rebuilt,
     # not restored). Rebuilt from its quick-open record, direct unpack reads on past the
     # lost data and its archive checksums vouch for every byte (par-check is skipped).
-    on_disk = _grep_log(t, 'Rebuilt Show.part07.rar on disk')
+    on_disk = _grep_log(t, 'Rebuilt %s on disk' % vol_name(6))
     on_disk_ok = (on_disk == 1 or quick_open >= 1) if rar5 else on_disk == 0
     par_failed = _grep_log(t, 'Repair failed for Primary')
     du_ok = _grep_log(t, 'Direct unpack for Primary successful')
@@ -6523,6 +6528,17 @@ def scenario_headlostvolume(daemon, t):
 
 def scenario_headlostvolume5(daemon, t):
     return _headlost_volume(daemon, t, 'headlostvolume5', rar5=True)
+
+
+def scenario_headlostvolumeold(daemon, t):
+    """headlostvolume under old-style names (Show.rar, Show.r00, ...) with a par2
+    index but no recovery blocks, as soak r0029's c04: Show.r05 lost its first
+    article. Its headers are rebuilt from a sibling and its holes borrowed, so
+    no par-check fails and nothing fails over (r0029: only .partNN volumes were
+    mapped, the borrow left that volume's holes alone, par-rename called it
+    missing and a par-check ran and failed before the borrow, and the splice
+    that followed gave up and failed over to a twin)."""
+    return _headlost_volume(daemon, t, 'headlostvolumeold', rar5=False, par=True, old_style=True)
 
 
 def scenario_headlostvolumepar(daemon, t):
@@ -18508,6 +18524,7 @@ SCENARIOS = {
     'headlostvolume': scenario_headlostvolume,
     'headlostvolume5': scenario_headlostvolume5,
     'headlostvolumepar': scenario_headlostvolumepar,
+    'headlostvolumeold': scenario_headlostvolumeold,
     'deadvolumeunlabelled': scenario_deadvolumeunlabelled,
     'deadvolumetwincheck': scenario_deadvolumetwincheck,
     'keepnolender': scenario_keepnolender,
@@ -19090,6 +19107,7 @@ SCENARIO_OPTIONS = {
     'headlostvolume': PROD_OPTIONS + ['DownloadRate=4000'],
     'headlostvolume5': PROD_OPTIONS + ['DownloadRate=4000'],
     'headlostvolumepar': PROD_OPTIONS + ['DownloadRate=4000'],
+    'headlostvolumeold': PROD_OPTIONS + ['DownloadRate=4000'],
     'deadvolumeunlabelled': PROD_OPTIONS + ['DownloadRate=4000'],
     'deadvolumetwincheck': PROD_OPTIONS + ['DownloadRate=1000'],
     'keepnolender': PROD_OPTIONS,

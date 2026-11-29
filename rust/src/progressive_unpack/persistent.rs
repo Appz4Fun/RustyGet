@@ -549,6 +549,9 @@ impl VolumeFeed for RememberedHoles {
     fn still_held(&self, path: &Path) -> bool {
         self.inner.still_held(path)
     }
+    fn stand_in_given_up(&self, path: &Path) -> bool {
+        self.inner.stand_in_given_up(path)
+    }
     fn repaired(&self, path: &Path) -> bool {
         self.inner.repaired(path)
     }
@@ -2208,6 +2211,28 @@ pub(super) fn plant_state_for_test(req: &Request<'_>) {
         .join(hex(&binding_for(req).archive[..8]));
     std::fs::create_dir_all(root.join("state")).unwrap();
     std::fs::write(root.join("state").join("bundle"), b"x").unwrap();
+}
+
+#[cfg(test)]
+#[test]
+fn the_fallback_feed_passes_a_given_up_stand_in_through() {
+    struct GaveUp;
+    impl VolumeFeed for GaveUp {
+        fn volume(&mut self, _path: &Path) -> VolumeView {
+            VolumeView::Missing
+        }
+        fn stand_in_given_up(&self, path: &Path) -> bool {
+            path == Path::new("x.part2.rar")
+        }
+    }
+    // the copy path after a fallback must see the give-up too, or it waits for ever (r0028)
+    let feed = RememberedHoles {
+        inner: Box::new(GaveUp),
+        holes: std::collections::HashMap::new(),
+        repaired: false,
+    };
+    assert!(feed.stand_in_given_up(Path::new("x.part2.rar")));
+    assert!(!feed.stand_in_given_up(Path::new("x.part3.rar")));
 }
 
 #[cfg(test)]

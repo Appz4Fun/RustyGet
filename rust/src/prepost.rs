@@ -1036,6 +1036,13 @@ fn has_completed_archive_files(
         .any(|cf| crate::unpack::has_completed_archive_ext(&cf.filename))
 }
 
+/// Whether the par-check of a download has not run yet in a way that lets duplicates repair
+/// it first: skipped so far, or requested (par-rename found a volume missing) but not forced
+/// by the user.
+fn par_not_run_yet(par_status: NzbParStatus, force_repair: bool) -> bool {
+    par_status == NzbParStatus::Skipped || (par_status == NzbParStatus::None && !force_repair)
+}
+
 #[cfg(unix)]
 pub(crate) fn par_cannot_cover_host(
     host: &crate::queuesubsys_host::QueueSubsysHost,
@@ -2361,9 +2368,14 @@ impl NzbgetRsPrePostProcessor {
         }
 
         if opts.parcheck_enabled {
+            // Also when a par-check was requested (par-rename found a volume that lost its
+            // first article "missing", soak r0029): a par-check run before the borrow can only
+            // fail, and its failure is judged before the borrow could complete the volumes.
+            // (Not for a repair the user forced. A post-process run again from history also
+            // borrows first, but only when par2 cannot cover the damage, as here.)
             if stream_repair
                 && !ps.stream_repair_done
-                && nzb.par_status == NzbParStatus::Skipped
+                && par_not_run_yet(nzb.par_status, ps.force_repair)
                 && opts.par_check == PC_AUTO
                 && par_cannot_cover_host(host, &nzb)
                 && has_main_pars(&nzb.dest_dir)
@@ -3036,6 +3048,21 @@ impl NzbgetRsPrePostProcessor {
 
 #[cfg(test)]
 mod tests {
+    /// Soak r0029: a par-check par-rename requested (status None) waits for the borrow when
+    /// par2 cannot cover the damage; one the user forced, or one that ran, does not.
+    #[test]
+    fn duplicates_repair_first_unless_the_par_check_ran_or_was_forced() {
+        use super::par_not_run_yet as first;
+        use crate::status::NzbParStatus as P;
+        assert!(first(P::Skipped, false));
+        assert!(first(P::Skipped, true));
+        assert!(first(P::None, false));
+        assert!(!first(P::None, true));
+        for done in [P::Failure, P::Success, P::RepairPossible, P::Manual] {
+            assert!(!first(done, false), "{done:?}");
+        }
+    }
+
     /// Soak r0015: a copy held back in its fleet, its direct unpack cancelled, kept the
     /// volume holds its last download left; the twin that took over waited at the post
     /// gate for it forever.

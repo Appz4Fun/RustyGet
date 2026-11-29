@@ -323,6 +323,9 @@ struct DonorSource {
     order: u8,
     /// A twin of the download (see [`donor_tier`]): the same-bytes pass treats it as proven.
     twin: bool,
+    /// Its par2 fingerprint (`DupeFiles`): two donors with the same known one are twins of
+    /// each other ([`files_relation`]), so a video match of one stands for the other.
+    files_fp: Vec<u8>,
 }
 
 /// Whether a copy's labels say it holds the same video as the download: TwinCheck's `twin` or
@@ -354,6 +357,19 @@ pub(crate) fn other_video_label(twin_label: Option<&[u8]>, video: Option<&[u8]>)
     let trimmed = |v: Option<&[u8]>| v.map(|v| cstr::until_nul(v).trim_ascii().to_vec());
     trimmed(twin_label).as_deref() == Some(b"other")
         || trimmed(video).as_deref() == Some(crate::dupesearch_coord::VIDEO_DIFFERENT)
+}
+
+/// The payload size an earlier match of donor `donor_id`'s video with download `nzb_id`'s was
+/// for (`postproc::dead_volume_donor_confirmed`), or of a twin of it among `donors` (id, par2
+/// fingerprint, labelled another video): the same known par2 file list means the same bytes
+/// (AGENTS.md: twins are proven by par2 file lists), so the match is of its video too.
+fn known_same_video(nzb_id: i32, donor_id: i32, files_fp: &[u8], donors: &[(i32, Vec<u8>, bool)]) -> Option<i64> {
+    crate::postproc::dead_volume_donor_confirmed(nzb_id, donor_id).or_else(|| {
+        donors
+            .iter()
+            .filter(|(id, fp, other)| *id != donor_id && !*other && files_relation(files_fp, fp) == Some(true))
+            .find_map(|(id, _, _)| crate::postproc::dead_volume_donor_confirmed(nzb_id, *id))
+    })
 }
 
 /// What two par2 fingerprints (`DupeFiles`, TwinCheck's) say of a copy: `Some(true)` when both
@@ -1272,6 +1288,7 @@ impl NzbgetRsStreamRepairCtrl {
             unborrowable: bool,
             twin: bool,
             kind: crate::donorkind::DonorKind,
+            files_fp: Vec<u8>,
         }
         let own_files_fp = q
             .host
@@ -1310,6 +1327,7 @@ impl NzbgetRsStreamRepairCtrl {
                     unborrowable: cand.unborrowable,
                     twin: files == Some(true) || cand.twin_label,
                     kind: cand.kind,
+                    files_fp: cand.files_fp,
                 });
             }
         }
@@ -1343,6 +1361,7 @@ impl NzbgetRsStreamRepairCtrl {
                 other_video: row.other_video,
                 order: donor_tier(row.twin, row.same_video_label, row.kind),
                 twin: row.twin,
+                files_fp: row.files_fp,
             });
         }
         // Donor order (AGENTS.md): twins, then copies labelled the same video that lend by range,
@@ -2208,6 +2227,9 @@ impl NzbgetRsStreamRepairCtrl {
         );
 
         let (pending_data_files, nzb_id) = self.pending_data_files(q);
+        // The download's own id, also for a splice: an earlier match of a copy's video with
+        // this download's carries over to the splice of the same video (soak r0029).
+        let confirmed_for = nzb_id;
         // Only direct unpack reads a rebuilt dead volume: without it nothing is borrowed.
         // (a splice target is a bare file: there are no dead volumes to rebuild in its run)
         let nzb_id = nzb_id.filter(|_| direct_unpack_on() && !splice);
@@ -2254,6 +2276,9 @@ impl NzbgetRsStreamRepairCtrl {
         // which downloads it whole anyway: decompressing it whole here only spends the same.
         let allow_decompress = !self.live_mode && opts.allow_decompress_opt && !splice;
 
+        // (id, par2 fingerprint, labelled another video) of every donor, for twin lookups
+        let donor_prints: Vec<(i32, Vec<u8>, bool)> =
+            donors.iter().map(|d| (d.id, d.files_fp.clone(), d.other_video)).collect();
         for donor in donors {
             // A pass stopping for a newly dead volume probes no further donor, nor one whose holes
             // no donor may fill now.
@@ -2584,10 +2609,15 @@ impl NzbgetRsStreamRepairCtrl {
             // A match of an earlier run of this download (its video bytes against the
             // download's own) carries over to the dead volumes that have none of the download's
             // bytes left around them, unless a label says the copy holds another video.
+            // A splice has no dead volumes but the same video to finish: a match carries over to
+            // it as well. So does a match of a twin of this copy (the same par2 file list, so the
+            // same bytes): soak r0029's splice skipped the twin of the copy whose video a live
+            // borrow had matched, "content identity not confirmed", and failed over.
             session.set_donor_known_same(
                 dead_nzb_id
+                    .or(confirmed_for.filter(|_| splice))
                     .filter(|_| !donor.other_video)
-                    .and_then(|id| crate::postproc::dead_volume_donor_confirmed(id, donor.id)),
+                    .and_then(|id| known_same_video(id, donor.id, &donor.files_fp, &donor_prints)),
             );
             session.set_donor_restartable(!donor.other_video);
             session.set_map_memo_donor(donor.id);
@@ -3959,6 +3989,25 @@ mod tests {
     fn par2_fingerprints_and_donor_order() {
         use crate::donorkind::DonorKind;
         assert_eq!(files_relation(b"82ed-29", b"82ed-29"), Some(true));
+        // a twin of a matched copy carries the match; another container or another video not
+        let (id, a, b, c, d) = (987_771, 61, 62, 63, 64);
+        crate::postproc::note_dead_volume_donor_confirmed(id, a, 9_000);
+        let prints = vec![
+            (a, b"82ed-29".to_vec(), false),
+            (b, b"82ed-29".to_vec(), false),
+            (c, b"81e3-21".to_vec(), false),
+            (d, b"82ed-29".to_vec(), true),
+        ];
+        assert_eq!(known_same_video(id, a, b"82ed-29", &prints), Some(9_000));
+        assert_eq!(known_same_video(id, b, b"82ed-29", &prints), Some(9_000));
+        assert_eq!(known_same_video(id, c, b"81e3-21", &prints), None);
+        assert_eq!(known_same_video(id, b, b"lost", &prints), None);
+        crate::postproc::forget_dead_volume_confirmations_of(id);
+        assert_eq!(known_same_video(id, b, b"82ed-29", &prints), None);
+        // a match of a twin labelled another video stands for nothing
+        crate::postproc::note_dead_volume_donor_confirmed(id, d, 9_000);
+        assert_eq!(known_same_video(id, b, b"82ed-29", &prints), None);
+        crate::postproc::forget_dead_volume_confirmations_of(id);
         assert_eq!(files_relation(b"82ed-29", b"81e3-21"), Some(false));
         assert_eq!(files_relation(b"82ed-29", b"lost"), None);
         assert_eq!(files_relation(b"none", b"none"), None);

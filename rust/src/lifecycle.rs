@@ -299,7 +299,8 @@ fn record_signal_flags(signum: c_int) -> c_int {
         }
         libc::SIGINT | libc::SIGTERM => {
             if SHUTDOWN_INITIATED.swap(true, Ordering::SeqCst) {
-                return 0;
+                // a repeat while the shutdown runs: the caller exits at once
+                return 3;
             }
             SIG_EXIT_PENDING.store(true, Ordering::SeqCst);
             LifecycleManager::global().notify_signal(signum);
@@ -316,13 +317,29 @@ extern "C" fn posix_signal_proc(signum: c_int) {
             libc::SIGHUP => {
                 let _ = record_signal_flags(signum);
             }
-            libc::SIGINT | libc::SIGTERM => {
-                if record_signal_flags(signum) == 2 {
-                    let _ = libc::signal(libc::SIGINT, libc::SIG_IGN);
-                    let _ = libc::signal(libc::SIGTERM, libc::SIG_IGN);
+            libc::SIGINT | libc::SIGTERM => match record_signal_flags(signum) {
+                // the first one starts a clean shutdown; a reload can no longer start
+                2 => {
                     let _ = libc::signal(libc::SIGHUP, libc::SIG_IGN);
                 }
-            }
+                // A second one while that shutdown runs ends the process at once, killed
+                // by that signal: a shutdown that cannot finish (a thread stuck on a lock)
+                // must not leave the daemon running with every further stop request
+                // ignored. Only async-signal-safe calls here.
+                3 => {
+                    const MSG: &[u8] = b"rustyget: second stop signal during shutdown, exiting now\n";
+                    let _ = libc::write(2, MSG.as_ptr().cast(), MSG.len());
+                    // die by the signal (as a supervisor expects of a stop), not by an exit code
+                    let _ = libc::signal(signum, libc::SIG_DFL);
+                    let mut set: libc::sigset_t = std::mem::zeroed();
+                    libc::sigemptyset(&mut set);
+                    libc::sigaddset(&mut set, signum);
+                    let _ = libc::pthread_sigmask(libc::SIG_UNBLOCK, &set, std::ptr::null_mut());
+                    let _ = libc::raise(signum);
+                    libc::_exit(128 + signum);
+                }
+                _ => {}
+            },
             libc::SIGCHLD => {}
             libc::SIGSEGV => {
                 let _ = libc::signal(libc::SIGSEGV, libc::SIG_DFL);
@@ -2224,7 +2241,9 @@ mod tests {
         LifecycleManager::global().set_reloading(false);
 
         assert_eq!(record_signal_flags(libc::SIGTERM), 2);
-        assert_eq!(record_signal_flags(libc::SIGINT), 0);
+        // a repeat during the shutdown asks for an immediate exit
+        assert_eq!(record_signal_flags(libc::SIGINT), 3);
+        assert_eq!(record_signal_flags(libc::SIGTERM), 3);
         assert_eq!(record_signal_flags(libc::SIGHUP), 0);
         assert_eq!(signal_state_op(0), 1);
         assert_eq!(signal_state_op(2), 0);

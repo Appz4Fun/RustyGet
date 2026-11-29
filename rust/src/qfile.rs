@@ -205,13 +205,37 @@ impl File {
                 .unwrap_or_else(|e| e.into_inner());
         }
         *locked = true;
+        OUTPUT_LOCKS_HELD.with(|n| n.set(n.get() + 1));
         true
     }
 
     fn output_unlock(&self) {
         *self.output_locked.lock().unwrap_or_else(|e| e.into_inner()) = false;
+        OUTPUT_LOCKS_HELD.with(|n| {
+            debug_assert!(n.get() > 0, "an output lock released on a thread that does not hold one");
+            n.set(n.get().saturating_sub(1));
+        });
         self.output_cv.notify_one();
     }
+}
+
+thread_local! {
+    /// How many file output locks this thread holds.
+    static OUTPUT_LOCKS_HELD: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Whether this thread holds any file's output lock.
+///
+/// Lock order: the queue lock first, then a file's output lock. A file snapshot
+/// (`host_snapshot`, which the queue coordinator takes for every file it scans)
+/// takes the output lock under the queue lock, so a thread that takes the queue
+/// lock while it holds an output lock can deadlock with it. An earlier head of
+/// #793 did that in output sub-op 1 and hung the daemon on its first article.
+/// `CurrentQueueLock::acquire` checks this in debug builds, so such a path
+/// fails the first time any test runs it instead of hanging when the timing
+/// lines up.
+pub(crate) fn holds_output_lock() -> bool {
+    OUTPUT_LOCKS_HELD.with(|n| n.get() > 0)
 }
 
 /// A new file with `id` (0: the next generated id).
@@ -1394,8 +1418,120 @@ mod tests {
         unsafe { *ctx.cast::<i32>() += 1 };
     }
 
+    /// The writer's sub-ops under the output guard against the queue coordinator's file
+    /// snapshot under the queue lock (the farm hang of an earlier #793 head: sub-op 1 took
+    /// the queue lock under the output lock, so the article writer waited for the queue lock
+    /// while the coordinator, holding it, waited in `host_snapshot` for the output lock).
+    /// The steps are forced into that interleaving, so a sub-op that takes the queue lock
+    /// deadlocks every time (in a debug build the lock-order check panics first, inside the
+    /// `extern "C"` callback, which aborts the test binary: a failure either way).
+    #[test]
+    fn writer_sub_ops_under_the_output_guard_never_wait_for_the_queue_lock() {
+        use std::sync::mpsc::{channel, Receiver, Sender};
+        use std::time::Duration;
+
+        struct Writer {
+            file: usize,
+            guard_held: Sender<()>,
+            queue_held: Receiver<()>,
+        }
+        unsafe extern "C" fn under_guard(ctx: *mut std::ffi::c_void) {
+            let w = unsafe { &*ctx.cast::<Writer>() };
+            let f = w.file as *const File;
+            assert!(holds_output_lock());
+            w.guard_held.send(()).unwrap();
+            // the coordinator now holds the queue lock and goes for the output lock
+            w.queue_held.recv().unwrap();
+            let (nl, ns) = (ptr::null_mut::<i64>(), ptr::null_mut::<*const c_char>());
+            let mut ints = [0 as c_int; 4];
+            let mut strs = [ptr::null::<c_char>(); 3];
+            let out = CString::new("/inter/x.out.tmp").unwrap();
+            let (s1, ni) = (ptr::null::<c_char>(), ptr::null_mut::<c_int>());
+            // build_filenames_locked: 1 then 2; output creation: 1 then 6
+            unsafe {
+                host_output_op(f, 1, 0, 0, s1, s1, ints.as_mut_ptr(), nl, strs.as_mut_ptr());
+                host_output_op(f, 2, 0, 0, s1, out.as_ptr(), ni, nl, strs.as_mut_ptr());
+                host_output_op(f, 6, 0, 0, s1, s1, ni, nl, ns);
+            }
+        }
+
+        let _s = crate::qqueue::tests::serial();
+        crate::qqueue::daemon_queue_init();
+        let f = nzbget_rs_file_new(0);
+        unsafe { nzbget_rs_file_set(f, field::ACTIVE_DOWNLOADS, 1) };
+        let file = f as usize;
+        let (guard_tx, guard_rx) = channel();
+        let (queue_tx, queue_rx) = channel();
+        let (done_tx, done_rx) = channel::<()>();
+        // Sent when a thread ends, also by a failed assertion, so only a real hang times out.
+        struct Done(Sender<()>);
+        impl Drop for Done {
+            fn drop(&mut self) {
+                let _ = self.0.send(());
+            }
+        }
+
+        let done = Done(done_tx.clone());
+        let writer = std::thread::spawn(move || {
+            let w = Writer {
+                file,
+                guard_held: guard_tx,
+                queue_held: queue_rx,
+            };
+            let mut ctx = [(&w as *const Writer) as usize as i64];
+            let (s1, ni, ns) = (
+                ptr::null::<c_char>(),
+                ptr::null_mut::<c_int>(),
+                ptr::null_mut::<*const c_char>(),
+            );
+            let cb = under_guard as *const () as usize;
+            unsafe { host_output_op(file as *const File, 0, 1, cb, s1, s1, ni, ctx.as_mut_ptr(), ns) };
+            assert!(!holds_output_lock());
+            drop(done);
+        });
+        let coordinator = std::thread::spawn(move || {
+            let _done = Done(done_tx);
+            guard_rx.recv().unwrap();
+            crate::qqueue::with_current_locked(|_| {
+                queue_tx.send(()).unwrap();
+                let mut ints = [0i32; 28];
+                let mut i64s = [0i64; 8];
+                let mut texts: [Vec<u8>; 7] = Default::default();
+                let f = file as *const File;
+                unsafe { host_snapshot(f, &mut ints, &mut i64s, Some(&mut texts)) };
+                // the snapshot waited for the writer's output name
+                assert_eq!(texts[2], b"/inter/x.out.tmp");
+            });
+        });
+
+        // A deadlock never ends: report it instead of hanging the test run.
+        for _ in 0..2 {
+            done_rx
+                .recv_timeout(Duration::from_secs(60))
+                .expect("deadlock: the writer waits for the queue lock under the output lock");
+        }
+        writer.join().unwrap();
+        coordinator.join().unwrap();
+        unsafe { nzbget_rs_file_free(f) };
+        crate::qqueue::daemon_queue_final();
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "the queue lock was taken under a file's output lock")]
+    fn taking_the_queue_lock_under_an_output_lock_is_refused() {
+        let f = nzbget_rs_file_new(0);
+        unsafe { nzbget_rs_file_set(f, field::ACTIVE_DOWNLOADS, 1) };
+        let file: &'static File = unsafe { &*f };
+        let _g = OutputGuard::take(file);
+        // checked before the lock is looked up: no current queue is needed
+        let _q = crate::qqueue::CurrentQueueLock::acquire();
+    }
+
     #[test]
     fn output_op_matches_the_cpp_host() {
+        // 9/0 and 9/2 take the current queue's lock, which other tests set up and free
+        let _s = crate::qqueue::tests::serial();
         let f = nzbget_rs_file_new(0);
         let (ni, nl, ns) = (
             ptr::null_mut::<c_int>(),

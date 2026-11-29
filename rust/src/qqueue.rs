@@ -135,6 +135,12 @@ pub(crate) struct CurrentQueueLock(*const Queue);
 
 impl CurrentQueueLock {
     pub(crate) fn acquire() -> Self {
+        // Lock order: the queue lock, then a file's output lock (see `qfile::holds_output_lock`).
+        debug_assert!(
+            !crate::qfile::holds_output_lock(),
+            "the queue lock was taken under a file's output lock: a file snapshot takes them \
+             in the other order, so this can deadlock with the queue coordinator"
+        );
         let q = current();
         if let Some(q) = unsafe { q.as_ref() } {
             q.lock.lock();

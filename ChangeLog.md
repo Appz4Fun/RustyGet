@@ -1,5 +1,8 @@
 rustyget (unreleased)
   - Important notes (upgrading):
+    - A second SIGINT or SIGTERM while RustyGet is shutting down now ends it
+      at once (Ctrl-C twice), instead of being ignored until the shutdown
+      finishes. The first one still shuts down cleanly.
     - Without a real password (ControlPassword empty, the stock "tegbzn6789",
       or an address let in by AuthorizedIP), an API call made by a web
       browser (it sends Origin, Referer or Sec-Fetch-* headers) must name this

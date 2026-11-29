@@ -382,7 +382,27 @@ for copies grouped by name (a `dupes:` key, DupeMode SCORE, DupeCheck on):
   the final ranking even if it turns out to be one), gives way if it leads
   (as a weak leader does, with its own reason), ranks after every copy that
   may complete in `rank_fleet_candidates_with`, and is never the healthy copy
-  `lead_easiest_healthy` moves to the front. The queue coordinator writes the order every second as
+  `lead_easiest_healthy` moves to the front. Within the healthy and the weak
+  tier a fragile copy goes after every other (`MemberFacts::fragile`, soak
+  r0038): its packing is unknown to the fleet (a 7-Zip, an encrypted or a
+  nested set), its sample missed articles, its par2 files are by name an
+  index only (no `.volNN+MM.par2`), and nothing proves it the same files as
+  the primary (no twin, no re-RAR or same-files sample). It completes only if
+  borrowed bytes reach every hole through a payload map that may not be
+  built. "At least as healthy" is read as the same health tier, deliberately:
+  by alive share alone r0038's 96% fragile copy would still have gone before
+  its 94% stored one. So within the weak tier a fragile copy goes after every
+  other weak copy, however much less alive (a compressed copy whose par2
+  covers it, an encrypted-borrowable one, an unknown packing with recovery
+  volumes included). It never moves to another tier (the 97.5% line is
+  unchanged), so a healthy fragile copy still goes before weak stored copies;
+  a copy with recovery volumes, or whose par2 names are not known (none
+  named, or obfuscated), is never fragile. A post whose index is named
+  `.par2` but whose recovery volumes are under obfuscated names (or not in
+  its nzb) is taken for an index only (a known limit). The rule orders
+  failover (the next primary) only: the first primary is picked by
+  `rank_fleet_candidates_with`, `lead_easiest_healthy` and the early lead,
+  which do not use it. The queue coordinator writes the order every second as
   `DupeFleetOrder` (0 the primary, 1 next, 2, 3, ...) and `DupeFleetPrimary`
   on every copy, and failover takes the first live copy of the same order, so
   the web UI shows exactly what failover will pick; JavaScript never re-ranks.
@@ -951,7 +971,7 @@ restart: its search region).
 | F12: borrowed alt bytes pass a structural check before use. | Rust `streamrepair` test `borrowed_ranges_pass_the_validator_hook` (vidmatch: the right bytes in a CRC-32-covered Cluster are Ok, one bit flipped is Bad, no Tracks is Unknown) |
 | F16: every copy stays in Downloads (held, lowest priority, lending) until the primary succeeds or every copy failed; copies show "probing…" at once. | functional `fleetstaysqueued` (all copies queued and probing within seconds, none in History while open, held copies PAUSED at -100, the primary borrows 2 articles from a held copy that never downloads, DELETED/DUPE after success, nzb-files kept), `dropjoin`, `dropkeepdonor`, `dropallfail`, `dropallfailnonzb`; Rust `fleethold::tests`; Playwright `tests/webui/fleet-downloads.js` |
 | F16: one collapsible row per fleet, collapsed by default, remembered per viewer, members with label and state. | Playwright `tests/webui/fleet-downloads.js` (light/dark, desktop/phone, no console errors) |
-| F16a: members in the daemon's failover order; the UI order is the order failover picks. | Rust `fleethold::tests::failover_order_follows_the_fleet_rules`, `fleethold::tests::a_copy_that_cannot_be_repaired_is_tried_last` (r0023's probed copies); functional `fleetfailoverorder` (deleting the primary releases the copy at place 1, the others move up), `fleetunrepairablelast` (an 80% alive RAR5 -m3 copy with an index only goes after a 70% alive stored alt), `fleetunrepairablelead` (a 98% alive RAR5 -m3 copy with an index only never becomes the primary over a 75% alive stored copy); Rust `dupesearch_coord::tests::a_copy_that_cannot_be_repaired_never_leads`; Playwright `fleet-downloads.js` (shuffled list, DupeFleetOrder followed) |
+| F16a: members in the daemon's failover order; the UI order is the order failover picks. | Rust `fleethold::tests::failover_order_follows_the_fleet_rules`, `fleethold::tests::a_copy_that_cannot_be_repaired_is_tried_last` (r0023's probed copies); functional `fleetfailoverorder` (deleting the primary releases the copy at place 1, the others move up), `fleetunrepairablelast` (an 80% alive RAR5 -m3 copy with an index only goes after a 70% alive stored alt), `fleetunrepairablelead` (a 98% alive RAR5 -m3 copy with an index only never becomes the primary over a 75% alive stored copy), `fleetfragilelast` (a 90% alive 7-Zip split with an index only goes after a 69% alive bare-split alt); Rust `fleethold::tests::a_copy_that_may_not_borrow_and_has_no_recovery_goes_last_in_its_tier`, `fleethold::tests::par_recovery_is_read_from_the_par2_names`; Rust `dupesearch_coord::tests::a_copy_that_cannot_be_repaired_never_leads`; Playwright `fleet-downloads.js` (shuffled list, DupeFleetOrder followed) |
 | Probe speed: STAT sampling, short timeouts, a bounded share of connections, a log line per copy. | Rust `fleetprobe::tests::probes_take_at_most_half_of_the_connections`, `dupesearch_coord::tests::grouped_fleets_sample_alive_by_stat_only`; functional `fleetstaysqueued` (probe log per copy; the held partial copy is read by BODY at most 8 times in all), `fleettimeoutunverified` |
 | Key lock only while adding. | functional `fleetstaysqueued` (a copy sent while the first fleet probes: no KEY_BUSY) |
 | Review 1: a health failure during another submission's probe fails no copy being probed. | functional `fleetprobehealthfail` |

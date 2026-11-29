@@ -1807,7 +1807,7 @@ pub(crate) fn live_fleet_copies(
             && q.delete_status == DeleteStatus::None
             && q.dupe_key.eq_ignore_ascii_case(&nzb.dupe_key)
             && !(crate::fleethold::is_held(host, q.ptr)
-                && !crate::fleethold::facts_of(host, &q).live())
+                && !crate::fleethold::facts_of_params(host, &q).live())
         {
             live += 1;
         }

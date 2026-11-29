@@ -16929,6 +16929,109 @@ def scenario_fleetunrepairablelast(daemon, t):
                                           alt_dead, alt_parts, released, new_order))
 
 
+def scenario_fleetfragilelast(daemon, t):
+    """Soak r0038: among held copies of one health tier, a copy whose packing
+    the fleet could not tell (here a 7-Zip split), that misses articles and
+    whose par2 is an index only, completes only if borrowed bytes reach every
+    hole through a map that may not be built; four such copies failed in turn
+    there while stored and bare copies waited. Here the 7-Zip copy is about
+    90% alive and a bare split of the same movie about 70%: by health alone
+    the 7-Zip one was next. Now the bare split is at place 1 ("next") and is
+    the one released when the primary goes (deleted here); the 7-Zip copy
+    stays held after it. The 97.5% health line is unchanged."""
+    movie = _text_payload(8_000_000, 16401)
+    rel = 'Fragile.Movie.2024.1080p.WEB-DL.x264-GRP'
+    key = 'dupes:fragile.movie.2024.1080p.web.dl.x264.grp'
+
+    def bare(tag, name, seg, gone):
+        path = _place_copy(t, tag, movie, 'movie.mkv')
+        parts = (len(movie) + seg - 1) // seg
+        dead = {p for p in range(2, parts + 1) if gone(p)}
+        par = generators.par2_index([(name + '.mkv', movie)])
+        t.write_file(os.path.join('data', tag + '/rel.par2'), par)
+        return build_multi_nzb([(path, name + '.mkv', len(movie), seg, dead),
+                                (tag + '/rel.par2', name + '.par2', len(par), 500_000, set())]), len(dead), parts
+
+    def seven_copy(tag, seg, gone):
+        archive = generators.seven_zip_copy_checked([('movie.mkv', movie)])
+        vol = 1_000_000
+        chunks = [archive[i:i + vol] for i in range(0, len(archive), vol)]
+        names = ['Fragile.Movie.7z.%03d' % (i + 1) for i in range(len(chunks))]
+        members, dead_count, part_count = [], 0, 0
+        for vname, data in zip(names, chunks):
+            rp = tag + '/' + vname
+            t.write_file(os.path.join('data', rp), data)
+            parts = (len(data) + seg - 1) // seg
+            # never a volume's first or last article (the 7-Zip headers)
+            dead = {p for p in range(2, parts) if gone(part_count + p)}
+            dead_count += len(dead)
+            part_count += parts
+            members.append((rp, vname, len(data), seg, dead))
+        par = generators.par2_index(list(zip(names, chunks)), pad=0)
+        t.write_file(os.path.join('data', tag + '/rel.par2'), par)
+        members.append((tag + '/rel.par2', 'Fragile.Movie.par2', len(par), 500_000, set()))
+        return build_multi_nzb(members), dead_count, part_count
+
+    def bare_split(tag, seg, gone):
+        piece = 2_000_000
+        chunks = [movie[i:i + piece] for i in range(0, len(movie), piece)]
+        names = ['Fragile.Alt.mkv.%03d' % (i + 1) for i in range(len(chunks))]
+        members, dead_count, part_count = [], 0, 0
+        for vname, data in zip(names, chunks):
+            rp = tag + '/' + vname
+            t.write_file(os.path.join('data', rp), data)
+            parts = (len(data) + seg - 1) // seg
+            dead = {p for p in range(2, parts + 1) if gone(part_count + p)}
+            dead_count += len(dead)
+            part_count += parts
+            members.append((rp, vname, len(data), seg, dead))
+        par = generators.par2_index(list(zip(names, chunks)))
+        t.write_file(os.path.join('data', tag + '/rel.par2'), par)
+        members.append((tag + '/rel.par2', 'Fragile.Alt.par2', len(par), 500_000, set()))
+        return build_multi_nzb(members), dead_count, part_count
+
+    primary, _, _ = bare('fgA', 'Fragile.Movie', 100_000, lambda n: False)
+    # a bare split of the same mkv (an alt, borrowable, not a twin: other
+    # files): every third article gone, about 70% alive
+    alt, alt_dead, alt_parts = bare_split('fgB', 100_000, lambda n: n % 3 == 0)
+    # 7-Zip split (packing unknown to the fleet), index only: every fifth
+    # article but the 7-Zip headers gone, about 90% alive
+    seven, seven_dead, seven_parts = seven_copy('fgS', 100_000, lambda n: n % 5 == 0)
+    api = daemon.wait_ready()
+    api.pausedownload()
+    _fleet(daemon, [(rel + '_2.nzb', seven), (rel + '_1.nzb', alt), (rel + '.nzb', primary)], key=key, timeout=60)
+    items = _wait_probed(api, key, 3)
+    order = {g['NZBName']: int(_params(g).get('DupeFleetOrder', '-1')) for g in items}
+    kinds = {g['NZBName']: (_params(g).get('DupeCopyKind'), _params(g).get('DupeAlive'),
+                            _params(g).get('DupeAliveSample')) for g in items}
+    first = next((g for g in items if order.get(g['NZBName']) == 0), None)
+    if first:
+        api.editqueue('GroupDelete', 0, '', [first['NZBID']])
+    deadline = time.time() + 30
+    after = {}
+    while time.time() < deadline:
+        after = {g['NZBName']: g for g in _queued(api, key)}
+        nxt = after.get(rel + '_1')
+        if nxt and _params(nxt).get('DupeHeld') != 'yes' and _params(nxt).get('DupeFleetOrder') == '0':
+            break
+        time.sleep(0.5)
+    released = [n_ for n_, g in after.items() if _params(g).get('DupeHeld') != 'yes']
+    new_order = {n_: _params(g).get('DupeFleetOrder') for n_, g in after.items()}
+    seven_alive = float(kinds.get(rel + '_2', (None, '-1', None))[1] or '-1')
+    alt_alive = float(kinds.get(rel + '_1', (None, '-1', None))[1] or '-1')
+    ok = (len(order) == 3 and order.get(rel) == 0 and
+          kinds.get(rel + '_2', ('',))[0] == 'unknown' and
+          kinds.get(rel + '_1', ('',))[0] == 'borrowable' and
+          # the 7-Zip copy measured healthier than the bare one, both weak:
+          # by health alone it would be next
+          seven_alive > alt_alive > 0 and seven_alive < 97.5 and
+          order.get(rel + '_1') == 1 and order.get(rel + '_2') == 2 and
+          released == [rel + '_1'] and new_order.get(rel + '_2') == '1' and
+          _grep_log(t, 'Releasing ' + rel + '_1 from its fleet') == 1)
+    return ('fleetfragilelast', ok, 'order=%s kinds=%s seven dead=%d/%d bare dead=%d/%d released=%s new_order=%s'
+            % (order, kinds, seven_dead, seven_parts, alt_dead, alt_parts, released, new_order))
+
+
 def scenario_fleetunrepairablelead(daemon, t):
     """Soak r0023, the first primary: a RAR5 -m3 copy (compressed:
     unborrowable) with a par2 index and no recovery volumes, one article of
@@ -18123,6 +18226,7 @@ SCENARIOS = {
     'fleetstaysqueued': scenario_fleetstaysqueued,
     'fleetfailoverorder': scenario_fleetfailoverorder,
     'fleetunrepairablelast': scenario_fleetunrepairablelast,
+    'fleetfragilelast': scenario_fleetfragilelast,
     'fleetunrepairablelead': scenario_fleetunrepairablelead,
     'fleetprimaryfirst': scenario_fleetprimaryfirst,
     'fleetprobespeed': scenario_fleetprobespeed,
@@ -18703,6 +18807,8 @@ SCENARIO_OPTIONS = {
     # every article sampled: the alive shares are exact (about 70% and 80%)
     'fleetunrepairablelast': ['HealthCheck=dupe', 'DupeArticleFallback=article', 'DupeHealthMin=200',
                               'DupeHealthMax=200'],
+    'fleetfragilelast': ['HealthCheck=dupe', 'DupeArticleFallback=article', 'DupeHealthMin=200',
+                         'DupeHealthMax=200'],
     'fleetunrepairablelead': ['HealthCheck=dupe', 'DupeArticleFallback=article', 'DupeHealthMin=200',
                               'DupeHealthMax=200'],
     'fleetprimaryfirst': ['HealthCheck=dupe', 'DupeArticleFallback=article'],

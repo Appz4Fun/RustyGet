@@ -80,6 +80,12 @@ pub struct MemberFacts {
     /// 0 is not known (an obfuscated post lists its par2 files under other
     /// names); a post naming only some of them understates its recovery
     pub par_size: i64,
+    /// whether its par2 files hold recovery blocks, by their names: `Some(true)`
+    /// a recovery volume is listed (`.volNN+MM.par2`), `Some(false)` only an
+    /// index is, `None` not known: no file named as par2 (none posted, or
+    /// obfuscated names), or not read (it is read only for the copies
+    /// [`Self::fragile`] can apply to; [`par_recovery_of`])
+    pub par_recovery: Option<bool>,
     pub size: i64,
     pub score: i32,
     pub id: i32,
@@ -143,6 +149,29 @@ impl MemberFacts {
         (1000 - alive) * data > alive * par
     }
 
+    /// Whether the copy, measured, misses articles, holds no par2 recovery
+    /// block (its par2 files, by name, are an index only) and is of a packing
+    /// the fleet could not tell (`unknown`: a 7-Zip, an encrypted or a nested
+    /// set), and nothing proves it the same files as the primary (no twin, no
+    /// re-RAR or same-files sample): it completes only if borrowed bytes
+    /// reach every hole through a payload map that may not be built (soak
+    /// r0038: four such copies failed in turn while stored and bare-split
+    /// copies waited). Within its health tier it goes after every other copy
+    /// (the coordinator's rule, after twins, re-RARs and stored or bare-split
+    /// alts at least as healthy, with "as healthy" read as the same tier). A
+    /// copy with recovery blocks, or whose par2 is not known (obfuscated
+    /// names), is never fragile: lean "repairable". An index named `.par2`
+    /// beside recovery volumes under obfuscated names reads as an index only
+    /// (a known limit).
+    pub fn fragile(&self) -> bool {
+        !self.twin
+            && !self.sampled_same_files
+            && self.kind == crate::donorkind::DonorKind::Unknown as u8
+            && self.par_recovery == Some(false)
+            && self.alive >= 0
+            && (self.alive < 1000 || self.sample.0 < self.sample.1)
+    }
+
     /// healthy, weak, unverified, unrepairable, locked, dead (the user's
     /// rule, F16a: a locked copy is never failed over to, so it goes after
     /// every copy that is; r0023: a copy that cannot be repaired is tried
@@ -162,6 +191,22 @@ impl MemberFacts {
             0
         }
     }
+}
+
+/// [`MemberFacts::par_recovery`] from a copy's file names (as its nzb lists
+/// them): `Some(true)` when one is a par2 recovery volume, `Some(false)` when
+/// par2 files are listed and all are an index, `None` when no file is named
+/// as par2 (none posted, or posted under obfuscated names: not known).
+pub fn par_recovery_of<'a>(names: impl IntoIterator<Item = &'a [u8]>) -> Option<bool> {
+    let mut index = false;
+    for name in names {
+        match crate::parparser::parse_par_filename(name, false) {
+            Some((_, blocks)) if blocks > 0 => return Some(true),
+            Some(_) => index = true,
+            None => {}
+        }
+    }
+    index.then_some(false)
 }
 
 /// [`MemberFacts::sample`] from a `DupeAliveSample` value, `present/answered`:
@@ -186,10 +231,16 @@ pub fn parse_alive_sample(v: Option<&[u8]>) -> (i32, i32) {
 /// go by their alive share first: a 90% copy completes where a 40% one can't.
 pub fn failover_order(members: &[MemberFacts]) -> Vec<usize> {
     let tiers: Vec<u8> = members.iter().map(MemberFacts::tier).collect();
+    let fragile: Vec<bool> = members.iter().map(MemberFacts::fragile).collect();
     let mut order: Vec<usize> = (0..members.len()).collect();
     order.sort_by(|&a, &b| {
         let (x, y) = (&members[a], &members[b]);
         let tier = tiers[a].cmp(&tiers[b]);
+        // soak r0038: within a health tier a fragile copy goes last
+        let fragile_last = match tiers[a] {
+            0 | 1 => fragile[a].cmp(&fragile[b]),
+            _ => std::cmp::Ordering::Equal,
+        };
         let rest = match tiers[a] {
             0 => x
                 .ease
@@ -209,7 +260,8 @@ pub fn failover_order(members: &[MemberFacts]) -> Vec<usize> {
                 .then_with(|| x.kind.cmp(&y.kind))
                 .then_with(|| y.alive.cmp(&x.alive)),
         };
-        tier.then(rest)
+        tier.then(fragile_last)
+            .then(rest)
             .then_with(|| y.score.cmp(&x.score))
             .then_with(|| x.id.cmp(&y.id))
     });
@@ -487,10 +539,23 @@ mod host {
             f.encrypted_7z = (0..host.nzb_file_len(q.ptr))
                 .any(|i| crate::donorkind::is_7z_name(&host.file_snap(host.nzb_file_at(q.ptr, i)).filename));
         }
+        // and the par2 names only for a copy that may be fragile (unknown
+        // packing, measured, missing articles, nothing proving its files)
+        f.par_recovery = Some(false);
+        if f.fragile() {
+            let names: Vec<Vec<u8>> = (0..host.nzb_file_len(q.ptr))
+                .map(|i| host.file_snap(host.nzb_file_at(q.ptr, i)).filename)
+                .collect();
+            f.par_recovery = par_recovery_of(names.iter().map(Vec::as_slice));
+        } else {
+            f.par_recovery = None;
+        }
         f
     }
 
-    fn facts_of_params(host: &QueueSubsysHost, q: &NzbSnap) -> MemberFacts {
+    /// [`facts_of`] without the file names: for a caller that needs only
+    /// whether the copy is live.
+    pub(crate) fn facts_of_params(host: &QueueSubsysHost, q: &NzbSnap) -> MemberFacts {
         let kind = crate::donorkind::DonorKind::from_param(
             host.nzb_get_param(q.ptr, crate::donorkind::KIND_PARAM).as_deref(),
         );
@@ -523,6 +588,7 @@ mod host {
                 }),
             encrypted_7z: false,
             par_size: q.par_size,
+            par_recovery: None,
             size: q.size,
             score: q.dupe_score,
             id: q.id,
@@ -1418,6 +1484,98 @@ mod tests {
     /// after the unverified one; health still orders every other copy (c09,
     /// healthy, first; c05, 48 of 50, healthy by its sample bound, next).
     /// The 97.5% line is unchanged.
+    #[test]
+    fn a_copy_that_may_not_borrow_and_has_no_recovery_goes_last_in_its_tier() {
+        use crate::donorkind::DonorKind;
+        // soak r0038's weak copies: the 7-Zip, encrypted and nested copies of
+        // unknown packing with a par2 index only went before the stored RAR4
+        // copy, the twins, the re-RAR and the bare split
+        let copy = |id: i32, alive: i32, sample: (i32, i32), kind: DonorKind, ease: u8| MemberFacts {
+            alive,
+            sample,
+            kind: kind as u8,
+            twin: kind == DonorKind::Twin,
+            ease,
+            par_recovery: Some(false),
+            par_size: 40 * 1024,
+            size: 116 << 20,
+            score: 0,
+            id,
+            ..Default::default()
+        };
+        let mut rerar = copy(3, 900, (9, 10), DonorKind::Borrowable, 1);
+        rerar.sampled_same_files = true;
+        let members = [
+            copy(5, 960, (24, 25), DonorKind::Unknown, 2),  // RAR5 -hp, first volume dead
+            copy(4, 940, (47, 50), DonorKind::Borrowable, 1), // RAR4 store
+            copy(11, 940, (47, 50), DonorKind::Unknown, 2), // nested RAR5 around 7z
+            copy(9, 940, (47, 50), DonorKind::Unknown, 2),  // 7z LZMA2
+            copy(1, 920, (46, 50), DonorKind::Twin, 2),
+            copy(2, 900, (9, 10), DonorKind::Twin, 1),
+            rerar,
+            copy(12, 900, (9, 10), DonorKind::Borrowable, 0), // bare split
+            copy(8, 980, (49, 50), DonorKind::Unknown, 2),  // 7z store, healthy tier
+        ];
+        assert!(members[0].fragile() && members[2].fragile() && members[8].fragile());
+        let ids: Vec<i32> = failover_order(&members).into_iter().map(|i| members[i].id).collect();
+        // the healthy 7-Zip copy keeps its place: nothing as healthy that is
+        // safe to borrow into is held; among the weak copies the fragile ones
+        // go after every other, by alive share among themselves
+        assert_eq!(ids, vec![8, 4, 1, 12, 2, 3, 5, 9, 11]);
+
+        // recovery blocks, or par2 not known: lean "repairable", order as before
+        let mut with_recovery = members[0];
+        with_recovery.par_recovery = Some(true);
+        assert!(!with_recovery.fragile());
+        let mut obfuscated = members[0];
+        obfuscated.par_recovery = None;
+        assert!(!obfuscated.fragile());
+        // a copy proven the same files, a twin, a stored or bare copy: never fragile
+        let mut same = members[0];
+        same.sampled_same_files = true;
+        assert!(!same.fragile());
+        let mut twin = members[0];
+        twin.twin = true;
+        assert!(!twin.fragile());
+        assert!(!members[1].fragile() && !members[7].fragile());
+        // nothing missing, or not measured: nothing to borrow
+        let mut whole = members[0];
+        whole.alive = 1000;
+        whole.sample = (25, 25);
+        assert!(!whole.fragile());
+        let mut unmeasured = members[0];
+        unmeasured.alive = -1;
+        unmeasured.sample = (0, 0);
+        assert!(!unmeasured.fragile());
+        // a sample that missed one article though the share rounds to 1000
+        let mut one_miss = members[0];
+        one_miss.alive = 1000;
+        one_miss.sample = (199, 200);
+        assert!(one_miss.fragile());
+        // in the healthy tier too: a compressed copy whose par2 covers what it
+        // misses goes before a fragile one of the same ease (by kind alone the
+        // unknown packing went first); a weak stored copy still goes after both
+        let healthy_compressed = MemberFacts {
+            par_size: 8 << 20,
+            ..copy(6, 980, (49, 50), DonorKind::Unborrowable, 2)
+        };
+        assert!(!healthy_compressed.unrepairable() && !healthy_compressed.fragile());
+        let pair = [members[8], healthy_compressed, members[1]];
+        let ids: Vec<i32> = failover_order(&pair).into_iter().map(|i| pair[i].id).collect();
+        assert_eq!(ids, vec![6, 8, 4], "the 97.5% line is unchanged");
+    }
+
+    #[test]
+    fn par_recovery_is_read_from_the_par2_names() {
+        let of = |names: &[&str]| par_recovery_of(names.iter().map(|n| n.as_bytes()));
+        assert_eq!(of(&["rel.part01.rar", "rel.par2", "rel.vol00+01.par2"]), Some(true));
+        assert_eq!(of(&["rel.part01.rar", "rel.par2"]), Some(false));
+        assert_eq!(of(&["rel.7z.001", "rel.c08.par2"]), Some(false));
+        assert_eq!(of(&["rel.part01.rar"]), None, "no par2 named: not known");
+        assert_eq!(of(&["a8f3k2q9z", "b7d1x0w4m"]), None, "obfuscated: not known");
+        assert_eq!(of(&["REL.VOL07+08.PAR2"]), Some(true));
+    }
+
     #[test]
     fn a_copy_that_cannot_be_repaired_is_tried_last() {
         use crate::donorkind::DonorKind;

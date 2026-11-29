@@ -4429,6 +4429,12 @@ pub trait ContentSource {
     /// Hint that the byte ranges `(offset, size)` are about to be read, so a source that
     /// fetches over the network can fetch them all at once. Does nothing by default.
     fn prefetch_ranges(&self, _ranges: &[(i64, i64)]) {}
+    /// For a source that fetches its bytes article by article: how many bytes from its start
+    /// the articles it holds already serve (its first article, once its size is known), when
+    /// reading past them costs another fetch. None for a source that reads cheaply anywhere.
+    fn head_extent(&self) -> Option<i64> {
+        None
+    }
 }
 
 /// Reads `pieces` back to back into `buf`, each from its member's source.
@@ -4548,6 +4554,59 @@ fn rebuilt_rar5_head(name: &[u8], source: &dyn ContentSource) -> Option<Vec<u8>>
         }
     }
     None
+}
+
+/// A RAR volume read only as far as its first article reaches (see
+/// [`ContentSource::head_extent`]): reads past `fence` fail, so the reader stops there with the
+/// headers it found.
+struct FencedRarAdapter<'a> {
+    source: &'a dyn ContentSource,
+    fence: i64,
+}
+
+impl crate::rarreader::Source for FencedRarAdapter<'_> {
+    fn size(&mut self) -> i64 {
+        self.source.size()
+    }
+    fn read(&mut self, offset: i64, buf: &mut [u8]) -> bool {
+        offset >= 0
+            && offset.saturating_add(buf.len() as i64) <= self.fence
+            && self.source.read(offset, buf).is_ok()
+    }
+}
+
+/// Reads the headers of a duplicate's RAR volume from its first article alone, when that is
+/// all a payload map needs: the last file it lists continues into the next volume, and its
+/// data runs past the first article, so nothing follows it in this volume but the end block
+/// (and service records), which the map never uses. A file split across volumes is always
+/// the last of its volume. None when more must be read (a volume of several files whose
+/// headers lie further in, the last volume of a set, headers longer than the article): the
+/// caller reads the volume as before. Soak r0001: the end blocks of a 29-volume alt, one
+/// more article per volume, were 4.5 MB of a 25 MB map for 1.9 MB borrowed.
+fn read_rar_head_only(
+    source: &dyn ContentSource,
+    has_password: bool,
+    password: Option<&[u8]>,
+) -> Option<(crate::rarreader::Volume, Vec<crate::rarreader::RarFile>)> {
+    // (sizing a duplicate's member fetches its first article)
+    let size = source.size();
+    let fence = source.head_extent()?;
+    if fence <= 0 || fence >= size {
+        return None;
+    }
+    let mut vol = crate::rarreader::Volume {
+        has_password,
+        ..crate::rarreader::Volume::default()
+    };
+    let mut files = Vec::new();
+    let mut fenced = FencedRarAdapter { source, fence };
+    let complete = crate::rarreader::read_from(&mut vol, &mut fenced, password, &mut files);
+    let continues_past = files.last().is_some_and(|last| {
+        last.split_after
+            && last.data_offset >= 0
+            && last.data_offset.saturating_add(last.packed_size) > fence
+    });
+    (complete || continues_past).then_some((vol, files))
 }
 
 impl crate::rarreader::Source for ContentSourceRarAdapter<'_> {
@@ -6421,6 +6480,9 @@ pub struct FetchedDonorArticle {
     pub offset: i64,
     pub file_size: i64,
     pub data: Vec<u8>,
+    /// A failed fetch whose article every server answered missing (430), not a timeout or a
+    /// lost connection: the article will not come on another try.
+    pub missing: bool,
 }
 
 /// Transport adapter for fetching and prefetching donor member articles on demand.
@@ -6526,6 +6588,11 @@ pub struct DonorMemberSource {
     /// [`ContentSourceSet::prefetch_member_edges`]): checked against it when first served,
     /// as a single fetch at that point would have been.
     unchecked: std::collections::BTreeSet<i32>,
+    /// An article of the member every server answered missing (see
+    /// [`FetchedDonorArticle::missing`]).
+    lost_article: bool,
+    /// An article of the member came back failed for any reason, a timeout included.
+    failed_read: bool,
 }
 
 impl DonorMemberSource {
@@ -6547,7 +6614,19 @@ impl DonorMemberSource {
             bad: false,
             exact: false,
             unchecked: std::collections::BTreeSet::new(),
+            lost_article: false,
+            failed_read: false,
         }
+    }
+
+    /// Whether an article of the member is missing on every server.
+    pub fn lost_article(&self) -> bool {
+        self.lost_article
+    }
+
+    /// Whether a fetch of an article of the member failed, for any reason.
+    pub fn failed_read(&self) -> bool {
+        self.failed_read
     }
 
     pub fn take_served_parts(&mut self) -> i32 {
@@ -6591,6 +6670,8 @@ impl DonorMemberSource {
     ) -> bool {
         let o = origin as usize;
         self.article_use.fetched[o] = self.article_use.fetched[o].saturating_add(1);
+        self.lost_article |= !fetched.success && fetched.missing;
+        self.failed_read |= !fetched.success;
         if !self.ever_stored.insert(part_index) && !self.cache.contains_key(&part_index) {
             self.article_use.again = self.article_use.again.saturating_add(1);
         }
@@ -6680,6 +6761,17 @@ impl DonorMemberSource {
     fn head_part_to_fetch(&self) -> Option<i32> {
         (self.size < 0 && !self.bad && !self.article_sizes.is_empty() && !self.cache.contains_key(&0))
             .then_some(0)
+    }
+
+    /// See [`ContentSource::head_extent`]: the end of the first article, once it is cached.
+    fn head_extent(&self) -> Option<i64> {
+        if self.size < 0 || self.bad {
+            return None;
+        }
+        self.cache
+            .get(&0)
+            .filter(|first| first.success && first.offset == 0 && !first.data.is_empty())
+            .map(|first| first.data.len() as i64)
     }
 
     /// The last article (it holds the end of the member), when not cached yet.
@@ -7550,6 +7642,10 @@ impl ContentSource for MemoSource<'_> {
         }
         Ok(())
     }
+
+    fn head_extent(&self) -> Option<i64> {
+        self.sources.get_source(self.member_index)?.head_extent()
+    }
 }
 
 struct MemoSources<'a> {
@@ -8138,8 +8234,13 @@ impl ContentMapper {
                 let mut adapter = ContentSourceRarAdapter(src);
                 // without TLS there is no AES: encrypted headers stay unread
                 let password = password.filter(|_| tls_enabled);
-                let mut ok =
-                    crate::rarreader::read_from(&mut vol, &mut adapter, password, &mut files);
+                let mut ok = match read_rar_head_only(src, vol.has_password, password) {
+                    Some((v, f)) => {
+                        (vol, files) = (v, f);
+                        true
+                    }
+                    None => crate::rarreader::read_from(&mut vol, &mut adapter, password, &mut files),
+                };
                 if sources.aborted() {
                     return Err(MapError::Aborted);
                 }
@@ -8184,7 +8285,12 @@ impl ContentMapper {
                     // `prefetch_member_edges`). Not before: a set that fails at its first
                     // volume (encrypted headers, no password) fetches no more than before.
                     edges_fetched = true;
-                    sources.prefetch_member_edges(&set.members[i + 1..], &set.members[i..]);
+                    // Only the last volume's end is fetched with them: every other volume of a
+                    // split payload is read from its first article (`read_rar_head_only`), and
+                    // one that is not fetches its end on its own.
+                    let last = set.members.len() - 1;
+                    let tails = if i == last { &set.members[i..] } else { &set.members[last..] };
+                    sources.prefetch_member_edges(&set.members[i + 1..], tails);
                 }
                 continue;
             }
@@ -8951,6 +9057,8 @@ pub trait CrossPackDonorEnv {
 struct DonorSetShared<'a, 'b> {
     env: &'a std::cell::RefCell<&'b mut dyn CrossPackDonorEnv>,
     fetch_budget: std::cell::Cell<Option<i32>>,
+    /// A fetch was refused because `fetch_budget` ran out: a map built then may be short.
+    budget_ran_out: std::cell::Cell<bool>,
     use_batch_fetcher: std::cell::Cell<bool>,
 }
 
@@ -8969,6 +9077,7 @@ impl DonorArticleTransport for MemberTransportAdapter<'_, '_, '_> {
     fn fetch_part(&mut self, part_index: i32) -> Option<FetchedDonorArticle> {
         if let Some(budget) = self.shared.fetch_budget.get() {
             if budget <= 0 {
+                self.shared.budget_ran_out.set(true);
                 return None;
             }
             self.shared.fetch_budget.set(Some(budget - 1));
@@ -9029,6 +9138,10 @@ impl ContentSource for DonorSetMemberSlot<'_, '_> {
             .borrow_mut()
             .prefetch_ranges_with_transport(&mut adapter, ranges);
     }
+
+    fn head_extent(&self) -> Option<i64> {
+        self.inner.borrow().head_extent()
+    }
 }
 
 struct DonorSetSources<'a, 'b> {
@@ -9047,6 +9160,7 @@ impl<'a, 'b> DonorSetSources<'a, 'b> {
         let shared = std::rc::Rc::new(DonorSetShared {
             env,
             fetch_budget: std::cell::Cell::new(None),
+            budget_ran_out: std::cell::Cell::new(false),
             use_batch_fetcher: std::cell::Cell::new(true),
         });
         Self {
@@ -9058,6 +9172,14 @@ impl<'a, 'b> DonorSetSources<'a, 'b> {
 
     fn set_fetch_budget(&self, budget: Option<i32>) {
         self.shared.fetch_budget.set(budget);
+        if budget.is_some() {
+            self.shared.budget_ran_out.set(false);
+        }
+    }
+
+    /// Whether a fetch was refused for the budget since one was last set.
+    fn budget_ran_out(&self) -> bool {
+        self.shared.budget_ran_out.get()
     }
 
     fn take_article_use(&self) -> DonorArticleUse {
@@ -9068,6 +9190,27 @@ impl<'a, 'b> DonorSetSources<'a, 'b> {
             }
         }
         total
+    }
+
+    /// Whether an article of one of `members` is missing on every server (seen in this session).
+    fn lost_article(&self, members: &[i32]) -> bool {
+        self.any_member(members, DonorMemberSource::lost_article)
+    }
+
+    /// Whether a fetch of an article of one of `members` failed in this session, a timeout
+    /// included: a map built then may lack a volume another try would read.
+    fn failed_read(&self, members: &[i32]) -> bool {
+        self.any_member(members, DonorMemberSource::failed_read)
+    }
+
+    fn any_member(&self, members: &[i32], test: fn(&DonorMemberSource) -> bool) -> bool {
+        members.iter().any(|&m| {
+            usize::try_from(m)
+                .ok()
+                .and_then(|m| self.slots.get(m))
+                .and_then(|c| c.get())
+                .is_some_and(|slot| test(&slot.inner.borrow()))
+        })
     }
 
     fn take_served_parts(&self) -> i32 {
@@ -10098,6 +10241,141 @@ fn seed_head_lost(
     Some(content_mapper_coalesce_ranges(&left))
 }
 
+/// What a raw-LZMA2 probe of a duplicate's 7z found that rules it out for good.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Lzma2Refusal {
+    /// The 7z header gives its inner file another size than the download's.
+    OtherSize,
+    /// No raw chunk to borrow.
+    Compressed,
+}
+
+/// The payload maps of duplicates' sets ([`ContentMapper::build_map_with_tls`]), by (the
+/// duplicate's NZBID, set key), and the raw-LZMA2 refusals: a duplicate's posted bytes never
+/// change, so a later pass reads none of its headers again, for the same download or for the
+/// copy a fleet fails over to (soak r0002: three primaries, each mapping the same donors).
+#[derive(Default)]
+struct DonorMapMemo {
+    maps: std::collections::HashMap<(i32, Vec<u8>), Result<ContentMap, MapError>>,
+    /// With the inner size of the download it was probed for: [`Lzma2Refusal::OtherSize`]
+    /// holds only for that size (another download, or another set of it, may match).
+    lzma2: std::collections::HashMap<(i32, Vec<u8>), (Lzma2Refusal, i64)>,
+    /// Sets an article of which came back failed (see [`DonorSetSources::lost_article`]).
+    lost: std::collections::HashSet<(i32, Vec<u8>)>,
+}
+
+/// More than this many sets kept (every download together) and the memo starts over.
+const DONOR_MAP_MEMO_MAX: usize = 4096;
+
+fn donor_map_memo() -> std::sync::MutexGuard<'static, DonorMapMemo> {
+    static MEMO: std::sync::OnceLock<std::sync::Mutex<DonorMapMemo>> = std::sync::OnceLock::new();
+    MEMO.get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+/// The key of a duplicate's set: its queued nzb file, its set's volumes (names and sizes, in
+/// order), and a digest of the password it was mapped with.
+fn donor_map_key(
+    donor_queued_filename: &[u8],
+    donor_members: &[SetMember],
+    set: &MemberSet,
+    password: &[u8],
+) -> Vec<u8> {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    password.hash(&mut h);
+    for &m in &set.members {
+        if let Some(member) = donor_members.get(m as usize) {
+            member.name.hash(&mut h);
+            member.size.hash(&mut h);
+        }
+    }
+    let mut key = donor_queued_filename.to_vec();
+    key.push(b'|');
+    key.extend_from_slice(&(set.format as i32).to_le_bytes());
+    key.extend_from_slice(&h.finish().to_le_bytes());
+    key
+}
+
+fn remembered_donor_map(key: &(i32, Vec<u8>)) -> Option<Result<ContentMap, MapError>> {
+    donor_map_memo().maps.get(key).cloned()
+}
+
+/// Keeps what mapping a duplicate's set gave, unless it may change on another try: a stop, or
+/// a read that failed (an article not fetched now may come later, a budget ran out).
+fn remember_donor_map(key: &(i32, Vec<u8>), map: Option<&ContentMap>, skip: Option<&MapError>) {
+    let entry = match (map, skip) {
+        (Some(map), _) => Ok(map.clone()),
+        (None, Some(reason)) => match reason {
+            MapError::Aborted | MapError::MemberUnreadable(_) => return,
+            MapError::Layer(why) if why.contains("unreadable") => return,
+            other => Err(other.clone()),
+        },
+        (None, None) => return,
+    };
+    let mut memo = donor_map_memo();
+    if memo.maps.len() >= DONOR_MAP_MEMO_MAX {
+        memo.maps.clear();
+    }
+    memo.maps.insert(key.clone(), entry);
+}
+
+fn remembered_lzma2_refusal(key: &(i32, Vec<u8>), target_inner_size: i64) -> Option<Lzma2Refusal> {
+    match donor_map_memo().lzma2.get(key).copied() {
+        Some((Lzma2Refusal::OtherSize, size)) if size != target_inner_size => None,
+        other => other.map(|(refusal, _)| refusal),
+    }
+}
+
+fn remember_lzma2_refusal(key: &(i32, Vec<u8>), refusal: Lzma2Refusal, target_inner_size: i64) {
+    let mut memo = donor_map_memo();
+    if memo.lzma2.len() >= DONOR_MAP_MEMO_MAX {
+        memo.lzma2.clear();
+    }
+    memo.lzma2.insert(key.clone(), (refusal, target_inner_size));
+}
+
+fn remembered_lost_article(key: &(i32, Vec<u8>)) -> bool {
+    donor_map_memo().lost.contains(key)
+}
+
+fn remember_lost_article(key: &(i32, Vec<u8>)) {
+    let mut memo = donor_map_memo();
+    if memo.lost.len() >= DONOR_MAP_MEMO_MAX {
+        memo.lost.clear();
+    }
+    memo.lost.insert(key.clone());
+}
+
+/// Forgets the maps kept of duplicate `nzb_id`: it left the queue, or came back to it to
+/// start over.
+pub fn forget_donor_maps(nzb_id: i32) {
+    let mut memo = donor_map_memo();
+    memo.lost.retain(|(id, _)| *id != nzb_id);
+    memo.maps.retain(|(id, _), _| *id != nzb_id);
+    memo.lzma2.retain(|(id, _), _| *id != nzb_id);
+}
+
+/// Whether a split (or bare) set of `members` (first first) has more volumes among `queued`,
+/// the data files still to download: grouped with them, its set grows. The set's own volumes
+/// go in too, so a split whose middle pieces are done still numbers on into the queued ones
+/// (soak r0005: .001 to .003 done, .004 on queued, and .001 grouped with .004 alone did not).
+fn split_set_waits_for(members: &[&[u8]], queued: &[Vec<u8>]) -> bool {
+    let Some(first) = members.first().map(|m| base_file_name(m)) else {
+        return false;
+    };
+    let own: Vec<&[u8]> = members.iter().map(|m| base_file_name(m)).collect();
+    let mut names: Vec<&[u8]> = own.clone();
+    names.extend(queued.iter().map(|q| base_file_name(q)).filter(|q| !own.contains(q)));
+    let Some(first_idx) = names.iter().position(|n| *n == first) else {
+        return false;
+    };
+    content_mapper_group_sets(&names)
+        .iter()
+        .any(|(_, idxs)| idxs.contains(&(first_idx as i32)) && idxs.iter().any(|&i| i as usize >= own.len()))
+}
+
 /// Pure-Rust cross-packing (M2/M3) and decompression-assisted (M4) stream repair session
 /// (`StreamRepairController::ExecCrossPackRepair` and `ExecDecompressRepair` in `StreamRepair.h`).
 pub struct CrossPackRepairSession {
@@ -10141,6 +10419,12 @@ pub struct CrossPackRepairSession {
     /// The repair set holding this release's media payload during the current
     /// [`Self::process_donor`] call: only checks against it tell the donor's video apart.
     media_repair_set: Option<usize>,
+    /// Repair sets whose payload size is not known yet (see [`Self::set_queued_members`]): no
+    /// duplicate is mapped for them in this pass.
+    unsettled: Vec<bool>,
+    /// The duplicate of the next [`Self::process_donor`] call, whose maps are remembered (see
+    /// [`Self::set_map_memo_donor`]); none: maps are not kept.
+    memo_nzb_id: Option<i32>,
 }
 
 /// What live stream repair knows about the download beyond its repair jobs.
@@ -10386,12 +10670,70 @@ impl CrossPackRepairSession {
             lzma2_compressed_throughout: false,
             lzma2_other_size: false,
             media_repair_set: None,
+            unsettled: Vec::new(),
+            memo_nzb_id: None,
         };
         // A volume that lost only its headers has nothing left to borrow: rebuilt now. Extraction
         // need not wait while the other dead volumes are borrowed: they are handed over now,
         // with what is not borrowed yet as holes.
         session.finish_dead_fills_with(emit_msg);
         Some(session)
+    }
+
+    /// Tells the session which data files of the download are still queued (live: not
+    /// downloaded yet). A raw split (or a bare file) whose other volumes are among them has no
+    /// payload size yet: it is the sum of its volumes' sizes, so no duplicate's video can match
+    /// it until they are in. Such a set is not repaired in this pass, and no duplicate is mapped
+    /// for it (soak r0005: a split primary's first live passes mapped all eleven duplicates,
+    /// 0.9x the movie, and none could lend, every video being "of another size").
+    pub fn set_queued_members(
+        &mut self,
+        queued: &[Vec<u8>],
+        emit_msg: &mut dyn FnMut(TargetMessageKind, &[u8]),
+    ) {
+        self.unsettled = vec![false; self.repair_sets.len()];
+        if queued.is_empty() {
+            return;
+        }
+        for i in 0..self.repair_sets.len() {
+            let rs = &self.repair_sets[i];
+            if rs.map.is_none()
+                || rs.inner_holes.is_empty()
+                || !matches!(rs.set.format, MemberFormat::Split | MemberFormat::Bare)
+            {
+                continue;
+            }
+            let names: Vec<&[u8]> = rs
+                .set
+                .members
+                .iter()
+                .filter_map(|&m| self.set_members.get(m as usize).map(|m| m.name.as_slice()))
+                .collect();
+            let Some(first_name) = names.first().map(|n| n.to_vec()) else {
+                continue;
+            };
+            if !split_set_waits_for(&names, queued) {
+                continue;
+            }
+            self.unsettled[i] = true;
+            let mut msg = b"Cross-packing repair of ".to_vec();
+            msg.extend_from_slice(&first_name);
+            msg.extend_from_slice(
+                b" waits for the volumes still downloading: the video's size is their sum",
+            );
+            emit_msg(TargetMessageKind::Info, &msg);
+        }
+    }
+
+    /// Names the duplicate (its NZBID) of the next [`Self::process_donor`] call: its payload
+    /// maps are kept, and the ones an earlier pass built for it are reused (see
+    /// [`remembered_donor_map`]), whichever download they lend to.
+    pub fn set_map_memo_donor(&mut self, donor_id: i32) {
+        self.memo_nzb_id = (donor_id > 0).then_some(donor_id);
+    }
+
+    fn is_unsettled(&self, repair_set_idx: usize) -> bool {
+        self.unsettled.get(repair_set_idx).copied().unwrap_or(false)
     }
 
     pub fn has_inner_holes(&self) -> bool {
@@ -10421,6 +10763,9 @@ impl CrossPackRepairSession {
             let Some(map) = &set.map else {
                 return false;
             };
+            if self.is_unsettled(i) {
+                return false;
+            }
             self.dying_at_frontier(i)
                 || set.inner_holes.iter().any(|hole| {
                     map.map_from_inner(*hole).iter().all(|piece| {
@@ -10646,6 +10991,7 @@ impl CrossPackRepairSession {
         for repair_set_idx in 0..self.repair_sets.len() {
             if self.repair_sets[repair_set_idx].map.is_none()
                 || self.repair_sets[repair_set_idx].inner_holes.is_empty()
+                || self.is_unsettled(repair_set_idx)
                 || env_cell.borrow_mut().is_stopped()
             {
                 continue;
@@ -10735,6 +11081,24 @@ impl CrossPackRepairSession {
                             }
                         }
                     }
+                    let memo_key = self.memo_nzb_id.map(|id| {
+                        (id, donor_map_key(donor_queued_filename, &donor_members, donor_set, donor_password))
+                    });
+                    if !set_tried[set_index] {
+                        if let Some(hit) = memo_key.as_ref().and_then(remembered_donor_map) {
+                            // Mapped by an earlier pass, for this download or another copy
+                            // repaired from the same duplicate: its headers are not read
+                            // again (soak r0003/r0005: each live pass re-read every
+                            // duplicate's volume headers).
+                            set_tried[set_index] = true;
+                            match hit {
+                                Ok(map) => set_maps[set_index] = Some(map),
+                                Err(reason) => set_skips[set_index] = Some(reason),
+                            }
+                            set_compressed[set_index] = set_maps[set_index].is_none()
+                                && set_skips[set_index].as_ref().is_some_and(is_compressed_skip);
+                        }
+                    }
                     if !set_tried[set_index] {
                         set_tried[set_index] = true;
                         let mapping_budget = 8 + (donor_set.members.len() as i32) * 4;
@@ -10786,6 +11150,18 @@ impl CrossPackRepairSession {
                         donor_sources.set_fetch_budget(None);
                         set_compressed[set_index] = set_maps[set_index].is_none()
                             && set_skips[set_index].as_ref().is_some_and(is_compressed_skip);
+                        // A map built while a read failed (a timeout, a lost connection) or the
+                        // budget ran out may lack a volume another try reads: keep it for this
+                        // pass only.
+                        if let Some(key) = memo_key
+                            .as_ref()
+                            .filter(|_| {
+                                !donor_sources.failed_read(&donor_set.members)
+                                    && !donor_sources.budget_ran_out()
+                            })
+                        {
+                            remember_donor_map(key, set_maps[set_index].as_ref(), set_skips[set_index].as_ref());
+                        }
                     }
 
                     let target_inner_size = self.repair_sets[repair_set_idx]
@@ -10804,8 +11180,16 @@ impl CrossPackRepairSession {
                         // The raw-LZMA2 path has no per-volume boundary to release a yield
                         // hold at, so it never holds one.
                         env_cell.borrow_mut().set_finishing_volume(false);
+                        let lzma2_refused = memo_key
+                            .as_ref()
+                            .and_then(|key| remembered_lzma2_refusal(key, target_inner_size));
+                        if let Some(refusal) = lzma2_refused {
+                            self.lzma2_other_size = refusal == Lzma2Refusal::OtherSize;
+                            self.lzma2_compressed_throughout = refusal == Lzma2Refusal::Compressed;
+                        }
                         let raw_filled = donor_set.format == MemberFormat::SevenZip
                             && set_maps[set_index].is_none()
+                            && lzma2_refused.is_none()
                             && self.exec_lzma2_raw_repair(
                                 repair_set_idx,
                                 &donor_members,
@@ -10814,6 +11198,13 @@ impl CrossPackRepairSession {
                                 donor_info_name,
                                 &env_cell,
                             );
+                        if let (Some(key), None) = (memo_key.as_ref(), lzma2_refused) {
+                            if self.lzma2_other_size {
+                                remember_lzma2_refusal(key, Lzma2Refusal::OtherSize, target_inner_size);
+                            } else if self.lzma2_compressed_throughout {
+                                remember_lzma2_refusal(key, Lzma2Refusal::Compressed, target_inner_size);
+                            }
+                        }
                         set_compressed[set_index] |= self.lzma2_compressed_throughout;
                         media_extracted_unsized |= self.lzma2_other_size
                             && donor_media == Some(set_index)
@@ -10915,8 +11306,32 @@ impl CrossPackRepairSession {
                             }
                             set_compressed[set_index] = restart_maps[set_index].is_none();
                         }
-                        let can_decompress =
+                        let mut can_decompress =
                             allow_decompress && ContentMapper::is_compressible_archive(donor_set);
+                        // Extracting it whole stops at its first missing article: one that a
+                        // read of it found missing (this pass, or an earlier one) means the
+                        // whole download would be for nothing (soak r0002: 40 and 47 MB of two
+                        // damaged alts fetched before "not materializable").
+                        let lost = memo_key.as_ref().is_some_and(remembered_lost_article)
+                            || donor_sources.lost_article(&donor_set.members);
+                        if lost {
+                            if let Some(key) = memo_key.as_ref() {
+                                remember_lost_article(key);
+                            }
+                        }
+                        if can_decompress && lost {
+                            can_decompress = false;
+                            let mut msg = b"Skipping decompression of ".to_vec();
+                            msg.extend_from_slice(&donor_members[donor_set.members[0] as usize].name);
+                            msg.extend_from_slice(b" of duplicate ");
+                            msg.extend_from_slice(donor_info_name);
+                            msg.extend_from_slice(
+                                b": an article of it is missing, so it cannot be extracted whole",
+                            );
+                            env_cell
+                                .borrow_mut()
+                                .emit_message_bytes(TargetMessageKind::Info, &msg);
+                        }
                         if can_decompress {
                             let first_donor_name = &donor_members[donor_set.members[0] as usize].name;
                             let mut key = Vec::with_capacity(
@@ -12839,8 +13254,12 @@ const M1_UNPROVEN_DONOR_BAIL: i32 = 2;
 /// duplicate is another packing (soak r0001: 17 files probed per damaged volume of each
 /// compressed alt, 76 and 87 MB fetched for nothing), whose container bytes never match; its
 /// video is borrowed through the payload map instead. Files of our size that differ say
-/// nothing yet (a twin under random names in another order, `repostobfuscated`): those are
-/// probed up to [`M1_MAX_SIBLING_CANDIDATES`].
+/// little (a twin under random names in another order, `repostobfuscated`, whose file at our
+/// position is probed first), so for a damaged file named by its volume number up to
+/// [`M1_MAX_DONOR_CANDIDATES`] of them are probed per duplicate not proven yet: a compressed
+/// alt cut to our volume size has every file of our size (soak r0002: 16 files probed for each
+/// of two damaged volumes, 0.4x the movie fetched for nothing). Files whose names say nothing
+/// are probed up to [`M1_MAX_SIBLING_CANDIDATES`].
 const M1_UNPROVEN_CANDIDATES: i32 = 2;
 
 #[allow(clippy::too_many_arguments)]
@@ -13335,6 +13754,13 @@ fn repair_file_with_context(
     let mut spent_fetches = false;
     let mut probed = 0i32;
     let size_mismatches_before = m1_size_mismatches();
+    // A volume named by its number (part03.rar, .003) has its counterpart at its own position,
+    // probed first: past a few more, a duplicate not proven is another packing. A name that says
+    // nothing (`repostobfuscated`) gives no position, so its twin may be anywhere.
+    let numbered = !matches!(
+        parse_member_name(base_file_name(&targets[target_idx].filename)).0,
+        Scheme::None
+    );
 
     for cand_idx in candidates {
         if env.is_stopped() || targets[target_idx].holes.is_empty() {
@@ -13344,8 +13770,9 @@ fn repair_file_with_context(
             break;
         }
         if cap_on_other_size
-            && probed >= M1_UNPROVEN_CANDIDATES
-            && m1_size_mismatches() >= size_mismatches_before + 2
+            && ((numbered && probed >= M1_MAX_DONOR_CANDIDATES)
+                || (probed >= M1_UNPROVEN_CANDIDATES
+                    && m1_size_mismatches() >= size_mismatches_before + 2))
         {
             break;
         }
@@ -18801,6 +19228,7 @@ mod tests {
                 offset,
                 file_size: 2000,
                 data,
+                missing: false,
             });
         }
         let article_sizes = vec![110i32; 20];
@@ -18842,6 +19270,7 @@ mod tests {
                 offset: i * 100,
                 file_size: 4000,
                 data: (0..100).map(|b| ((i * 100 + b) % 251) as u8).collect(),
+                missing: false,
             })
             .collect();
         let full: Vec<u8> = parts.iter().flat_map(|p| p.data.clone()).collect();
@@ -18888,6 +19317,7 @@ mod tests {
                 offset: i * 100,
                 file_size: 4000,
                 data: (0..100).map(|b| ((i * 100 + b) % 251) as u8).collect(),
+                missing: false,
             })
             .collect();
         let full: Vec<u8> = parts.iter().flat_map(|p| p.data.clone()).collect();
@@ -18946,6 +19376,7 @@ mod tests {
                 offset: i * 100,
                 file_size: 4000,
                 data: vec![i as u8; 100],
+                missing: false,
             })
             .collect();
         let mut src = DonorMemberSource::new(vec![110i32; 40]);
@@ -19018,6 +19449,7 @@ mod tests {
                 offset: i * 1000,
                 file_size: 39_500,
                 data: vec![i as u8; if i == 39 { 500 } else { 1000 }],
+                missing: false,
             })
             .collect();
         let mut src = DonorMemberSource::new(vec![1300i32; 40]);
@@ -19048,6 +19480,7 @@ mod tests {
                     offset,
                     file_size: 0,
                     data: vec![(i % 251) as u8; len],
+                    missing: false,
                 };
                 offset += len as i64;
                 p
@@ -19176,6 +19609,7 @@ mod tests {
                 } else {
                     canonical[i * 10_000..(i + 1) * 10_000].to_vec()
                 },
+                missing: false,
             });
         }
 
@@ -20313,12 +20747,14 @@ mod tests {
                         offset: 0,
                         file_size: 0,
                         data: Vec::new(),
+                        missing: false,
                     },
                     FetchedDonorArticle {
                         success: true,
                         offset: 500,
                         file_size: 970,
                         data: vec![1; 500],
+                        missing: false,
                     },
                 ],
                 current: None,
@@ -20380,12 +20816,14 @@ mod tests {
                         offset: 0,
                         file_size: 8,
                         data: vec![1, 2, 3, 4],
+                        missing: false,
                     },
                     FetchedDonorArticle {
                         success: true,
                         offset: 4,
                         file_size: 8,
                         data: vec![5, 6, 7, 8],
+                        missing: false,
                     },
                 ]],
                 queue: std::collections::VecDeque::new(),
@@ -20414,6 +20852,7 @@ mod tests {
                     offset: 0,
                     file_size: 8,
                     data: vec![1, 2, 3, 4],
+                    missing: false,
                 }]],
                 queue: std::collections::VecDeque::new(),
                 written: Vec::new(),
@@ -20578,6 +21017,7 @@ mod tests {
                     offset: 0,
                     file_size: self.donor_bytes.len() as i64,
                     data: self.donor_bytes.clone(),
+                    missing: false,
                 })
             }
             fn begin_donor_prefetch(&mut self, _member_index: i32, _part_indices: &[i32]) {}
@@ -20842,6 +21282,7 @@ mod dead_volume_fill_tests {
                 offset: i64::from(part) * 100,
                 file_size: 2000,
                 data: (0..100).map(|b| (member as u8).wrapping_mul(31).wrapping_add((part * 100 + b) as u8)).collect(),
+                missing: false,
             }
         }
     }
@@ -20954,6 +21395,7 @@ mod dead_volume_fill_tests {
                 offset: from as i64,
                 file_size: v.len() as i64 + i64::from(last && self.wrong_tail == Some(member)),
                 data: v[from..(from + self.article).min(v.len())].to_vec(),
+                missing: false,
             }
         }
     }
@@ -21085,6 +21527,106 @@ mod dead_volume_fill_tests {
         // the batch fetches what the single fetches asked for, nothing more
         assert_eq!(fetched, asked);
         assert_eq!(fetched.len(), env.multi_batches[0].len() + env.singles.len());
+        // Each volume but the last is mapped from its first article: the file it holds runs
+        // on into the next volume, so its end block is never fetched (soak r0001: those were
+        // 4.5 MB of a 25 MB map).
+        let last = rar.len() as i32 - 1;
+        let tails: Vec<(i32, i32)> = asked.iter().copied().filter(|&(_, p)| p > 0).collect();
+        assert!(tails.iter().all(|&(m, _)| m == last), "tails {tails:?}");
+        assert_eq!(asked.len(), rar.len() + tails.len(), "asked {asked:?}");
+    }
+
+    #[test]
+    fn a_7z_refusal_for_another_size_holds_only_for_that_size() {
+        let key = (-7101, b"memo-7z|test".to_vec());
+        remember_lzma2_refusal(&key, Lzma2Refusal::OtherSize, 1000);
+        assert_eq!(remembered_lzma2_refusal(&key, 1000), Some(Lzma2Refusal::OtherSize));
+        // another download (or another set of it) of another size probes the 7z again
+        assert_eq!(remembered_lzma2_refusal(&key, 2000), None);
+        let compressed = (-7102, b"memo-7z|test".to_vec());
+        remember_lzma2_refusal(&compressed, Lzma2Refusal::Compressed, 1000);
+        assert_eq!(remembered_lzma2_refusal(&compressed, 2000), Some(Lzma2Refusal::Compressed));
+        forget_donor_maps(-7101);
+        forget_donor_maps(-7102);
+        assert_eq!(remembered_lzma2_refusal(&key, 1000), None);
+    }
+
+    #[test]
+    fn a_split_waits_for_queued_pieces_past_the_ones_done() {
+        let queued: Vec<Vec<u8>> = (4..=7).map(|i| format!("movie.mkv.{i:03}").into_bytes()).collect();
+        let done: Vec<&[u8]> = vec![b"movie.mkv.001", b"movie.mkv.002", b"movie.mkv.003"];
+        assert!(split_set_waits_for(&done, &queued), "soak r0005: .001-.003 done, .004 on queued");
+        assert!(split_set_waits_for(&done[..1], &[b"movie.mkv.002".to_vec()]));
+        assert!(!split_set_waits_for(&done, &[]));
+        assert!(!split_set_waits_for(&done, &[b"other.mkv.004".to_vec()]));
+    }
+
+    #[test]
+    fn only_an_article_missing_everywhere_counts_as_lost() {
+        let mut source = DonorMemberSource::new(vec![10, 10]);
+        let failed = |missing| FetchedDonorArticle {
+            success: false,
+            offset: 0,
+            file_size: 0,
+            data: Vec::new(),
+            missing,
+        };
+        source.store_fetched_from(0, failed(false), DonorFetchOrigin::Single);
+        assert!(source.failed_read());
+        assert!(!source.lost_article(), "a timeout is no evidence the article is gone");
+        source.store_fetched_from(1, failed(true), DonorFetchOrigin::Single);
+        assert!(source.lost_article());
+    }
+
+    #[test]
+    fn a_donor_rar_volume_of_several_files_is_read_past_its_first_article() {
+        // The head-only read stops at the first article; a volume whose last file ends in it
+        // (here a small file after the movie's last part) is read on as before, so the map
+        // still finds every file.
+        let movie: Vec<u8> = (0..600_000u32).map(|i| (i.wrapping_mul(2654435761) >> 11) as u8).collect();
+        let subs = vec![7u8; 5_000];
+        // (name, part, whole size, CRC32, split before, split after)
+        let volume = |index: u64, files: &[(&str, &[u8], usize, u32, bool, bool)], more: bool| {
+            let mut out = b"Rar!\x1a\x07\x01\x00".to_vec();
+            let mut f = Vec::new();
+            vint(1 | if index > 0 { 2 } else { 0 }, &mut f);
+            if index > 0 {
+                vint(index, &mut f);
+            }
+            out.extend(block(1, 0, &f, &[], false));
+            for &(name, part, whole, crc, before, after) in files {
+                let mut f = Vec::new();
+                vint(0x6, &mut f);
+                vint(whole as u64, &mut f);
+                vint(0o644, &mut f);
+                f.extend_from_slice(&1_700_000_000u32.to_le_bytes());
+                f.extend_from_slice(&crc.to_le_bytes());
+                vint(0, &mut f);
+                vint(1, &mut f);
+                vint(name.len() as u64, &mut f);
+                f.extend_from_slice(name.as_bytes());
+                let flags = if before { 0x8 } else { 0 } | if after { 0x10 } else { 0 };
+                out.extend(block(2, flags, &f, part, true));
+            }
+            let mut e = Vec::new();
+            vint(u64::from(more), &mut e);
+            out.extend(block(5, 0, &e, &[], false));
+            out
+        };
+        let (a, b) = movie.split_at(300_000);
+        let v1 = volume(0, &[("Movie.mkv", a, movie.len(), crc32fast::hash(a), false, true)], true);
+        let v2 = volume(
+            1,
+            &[
+                ("Movie.mkv", b, movie.len(), crc32fast::hash(&movie), true, false),
+                ("Movie.srt", &subs, subs.len(), crc32fast::hash(&subs), false, false),
+            ],
+            false,
+        );
+        let names = vec!["Movie.part1.rar".to_string(), "Movie.part2.rar".to_string()];
+        let (map, _env) = map_volume_donor(&names, vec![v1, v2], false);
+        assert_eq!(map.inner_size(), movie.len() as i64);
+        assert_eq!(map.inner_name_bytes(), b"Movie.mkv");
     }
 
     #[test]
@@ -21103,22 +21645,25 @@ mod dead_volume_fill_tests {
 
     #[test]
     fn a_donor_map_batched_last_article_of_another_file_marks_the_member_bad() {
-        // The last article of volume 3 claims another size: fetched alone after the first
-        // article it marks the member bad when first used; fetched in the batch before the
-        // size was known it must too, at the same point, so map and reads come out the same.
+        // The last article of the last volume claims another size: fetched alone after the
+        // first article it marks the member bad when first used; fetched in the batch before
+        // the size was known it must too, at the same point, so map and reads come out the
+        // same. (Only the last volume's end is in the batch: the others are mapped from their
+        // first article.)
         let data: Vec<u8> = (0..2_000_000u32).map(|i| (i.wrapping_mul(2654435761) >> 11) as u8).collect();
         let rar = rar5_set("Movie.mkv", &data, 200_000);
+        let last = rar.len() - 1;
         let names: Vec<String> = (1..=rar.len()).map(|i| format!("Movie.part{i:02}.rar")).collect();
-        let (alone, _, alone_ends) = try_map_volume_donor_ends(&names, rar.clone(), false, Some(2), true);
-        let (batched, env, batched_ends) = try_map_volume_donor_ends(&names, rar, true, Some(2), true);
-        assert!(env.multi_batches[0].contains(&(2, 20)), "batch {:?}", env.multi_batches);
+        let (alone, _, alone_ends) = try_map_volume_donor_ends(&names, rar.clone(), false, Some(last as i32), true);
+        let (batched, env, batched_ends) = try_map_volume_donor_ends(&names, rar, true, Some(last as i32), true);
+        assert!(env.multi_batches[0].contains(&(last as i32, 20)), "batch {:?}", env.multi_batches);
         assert_eq!(
             format!("{:?}", batched.map(|m| m.runs().to_vec())),
             format!("{:?}", alone.map(|m| m.runs().to_vec()))
         );
         assert_eq!(batched_ends, alone_ends);
         // (the wrong last article is caught: the check is exercised)
-        assert!(!alone_ends[2] && alone_ends[3], "{alone_ends:?}");
+        assert!(!alone_ends[last] && alone_ends[last - 1], "{alone_ends:?}");
     }
 
     struct BareDonor {
@@ -21138,6 +21683,7 @@ mod dead_volume_fill_tests {
                 offset: 0,
                 file_size: self.bytes.len() as i64,
                 data: self.bytes.clone(),
+                missing: false,
             })
         }
         fn begin_donor_prefetch(&mut self, _: i32, _: &[i32]) {}

@@ -3265,6 +3265,7 @@ fn dead_volume_rebuilt(nzb_id: i32) -> bool {
 /// them: it left the queue, or came back to it from history to start over.
 pub(crate) fn forget_dead_volume_verdicts(nzb_id: i32) {
     crate::restartlend::forget(nzb_id);
+    crate::streamrepair::forget_donor_maps(nzb_id);
     crate::frontiercut::forget(nzb_id);
     dead_volume_donor_identities().retain(|(id, _), _| *id != nzb_id);
     dead_volume_donor_confirmations().retain(|(id, _), _| *id != nzb_id);

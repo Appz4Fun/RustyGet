@@ -499,6 +499,20 @@ fn other_container(twin_label: Option<&[u8]>, sampled: Option<&[u8]>) -> bool {
     }
 }
 
+/// Whether the packing kinds a fleet worked out ([`crate::donorkind::KIND_PARAM`]) say a copy
+/// and this download are posted differently: one stored as plain bytes (`borrowable`), the other
+/// encrypted or compressed. A twin posts the very same files, so it is never one of them, and
+/// the same-bytes pass, which compares container bytes, leaves such a copy out (soak r0001: two
+/// compressed alts probed for each damaged volume of a stored download, 0.08x the movie). Only
+/// a plain `borrowable` kind against another counts: an encrypted twin is `borrowable-encrypted`
+/// or `unborrowable` as its nzb carries the password or not, a fleet's `twin` hides the packing,
+/// and `unknown` says nothing.
+fn packings_differ(own: crate::donorkind::DonorKind, other: crate::donorkind::DonorKind) -> bool {
+    use crate::donorkind::DonorKind;
+    let packed = |k: DonorKind| matches!(k, DonorKind::EncryptedBorrowable | DonorKind::Unborrowable);
+    (own == DonorKind::Borrowable && packed(other)) || (packed(own) && other == DonorKind::Borrowable)
+}
+
 #[derive(Clone, Debug)]
 struct HostOptions {
     timeout_sec: i32,
@@ -600,6 +614,7 @@ fn held_article(owner: i32, msg_id: &[u8]) -> Option<(FetchedDonorArticle, bool)
             offset: stored.offset,
             file_size: stored.file_size,
             data: stored.data,
+            missing: false,
         },
         true,
     ))
@@ -847,11 +862,15 @@ impl NzbgetRsStreamRepairCtrl {
         };
         let fetched = self.batch_fetcher.next()?;
         self.fetch_stats.lock().unwrap_or_else(|e| e.into_inner()).bytes += fetched.data.len() as u64;
+        let missing = !fetched.success
+            && !fetched.transient
+            && message_id.as_deref().is_some_and(crate::articlefetcher::known_missing_everywhere);
         let article = FetchedDonorArticle {
             success: fetched.success,
             offset: fetched.offset,
             file_size: fetched.file_size,
             data: fetched.data,
+            missing,
         };
         if let (true, Some(id)) = (article.success, message_id) {
             if edge {
@@ -1253,6 +1272,9 @@ impl NzbgetRsStreamRepairCtrl {
             .host
             .nzb_get_param(nzb_ptr, b"DupeFiles")
             .map_or_else(Vec::new, |p| cstr::until_nul(&p).trim_ascii().to_vec());
+        let own_kind = crate::donorkind::DonorKind::from_param(
+            q.host.nzb_get_param(nzb_ptr, crate::donorkind::KIND_PARAM).as_deref(),
+        );
         let mut cand_rows: Vec<CandRow> = Vec::new();
         for (from_history, count) in [(false, queue_count), (true, history_count)] {
             for idx in 0..count {
@@ -1276,7 +1298,8 @@ impl NzbgetRsStreamRepairCtrl {
                     queued_filename: cand.queued_filename,
                     info_name: cand.name,
                     password: cand.password,
-                    other_container: cand.other_container,
+                    other_container: cand.other_container
+                        || (files != Some(true) && !cand.twin_label && packings_differ(own_kind, cand.kind)),
                     same_video_label: cand.same_video_label,
                     other_video: cand.other_video,
                     unborrowable: cand.unborrowable,
@@ -2164,6 +2187,9 @@ impl NzbgetRsStreamRepairCtrl {
         ) else {
             return;
         };
+        // Live: a split whose other volumes are still downloading has no video size yet.
+        let queued: Vec<Vec<u8>> = self.queued_data_files(q).into_iter().map(|(n, _)| n).collect();
+        session.set_queued_members(&queued, &mut emit_msg);
         // A volume that lost only its headers is rebuilt and written back as the session
         // starts, before any donor pass would report it: it is repaired already.
         for (t, holes) in targets.iter_mut().zip(session.target_holes()) {
@@ -2299,6 +2325,7 @@ impl NzbgetRsStreamRepairCtrl {
                                 offset: fetched.offset,
                                 file_size: fetched.file_size,
                                 data: fetched.data.clone(),
+                                missing: false,
                             },
                         );
                     }
@@ -2309,11 +2336,18 @@ impl NzbgetRsStreamRepairCtrl {
                         self.ctrl.borrow_fetched.fetch_add(fetched.data.len() as u64, Ordering::SeqCst);
                         st.waited += started.elapsed();
                     }
+                    // only a 430 from every server proves the article gone; a timeout is no evidence
+                    let missing = !fetched.success
+                        && fetched.not_found_430
+                        && !fetched.transient
+                        && !fetched.timed_out
+                        && crate::articlefetcher::known_missing_everywhere(msg_id);
                     Some(FetchedDonorArticle {
                         success: fetched.success,
                         offset: fetched.offset,
                         file_size: fetched.file_size,
                         data: fetched.data,
+                        missing,
                     })
                 }
 
@@ -2496,6 +2530,7 @@ impl NzbgetRsStreamRepairCtrl {
                     .and_then(|id| crate::postproc::dead_volume_donor_confirmed(id, donor.id)),
             );
             session.set_donor_restartable(!donor.other_video);
+            session.set_map_memo_donor(donor.id);
             session.process_donor(
                 &donor.queued_filename,
                 &donor.info_name,
@@ -3618,7 +3653,7 @@ mod tests {
         let _turn = MEMO_TESTS.lock().unwrap_or_else(|e| e.into_inner());
         let held = b"<plan-held@x>".to_vec();
         let fresh = b"<plan-fresh@x>".to_vec();
-        let article = FetchedDonorArticle { success: true, offset: 0, file_size: 3, data: vec![7, 8, 9] };
+        let article = FetchedDonorArticle { success: true, offset: 0, file_size: 3, data: vec![7, 8, 9], missing: false };
         keep_batched(&held, article);
         let groups = Arc::new(vec![b"alt.binaries.test".to_vec()]);
         let (requests, plan) =
@@ -3629,11 +3664,11 @@ mod tests {
         assert!(matches!(plan.back(), Some(PrefetchSlot::Held(a, false)) if a.data == vec![7, 8, 9]));
         // A batch of many articles never pushes the headers' singles out.
         let header = b"<plan-header@x>".to_vec();
-        keep_single(-1, &header, FetchedDonorArticle { success: true, offset: 0, file_size: 1, data: vec![1] });
+        keep_single(-1, &header, FetchedDonorArticle { success: true, offset: 0, file_size: 1, data: vec![1], missing: false });
         for i in 0..RECENT_SINGLES_MAX * 2 {
             keep_batched(
                 format!("<plan-filler-{i}@x>").as_bytes(),
-                FetchedDonorArticle { success: true, offset: 0, file_size: 1, data: vec![0] },
+                FetchedDonorArticle { success: true, offset: 0, file_size: 1, data: vec![0], missing: false },
             );
         }
         assert!(recent_single(&header).is_some());
@@ -3681,6 +3716,18 @@ mod tests {
 
     #[test]
     fn copies_whose_files_differ_are_known_by_twinchecks_labels() {
+        {
+            use crate::donorkind::DonorKind as K;
+            assert!(packings_differ(K::Borrowable, K::Unborrowable));
+            assert!(packings_differ(K::Unborrowable, K::Borrowable));
+            assert!(packings_differ(K::Borrowable, K::EncryptedBorrowable));
+            // an encrypted twin is either, as its nzb carries the password or not
+            assert!(!packings_differ(K::EncryptedBorrowable, K::Unborrowable));
+            assert!(!packings_differ(K::Unborrowable, K::Unborrowable));
+            assert!(!packings_differ(K::Borrowable, K::Borrowable));
+            assert!(!packings_differ(K::Twin, K::Unborrowable));
+            assert!(!packings_differ(K::Borrowable, K::Unknown));
+        }
         assert!(other_container(Some(b"container"), None));
         assert!(other_container(Some(b"other"), None));
         assert!(other_container(Some(b"twin:2/3"), None));

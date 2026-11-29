@@ -1648,6 +1648,7 @@ impl crate::streamrepair::CrossPackDonorEnv for FfiCrossPackDonorEnv {
             offset,
             file_size,
             data,
+            missing: false,
         })
     }
 
@@ -1694,6 +1695,7 @@ impl crate::streamrepair::CrossPackDonorEnv for FfiCrossPackDonorEnv {
             offset,
             file_size,
             data,
+            missing: false,
         })
     }
 

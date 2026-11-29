@@ -6605,7 +6605,9 @@ def _repair_budget(daemon, t, tag, primary_holes):
             if c == 'P':
                 lost += sum(min(cseg, len(data) - (k - 1) * cseg) for k in missing)
             if c == 'A':
-                edges += cseg + (len(data) - (parts - 1) * cseg if parts > 1 else 0)
+                # a map reads each volume's first article, and the last volume's end
+                last_vol = i == len(files) - 1
+                edges += cseg + (len(data) - (parts - 1) * cseg if parts > 1 and last_vol else 0)
         nzbs[c] = build_multi_nzb(members)
     api = daemon.wait_ready()
     daemon.append(api, 'Primary', nzbs['P'], True, tag + '-key', 100)
@@ -6633,7 +6635,8 @@ def scenario_repairbudget(daemon, t):
     nothing. Now a packing with no byte-identical file is probed for two files at most and
     dropped after two damaged files across runs, and donors are mapped in AGENTS.md's order
     only while a hole can be patched. The donor bytes stay within what is lost, one map of the
-    range lender (its first and last article per volume), the batch margin around each hole and
+    range lender (the first article of each volume, whose file runs on into the next, and the
+    end of the last: 2026-11-29 a map still read every volume's end), the batch margin and
     the same-bytes probes allowed for the other packings (two files of two probes per damaged
     file, two damaged files, for each of the three whose volumes are about the download's size);
     no donor article is fetched twice; RPC reports the borrowed bytes in DupeBorrowFetched."""
@@ -6715,6 +6718,118 @@ def scenario_repairbudgettwin(daemon, t):
     return ('repairbudgettwin', ok,
             'status=%s extracted_ok=%s twin_one_for_one=%d served=%s twin_bound=%d alt_bound=%d lost=%d'
             % (hp['Status'], integ, one_for_one, served, t_bound, b_bound, lost))
+
+
+def _budget_copies(t, tag, copies):
+    """Writes each copy's files as fixture articles: copies = [(letter, [(name, bytes)], seg,
+    {volume index: lost parts})]. Returns ({letter: nzb}, bytes the download P lost,
+    {letter: what one payload map of it reads (its volumes' first articles and the end of the
+    last)})."""
+    nzbs, lost, edges = {}, 0, {}
+    for c, files, cseg, holes in copies:
+        members = []
+        edges[c] = 0
+        for i, (name, data) in enumerate(files):
+            rel = '%s%s/%s' % (tag, c, name)
+            t.write_file(os.path.join('data', rel), data)
+            missing = set(holes.get(i, ()))
+            members.append((rel, name, len(data), cseg, missing))
+            parts = (len(data) + cseg - 1) // cseg
+            if c == 'P':
+                lost += sum(min(cseg, len(data) - (k - 1) * cseg) for k in missing)
+            edges[c] += min(cseg, len(data))
+            if i == len(files) - 1 and parts > 1:
+                edges[c] += len(data) - (parts - 1) * cseg
+        nzbs[c] = build_multi_nzb(members)
+    return nzbs, lost, edges
+
+
+def scenario_repairbudgetsplit(daemon, t):
+    """Repair soak r0005 (2026-11-29): a download posted as bare split files lost an article of
+    its first file while the others still downloaded, and every live repair pass mapped all
+    eleven other packings (0.9x the movie) and borrowed nothing: the download's video size is
+    the sum of its split files, so while some are queued it matches no packing's video. Now a
+    split whose files are still queued waits (no packing is mapped for it), and the repair once
+    they are in borrows from the first packing in order. Four stored rar packings of other
+    volume sizes are in history; the donor bytes stay within what is lost, one map of the first
+    packing, the batch margin around each hole and the same-bytes probes allowed for packings
+    not proven (two files of two probes for each damaged file, two damaged files, each copy)."""
+    tag = 'rbs'
+    seg = 200_000
+    movie = _payload(40_000_000, 23124)
+    pieces = generators.split_bytes(movie, [5_000_000] * 7)
+    copies = [('P', [('movie.mkv.%03d' % (i + 1), d) for i, d in enumerate(pieces)], seg, {0: {9}, 1: {4}})]
+    for c, size, holes in (('A', 4_000_000, {2: {7}}), ('B', 2_000_000, {5: {3}}),
+                           ('C', 3_000_000, {1: {2}}), ('D', 2_500_000, {9: {8}})):
+        vols = generators.rar3_store_volumes_valid('movie.mkv', movie, size)
+        copies.append((c, [('%s.part%02d.rar' % (c, i + 1), d) for i, d in enumerate(vols)], seg, holes))
+    nzbs, lost, edges = _budget_copies(t, tag, copies)
+    api = daemon.wait_ready()
+    daemon.append(api, 'Primary', nzbs['P'], True, tag + '-key', 100)
+    for score, c in zip((90, 80, 70, 60), 'ABCD'):
+        _ds_append(api, 'Copy' + c, nzbs[c], tag + '-key', score, paused=False)
+    for c in 'ABCD':
+        daemon.wait_history(api, 'Copy' + c, timeout=60)
+    before = len(_failcont_requests(t))
+    api.editqueue('GroupResume', 0, '', [g['NZBID'] for g in api.listgroups() if g['NZBName'] == 'Primary'])
+    hp = daemon.wait_history(api, 'Primary', timeout=400)
+    integ = _verify_output(t, movie, '.mkv', dirs=(('main', 'dst'), ('main', 'inter')))
+    ids = _failcont_requests(t)[before:]
+    served = {c: _failcont_bytes(ids, tag + c + '/')[0] for c in 'PABCD'}
+    donor = sum(v for c, v in served.items() if c != 'P')
+    margin = 2 * (2 * 2 + 2) * seg
+    probes = 4 * 2 * 2 * 2 * seg
+    bound = lost + edges['A'] + margin + probes
+    waited = _grep_log(t, 'waits for the volumes still downloading')
+    ok = integ and hp['Status'].startswith('SUCCESS') and donor <= bound
+    return ('repairbudgetsplit', ok,
+            'status=%s extracted_ok=%s ratio=%.3f donor_bytes=%d bound=%d (lost %d + map %d + margin %d + '
+            'probes %d) served=%s live_wait_logged=%s'
+            % (hp['Status'], integ, (served['P'] + donor) / len(movie), donor, bound, lost, edges['A'],
+               margin, probes, served, waited))
+
+
+def scenario_repairbudgetsamesize(daemon, t):
+    """Repair soak r0002 (2026-11-29): the same-bytes pass probed 16 files of a compressed alt
+    for each of two damaged volumes, every file of that alt being of the download's volume size
+    (the same rar volume size), 0.4x the movie fetched for nothing. A copy not proven
+    byte-identical is now probed for four files at most per damaged file, and dropped after two
+    damaged files. Here the alt is a stored rar of the same volume sizes whose inner file is
+    named otherwise, so its bytes sit a few bytes off everywhere and no file of it matches; it
+    still lends the lost video bytes through the payload map. Its bytes stay within what is
+    lost, one map of it, the batch margin and four probes of two articles per damaged file."""
+    tag = 'rbz'
+    seg = 200_000
+    movie = _payload(30_000_000, 23125)
+    vols = generators.rar3_store_volumes_valid('movie.mkv', movie, 2_000_000)
+    # 'movie.alt.mkv' is 4 bytes longer: 4 bytes less data per volume keeps every volume's size
+    alt = generators.rar3_store_volumes_valid('movie.alt.mkv', movie, 2_000_000 - 4)
+    alt_files = [('Alt.part%02d.rar' % (i + 1), d) for i, d in enumerate(alt)]
+    p_files = [('Show.part%02d.rar' % (i + 1), d) for i, d in enumerate(vols)]
+    same = sum(1 for (_, a), (_, b) in zip(alt_files, p_files) if len(a) == len(b))
+    copies = [('P', p_files, seg, {3: {4}, 9: {6}}), ('A', alt_files, seg, {5: {3}})]
+    nzbs, lost, edges = _budget_copies(t, tag, copies)
+    api = daemon.wait_ready()
+    daemon.append(api, 'Primary', nzbs['P'], True, tag + '-key', 100)
+    _ds_append(api, 'CopyA', nzbs['A'], tag + '-key', 90, paused=False)
+    daemon.wait_history(api, 'CopyA', timeout=60)
+    before = len(_failcont_requests(t))
+    api.editqueue('GroupResume', 0, '', [g['NZBID'] for g in api.listgroups() if g['NZBName'] == 'Primary'])
+    hp = daemon.wait_history(api, 'Primary', timeout=400)
+    integ = _verify_output(t, movie, '.mkv', dirs=(('main', 'dst'), ('main', 'inter')))
+    ids = _failcont_requests(t)[before:]
+    served = {c: _failcont_bytes(ids, tag + c + '/')[0] for c in 'PA'}
+    margin = 2 * (2 * 2 + 2) * seg
+    probes = 2 * 4 * 2 * seg
+    bound = lost + edges['A'] + margin + probes
+    probed = len(re.findall(r'Skipping file Alt\.part\d+\.rar of duplicate CopyA', _log_text(t)))
+    ok = (integ and hp['Status'].startswith('SUCCESS') and served['A'] <= bound and probed <= 2 * 4
+          and same >= len(p_files) - 1)
+    return ('repairbudgetsamesize', ok,
+            'status=%s extracted_ok=%s alt_bytes=%d bound=%d (lost %d + map %d + margin %d + probes %d) '
+            'files_probed=%d same_size_files=%d/%d served=%s'
+            % (hp['Status'], integ, served['A'], bound, lost, edges['A'], margin, probes, probed, same,
+               len(p_files), served))
 
 
 def scenario_deadvolumetwincheck(daemon, t):
@@ -17933,6 +18048,8 @@ SCENARIOS = {
     'altfetchonce': scenario_altfetchonce,
     'repairbudget': scenario_repairbudget,
     'repairbudgettwin': scenario_repairbudgettwin,
+    'repairbudgetsplit': scenario_repairbudgetsplit,
+    'repairbudgetsamesize': scenario_repairbudgetsamesize,
     'deadvolumeothervideo': scenario_deadvolumeothervideo,
     'deadvolumeothersize': scenario_deadvolumeothersize,
     'deadvolumetwolenders': scenario_deadvolumetwolenders,
@@ -18496,6 +18613,8 @@ SCENARIO_OPTIONS = {
     'altfetchonce': PROD_OPTIONS + ['DownloadRate=8000'],
     'repairbudget': PROD_OPTIONS + ['DownloadRate=8000'],
     'repairbudgettwin': PROD_OPTIONS + ['DownloadRate=8000'],
+    'repairbudgetsplit': PROD_OPTIONS + ['DownloadRate=2000'],
+    'repairbudgetsamesize': PROD_OPTIONS + ['DownloadRate=8000'],
     'deadvolumeothervideo': PROD_OPTIONS + ['DownloadRate=1000'],
     'deadvolumeothersize': PROD_OPTIONS + ['DownloadRate=1000'],
     'deadvolumetwolenders': PROD_OPTIONS + ['DownloadRate=1000'],
@@ -18547,7 +18666,7 @@ def _promote_fallback(options, mode):
 # finished job is rightly not redone
 FALLBACK_MODE_BOUND = {'livegate', 'streamrestartcredit', 'wholefilerestart', 'wholefilestale'}
 # scenarios that read nserv's request log (nserv.log)
-CAPTURE_REQUESTS = {'repost', 'repairbudget', 'repairbudgettwin', 'diskfullrestart', 'cachecommitfull', 'interdirbudget', 'interdirbudgetprio', 'altfetchonce', 'wholefileproofcost', 'dropnzbdir', 'fleetstaysqueued', 'fleetprimaryfirst'} | {
+CAPTURE_REQUESTS = {'repost', 'repairbudget', 'repairbudgettwin', 'repairbudgetsplit', 'repairbudgetsamesize', 'diskfullrestart', 'cachecommitfull', 'interdirbudget', 'interdirbudgetprio', 'altfetchonce', 'wholefileproofcost', 'dropnzbdir', 'fleetstaysqueued', 'fleetprimaryfirst'} | {
     'failcont_twin25', 'failcont_twin50', 'failcont_twin90', 'failcont_alt25', 'failcont_alt50', 'failcont_altlive', 'failcont_alt90', 'failcont_aes25', 'failcont_aes50', 'failcont_aes90', 'failcont_compressed', 'failcont_othervideo', 'failcont_twinlabel', 'failcont_fleettwin', 'failcont_fleetalt', 'failcont_fleetaes', 'failcont_aestwin', 'failcont_aesalt', 'failcont_rar5m3', 'failcont_rar5m3aes', 'failcont_rar5m3other', 'failcont_lzma2', 'failcont_norestart', 'weakswitchalt', 'weakswitchtwin', 'weakswitchaes', 'weakswitchm3', 'failcont_aescontainer', 'failcont_alt25busy'} | {'failcont_paesstore', 'failcont_paesm3', 'failcont_hpstore', 'failcont_m3store', 'failcont_rar4last'}
 # extra nserv arguments per scenario (-w: response latency in ms)
 SCENARIO_NSERV_ARGS = {'diskfullrestart': ['-w', '300'], 'cachecommitfull': ['-w', '100'], 'interdirbudget': ['-w', '2000'], 'interdirbudgetprio': ['-w', '2000'], 'streamtimeoutwrites': ['-w', '800'], 'fleetslowprobe': ['-x', '2000'], 'fleetprobespeed': ['-w', '300'], 'fleetprobebusy': ['-w', '300'], 'fleetprobehealthfail': ['-w', '800'], 'finaldeletemidway': ['-w', '300'], 'finaldeleterestart': ['-w', '300'], 'restartmidway': ['-w', '300'], 'xpacklatency': ['-w', '1000'], 'xpack7zmanyvols': ['-w', '300'], 'xpackrarmanyvols': ['-w', '300'], 'deadpickprobe': ['-w', '500'], 'deadpickafterreload': ['-w', '500'],

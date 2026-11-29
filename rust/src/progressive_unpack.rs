@@ -166,6 +166,18 @@ pub trait VolumeFeed: Send + 'static {
     fn splice_placed(&mut self, _placed: bool) {}
 }
 
+/// Put before the member's extension for the file a splice completes beside the volumes: the
+/// extension stays, as the repair tells a video by it.
+const SPLICE_MARK: &[u8] = b".rgsplice";
+
+/// `movie.mkv` -> `movie.rgsplice.mkv` (`movie` -> `movie.rgsplice`).
+fn splice_file_name(base: &[u8]) -> Vec<u8> {
+    match base.iter().rposition(|&b| b == b'.').filter(|&i| i > 0) {
+        Some(dot) => [&base[..dot], SPLICE_MARK, &base[dot..]].concat(),
+        None => [base, SPLICE_MARK].concat(),
+    }
+}
+
 /// Keeps what the extraction wrote of a member the download died in (flip-continue): its
 /// output is copied into a file of the member's size beside the volumes, which the feed has
 /// another copy's video complete (`VolumeFeed::splice`), and the completed file is moved into
@@ -207,7 +219,15 @@ fn splice_member(
             String::from_utf8_lossy(&member.name)
         ),
     );
-    let path = dir.join(std::ffi::OsStr::from_bytes(base));
+    // Its own name, never a member's: one a crash left behind is this download's own stale
+    // splice (none is in progress while the feed takes one) and goes; and the file can never be
+    // the member's place in the unpack folder.
+    let splice_name = splice_file_name(base);
+    let path = dir.join(std::ffi::OsStr::from_bytes(&splice_name));
+    if std::fs::symlink_metadata(&path).is_ok() {
+        log_cb(3, &format!("Unrar: removing {} left by an earlier run", path.display()));
+        let _ = std::fs::remove_file(&path);
+    }
     let Ok(mut out) = std::fs::OpenOptions::new().write(true).create_new(true).open(&path) else {
         return false;
     };
@@ -254,18 +274,7 @@ fn splice_member(
     let filled = feed
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .splice(base, size, frontier, holes, is_cancelled);
-    // Unpacked into the download's own folder, a top-level member's splice file already sits
-    // at its name (created new: nothing was there before it).
-    let in_place = req.dest.join(&rel) == path;
-    if filled && in_place {
-        if let Ok(f) = std::fs::OpenOptions::new().write(true).open(&path) {
-            apply_meta(&f, member.meta);
-        }
-        published.push((member.name.clone(), member.occurrence, path.clone()));
-        feed.lock().unwrap_or_else(|e| e.into_inner()).splice_placed(true);
-        return true;
-    }
+        .splice(&splice_name, size, frontier, holes, is_cancelled);
     let placed = filled
         && match place_file(&path, req.dest, &rel, req.overwrite, member.meta) {
             Ok(Some(target)) => {

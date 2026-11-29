@@ -564,6 +564,23 @@ impl VolumeFeed for RememberedHoles {
     fn urge_whole(&mut self, path: &Path) {
         self.inner.urge_whole(path)
     }
+    // flip-continue: the progressive run after a fallback splices as the direct-unpack feed does
+    fn splice(
+        &mut self,
+        name: &[u8],
+        size: u64,
+        frontier: u64,
+        holes: Vec<(u64, u64)>,
+        is_cancelled: &mut dyn FnMut() -> bool,
+    ) -> bool {
+        self.inner.splice(name, size, frontier, holes, is_cancelled)
+    }
+    fn can_splice(&self) -> bool {
+        self.inner.can_splice()
+    }
+    fn splice_placed(&mut self, placed: bool) {
+        self.inner.splice_placed(placed)
+    }
 }
 
 /// Volume provider of a persistent session: every expected volume is declared up front as a

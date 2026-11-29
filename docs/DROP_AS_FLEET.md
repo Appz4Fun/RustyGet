@@ -759,7 +759,7 @@ this work every such A failed over and B was downloaded whole: measured on the f
 
 | scenario | A (primary) | B (alt) | before | after |
 |---|---|---|---|---|
-| `failcont_paesstore` | RAR5 store, `-p` (AES data, plain headers) | RAR 1.5-4 store | 1.500 | OPEN ITEM (phase 2b: the persistent direct unpack does not splice yet; one gate run measured 1.080, not asserted) |
+| `failcont_paesstore` | RAR5 store, `-p` (AES data, plain headers) | RAR 1.5-4 store | 1.500 | 1.080 (phase 2b, splice) |
 | `failcont_paesm3` | RAR5 store, `-p` | RAR5 `-m3` | 1.502 | OPEN ITEM (phase 2) |
 | `failcont_hpstore` | RAR5 store, `-hp` | RAR 1.5-4 store | 1.500 | 1.053 (phase 2a, splice) |
 | `failcont_aesalt` | RAR5 store, `-hp` | RAR5 store, `-hp`, other password | 1.500 | 1.033 (phase 2a, splice) |
@@ -832,13 +832,16 @@ file itself, so the splice works there and A's container is never rebuilt:
 The persistent direct unpack (Linux, stored RAR5 plain or `-p`, RAR 1.5-4 stored) has the same
 step in zipfast already: `PartialFile::abandon_tail(supplied checks)` ends the member at its
 committed output and `fill_writer(F)` takes B's bytes into the same file and inode, verified by
-`poll_verify`. Phase 2 uses it there instead of a copy.
+`poll_verify`. Phase 2b does not use it yet: a set given up for a splice ends the persistent
+run with a missing volume, which hands the set to the progressive path (as any stop it does not
+handle), and that run re-extracts the member to the frontier from the volumes on disk and splices
+as above. Nothing is downloaded again; the local re-extraction to the frontier is the cost
+(OPEN ITEM: `abandon_tail` + `fill_writer` keep the persistent output instead).
 
 Phases: 1 the design, the scenarios and their baseline; 2a the splice on the progressive path
 from a stored B (done: `failcont_hpstore`, `failcont_aesalt`, `failcont_m3store`,
-`failcont_rar4last`); 2b the splice on the persistent
-path (`abandon_tail`: `failcont_paesstore`, `failcont_rar4last`); 2c a restartable compressed B
-(`failcont_paesm3`).
+`failcont_rar4last`); 2b the splice on the persistent path (done: `failcont_paesstore`); 2c a
+restartable compressed B (`failcont_paesm3`).
 
 How 2a runs: post-processing finds the dead volumes not repaired and, when the download has
 other copies, keeps the extraction thread instead of abandoning it (`direct_unpack_abandon_for_splice`).
@@ -857,8 +860,8 @@ copy waits on it, and a copy its fleet holds (`fleethold::hold_host` stops the h
 extraction, which `has_active_dupe` does not count) never starts one; held while one waits, its
 extraction ends, the wait ends as cancelled and the splice file is dropped; a repair run already
 filling it stops at its next check (`direct_unpack_splice_dropped`), so a promoted backup is not
-kept waiting (`promotedbackupholes`). A splice file left by a crash keeps its copy from splicing
-again (it is created new); OPEN ITEM. OPEN ITEM: the frontier file is not kept for a held
+kept waiting (`promotedbackupholes`). The splice file has its own name (`movie.rgsplice.mkv`),
+never a member's: one a crash left behind is removed when the copy splices again. OPEN ITEM: the frontier file is not kept for a held
 copy that is released again later; it extracts from its start then.
 
 OPEN ITEMs: rows not marked done still fail over and download B whole, with nothing of A fetched

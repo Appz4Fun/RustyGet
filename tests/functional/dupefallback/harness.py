@@ -6026,6 +6026,7 @@ FLIP_CONTINUE = {
     'failcont_m3store': 'splice',
     'failcont_aesalt': 'splice',
     'failcont_rar4last': 'splice',
+    'failcont_paesstore': 'splice',
 }
 
 

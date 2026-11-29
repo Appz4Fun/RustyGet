@@ -7470,3 +7470,12 @@ fn a_slice_that_misses_the_wrong_byte_falls_back_to_the_whole_part() {
     assert_eq!(std::fs::read(t.out().join("movie.mkv")).unwrap(), data);
     assert!(log.iter().any(|l| l.contains("reading the whole part back")), "{log:?}");
 }
+
+#[test]
+fn a_splice_file_keeps_the_members_extension_under_its_own_name() {
+    use super::splice_file_name;
+    assert_eq!(splice_file_name(b"movie.mkv"), b"movie.rgsplice.mkv");
+    assert_eq!(splice_file_name(b"movie"), b"movie.rgsplice");
+    assert_eq!(splice_file_name(b".hidden"), b".hidden.rgsplice");
+    assert_eq!(splice_file_name(b"a.b.mkv"), b"a.b.rgsplice.mkv");
+}

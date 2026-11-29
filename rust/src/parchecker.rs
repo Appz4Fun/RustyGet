@@ -7437,7 +7437,10 @@ mod tests {
     fn staging_takes_the_snapshot_queues_unused_loan_when_none_is_left_to_lend() {
         use par_rs::create::{build_set, SetOptions, VolumeScheme};
 
-        let nzb_id = 0x6a0f_0012;
+        // Its own ID: sessions live in one process-wide registry keyed by NZB ID, and a
+        // test sharing one (live_par_time_is_charged_once_and_taken_once uses 0x6a0f_0012)
+        // replaces or cancels this session when the two run at once.
+        let nzb_id = 0x6a0f_0014;
         let dir = std::env::temp_dir().join(format!(
             "rustyget-parchecker-shift-{}",
             std::process::id()
@@ -8684,11 +8687,13 @@ mod tests {
         let error = r.load_error.clone().expect("the reason is kept for the log");
         assert!(error.contains("implausible file lengths"), "{error}");
         // Live PAR refuses it at start as well.
+        // 0x6a0f_0050 belongs to live_planned_volumes_cover_the_damage_before_any_volume_past_the_plan,
+        // whose live session this would see or forget when both run at once.
         assert!(
-            streaming_session_start_bounded(0x6a0f_0050, &forged, &dir, 500 << 20).is_err()
+            streaming_session_start_bounded(0x6a0f_0055, &forged, &dir, 500 << 20).is_err()
         );
-        assert!(active_streaming_session(0x6a0f_0050).is_none());
-        crate::parlive::forget_download_writes(0x6a0f_0050);
+        assert!(active_streaming_session(0x6a0f_0055).is_none());
+        crate::parlive::forget_download_writes(0x6a0f_0055);
         // 32768 slices without checksums is still a set.
         let plausible = dir.join("ok.par2");
         std::fs::write(&plausible, build(4 * 32768)).unwrap();

@@ -67,14 +67,18 @@ this project. Human instructions and current coordination ownership take priorit
   and test in a Linux machine (for example an OrbStack VM with a copy of the
   tree) or wait for the `build` workflow, which builds and tests on Linux
   x86_64 and Linux arm64 for every pull request and push to `main`. It has
-  no macOS leg: macOS is covered only by the local macOS run above.
+  no macOS leg, so macOS is covered only by the macOS run below.
+- Every PR also needs the cargo and daemon commands above run on macOS (Apple
+  silicon) on the exact head, with the pass/fail lines and the head commit
+  pasted into the PR description.
 - When GitHub Actions is broken (billing, outage, or private dependencies it
   cannot fetch), running the same checks locally replaces it. Run the commands
   above on the exact head on macOS, Linux x86_64 and Linux arm64 (OrbStack VMs
   are fine), and paste each platform's pass/fail lines and the head commit into
   the PR description. Say in the PR that Actions was unavailable.
 - Reviewers and review agents: do not approve a head that lacks either a green
-  `build` workflow on both Linux platforms plus the local macOS results or,
+  `build` workflow on both Linux platforms plus local macOS results on that
+  same head or,
   when Actions is broken, the local results for all three platforms on that
   head. Ask for them instead of assuming.
 

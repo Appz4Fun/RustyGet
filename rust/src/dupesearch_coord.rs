@@ -1093,7 +1093,8 @@ pub const KIND_CLASS_DEAD: u8 = 3;
 
 /// A copy as the early choice of a fleet's primary sees it (B1c): its
 /// candidate index, whether it is healthy (at least 97.5% alive, not locked),
-/// its ease of borrowing into ([`crate::donorkind::primary_ease`]) and alive share.
+/// its ease of borrowing into ([`crate::donorkind::primary_ease`]) and alive
+/// share in permille ([`lead_alive_permille`]; -1 unknown).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LeadView {
     pub idx: usize,
@@ -1127,6 +1128,14 @@ pub fn pick_lead(views: &[LeadView], current: Option<(usize, u8)>) -> Option<usi
 /// A leader whose own probe measured at most this share alive (permille) is
 /// weak: it gives way to a healthy copy (see [`pick_lead`]).
 pub const WEAK_LEADER_PERMILLE: i32 = 900;
+
+/// A probed copy's alive share for [`LeadView`]: the percent
+/// `eval_fleet_member_health` measures, in permille (-1 stays unknown).
+/// Comparing that percent with [`WEAK_LEADER_PERMILLE`] made every early
+/// leader weak, so a healthy leader was held again for any other healthy copy.
+pub fn lead_alive_permille(alive_pct: i32) -> i32 {
+    if alive_pct < 0 { -1 } else { alive_pct.saturating_mul(10) }
+}
 
 /// Whether a copy's probe measured it weak: an alive share known and at most
 /// [`WEAK_LEADER_PERMILLE`] (not just under the healthy line, and not locked).
@@ -8344,14 +8353,14 @@ pub unsafe fn fleet_append(
                             .map(|h| h.name.as_slice())
                             .unwrap_or(&[]);
                         let ease = crate::donorkind::primary_ease(packing, head, pw);
+                        let alive = lead_alive_permille(alive);
                         views.push(LeadView {
                             idx: i,
                             // a cut check counts only with at least ten answers
                             healthy: !dead
                                 && !locked
                                 && cut_settled(cut, &h)
-                                && alive >= 0
-                                && alive.saturating_mul(10) >= crate::dupesearch_nzb::FLEET_HEALTHY_ALIVE_PERMILLE,
+                                && alive >= crate::dupesearch_nzb::FLEET_HEALTHY_ALIVE_PERMILLE,
                             ease,
                             alive,
                         });
@@ -8360,7 +8369,8 @@ pub unsafe fn fleet_append(
                     if let Some(pick) = pick_lead(&views, leader.map(|(i, e, _)| (i, e))) {
                         let view = views.iter().find(|v| v.idx == pick).copied();
                         if let (Some(view), Some(&(id, packing, h, cut))) = (view, facts.get(&pick)) {
-                            let alive_s = view.alive.to_string().into_bytes();
+                            // the alive param is a percent, as every other copy's
+                            let alive_s = (view.alive / 10).to_string().into_bytes();
                             let ease_s = view.ease.to_string().into_bytes();
                             let sample_s = alive_sample_value(&h).into_bytes();
                             let kind = crate::donorkind::DonorKind::of(false, packing);
@@ -9199,6 +9209,24 @@ mod tests {
         assert!(!weak_leader_switchable(false, 4 * gb, 74 * gb, false, gb), "healthy: the 512 MB limit");
         assert!(!weak_leader_switchable(true, 4 * gb, 74 * gb, true, gb), "never in post-processing");
         assert!(!weak_leader_switchable(true, 4 * gb, 74 * gb, false, 0), "nothing left");
+    }
+
+    /// fleetfailoverorder: the probe measures a percent; read as permille,
+    /// a fully alive early leader (100%) was "weak" and was held again for an
+    /// equally easy healthy copy, so it was released twice.
+    #[test]
+    fn a_healthy_leader_measured_in_percent_is_not_weak() {
+        assert_eq!(lead_alive_permille(-1), -1);
+        assert_eq!(lead_alive_permille(100), 1000);
+        assert_eq!(lead_alive_permille(77), 770);
+        let v = |idx, alive_pct| {
+            let alive = lead_alive_permille(alive_pct);
+            LeadView { idx, healthy: alive >= crate::dupesearch_nzb::FLEET_HEALTHY_ALIVE_PERMILLE, ease: 1, alive }
+        };
+        assert!(!measured_weak(&v(3, 100)));
+        assert!(measured_weak(&v(3, 77)));
+        assert_eq!(pick_lead(&[v(3, 100), v(0, 100)], Some((3, 1))), None, "a healthy leader keeps the lead");
+        assert_eq!(pick_lead(&[v(3, 77), v(0, 100)], Some((3, 1))), Some(0), "a weak one gives way");
     }
 
     /// F6/F7: only answers are evidence. A copy a paused server left with

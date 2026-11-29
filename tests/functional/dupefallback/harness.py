@@ -16751,6 +16751,93 @@ def scenario_fleetfailoverorder(daemon, t):
         order, primary, nxt, released, new_order))
 
 
+def scenario_fleetunrepairablelast(daemon, t):
+    """Soak r0023: a held copy that misses more than its par2 rebuilds and
+    can borrow nothing (RAR5 -m3, compressed: unborrowable; a par2 index and
+    no recovery volumes) is failed over to after every copy that may
+    complete, however much of it is alive. Here the compressed copy is about
+    80% alive and a stored RAR5 copy of the same movie (an alt that takes
+    borrowed bytes by range) about 70%: by health alone the
+    compressed one was next, and r0023 downloaded seven copies, each failing
+    its par-check. Now the stored copy is at place 1 ("next") and is the one
+    released when the primary goes (deleted here); the compressed one stays
+    held after it. The 97.5% health line is unchanged."""
+    if not generators.HAVE_RAR:
+        return ('fleetunrepairablelast', None, 'SKIP: rar not installed')
+    movie = _text_payload(8_000_000, 16201)
+    rel = 'Unrep.Movie.2024.1080p.WEB-DL.x264-GRP'
+    key = 'dupes:unrep.movie.2024.1080p.web.dl.x264.grp'
+
+    def bare(tag, seg, missing):
+        path = _place_copy(t, tag, movie, 'movie.mkv')
+        par = generators.par2_index([('Unrep.Movie.mkv', movie)])
+        t.write_file(os.path.join('data', tag + '/rel.par2'), par)
+        return build_multi_nzb([(path, 'Unrep.Movie.mkv', len(movie), seg, missing),
+                                (tag + '/rel.par2', 'Unrep.Movie.par2', len(par), 500_000, set())])
+
+    def rar_copy(tag, method, prefix, seg, gone, pad=200_000):
+        with tempfile.TemporaryDirectory(prefix='ur-') as workdir:
+            vols = generators.rar5_method_volumes('movie.mkv', movie, 1_000_000, method, workdir)
+        names = ['%s.part%02d.rar' % (prefix, i + 1) for i in range(len(vols))]
+        members, dead_count, part_count = [], 0, 0
+        for vname, data in zip(names, vols):
+            rp = tag + '/' + vname
+            t.write_file(os.path.join('data', rp), data)
+            parts = (len(data) + seg - 1) // seg
+            # never a volume's first article (its header: the kind probe reads it)
+            dead = {p for p in range(2, parts + 1) if gone(part_count + p)}
+            dead_count += len(dead)
+            part_count += parts
+            members.append((rp, vname, len(data), seg, dead))
+        par = generators.par2_index(list(zip(names, vols)), pad=pad)
+        t.write_file(os.path.join('data', tag + '/rel.par2'), par)
+        members.append((tag + '/rel.par2', prefix + '.par2', len(par), 500_000, set()))
+        return (build_multi_nzb(members), dead_count, part_count, sum(len(v) for v in vols), len(par))
+
+    primary = bare('urA', 100_000, set())
+    # stored RAR5 (an alt of the bare primary): every third article gone, about 70% alive
+    alt, alt_dead, alt_parts, _, _ = rar_copy('urS', 0, 'Unrep.Alt', 100_000, lambda n: n % 3 == 0)
+    # compressed: every fifth article gone, about 80% alive; its index (never
+    # downloaded here, so not padded for the direct rename) holds far less
+    # than it misses, however well rar packs the text
+    packed, dead_count, part_count, packed_size, packed_par = rar_copy(
+        'urM', 3, 'Unrep.Movie', 50_000, lambda n: n % 5 == 0, pad=0)
+    api = daemon.wait_ready()
+    api.pausedownload()
+    _fleet(daemon, [(rel + '_2.nzb', packed), (rel + '_1.nzb', alt), (rel + '.nzb', primary)], key=key, timeout=60)
+    items = _wait_probed(api, key, 3)
+    order = {g['NZBName']: int(_params(g).get('DupeFleetOrder', '-1')) for g in items}
+    kinds = {g['NZBName']: (_params(g).get('DupeCopyKind'), _params(g).get('DupeAlive'),
+                            _params(g).get('DupeAliveSample')) for g in items}
+    first = next((g for g in items if order.get(g['NZBName']) == 0), None)
+    if first:
+        api.editqueue('GroupDelete', 0, '', [first['NZBID']])
+    deadline = time.time() + 30
+    after = {}
+    while time.time() < deadline:
+        after = {g['NZBName']: g for g in _queued(api, key)}
+        nxt = after.get(rel + '_1')
+        if nxt and _params(nxt).get('DupeHeld') != 'yes' and _params(nxt).get('DupeFleetOrder') == '0':
+            break
+        time.sleep(0.5)
+    released = [n_ for n_, g in after.items() if _params(g).get('DupeHeld') != 'yes']
+    new_order = {n_: _params(g).get('DupeFleetOrder') for n_, g in after.items()}
+    packed_alive = float(kinds.get(rel + '_2', (None, '-1', None))[1] or '-1')
+    alt_alive = float(kinds.get(rel + '_1', (None, '-1', None))[1] or '-1')
+    ok = (len(order) == 3 and order.get(rel) == 0 and
+          kinds.get(rel + '_2', ('',))[0] == 'unborrowable' and
+          kinds.get(rel + '_1', ('',))[0] == 'borrowable' and
+          # the compressed copy measured healthier than the alt: by health
+          # alone it would be next
+          packed_alive > alt_alive > 0 and packed_alive < 97.5 and
+          order.get(rel + '_1') == 1 and order.get(rel + '_2') == 2 and
+          released == [rel + '_1'] and new_order.get(rel + '_2') == '1' and
+          _grep_log(t, 'Releasing ' + rel + '_1 from its fleet') == 1)
+    return ('fleetunrepairablelast', ok, 'order=%s kinds=%s packed dead=%d/%d size=%d par=%d alt dead=%d/%d '
+            'released=%s new_order=%s' % (order, kinds, dead_count, part_count, packed_size, packed_par,
+                                          alt_dead, alt_parts, released, new_order))
+
+
 def scenario_fleetprimaryfirst(daemon, t):
     """F2c (6790, 2026-11-25): a fleet's primary downloads before every other
     queued item, whatever their priorities. The released primary used to keep
@@ -17878,6 +17965,7 @@ SCENARIOS = {
     'dropkeepdonor': scenario_dropkeepdonor,
     'fleetstaysqueued': scenario_fleetstaysqueued,
     'fleetfailoverorder': scenario_fleetfailoverorder,
+    'fleetunrepairablelast': scenario_fleetunrepairablelast,
     'fleetprimaryfirst': scenario_fleetprimaryfirst,
     'fleetprobespeed': scenario_fleetprobespeed,
     'fleetprobebusy': scenario_fleetprobebusy,
@@ -18451,6 +18539,9 @@ SCENARIO_OPTIONS = {
     'dropkeepdonor': ['HealthCheck=dupe', 'DupeArticleFallback=article'],
     'fleetstaysqueued': ['HealthCheck=dupe', 'DupeArticleFallback=article'],
     'fleetfailoverorder': ['HealthCheck=dupe', 'DupeArticleFallback=article'],
+    # every article sampled: the alive shares are exact (about 70% and 80%)
+    'fleetunrepairablelast': ['HealthCheck=dupe', 'DupeArticleFallback=article', 'DupeHealthMin=200',
+                              'DupeHealthMax=200'],
     'fleetprimaryfirst': ['HealthCheck=dupe', 'DupeArticleFallback=article'],
     'fleetprobespeed': ['HealthCheck=dupe', 'DupeArticleFallback=article', 'Server1.Connections=40'],
     'fleetprobebusy': ['HealthCheck=dupe', 'DupeArticleFallback=article', 'Server1.Connections=40'],

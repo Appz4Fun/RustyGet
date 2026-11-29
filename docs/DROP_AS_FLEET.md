@@ -363,8 +363,21 @@ for copies grouped by name (a `dupes:` key, DupeMode SCORE, DupeCheck on):
 - **F16a: one order.** `fleethold::failover_order` ranks the held copies:
   healthy copies (at least 97.5% alive) first, by ease of borrowing into
   (bare/split, stored RAR, compressed, encrypted: F10), twins before alts;
-  then weak copies by alive share; locked copies; unverified copies; dead and
-  parked copies last. The queue coordinator writes it every second as
+  then weak copies by alive share; unverified copies; then copies that miss
+  more than their par2 holds and can borrow nothing, by alive share
+  (`MemberFacts::unrepairable`, soak r0023); locked copies; dead and parked
+  copies last. A copy is judged unrepairable when its packing is
+  unborrowable, it is labelled no twin and TwinCheck found it the same files
+  as no other copy (`DupeSampled` twin:hdr, rerar:, samefiles, sampled
+  against the primary only), and its missing data, even at the most alive
+  its sample allows (the Wilson upper bound), is more than its par2 bytes
+  alive at the same share. Index and packet bytes count as recovery, and
+  sampled misses in par2 articles count as data misses; a post naming only
+  some of its par2 files `.par2` understates its recovery. Not judged: a copy
+  whose nzb names no par2 file (obfuscated), an unverified one, and an
+  encrypted 7-Zip set named as one (its packing is not known; one under
+  obfuscated names is not seen, an OPEN ITEM). The first primary's pick does
+  not use this tier. The queue coordinator writes the order every second as
   `DupeFleetOrder` (0 the primary, 1 next, 2, 3, ...) and `DupeFleetPrimary`
   on every copy, and failover takes the first live copy of the same order, so
   the web UI shows exactly what failover will pick; JavaScript never re-ranks.
@@ -922,7 +935,7 @@ restart: its search region).
 | F12: borrowed alt bytes pass a structural check before use. | Rust `streamrepair` test `borrowed_ranges_pass_the_validator_hook` (vidmatch: the right bytes in a CRC-32-covered Cluster are Ok, one bit flipped is Bad, no Tracks is Unknown) |
 | F16: every copy stays in Downloads (held, lowest priority, lending) until the primary succeeds or every copy failed; copies show "probing…" at once. | functional `fleetstaysqueued` (all copies queued and probing within seconds, none in History while open, held copies PAUSED at -100, the primary borrows 2 articles from a held copy that never downloads, DELETED/DUPE after success, nzb-files kept), `dropjoin`, `dropkeepdonor`, `dropallfail`, `dropallfailnonzb`; Rust `fleethold::tests`; Playwright `tests/webui/fleet-downloads.js` |
 | F16: one collapsible row per fleet, collapsed by default, remembered per viewer, members with label and state. | Playwright `tests/webui/fleet-downloads.js` (light/dark, desktop/phone, no console errors) |
-| F16a: members in the daemon's failover order; the UI order is the order failover picks. | Rust `fleethold::tests::failover_order_follows_the_fleet_rules`; functional `fleetfailoverorder` (deleting the primary releases the copy at place 1, the others move up); Playwright `fleet-downloads.js` (shuffled list, DupeFleetOrder followed) |
+| F16a: members in the daemon's failover order; the UI order is the order failover picks. | Rust `fleethold::tests::failover_order_follows_the_fleet_rules`, `fleethold::tests::a_copy_that_cannot_be_repaired_is_tried_last` (r0023's probed copies); functional `fleetfailoverorder` (deleting the primary releases the copy at place 1, the others move up), `fleetunrepairablelast` (an 80% alive RAR5 -m3 copy with an index only goes after a 70% alive stored alt); Playwright `fleet-downloads.js` (shuffled list, DupeFleetOrder followed) |
 | Probe speed: STAT sampling, short timeouts, a bounded share of connections, a log line per copy. | Rust `fleetprobe::tests::probes_take_at_most_half_of_the_connections`, `dupesearch_coord::tests::grouped_fleets_sample_alive_by_stat_only`; functional `fleetstaysqueued` (probe log per copy; the held partial copy is read by BODY at most 8 times in all), `fleettimeoutunverified` |
 | Key lock only while adding. | functional `fleetstaysqueued` (a copy sent while the first fleet probes: no KEY_BUSY) |
 | Review 1: a health failure during another submission's probe fails no copy being probed. | functional `fleetprobehealthfail` |

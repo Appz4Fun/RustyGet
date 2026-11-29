@@ -65,6 +65,22 @@ pub struct MemberFacts {
     pub kind: u8,
     /// [`EASE_PARAM`]
     pub ease: u8,
+    /// TwinCheck's sample, taken against the fleet's primary, found it the
+    /// same files as that copy (`DupeSampled` `twin:hdr`, `rerar:<tail>`: a re-RAR lends its middle
+    /// articles, or `samefiles`: stream repair copies whole files of it)
+    pub sampled_same_files: bool,
+    /// an encrypted 7-Zip set named as one (`.7z`, `.7z.001`; its nzb
+    /// carries the password): labelled unborrowable because its first
+    /// article cannot tell how it is packed, though a stored one takes
+    /// borrowed bytes by range. A set under obfuscated names is not seen
+    /// (OPEN ITEM: the probe would have to record the 7-Zip signature)
+    pub encrypted_7z: bool,
+    /// bytes of the files its nzb lists as par2 (index and recovery volumes)
+    /// and of all its files (a file counts as par2 by its name); `par_size`
+    /// 0 is not known (an obfuscated post lists its par2 files under other
+    /// names); a post naming only some of them understates its recovery
+    pub par_size: i64,
+    pub size: i64,
     pub score: i32,
     pub id: i32,
 }
@@ -82,12 +98,61 @@ impl MemberFacts {
         self.live() && !self.locked
     }
 
-    /// healthy, weak, unverified, locked, dead (the user's rule, F16a: a
-    /// locked copy is never failed over to, so it goes after every copy that is)
+    /// Whether the copy, measured, misses more than its par2 can rebuild and
+    /// can borrow nothing to make up the rest (soak r0023): its packing is
+    /// unborrowable as the fleet labels it (compressed, or encrypted without
+    /// a password it carries) and not an encrypted 7-Zip set named as one
+    /// (its packing is not known; the exclusion is the 7-Zip's alone: a RAR
+    /// whose encrypted headers no password opened is judged, nothing can
+    /// decrypt it to lend it bytes), it is labelled no twin and TwinCheck's
+    /// sample did not find it the same files as the primary (two held copies
+    /// are never compared with each other here), so nothing is known to lend
+    /// it bytes; and the share of its data missing, `1 - alive`, is more than
+    /// its par2 files, themselves alive at the same share, hold. The judgement leans to "repairable": the alive
+    /// share is the upper bound its sample allows
+    /// ([`crate::dupesearch_nzb::wilson_upper`], one dead article in ten is
+    /// not taken for 10% gone), and the par2 bytes count the index and packet
+    /// headers as recovery too. It takes the sample's misses for data: a copy
+    /// whose only sampled misses were par2 articles is judged as if its data
+    /// missed them (rare; the copy is still failed over to, last). Such a
+    /// copy fails its repair however healthy it looks (r0023's -m3 copies
+    /// with an index and no recovery volumes). A copy whose par2 or total
+    /// size is not known (0) is never judged so; one with an alive share but
+    /// no sample behind it is judged by the share alone.
+    pub fn unrepairable(&self) -> bool {
+        if self.twin
+            || self.sampled_same_files
+            || self.encrypted_7z
+            || self.kind != crate::donorkind::DonorKind::Unborrowable as u8
+            || self.alive < 0
+            || self.size <= 0
+            || self.par_size <= 0
+        {
+            return false;
+        }
+        let bound = if self.sample.1 > 0 && self.sample.0 >= self.sample.1 {
+            1000
+        } else if self.sample.1 > 0 {
+            (crate::dupesearch_nzb::wilson_upper(self.sample.0, self.sample.1) * 1000.0).ceil() as i32
+        } else {
+            0
+        };
+        let alive = i128::from(self.alive.max(bound).min(1000));
+        let par = i128::from(self.par_size.clamp(0, self.size));
+        let data = i128::from(self.size) - par;
+        (1000 - alive) * data > alive * par
+    }
+
+    /// healthy, weak, unverified, unrepairable, locked, dead (the user's
+    /// rule, F16a: a locked copy is never failed over to, so it goes after
+    /// every copy that is; r0023: a copy that cannot be repaired is tried
+    /// after every copy that may complete, whatever its alive share)
     fn tier(&self) -> u8 {
         if !self.live() {
-            4
+            5
         } else if self.locked {
+            4
+        } else if self.unrepairable() {
             3
         } else if self.alive < 0 {
             2
@@ -114,8 +179,10 @@ pub fn parse_alive_sample(v: Option<&[u8]>) -> (i32, i32) {
 /// probed alive share first (healthy copies, at least 97.5% as their sample
 /// measures it, [`crate::dupesearch_nzb::sampled_healthy`], before weak
 /// ones), then the ease of borrowing into (bare or split, stored, compressed,
-/// encrypted: F10), twins before alts; then unverified copies; locked copies
-/// after every extractable one; dead or parked copies last. Weak copies
+/// encrypted: F10), twins before alts; then unverified copies; then copies
+/// that miss more than their par2 rebuilds and can borrow nothing
+/// ([`MemberFacts::unrepairable`], by alive share); locked copies after every
+/// extractable one; dead or parked copies last. Weak copies
 /// go by their alive share first: a 90% copy completes where a 40% one can't.
 pub fn failover_order(members: &[MemberFacts]) -> Vec<usize> {
     let tiers: Vec<u8> = members.iter().map(MemberFacts::tier).collect();
@@ -130,7 +197,7 @@ pub fn failover_order(members: &[MemberFacts]) -> Vec<usize> {
                 .then_with(|| y.twin.cmp(&x.twin))
                 .then_with(|| x.kind.cmp(&y.kind))
                 .then_with(|| y.alive.cmp(&x.alive)),
-            1 => y
+            1 | 3 => y
                 .alive
                 .cmp(&x.alive)
                 .then_with(|| x.ease.cmp(&y.ease))
@@ -410,6 +477,20 @@ mod host {
     }
 
     pub(crate) fn facts_of(host: &QueueSubsysHost, q: &NzbSnap) -> MemberFacts {
+        let mut f = facts_of_params(host, q);
+        // the file names are read only for the copies they can matter to: an
+        // unborrowable copy of the encrypted ease (a 7-Zip or a RAR with
+        // encrypted headers, such as r0023's -m3 -hp copy) that would be
+        // judged unrepairable without them; a file snapshot per file, per
+        // refresh, for each such held copy
+        if f.ease == 3 && f.unrepairable() {
+            f.encrypted_7z = (0..host.nzb_file_len(q.ptr))
+                .any(|i| crate::donorkind::is_7z_name(&host.file_snap(host.nzb_file_at(q.ptr, i)).filename));
+        }
+        f
+    }
+
+    fn facts_of_params(host: &QueueSubsysHost, q: &NzbSnap) -> MemberFacts {
         let kind = crate::donorkind::DonorKind::from_param(
             host.nzb_get_param(q.ptr, crate::donorkind::KIND_PARAM).as_deref(),
         );
@@ -429,6 +510,20 @@ mod host {
                 .nzb_get_param(q.ptr, EASE_PARAM)
                 .and_then(|v| std::str::from_utf8(&v).ok()?.trim().parse::<u8>().ok())
                 .unwrap_or(2),
+            sampled_same_files: host
+                .nzb_get_param(q.ptr, b"DupeSampled")
+                .and_then(|v| crate::twinfields::SampleVerdict::from_param(&v))
+                .is_some_and(|v| {
+                    matches!(
+                        v,
+                        crate::twinfields::SampleVerdict::Twin
+                            | crate::twinfields::SampleVerdict::Rerar { .. }
+                            | crate::twinfields::SampleVerdict::SameFiles
+                    )
+                }),
+            encrypted_7z: false,
+            par_size: q.par_size,
+            size: q.size,
             score: q.dupe_score,
             id: q.id,
         }
@@ -1313,6 +1408,99 @@ mod tests {
         assert!(place(3) < place(2), "unverified twin before unverified alt");
         assert!(place(6) < place(5), "healthy before weak, whatever the ease");
         assert!(place(9) < place(8), "ease before twin among healthy copies");
+    }
+
+    /// Soak r0023: the held copies after the primary (c04) failed, as
+    /// probed, none with par2 recovery volumes (an index only). The -m3
+    /// copies (c06 92.9%, c07 92%, unborrowable) miss more than they can
+    /// rebuild and borrow nothing: tried after every copy that may complete,
+    /// the 82% and 70% twins and the 80% borrowable copies included, and
+    /// after the unverified one; health still orders every other copy (c09,
+    /// healthy, first; c05, 48 of 50, healthy by its sample bound, next).
+    /// The 97.5% line is unchanged.
+    #[test]
+    fn a_copy_that_cannot_be_repaired_is_tried_last() {
+        use crate::donorkind::DonorKind;
+        const MB: i64 = 1 << 20;
+        let copy = |id: i32, alive: i32, sample: (i32, i32), kind: DonorKind, ease: u8, mb: i64| MemberFacts {
+            alive,
+            sample,
+            kind: kind as u8,
+            twin: kind == DonorKind::Twin,
+            ease,
+            par_size: 40 * 1024,
+            size: mb * MB,
+            score: 0,
+            id,
+            ..Default::default()
+        };
+        let members = [
+            copy(1, 820, (41, 50), DonorKind::Twin, 2, 97),
+            copy(2, 700, (7, 10), DonorKind::Twin, 2, 97),
+            copy(3, 800, (8, 10), DonorKind::Borrowable, 1, 96),
+            copy(5, 945, (48, 50), DonorKind::EncryptedBorrowable, 3, 96),
+            copy(6, 929, (48, 50), DonorKind::Unborrowable, 2, 73),
+            copy(7, 920, (46, 50), DonorKind::Unborrowable, 3, 73),
+            copy(8, 900, (9, 10), DonorKind::Unknown, 2, 96),
+            copy(9, 980, (49, 50), DonorKind::Unknown, 2, 73),
+            copy(10, 920, (46, 50), DonorKind::Unknown, 2, 96),
+            copy(11, 900, (45, 50), DonorKind::Unknown, 2, 96),
+            copy(12, 800, (8, 10), DonorKind::Borrowable, 0, 96),
+            copy(13, -1, (0, 0), DonorKind::Unborrowable, 2, 96),
+        ];
+        let ids: Vec<i32> = failover_order(&members).into_iter().map(|i| members[i].id).collect();
+        assert_eq!(ids, vec![9, 5, 10, 8, 11, 1, 12, 3, 2, 13, 6, 7]);
+        assert!(members[4].unrepairable() && members[5].unrepairable());
+        assert!(!members[11].unrepairable(), "unverified: not known to miss anything");
+        assert!(!members[7].unrepairable(), "unknown packing may still borrow");
+        assert!(members.iter().all(MemberFacts::pickable), "still failed over to, last");
+
+        // enough recovery for what it misses: health orders it as before
+        let mut m3 = members[4];
+        m3.par_size = 8 * MB;
+        assert!(!m3.unrepairable(), "1.6% missing by its bound, 8 MB of 73 MB recovery");
+        // a twin borrows one for one whatever its packing
+        let mut twin = members[4];
+        twin.twin = true;
+        assert!(!twin.unrepairable());
+        // a whole unborrowable copy misses nothing
+        let mut whole = members[4];
+        whole.alive = 1000;
+        assert!(!whole.unrepairable());
+        // sizes not known: never judged
+        let mut unsized_copy = members[4];
+        unsized_copy.size = 0;
+        assert!(!unsized_copy.unrepairable());
+        let mut no_par_listed = members[4];
+        no_par_listed.par_size = 0;
+        assert!(!no_par_listed.unrepairable(), "par2 under obfuscated names: not known");
+        // a re-RAR lends its middle articles one for one
+        let mut rerar = members[4];
+        rerar.sampled_same_files = true;
+        assert!(!rerar.unrepairable(), "a re-RAR or the same files cut otherwise");
+        // an encrypted 7-Zip set may be stored: its packing is not known
+        let mut seven = members[5];
+        assert!(seven.unrepairable(), "RAR5 -m3 -hp");
+        seven.encrypted_7z = true;
+        assert!(!seven.unrepairable());
+        // one dead article in a sample of ten is no proof of 10% gone: with
+        // 5% recovery the bound (about 97%) leaves it repairable
+        let mut small_sample = members[4];
+        small_sample.alive = 900;
+        small_sample.sample = (9, 10);
+        small_sample.par_size = small_sample.size / 20;
+        assert!(!small_sample.unrepairable());
+        small_sample.par_size = 40 * 1024;
+        assert!(small_sample.unrepairable(), "an index only: any miss is final");
+        // a healthy unborrowable copy without recovery that misses articles
+        // goes after a weak one that may complete
+        let mut healthy_m3 = members[4];
+        healthy_m3.alive = 980;
+        healthy_m3.sample = (49, 50);
+        let weak_twin = members[1];
+        let pair = [healthy_m3, weak_twin];
+        let ids: Vec<i32> = failover_order(&pair).into_iter().map(|i| pair[i].id).collect();
+        assert_eq!(ids, vec![2, 6]);
     }
 
     /// Ties keep the order copies came (their scores), then their ids.

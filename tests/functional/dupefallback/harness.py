@@ -14464,7 +14464,7 @@ def scenario_pardamagerepairable(daemon, t):
     return ('pardamagerepairable', ok, 'primary=%s failover_logs=%d' % (hp['Status'], over))
 
 
-def _promoted_backup(daemon, t, name, tag, holes, cut):
+def _promoted_backup(daemon, t, name, tag, holes, cut, seg=50_000):
     """repair soak r0006/r0009: a fleet primary (a stored RAR5 set extracting live, par2 with
     no recovery block) loses articles while it downloads and fails over to its held backup (the
     same movie compressed, rar -m3: it cannot continue the primary's extraction; borrowing is
@@ -14481,7 +14481,6 @@ def _promoted_backup(daemon, t, name, tag, holes, cut):
     if not generators.HAVE_RAR:
         return (name, None, 'SKIP: rar not installed')
     import subprocess as _sp
-    seg = 50_000
     movie = _payload(15_000_000, 25190)
     with tempfile.TemporaryDirectory(prefix='pb-') as workdir:
         vols = generators.rar5_store_volumes_hp('movie.mkv', movie, 1_000_000, None, workdir)
@@ -14573,6 +14572,17 @@ def scenario_promotedbackupholes(daemon, t):
 
 def scenario_promotedbackupcut(daemon, t):
     return _promoted_backup(daemon, t, 'promotedbackupcut', 'pbc', {}, 0.5)
+
+
+def scenario_promotedbackupdeadvol(daemon, t):
+    """promotedbackupcut with one article per volume (farm soak flake, arm64 a590675e): each
+    dead volume of the primary ends with its first failed article, around the failover that
+    holds the primary, and is put on hold for direct unpack. A copy with held volumes counted
+    as extracting at the duplicate key's post gate, so the released backup was refused its
+    direct unpack and then held "before unpacking: Primary is extracting it already" for good
+    (10 of 10 runs on 2a3c6e24). Only now and then did promotedbackupcut's last, one-article
+    volume end before the hold paused it."""
+    return _promoted_backup(daemon, t, 'promotedbackupdeadvol', 'pbd', {}, 0.5, seg=2_000_000)
 
 
 def _livepar_release(t, tag, seed, missing, recovery, size=2_000_000, block=524288, volumes=1):
@@ -18206,6 +18216,7 @@ SCENARIOS = {
     'pardamagerepairable': scenario_pardamagerepairable,
     'promotedbackupholes': scenario_promotedbackupholes,
     'promotedbackupcut': scenario_promotedbackupcut,
+    'promotedbackupdeadvol': scenario_promotedbackupdeadvol,
     'liveparnocache': scenario_liveparnocache,
     'liveparobfuscated': scenario_liveparobfuscated,
     'liveparplanned': scenario_liveparplanned,
@@ -18849,6 +18860,8 @@ SCENARIO_OPTIONS = {
     'promotedbackupholes': [o for o in PROD_OPTIONS if not o.startswith('DupeArticleFallback=')]
     + ['DupeArticleFallback=no', 'DownloadRate=4000'],
     'promotedbackupcut': [o for o in PROD_OPTIONS if not o.startswith('DupeArticleFallback=')]
+    + ['DupeArticleFallback=no', 'DownloadRate=4000'],
+    'promotedbackupdeadvol': [o for o in PROD_OPTIONS if not o.startswith('DupeArticleFallback=')]
     + ['DupeArticleFallback=no', 'DownloadRate=4000'],
     'failcont_aestwin': PROD_OPTIONS + ['DownloadRate=4000'],
     'failcont_aesalt': PROD_OPTIONS + ['DownloadRate=4000'],

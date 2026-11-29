@@ -14622,6 +14622,91 @@ def scenario_split7zdeadvolume(daemon, t):
             and presized == 1 and unsupplied == 0, detail)
 
 
+def _lost_7z_end(daemon, t, label, donor_kind):
+    """A split 7-Zip copy (Copy method, 7-Zip's own LZMA-packed header) lost the
+    last article of its last volume, which holds the archive's end header, and
+    one article of the second volume; no par2 recovery. ``donor_kind``: 'nested'
+    (the same 7z archive stored in RAR5 volumes, soak c11) or 'split' (the same
+    archive cut into volumes of another size, soak c08)."""
+    import subprocess as _sp
+    if not generators.HAVE_7Z or (donor_kind != 'split' and not generators.HAVE_RAR):
+        return (label, None, 'SKIP: 7z/rar not installed')
+    movie = _payload(9_000_000, 14320)
+    with tempfile.TemporaryDirectory(prefix='s7e-') as workdir:
+        whole = generators._seven_zip_pack([('movie.mkv', movie)], workdir, 'out.7z', [], method='Copy')
+    # (the last volume about 1 MB: its last article holds the end of the movie and the
+    # archive's headers)
+    vols = [whole[i:i + 1_600_000] for i in range(0, len(whole), 1_600_000)]
+    members = []
+    for i, v in enumerate(vols):
+        name = 'Rel.7z.%03d' % (i + 1)
+        rel = label + 'A/' + name
+        t.write_file(os.path.join('data', rel), v)
+        parts = (len(v) + 99_999) // 100_000
+        dead = {parts} if i == len(vols) - 1 else ({3} if i == 1 else set())
+        members.append((rel, name, len(v), 100_000, dead))
+    work = t.path('data', label + 'B')
+    os.makedirs(work, exist_ok=True)
+    if donor_kind == 'othername':
+        # the same movie under another name of the same length: an archive of the same
+        # length whose headers differ, so its bytes fail the download's checksums
+        with tempfile.TemporaryDirectory(prefix='s7o-') as workdir:
+            other = generators._seven_zip_pack([('movie.mkw', movie)], workdir, 'out.7z', [], method='Copy')
+        assert len(other) == len(whole)
+        t.write_file(os.path.join('data', label + 'B', 'Other.inner.7z'), other)
+        _sp.run([generators.RAR_PATH, 'a', '-m0', '-ma5', '-v1000k', '-idq', 'Other.rar', 'Other.inner.7z'],
+                cwd=work, check=True, capture_output=True)
+        os.remove(os.path.join(work, 'Other.inner.7z'))
+    elif donor_kind == 'nested':
+        t.write_file(os.path.join('data', label + 'B', 'Other.inner.7z'), whole)
+        _sp.run([generators.RAR_PATH, 'a', '-m0', '-ma5', '-v1000k', '-idq', 'Other.rar', 'Other.inner.7z'],
+                cwd=work, check=True, capture_output=True)
+        os.remove(os.path.join(work, 'Other.inner.7z'))
+    else:
+        # (volumes of 1.7 MB: no article of it lines up with the download's lost one)
+        for i in range(0, len(whole), 1_700_000):
+            t.write_file(os.path.join('data', label + 'B', 'Other.7z.%03d' % (i // 1_700_000 + 1)),
+                         whole[i:i + 1_700_000])
+    bnames = sorted(os.listdir(work))
+    bmembers = [('%sB/%s' % (label, n), n, os.path.getsize(os.path.join(work, n)), 100_000, set())
+                for n in bnames]
+    api = daemon.wait_ready()
+    _ds_append(api, 'SameArchive', build_multi_nzb(bmembers), label + '-key', 60)
+    daemon.append(api, 'Rel' + label, build_multi_nzb(members), False, label + '-key', 100)
+    h = daemon.wait_history(api, 'Rel' + label, timeout=400)
+    ok = _verify_output(t, movie, '.mkv', dirs=(('main', 'dst'), ('main', 'inter')))
+    unreadable = _grep_log(t, 'archive header unreadable')
+    borrowed = _grep_log(t, 'end header of Rel.7z.001 borrowed from duplicate SameArchive')
+    detail = 'status=%s mkv_identical=%s vols=%d unreadable_logs=%d borrowed_logs=%d' % (
+        h['Status'], ok, len(vols), unreadable, borrowed)
+    if donor_kind == 'othername':
+        refused = _grep_log(t, 'end header of Rel.7z.001 borrowed')
+        return (label, refused == 0 and not h['Status'].startswith('SUCCESS'), detail)
+    return (label, ok and h['Status'].startswith('SUCCESS') and borrowed == 1, detail)
+
+
+def scenario_lost7zendnested(daemon, t):
+    """Soak c08/c11: the article holding a split 7z's end header is lost, and
+    no par2 can rebuild it. Before, no map could be built ("archive header
+    unreadable") and nothing was borrowed. The same archive sits stored in a
+    duplicate's RAR volumes: the end header is read from it, proven by the
+    checksum the archive's own start header keeps, and the rest is borrowed."""
+    return _lost_7z_end(daemon, t, 'lost7zendnested', 'nested')
+
+
+def scenario_lost7zendother(daemon, t):
+    """As lost7zendnested, but the duplicate's archive (as long, the movie
+    under another name) has other headers: its bytes fail the download's
+    checksums and nothing is written into the download."""
+    return _lost_7z_end(daemon, t, 'lost7zendother', 'othername')
+
+
+def scenario_lost7zendsplit(daemon, t):
+    """As lost7zendnested, the same archive posted again cut into volumes of
+    another size."""
+    return _lost_7z_end(daemon, t, 'lost7zendsplit', 'split')
+
+
 def _split_dead_piece(daemon, t, label):
     import subprocess as _sp
     if not generators.HAVE_RAR:
@@ -18591,6 +18676,9 @@ SCENARIOS = {
     'splitdeadpiece': scenario_splitdeadpiece,
     'splitdeadpiecelive': scenario_splitdeadpiecelive,
     'split7zdeadvolume': scenario_split7zdeadvolume,
+    'lost7zendnested': scenario_lost7zendnested,
+    'lost7zendsplit': scenario_lost7zendsplit,
+    'lost7zendother': scenario_lost7zendother,
     'streamdeaddonor': scenario_streamdeaddonor,
     'streamtwinheads': scenario_streamtwinheads,
     'streamslowprogress': scenario_streamslowprogress,
@@ -19199,6 +19287,9 @@ SCENARIO_OPTIONS = {
     'headlessdonorfirst': ['DupeArticleFallback=stream', 'ParCheck=auto', 'DupeStreamTimeout=10', 'Unpack=yes'],
     'splitdeadpiece': ['DupeArticleFallback=stream', 'ParCheck=auto', 'Unpack=yes'],
     'split7zdeadvolume': ['DupeArticleFallback=stream', 'ParCheck=auto', 'Unpack=yes'],
+    'lost7zendnested': ['DupeArticleFallback=stream', 'ParCheck=auto', 'Unpack=yes'],
+    'lost7zendsplit': ['DupeArticleFallback=stream', 'ParCheck=auto', 'Unpack=yes'],
+    'lost7zendother': ['DupeArticleFallback=stream', 'ParCheck=auto', 'Unpack=yes'],
     'splitdeadpiecelive': ['DupeArticleFallback=stream', 'ParCheck=auto', 'Unpack=yes', 'DirectUnpack=yes',
                            'DownloadRate=8000'],
     # liveoverlap: the DownloadRate throttle (KB/s) keeps the big FileB

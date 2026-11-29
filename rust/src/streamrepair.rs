@@ -1258,6 +1258,14 @@ impl<'a> SevenZipReader<'a> {
         bits
     }
 
+    fn read_u32(&mut self) -> u32 {
+        let mut b = [0u8; 4];
+        for byte in &mut b {
+            *byte = self.read_byte();
+        }
+        u32::from_le_bytes(b)
+    }
+
     fn skip_digests(&mut self, count: u64) {
         let mut defined = count;
         if self.read_byte() == 0 {
@@ -1287,6 +1295,8 @@ struct SevenZipStreams {
     folder_aes_out_sizes: Vec<u64>,
     /// Per folder: one of its coders is 7zAES, whether or not the chain is one the map reads.
     folder_has_aes: Vec<bool>,
+    /// Per folder: the CRC32 of its unpacked stream, when the archive records it.
+    folder_crcs: Vec<Option<u32>>,
 }
 
 const SZ_CODER_COPY: u8 = 0;
@@ -1398,6 +1408,7 @@ impl Default for SevenZipStreams {
             folder_aes: Vec::new(),
             folder_aes_out_sizes: Vec::new(),
             folder_has_aes: Vec::new(),
+            folder_crcs: Vec::new(),
         }
     }
 }
@@ -1592,14 +1603,17 @@ fn parse_seven_zip_streams_info(
                 break;
             }
             if id == 0x0a {
-                let mut defined = folder_count;
                 if reader.read_byte() == 0 {
                     streams.folder_crc_defined = reader.read_bit_vector(folder_count);
-                    defined = streams.folder_crc_defined.iter().filter(|&&b| b).count() as u64;
                 } else {
                     streams.folder_crc_defined = vec![true; folder_count as usize];
                 }
-                reader.skip(defined.saturating_mul(4));
+                streams.folder_crcs = streams
+                    .folder_crc_defined
+                    .clone()
+                    .into_iter()
+                    .map(|defined| defined.then(|| reader.read_u32()))
+                    .collect();
             } else {
                 return false;
             }
@@ -1979,6 +1993,19 @@ where
                 });
             }
             unpacked_header = plain;
+        }
+        if header_streams
+            .folder_crcs
+            .first()
+            .copied()
+            .flatten()
+            .is_some_and(|crc| crc != crc32fast::hash(&unpacked_header))
+        {
+            return Err(if header_crypto.is_some() {
+                "archive password rejected"
+            } else {
+                "archive header damaged"
+            });
         }
         reader = SevenZipReader::new(&unpacked_header);
         header_id = reader.read_number();
@@ -9876,6 +9903,20 @@ fn par2_length_of(dest_dir: &[u8], name: &[u8]) -> Option<i64> {
     })
 }
 
+/// What a 7-Zip set waiting for its lost end header says once no duplicate can give it back,
+/// or once the borrowed headers did not make it map: it waits no longer.
+const SEVEN_ZIP_END_NOT_LENT: &str = "archive header unreadable, and no duplicate gives it back";
+
+/// A 7-Zip set of the download not mapped because its headers at the end of the archive lie in
+/// a hole: a duplicate holding the same archive may give them back
+/// (`CrossPackRepairSession::borrow_lost_seven_zip_ends`).
+fn lost_seven_zip_end(rs: &RepairSetData) -> bool {
+    rs.map.is_none()
+        && rs.want.is_none()
+        && rs.set.format == MemberFormat::SevenZip
+        && rs.skip_reason == "archive header unreadable"
+}
+
 /// `name` as a volume of a byte split (`movie.mkv.003`, or a split 7-Zip's `x.7z.003`): its
 /// stem, its number (1 the first) and whether it is a 7-Zip's.
 fn split_piece_number(name: &[u8]) -> Option<(&[u8], u32, bool)> {
@@ -10847,6 +10888,9 @@ pub struct CrossPackRepairSession {
     /// The duplicate of the next [`Self::process_donor`] call, whose maps are remembered (see
     /// [`Self::set_map_memo_donor`]); none: maps are not kept.
     memo_nzb_id: Option<i32>,
+    /// Every member's holes as the session began, for members that are no repair target too
+    /// (`borrow_lost_seven_zip_ends` reads the download's own bytes around them).
+    start_member_holes: Vec<Vec<NzbgetRsByteRange>>,
 }
 
 /// What live stream repair knows about the download beyond its repair jobs.
@@ -11075,7 +11119,7 @@ impl CrossPackRepairSession {
                 emit_msg(TargetMessageKind::Info, &msg);
             }
         }
-        if !any_mapped && dead_fills.is_empty() {
+        if !any_mapped && dead_fills.is_empty() && !repair_sets.iter().any(lost_seven_zip_end) {
             // nothing borrows into a lost volume given a file above: it goes again
             for path in &presized {
                 let _ = std::fs::remove_file(crate::fsops::path(path));
@@ -11110,6 +11154,7 @@ impl CrossPackRepairSession {
             media_repair_set: None,
             unsettled: Vec::new(),
             memo_nzb_id: None,
+            start_member_holes: member_holes.clone(),
         };
         // A volume that lost only its headers has nothing left to borrow: rebuilt now. Extraction
         // need not wait while the other dead volumes are borrowed: they are handed over now,
@@ -11175,9 +11220,16 @@ impl CrossPackRepairSession {
     }
 
     pub fn has_inner_holes(&self) -> bool {
-        self.repair_sets
-            .iter()
-            .any(|rs| rs.map.is_some() && !rs.inner_holes.is_empty())
+        self.has_lost_seven_zip_end()
+            || self
+                .repair_sets
+                .iter()
+                .any(|rs| rs.map.is_some() && !rs.inner_holes.is_empty())
+    }
+
+    /// A 7-Zip set that waits for its lost end header (see `borrow_lost_seven_zip_ends`).
+    fn has_lost_seven_zip_end(&self) -> bool {
+        self.repair_sets.iter().any(lost_seven_zip_end)
     }
 
     pub fn target_holes(&self) -> &[Vec<NzbgetRsByteRange>] {
@@ -11192,6 +11244,7 @@ impl CrossPackRepairSession {
     /// already tried live, 110 MB for nothing).
     pub fn has_patchable_holes(&self) -> bool {
         if self.has_pending_dead_fills()
+            || self.has_lost_seven_zip_end()
             || (self.dead_nzb_id > 0 && crate::frontiercut::is_cut(self.dead_nzb_id))
         {
             return true;
@@ -11394,6 +11447,374 @@ impl CrossPackRepairSession {
         }
     }
 
+    /// A 7-Zip set of the download whose end header (or the packed header it points to) was
+    /// in a lost article cannot be mapped ("archive header unreadable", soak c08 and c11: the
+    /// last article of the last volume), so nothing could be borrowed for it and, without par2
+    /// recovery, the download failed. A duplicate holding the same archive (posted again as a
+    /// split of other volume sizes, or stored in another container) has those bytes at the same
+    /// places: they are read from it and written into the download only when the download's own
+    /// checksums prove them, the end header by the CRC32 its start header keeps, a packed header
+    /// by the CRC32 the end header keeps. Then the set is mapped again and borrows as usual. No
+    /// container bytes are compared between the copies: the duplicate only offers bytes.
+    fn borrow_lost_seven_zip_ends(
+        &mut self,
+        donor_members: &[SetMember],
+        donor_sets: &[MemberSet],
+        donor_sources: &DonorSetSources<'_, '_>,
+        donor_info_name: &[u8],
+        env_cell: &std::cell::RefCell<&mut dyn CrossPackDonorEnv>,
+    ) {
+        /// The most header bytes taken from a duplicate.
+        const MAX_BORROW: i64 = 1 << 20;
+        let mut borrowed_any = false;
+        for rs_idx in 0..self.repair_sets.len() {
+            let rs = &self.repair_sets[rs_idx];
+            if !lost_seven_zip_end(rs) {
+                continue;
+            }
+            let members = rs.set.members.clone();
+            let mut sizes = Vec::with_capacity(members.len());
+            let mut holes = Vec::with_capacity(members.len());
+            for &m in &members {
+                let size = self.set_members.get(m as usize).map_or(0, |s| s.size);
+                if size <= 0 {
+                    break;
+                }
+                // a repair target's holes as they are now, any other volume's as it began
+                let t = self.member_targets.get(m as usize).copied().unwrap_or(-1);
+                let h = usize::try_from(t)
+                    .ok()
+                    .and_then(|t| self.target_holes.get(t))
+                    .or_else(|| self.start_member_holes.get(m as usize));
+                sizes.push(size);
+                holes.push(h.cloned().unwrap_or_default());
+            }
+            if sizes.len() != members.len() {
+                continue;
+            }
+            let local: Vec<i32> = (0..members.len() as i32).collect();
+            let mut bases = Vec::with_capacity(sizes.len());
+            let mut total = 0i64;
+            for &size in &sizes {
+                bases.push(total);
+                total += size;
+            }
+            let pieces_of = |offset: i64, size: i64| {
+                composite_to_members(&local, &bases, &sizes, NzbgetRsByteRange { offset, size })
+            };
+            // The download's own bytes at `offset`, and which of them it has.
+            let read_own = |files: &mut DiskTargetFileSet, offset: i64, buf: &mut [u8], have: &mut [bool]| {
+                let mut at = 0usize;
+                for piece in pieces_of(offset, buf.len() as i64) {
+                    let len = piece.size as usize;
+                    let m = members[piece.member_index as usize];
+                    let lost = &holes[piece.member_index as usize];
+                    let mut present = vec![NzbgetRsByteRange { offset: piece.offset, size: piece.size }];
+                    for &h in lost {
+                        present = subtract_covered(&present, h);
+                    }
+                    if let Some(file) = files.get_file(&self.set_members, m) {
+                        for r in present {
+                            let from = at + (r.offset - piece.offset) as usize;
+                            let to = from + r.size as usize;
+                            if read_exact_at(file, r.offset as u64, &mut buf[from..to]).is_ok() {
+                                have[from..to].iter_mut().for_each(|h| *h = true);
+                            }
+                        }
+                    }
+                    at += len;
+                }
+            };
+            let mut start = [0u8; 32];
+            let mut have = [false; 32];
+            read_own(&mut self.target_files, 0, &mut start, &mut have);
+            const SIGNATURE: &[u8; 6] = &[b'7', b'z', 0xbc, 0xaf, 0x27, 0x1c];
+            if have.iter().any(|h| !h)
+                || &start[..6] != SIGNATURE
+                || crc32fast::hash(&start[12..32]) != get_le32(&start[8..12])
+            {
+                self.repair_sets[rs_idx].skip_reason = SEVEN_ZIP_END_NOT_LENT.to_string();
+                continue;
+            }
+            let next_offset = get_le64(&start[12..20]) as i64;
+            let next_size = get_le64(&start[20..28]) as i64;
+            let next_crc = get_le32(&start[28..32]);
+            let end_at = 32i64.saturating_add(next_offset);
+            // the end header closes the archive
+            if next_offset < 0 || next_size <= 0 || next_size > MAX_BORROW || end_at.saturating_add(next_size) != total {
+                self.repair_sets[rs_idx].skip_reason = SEVEN_ZIP_END_NOT_LENT.to_string();
+                continue;
+            }
+            let mut end = vec![0u8; next_size as usize];
+            let mut end_have = vec![false; end.len()];
+            read_own(&mut self.target_files, end_at, &mut end, &mut end_have);
+
+            // Every place this duplicate may hold the same archive: a 7-Zip set of the same
+            // length, or a stored file of that length inside one of its archives.
+            let mut offers: Vec<ContentMap> = Vec::new();
+            let mut direct: Vec<usize> = Vec::new();
+            for (si, dset) in donor_sets.iter().enumerate() {
+                match dset.format {
+                    MemberFormat::SevenZip => {
+                        donor_sources.set_fetch_budget(Some(dset.members.len() as i32 + 2));
+                        let len: Option<i64> = dset
+                            .members
+                            .iter()
+                            .map(|&m| donor_sources.get_source(m).map(|s| s.size()).filter(|&s| s > 0))
+                            .sum();
+                        donor_sources.set_fetch_budget(None);
+                        if len == Some(total) {
+                            direct.push(si);
+                        }
+                    }
+                    MemberFormat::Rar | MemberFormat::Zip => {
+                        donor_sources.set_fetch_budget(Some(8 + (dset.members.len() as i32) * 4));
+                        let mut listing = LayerPick { nested: true, ..LayerPick::default() };
+                        let _ = ContentMapper::build_layer_map(
+                            donor_members,
+                            dset,
+                            donor_sources,
+                            None,
+                            self.tls_enabled,
+                            &mut listing,
+                        );
+                        for (name, size) in listing.files.into_iter().filter(|f| f.1 == total) {
+                            if let Ok(map) = ContentMapper::build_map_wanting(
+                                donor_members,
+                                dset,
+                                donor_sources,
+                                None,
+                                self.tls_enabled,
+                                &(name, size),
+                            ) {
+                                if map.inner_size() == total && !map.encrypted() && map.plain_layers.is_empty() {
+                                    offers.push(map);
+                                }
+                            }
+                        }
+                        donor_sources.set_fetch_budget(None);
+                    }
+                    _ => {}
+                }
+            }
+            // Fills what `have` lacks of `buf` (at `offset` in the archive) from one offer.
+            let fill = |offer: usize, offset: i64, buf: &mut [u8], have: &[bool]| -> bool {
+                let mut i = 0usize;
+                while i < buf.len() {
+                    if have[i] {
+                        i += 1;
+                        continue;
+                    }
+                    let mut j = i;
+                    while j < buf.len() && !have[j] {
+                        j += 1;
+                    }
+                    let range = NzbgetRsByteRange { offset: offset + i as i64, size: (j - i) as i64 };
+                    let ok = if offer < direct.len() {
+                        let dset = &donor_sets[direct[offer]];
+                        let dsizes: Vec<i64> = dset
+                            .members
+                            .iter()
+                            .map(|&m| donor_sources.get_source(m).map_or(0, |s| s.size()))
+                            .collect();
+                        let mut dbases = Vec::with_capacity(dsizes.len());
+                        let mut acc = 0i64;
+                        for &sz in &dsizes {
+                            dbases.push(acc);
+                            acc += sz;
+                        }
+                        let pieces = composite_to_members(&dset.members, &dbases, &dsizes, range);
+                        pieces.iter().map(|p| p.size).sum::<i64>() == range.size
+                            && read_pieces(donor_sources, pieces, &mut buf[i..j]).is_ok()
+                    } else {
+                        let pieces = offers[offer - direct.len()].map_from_inner(range);
+                        pieces.iter().map(|p| p.size).sum::<i64>() == range.size
+                            && read_pieces(donor_sources, pieces, &mut buf[i..j]).is_ok()
+                    };
+                    if !ok {
+                        return false;
+                    }
+                    i = j;
+                }
+                true
+            };
+            let first_name = self.set_members[members[0] as usize].name.clone();
+            let mut patches: Vec<(i64, Vec<u8>, Vec<bool>)> = Vec::new();
+            // Set when no duplicate can ever give the headers back (a structure not read here).
+            let mut give_up = false;
+            for offer in 0..direct.len() + offers.len() {
+                let mut got = end.clone();
+                if !fill(offer, end_at, &mut got, &end_have) || crc32fast::hash(&got) != next_crc {
+                    continue;
+                }
+                let mut found = vec![(end_at, got.clone(), end_have.clone())];
+                if got.first() == Some(&0x17) {
+                    // An encoded header: the header itself lies packed in front of it.
+                    let mut reader = SevenZipReader::new(&got[1..]);
+                    let mut streams = SevenZipStreams::default();
+                    if !parse_seven_zip_streams_info(&mut reader, &mut streams)
+                        || streams.pack_sizes.len() != 1
+                        || streams.folder_coder.len() != 1
+                        || streams.folder_has_aes.first() == Some(&true)
+                    {
+                        give_up = true;
+                        break;
+                    }
+                    let coder = streams.folder_coder[0];
+                    let packed_at = 32i64.saturating_add(streams.pack_pos as i64);
+                    let packed_len = streams.pack_sizes[0] as i64;
+                    if (coder != SZ_CODER_COPY && coder != SZ_CODER_LZMA)
+                        || streams.pack_pos > i64::MAX as u64
+                        || packed_len <= 0
+                        || packed_len > MAX_BORROW
+                        || packed_at.saturating_add(packed_len) > end_at
+                    {
+                        give_up = true;
+                        break;
+                    }
+                    let mut packed = vec![0u8; packed_len as usize];
+                    let mut packed_have = vec![false; packed.len()];
+                    read_own(&mut self.target_files, packed_at, &mut packed, &mut packed_have);
+                    if packed_have.iter().any(|h| !h) {
+                        // proven only by the CRC32 the end header keeps of the header
+                        let Some(crc) = streams.folder_crcs.first().copied().flatten() else {
+                            give_up = true;
+                            break;
+                        };
+                        if !fill(offer, packed_at, &mut packed, &packed_have) {
+                            continue;
+                        }
+                        let plain = if coder == SZ_CODER_COPY {
+                            Some(packed.clone())
+                        } else {
+                            let props = streams.folder_props.first().cloned().unwrap_or_default();
+                            let unpack = streams.folder_unpack_sizes.first().copied().unwrap_or(0);
+                            props
+                                .first()
+                                .and_then(|&b| crate::archive_native::lzma::Props::from_byte(b))
+                                .filter(|_| props.len() == 5 && unpack > 0 && unpack <= 64 * 1024 * 1024)
+                                .map(|p| crate::archive_native::lzma::lzma(&packed, p, Some(unpack), unpack as usize).0)
+                                .filter(|plain| plain.len() as u64 == unpack)
+                        };
+                        if plain.is_none_or(|plain| crc32fast::hash(&plain) != crc) {
+                            continue;
+                        }
+                        found.push((packed_at, packed, packed_have));
+                    }
+                }
+                patches = found;
+                break;
+            }
+            if patches.is_empty() {
+                if give_up {
+                    self.repair_sets[rs_idx].skip_reason = SEVEN_ZIP_END_NOT_LENT.to_string();
+                }
+                continue;
+            }
+            // Written into the download where it lacks them, then the set is mapped again.
+            let mut written = 0i64;
+            let mut failed = false;
+            {
+                let mut adapter = DiskTargetFileSetAdapter {
+                    files: &mut self.target_files,
+                    members: &self.set_members,
+                    env: env_cell,
+                };
+                'patch: for (at, bytes, own) in &patches {
+                    let mut i = 0usize;
+                    while i < bytes.len() {
+                        if own[i] {
+                            i += 1;
+                            continue;
+                        }
+                        let mut j = i;
+                        while j < bytes.len() && !own[j] {
+                            j += 1;
+                        }
+                        let mut cursor = i;
+                        for piece in pieces_of(at + i as i64, (j - i) as i64) {
+                            let len = piece.size as usize;
+                            let m = members[piece.member_index as usize];
+                            let Some(t) = self.member_targets.get(m as usize).and_then(|&t| usize::try_from(t).ok())
+                            else {
+                                failed = true;
+                                break 'patch;
+                            };
+                            if adapter.write_file(m, piece.offset, &bytes[cursor..cursor + len]).is_err() {
+                                failed = true;
+                                break 'patch;
+                            }
+                            let cut = NzbgetRsByteRange { offset: piece.offset, size: piece.size };
+                            self.target_holes[t] = subtract_covered(&self.target_holes[t], cut);
+                            holes[piece.member_index as usize] =
+                                subtract_covered(&holes[piece.member_index as usize], cut);
+                            written += piece.size;
+                            cursor += len;
+                        }
+                        i = j;
+                    }
+                }
+            }
+            borrowed_any |= written > 0;
+            if failed {
+                continue;
+            }
+            let sub_members: Vec<SetMember> =
+                members.iter().map(|&m| self.set_members[m as usize].clone()).collect();
+            let disk = DiskSourceSet::with_callbacks(&self.dest_dir, &sub_members, None, None);
+            let holed = HoledSourceSet::new(&disk, &holes);
+            let plain = |r: &RepairSetData| {
+                r.map.as_ref().is_none_or(|m| {
+                    m.plain_layers.is_empty() && m.run_layers.is_empty() && m.run_cryptos().is_empty()
+                })
+            };
+            let mut main = None;
+            let mut extra = Vec::new();
+            for mut r in ContentMapper::build_repair_sets_with_tls(&sub_members, &holes, &holed, None, self.tls_enabled) {
+                if !plain(&r) {
+                    continue;
+                }
+                r.set.members = r.set.members.iter().map(|&k| members[k as usize]).collect();
+                if let Some(map) = r.map.as_mut() {
+                    for run in map.runs_mut() {
+                        run.member_index = members[run.member_index as usize];
+                    }
+                }
+                if r.want.is_none() && r.set.format == MemberFormat::SevenZip && main.is_none() {
+                    main = Some(r);
+                } else {
+                    extra.push(r);
+                }
+            }
+            if written > 0 {
+                let mut msg = b"Cross-packing repair: end header of ".to_vec();
+                msg.extend_from_slice(&first_name);
+                msg.extend_from_slice(b" borrowed from duplicate ");
+                msg.extend_from_slice(donor_info_name);
+                msg.extend_from_slice(
+                    format!(" ({written} bytes, proven by the archive's own checksums)").as_bytes(),
+                );
+                env_cell.borrow_mut().emit_message_bytes(TargetMessageKind::Info, &msg);
+            }
+            // (none at all: the headers were the set's only holes)
+            let Some(rebuilt) = main.filter(|r| r.map.is_some()) else {
+                self.repair_sets[rs_idx].skip_reason = SEVEN_ZIP_END_NOT_LENT.to_string();
+                continue;
+            };
+            let mb = stream_repair_bytes_to_mb(total_size(&rebuilt.inner_holes));
+            let mut msg = b"Cross-packing repair of ".to_vec();
+            msg.extend_from_slice(&first_name);
+            msg.extend_from_slice(format!(": {mb:.1} MB missing of inner file ").as_bytes());
+            msg.extend_from_slice(rebuilt.map.as_ref().map_or(&b""[..], |m| m.inner_name_bytes()));
+            env_cell.borrow_mut().emit_message_bytes(TargetMessageKind::Info, &msg);
+            self.repair_sets[rs_idx] = rebuilt;
+            self.repair_sets.extend(extra);
+        }
+        if borrowed_any {
+            env_cell.borrow_mut().sync_target_holes(&self.target_holes);
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn process_donor(
         &mut self,
@@ -11425,6 +11846,7 @@ impl CrossPackRepairSession {
 
         let env_cell = std::cell::RefCell::new(env);
         let donor_sources = DonorSetSources::new(&env_cell, donor_article_sizes.to_vec());
+        self.borrow_lost_seven_zip_ends(&donor_members, &donor_sets, &donor_sources, donor_info_name, &env_cell);
 
         // The media payloads (largest sets) of the donor and of this release: only they are told
         // apart by size, as a sample or extras set says nothing about the video.

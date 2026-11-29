@@ -2880,12 +2880,21 @@ impl crate::progressive_unpack::VolumeFeed for DirectUnpackFeed {
             // post-processing comes back for it: the repair stage fills it
             st.awaiting_repair = true;
         }
+        let registered = std::time::Instant::now();
         loop {
             let state = direct_unpack_holds()
                 .get(&self.nzb_id)
                 .and_then(|st| st.splice.as_ref().map(|t| t.state));
             match state {
                 Some(SpliceState::Filled) => return true,
+                // no repair run took it up: nothing is coming to fill it, and waiting on would
+                // hold the extraction (and the job) for ever
+                Some(SpliceState::Pending)
+                    if registered.elapsed() >= SPLICE_PENDING_MAX
+                        && direct_unpack_splice_expire(self.nzb_id) =>
+                {
+                    return false;
+                }
                 Some(SpliceState::Pending | SpliceState::Repairing) if !is_cancelled() => {
                     std::thread::sleep(Duration::from_millis(100));
                 }
@@ -3340,13 +3349,74 @@ pub(crate) fn dead_volume_any_donor_confirmed(nzb_id: i32) -> bool {
         .any(|((id, _), r)| *id == nzb_id && r.is_ok())
 }
 
+/// Live repair runs of download `nzb_id` in which the donor whose queued nzb file is `donor`
+/// was skipped because none of its sampled articles exists on any server, by (download,
+/// donor); a run that found it alive clears the count (see [`dead_volume_donor_gone`]).
+fn dead_volume_donors_gone(
+) -> std::sync::MutexGuard<'static, std::collections::HashMap<(i32, Vec<u8>), u32>> {
+    static MAP: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<(i32, Vec<u8>), u32>>> =
+        std::sync::OnceLock::new();
+    MAP.get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+/// Records what a live repair run of download `nzb_id` found of the donor whose queued nzb file
+/// is `donor`: `gone`, none of its sampled articles exists on any server.
+pub(crate) fn note_dead_volume_donor_gone(nzb_id: i32, donor: &[u8], gone: bool) {
+    if nzb_id <= 0 || donor.is_empty() {
+        return;
+    }
+    let mut map = dead_volume_donors_gone();
+    if gone {
+        *map.entry((nzb_id, donor.to_vec())).or_insert(0) += 1;
+    } else {
+        map.remove(&(nzb_id, donor.to_vec()));
+    }
+}
+
+/// True when the donor whose queued nzb file is `donor` was found gone from every server (none
+/// of its sampled articles exists) in [`DEAD_VOLUME_DONOR_MISMATCH_RUNS`] live repair runs of
+/// download `nzb_id` in a row: it lends nothing, whatever video it holds (soak r0012: a borrow
+/// from such a copy stayed under way for ever, and the extraction waited on it).
+pub(crate) fn dead_volume_donor_gone(nzb_id: i32, donor: &[u8]) -> bool {
+    !donor.is_empty()
+        && dead_volume_donors_gone()
+            .get(&(nzb_id, donor.to_vec()))
+            .is_some_and(|n| *n >= DEAD_VOLUME_DONOR_MISMATCH_RUNS)
+}
+
+/// How long a registered splice waits for a repair run to take it up before it is given up
+/// (the extraction then fails as if no copy completed it). Waiting in the post-processing
+/// queue behind other jobs' repairs counts too, so it is generous: it bounds a wait nothing
+/// will end, not a slow one.
+const SPLICE_PENDING_MAX: Duration = Duration::from_secs(3_600);
+
+/// Gives up the splice of `nzb_id` if no repair run took it up yet (still pending), under the
+/// one lock a run takes it with ([`direct_unpack_take_splice`]); false once a run has it.
+fn direct_unpack_splice_expire(nzb_id: i32) -> bool {
+    let mut map = direct_unpack_holds();
+    let Some(st) = map.get_mut(&nzb_id) else {
+        return false;
+    };
+    match st.splice.as_mut() {
+        Some(t) if t.state == SpliceState::Pending => {
+            t.state = SpliceState::Failed;
+            st.awaiting_repair = false;
+            true
+        }
+        _ => false,
+    }
+}
+
 /// True when the donor whose queued nzb file is `donor` cannot lend the dead volumes of
-/// download `nzb_id` (see [`dead_volume_donor_mismatched`]) and no other donor lends them
+/// download `nzb_id` (its video differs, [`dead_volume_donor_mismatched`], or its articles are
+/// gone, [`dead_volume_donor_gone`]) and no other donor lends them
 /// either: none matched, and direct unpack holds no volume rebuilt from one. (A repair run
 /// under way says nothing of that: every run marks a borrow under way, also one that only
 /// checks the mismatched donor again, and runs follow each other closely.)
 pub(crate) fn dead_volume_donor_cannot_lend(nzb_id: i32, donor: &[u8]) -> bool {
-    dead_volume_donor_mismatched(nzb_id, donor)
+    (dead_volume_donor_mismatched(nzb_id, donor) || dead_volume_donor_gone(nzb_id, donor))
         && !dead_volume_rebuilt(nzb_id)
         && !dead_volume_any_donor_confirmed(nzb_id)
 }
@@ -3367,6 +3437,7 @@ pub(crate) fn forget_dead_volume_verdicts(nzb_id: i32) {
     crate::streamrepair::forget_donor_maps(nzb_id);
     crate::frontiercut::forget(nzb_id);
     dead_volume_donor_identities().retain(|(id, _), _| *id != nzb_id);
+    dead_volume_donors_gone().retain(|(id, _), _| *id != nzb_id);
     dead_volume_donor_confirmations().retain(|(id, _), _| *id != nzb_id);
     crate::queuecoord::forget_kept_for_borrowing(nzb_id);
     crate::streamrepair_coord::expire_batched();
@@ -7420,6 +7491,25 @@ mod busy_time_tests {
 #[cfg(test)]
 mod dead_volume_case_tests {
     use super::*;
+
+    #[test]
+    fn a_donor_gone_from_every_server_in_repeated_runs_cannot_lend() {
+        // soak r0012 / keepnolender: a borrow from such a copy stayed under way for ever
+        let (id, donor) = (942_425_310, b"/q/gone.nzb".as_slice());
+        note_dead_volume_donor_gone(id, donor, true);
+        assert!(!dead_volume_donor_gone(id, donor));
+        assert!(!dead_volume_donor_cannot_lend(id, donor));
+        note_dead_volume_donor_gone(id, donor, true);
+        assert!(dead_volume_donor_gone(id, donor));
+        assert!(dead_volume_donor_cannot_lend(id, donor));
+        // a run that finds it alive again starts over
+        note_dead_volume_donor_gone(id, donor, false);
+        assert!(!dead_volume_donor_gone(id, donor));
+        note_dead_volume_donor_gone(id, donor, true);
+        note_dead_volume_donor_gone(id, donor, true);
+        forget_dead_volume_verdicts(id);
+        assert!(!dead_volume_donor_gone(id, donor));
+    }
 
     #[test]
     fn a_donor_counts_as_another_video_only_after_repeated_mismatches() {

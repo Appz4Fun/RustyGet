@@ -907,6 +907,94 @@ pub(crate) fn forget_kept_for_borrowing(nzb_id: i32) {
     if let Some(g) = TOLD_CANNOT_LEND.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
         g.retain(|&(id, _)| id != nzb_id);
     }
+    if let Some(g) = UNVERIFIED_KEEP.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        g.retain(|&(id, _), _| id != nzb_id);
+    }
+}
+
+/// A download kept to borrow from a backup whose video is not verified yet waits this long
+/// (seconds) for a borrow to land before it fails over instead (soak r0012: a `container`
+/// backup kept its primary 43 minutes while every article of it failed on every server and
+/// nothing was ever borrowed).
+pub const UNVERIFIED_KEEP_SECS: i64 = 60;
+/// A borrow under way from such a backup, which is not known gone from the servers, holds the
+/// keep at most this long (seconds) from the keep or the last article borrowed: the first live
+/// run probes the backup, maps it and fetches a whole volume before its video check is
+/// recorded, which takes longer than [`UNVERIFIED_KEEP_SECS`] on a slow line.
+pub const UNVERIFIED_KEEP_BORROWING_SECS: i64 = 600;
+
+/// (download, backup) kept on a backup whose video is not verified: since when, and the
+/// download's borrowed articles then (see [`unverified_keep_open`]).
+static UNVERIFIED_KEEP: std::sync::Mutex<Option<std::collections::HashMap<(i32, i32), (i64, i64, i32)>>> =
+    std::sync::Mutex::new(None);
+
+/// Whether `backup` is proven to hold the video of download `nzb`: a proven twin, an alt
+/// (the intake read the video inside both, or a live borrow matched its video bytes through
+/// the payload map), or a dead-volume borrow whose video check passed. A near twin
+/// (`twin:N/M`) or a `container` (another container, video not verified yet) is not.
+fn lender_verified(
+    host: &crate::queuesubsys_host::QueueSubsysHost,
+    nzb: &crate::queuesubsys_host::NzbSnap,
+    backup: &crate::queuesubsys_host::NzbSnap,
+) -> bool {
+    let nzb_id = nzb.id;
+    let video_same = |ptr| {
+        host.nzb_get_param(ptr, crate::dupesearch_coord::VIDEO_PARAM)
+            .is_some_and(|v| v.trim_ascii() == b"same")
+    };
+    let kind = host.nzb_get_param(backup.ptr, b"DupeKind");
+    let kind = kind.as_deref().map(|k| k.trim_ascii());
+    if kind == Some(b"other".as_slice()) {
+        return false;
+    }
+    kind == Some(b"twin".as_slice())
+        || kind == Some(b"alt".as_slice())
+        // the intake read the video inside both: each matched the fleet's sampled payload
+        || (video_same(backup.ptr) && video_same(nzb.ptr))
+        || host
+            .nzb_get_param(backup.ptr, crate::twin::LIVE_VIDEO_PARAM)
+            .is_some_and(|v| v.trim_ascii() == crate::twin::live_video_value(nzb_id).as_slice())
+        || crate::postproc::dead_volume_donor_confirmed(nzb_id, backup.id).is_some()
+}
+
+/// Whether download `nzb_id`, kept on `backup_id` whose video is not verified, may stay kept
+/// at `now` with `recovered` articles borrowed, `borrowing` (a dead-volume borrow under way)
+/// and `gone` (the backup's articles are gone from every server,
+/// `postproc::dead_volume_donor_gone`). An article borrowed since the last look starts the wait
+/// again. A borrow under way from a backup not known gone holds it up to
+/// [`UNVERIFIED_KEEP_BORROWING_SECS`] from the keep or the last article borrowed (one that lands
+/// verifies the backup, [`lender_verified`]); otherwise it stays [`UNVERIFIED_KEEP_SECS`].
+/// Time, not failed articles, bounds it: a dead volume fails its articles in a row within a
+/// second at line speed.
+fn unverified_keep_open(
+    nzb_id: i32,
+    backup_id: i32,
+    now: i64,
+    recovered: i32,
+    borrowing: bool,
+    gone: bool,
+) -> bool {
+    let mut g = UNVERIFIED_KEEP.lock().unwrap_or_else(|e| e.into_inner());
+    let map = g.get_or_insert_with(Default::default);
+    // (last seen lending or borrowing, last article landed or the keep, articles then)
+    let e = map.entry((nzb_id, backup_id)).or_insert((now, now, recovered));
+    if recovered > e.2 {
+        *e = (now, now, recovered);
+        return true;
+    }
+    if borrowing && !gone && now - e.1 < UNVERIFIED_KEEP_BORROWING_SECS {
+        e.0 = now;
+        return true;
+    }
+    now - e.0 < UNVERIFIED_KEEP_SECS
+}
+
+/// Forgets the unverified keep of download `nzb_id` on `backup_id`: it ended, or the backup
+/// stopped being a lender, so a later keep starts its wait afresh.
+fn end_unverified_keep(nzb_id: i32, backup_id: i32) {
+    if let Some(g) = UNVERIFIED_KEEP.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        g.remove(&(nzb_id, backup_id));
+    }
 }
 
 /// Logs "keeping for borrowing" once per download.
@@ -1008,6 +1096,14 @@ fn backup_cannot_lend(
                 format!(" cannot lend its dead volumes: zipfast could not restart its decoder near the frontier ({why})")
                     .as_bytes(),
             ),
+            None if crate::postproc::dead_volume_donor_gone(nzb.id, &backup.queued_filename) => msg
+                .extend_from_slice(
+                    format!(
+                        " cannot lend its dead volumes (in {} borrow attempts none of its sampled articles existed on any server)",
+                        crate::postproc::DEAD_VOLUME_DONOR_MISMATCH_RUNS
+                    )
+                    .as_bytes(),
+                ),
             None => msg.extend_from_slice(
                 format!(
                     " cannot lend its dead volumes (in {} borrow attempts the video inside did not match, or was compressed, which live repair cannot lend from)",
@@ -6801,7 +6897,7 @@ impl NzbgetRsQueueCoordinator {
                 return;
             }
         }
-        if alt_covers_lost_articles(
+        let covers = alt_covers_lost_articles(
             dead_rate,
             live_borrowing(opts),
             own_kind,
@@ -6811,24 +6907,78 @@ impl NzbgetRsQueueCoordinator {
             nzb.direct_unpack_status == DirectUnpackStatus::Running,
             backup_may_lend_while_extracting(host, backup_nzb.ptr),
             backup_cannot_lend(host, &nzb, &backup_nzb),
-        ) {
-            if note_kept_for_borrowing(nzb.id) {
-                let mut msg = b"Keeping ".to_vec();
+        );
+        if !covers {
+            end_unverified_keep(nzb.id, backup_nzb.id);
+        }
+        if covers {
+            let verified = lender_verified(host, &nzb, &backup_nzb);
+            if verified {
+                end_unverified_keep(nzb.id, backup_nzb.id);
+            }
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs() as i64);
+            if verified
+                || unverified_keep_open(
+                    nzb.id,
+                    backup_nzb.id,
+                    now,
+                    nzb.dupe_recovered_articles,
+                    crate::postproc::dead_volume_borrow_underway(nzb.id),
+                    crate::postproc::dead_volume_donor_gone(nzb.id, &backup_nzb.queued_filename),
+                )
+            {
+                if note_kept_for_borrowing(nzb.id) {
+                    let mut msg = b"Keeping ".to_vec();
+                    msg.extend_from_slice(&nzb.name);
+                    msg.extend_from_slice(
+                        format!(
+                            ": {} of {} tried article(s) of its own arrived ({} failed in a row); ",
+                            eval.own, eval.tried, nzb.dupe_failed_run
+                        )
+                        .as_bytes(),
+                    );
+                    if verified {
+                        msg.extend_from_slice(b"backup ");
+                        msg.extend_from_slice(&backup_nzb.name);
+                        msg.extend_from_slice(
+                            b" holds the same video and lends the lost parts, so the extraction carries on instead of starting over",
+                        );
+                    } else {
+                        msg.extend_from_slice(b"backup ");
+                        msg.extend_from_slice(&backup_nzb.name);
+                        msg.extend_from_slice(
+                            format!(
+                                " may lend the lost parts (its video is not verified yet; each borrow checks it first), so the extraction carries on unless nothing is borrowed within {UNVERIFIED_KEEP_SECS} s"
+                            )
+                            .as_bytes(),
+                        );
+                    }
+                    host.nzb_print_message(nzb.ptr, crate::queuesubsys_host::MK_INFO, &msg);
+                }
+                return;
+            }
+            // kept on a backup that lent nothing and whose video was never verified: the wait
+            // is over, and the dead-download check below fails it over as it would have
+            if was_kept_for_borrowing(nzb.id) {
+                if let Some(g) = KEPT_FOR_BORROWING.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+                    g.remove(&nzb.id);
+                }
+                end_unverified_keep(nzb.id, backup_nzb.id);
+                let mut msg = b"No longer keeping ".to_vec();
                 msg.extend_from_slice(&nzb.name);
+                msg.extend_from_slice(b": backup ");
+                msg.extend_from_slice(&backup_nzb.name);
                 msg.extend_from_slice(
                     format!(
-                        ": {} of {} tried article(s) of its own arrived ({} failed in a row); duplicate ",
-                        eval.own, eval.tried, nzb.dupe_failed_run
+                        " lent nothing within {UNVERIFIED_KEEP_SECS} s and its video is not verified ({} failed in a row)",
+                        nzb.dupe_failed_run
                     )
                     .as_bytes(),
                 );
-                msg.extend_from_slice(&backup_nzb.name);
-                msg.extend_from_slice(
-                    b" lends the lost parts (each borrow checks its video first), so the extraction carries on instead of starting over",
-                );
-                host.nzb_print_message(nzb.ptr, crate::queuesubsys_host::MK_INFO, &msg);
+                host.nzb_print_message(nzb.ptr, crate::queuesubsys_host::MK_WARNING, &msg);
             }
-            return;
         }
 
         if dead {
@@ -9210,6 +9360,47 @@ mod tests {
         assert_eq!(r[0], crate::parchecker::ByteRange::new(0, 100 * art));
         assert_eq!(r[1].offset, 101 * art);
         assert!(r.capacity() == r.len());
+    }
+
+    #[test]
+    fn a_keep_on_an_unverified_backup_ends_unless_a_borrow_lands() {
+        // soak r0012: kept on a `container` backup that never lent, 43 minutes of dead articles
+        let (id, b) = (-5_220_101, -5_220_102);
+        let t0 = 1_000_000;
+        assert!(unverified_keep_open(id, b, t0, 0, false, false));
+        assert!(unverified_keep_open(id, b, t0 + UNVERIFIED_KEEP_SECS - 1, 0, false, false));
+        assert!(!unverified_keep_open(id, b, t0 + UNVERIFIED_KEEP_SECS, 0, false, false));
+        // ended, a later keep waits afresh
+        end_unverified_keep(id, b);
+        assert!(unverified_keep_open(id, b, t0 + 3_600, 0, false, false));
+        end_unverified_keep(id, b);
+        // a borrowed article starts the wait again
+        let (id, b) = (-5_220_103, -5_220_104);
+        assert!(unverified_keep_open(id, b, t0, 0, false, false));
+        assert!(unverified_keep_open(id, b, t0 + 50, 3, false, false));
+        assert!(unverified_keep_open(id, b, t0 + 50 + UNVERIFIED_KEEP_SECS - 1, 3, false, false));
+        assert!(!unverified_keep_open(id, b, t0 + 50 + UNVERIFIED_KEEP_SECS, 3, false, false));
+        end_unverified_keep(id, b);
+        // a borrow under way holds it while it lasts, up to its own bound; not from a backup gone
+        let (id, b) = (-5_220_105, -5_220_106);
+        assert!(unverified_keep_open(id, b, t0, 0, true, false));
+        assert!(unverified_keep_open(id, b, t0 + UNVERIFIED_KEEP_BORROWING_SECS - 1, 0, true, false));
+        assert!(unverified_keep_open(id, b, t0 + UNVERIFIED_KEEP_BORROWING_SECS + 30, 0, true, false));
+        assert!(!unverified_keep_open(
+            id,
+            b,
+            t0 + UNVERIFIED_KEEP_BORROWING_SECS + UNVERIFIED_KEEP_SECS,
+            0,
+            true,
+            false
+        ));
+        end_unverified_keep(id, b);
+        assert!(unverified_keep_open(id, b, t0, 0, true, true));
+        assert!(!unverified_keep_open(id, b, t0 + UNVERIFIED_KEEP_SECS, 0, true, true));
+        // leaving the queue forgets it
+        forget_kept_for_borrowing(id);
+        assert!(unverified_keep_open(id, b, t0 + 10_000, 0, false, false));
+        forget_kept_for_borrowing(id);
     }
 
     #[test]

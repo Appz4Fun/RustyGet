@@ -610,6 +610,16 @@ What made a dead tail fail before, now fixed:
   needed a twin/alt label,
   and the real XB copy 05 on 6790 (an AES RAR5 alt labelled `container`)
   lent only the first dead volume before every later one was refused.
+- A download is kept to borrow its lost parts from a backup only while that backup is a
+  verified lender (a proven twin, an alt, the intake's `DupeVideo=same` on both copies, `DupeLiveVideo`, or a
+  dead-volume donor whose video check passed). On a backup whose video is not verified yet
+  (`container`, a fleet's `borrowable` kind) the keep lasts `queuecoord::UNVERIFIED_KEEP_SECS`
+  (60 s) from the keep or the last article borrowed, or while a borrow from it is under way up
+  to `UNVERIFIED_KEEP_BORROWING_SECS` (600 s), then the download fails over. A backup none of
+  whose sampled articles exists on any server in two repair runs cannot lend
+  (`postproc::dead_volume_donor_gone`), and a splice no repair run takes up within an hour is
+  given up. Soak r0012 kept a primary 43 minutes on a `container` backup that lent nothing, and its
+  extraction then waited for ever; `keepnolender` covers both.
 - A dead volume's headers are rebuilt from a sibling; the nearest sibling may
   have lost its own end block (the volume the primary died in). A sibling laid
   out alike whose headers and tail all arrived is taken instead.

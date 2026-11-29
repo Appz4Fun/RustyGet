@@ -5280,7 +5280,7 @@ def scenario_deadvolumenestednopar(daemon, t):
                                                           ('DupeVideo', 'same')])
     failed_over = _grep_log(t, 'Failing over Primary')
     cancelled = _grep_log(t, 'Cancelling direct unpack')
-    kept = _grep_log(t, 'lends the lost parts')
+    kept = _grep_log(t, 'the lost parts')
     du_ok = _grep_log(t, 'Direct unpack for Primary successful')
     integ = _verify_output(t, movie, '.mkv', dirs=(('main', 'dst'), ('main', 'inter')))
     ok = (failed_over == 0 and cancelled == 0 and kept == 1 and du_ok == 1 and integ and
@@ -5335,7 +5335,7 @@ def scenario_deadvolumeencrypted(daemon, t):
     hb = daemon.wait_history(api, 'Backup')
     failed_over = _grep_log(t, 'Failing over Primary')
     cancelled = _grep_log(t, 'Cancelling direct unpack')
-    kept = _grep_log(t, 'lends the lost parts')
+    kept = _grep_log(t, 'the lost parts')
     du_ok = _grep_log(t, 'Direct unpack for Primary successful')
     integ = _verify_output(t, movie, '.mkv', dirs=(('main', 'dst'), ('main', 'inter')))
     ok = (failed_over == 0 and cancelled == 0 and kept == 1 and du_ok == 1 and integ and
@@ -6521,7 +6521,7 @@ def scenario_deadvolumeunlabelled(daemon, t):
     ok = (failed_over == 1 and len(late) < 6 and hp['Status'].startswith('FAILURE') and
           hb['Status'].startswith('SUCCESS'))
     return ('deadvolumeunlabelled', ok, 'status=%s backup=%s failover_logs=%d kept_logs=%d late_volumes_done=%s'
-            % (hp['Status'], hb['Status'], failed_over, _grep_log(t, 'lends the lost parts'), late))
+            % (hp['Status'], hb['Status'], failed_over, _grep_log(t, 'the lost parts'), late))
 
 
 def scenario_altfetchonce(daemon, t):
@@ -6887,7 +6887,7 @@ def scenario_deadvolumetwincheck(daemon, t):
     hp, hb, movie = _dead_volume_nested(daemon, t, 'dvt', [], donor_volumes=15)
     labelled = _grep_log(t, 'Backup is in another container than Primary')
     failed_over = _grep_log(t, 'Failing over Primary')
-    kept = _grep_log(t, 'lends the lost parts')
+    kept = _grep_log(t, 'the lost parts')
     du_ok = _grep_log(t, 'Direct unpack for Primary successful')
     integ = _verify_output(t, movie, '.mkv', dirs=(('main', 'dst'), ('main', 'inter')))
     ok = (labelled >= 1 and failed_over == 0 and kept == 1 and du_ok == 1 and integ and
@@ -6895,6 +6895,72 @@ def scenario_deadvolumetwincheck(daemon, t):
     return ('deadvolumetwincheck', ok,
             'status=%s backup=%s labelled_logs=%d failover_logs=%d kept_logs=%d du_ok=%d extracted_ok=%s'
             % (hp['Status'], hb['Status'], labelled, failed_over, kept, du_ok, integ))
+
+
+def scenario_keepnolender(daemon, t):
+    """Soak r0012: a download kept to borrow its lost parts from a backup in another
+    container whose video is not verified (a 7z alt, TwinCheck: `container`) that lends
+    nothing: only its volumes' first and last articles are still on the server, so no borrow
+    ever lands. Every article past the middle of the download is gone and fails slowly (1 s
+    each, as on six real providers). It stayed kept until the end of the download (43
+    minutes in the soak) instead of failing over. Now a keep on an unverified backup lasts
+    queuecoord::UNVERIFIED_KEEP_SECS without a borrow landing, then the download fails over
+    (here to a backup that cannot finish either: the point is how soon)."""
+    seg = 20_000
+    movie = _payload(15_000_000, 23170)
+    vols = generators.rar3_store_volumes_valid('movie.mkv', movie, 1_000_000)
+    dead = set(range(6, len(vols)))
+    members = []
+    for i, data in enumerate(vols):
+        name = 'Show.part%02d.rar' % (i + 1)
+        rel = 'knlA/%s' % name
+        t.write_file(os.path.join('data', rel), data)
+        parts = (len(data) + seg - 1) // seg
+        members.append((rel, name, len(data), seg, set(range(1, parts + 1)) if i in dead else set()))
+    import shutil as _sh
+    import tempfile as _tf
+    work = _tf.mkdtemp(prefix='knl7z-')
+    with open(os.path.join(work, 'movie.mkv'), 'wb') as f:
+        f.write(movie)
+    subprocess.run([generators.SEVENZIP_PATH, 'a', '-mx0', '-v1000k', 'out.7z', 'movie.mkv'], cwd=work,
+                   check=True, capture_output=True)
+    donor_members = []
+    for n in sorted(x for x in os.listdir(work) if x.startswith('out.7z.')):
+        data = open(os.path.join(work, n), 'rb').read()
+        rel = 'knlB/%s' % n
+        t.write_file(os.path.join('data', rel), data)
+        parts = (len(data) + 99_999) // 100_000
+        donor_members.append((rel, 'Other' + n[len('out'):], len(data), 100_000, set(range(2, parts))))
+    _sh.rmtree(work)
+    api = daemon.wait_ready()
+    daemon.append(api, 'Primary', build_multi_nzb(members), True, 'knl-key', 100)
+    # labelled as in the soak: a fleet copy borrowable by range (a stored 7z) that TwinCheck
+    # found in another container (`container`: the video inside not verified yet); neither
+    # can be sampled here, its middle articles are gone
+    _ds_append(api, 'Backup', build_multi_nzb(donor_members), 'knl-key', 90, paused=False,
+               params=[{'Name': 'DupeKind', 'Value': 'container'},
+                       {'Name': 'DupeCopyKind', 'Value': 'borrowable'}])
+    daemon.wait_history(api, 'Backup', timeout=60)
+    api.editqueue('GroupResume', 0, '', [g['NZBID'] for g in api.listgroups() if g['NZBName'] == 'Primary'])
+    hp = daemon.wait_history(api, 'Primary', timeout=600)
+    hb = daemon.wait_history(api, 'Backup')
+    log = _log_text(t)
+
+    def at(pattern):
+        for line in log.split('\n'):
+            if re.search(pattern, line):
+                m = re.match(r'^\w{3} (\w{3} +\d+ [\d:]+ \d{4})', line)
+                if m:
+                    return time.mktime(time.strptime(m.group(1), '%b %d %H:%M:%S %Y'))
+        return None
+    kept = at(r'Keeping Primary: .*the lost parts')
+    ended = at(r'Failing over Primary|No longer keeping Primary')
+    borrowed = _grep_log(t, 'Spliced the video of Backup') + _grep_log(t, 'from duplicate Backup')
+    held_for = (ended - kept) if kept is not None and ended is not None else None
+    ok = kept is not None and borrowed == 0 and held_for is not None and held_for <= 90
+    return ('keepnolender', ok,
+            'primary=%s backup=%s kept=%s held_for=%s borrowed=%d'
+            % (hp['Status'], hb['Status'], kept is not None, held_for, borrowed))
 
 
 def _dead_volume_other_video(daemon, t, label, tag, donor_size):
@@ -18247,6 +18313,7 @@ SCENARIOS = {
     'headlostvolumepar': scenario_headlostvolumepar,
     'deadvolumeunlabelled': scenario_deadvolumeunlabelled,
     'deadvolumetwincheck': scenario_deadvolumetwincheck,
+    'keepnolender': scenario_keepnolender,
     'altfetchonce': scenario_altfetchonce,
     'repairbudget': scenario_repairbudget,
     'repairbudgettwin': scenario_repairbudgettwin,
@@ -18820,6 +18887,7 @@ SCENARIO_OPTIONS = {
     'headlostvolumepar': PROD_OPTIONS + ['DownloadRate=4000'],
     'deadvolumeunlabelled': PROD_OPTIONS + ['DownloadRate=4000'],
     'deadvolumetwincheck': PROD_OPTIONS + ['DownloadRate=1000'],
+    'keepnolender': PROD_OPTIONS,
     'altfetchonce': PROD_OPTIONS + ['DownloadRate=8000'],
     'repairbudget': PROD_OPTIONS + ['DownloadRate=8000'],
     'repairbudgettwin': PROD_OPTIONS + ['DownloadRate=8000'],
@@ -18916,7 +18984,7 @@ _SR_SR2_LAST_HOLD = threading.Event()
 
 # scenarios with a DelayingNntpProxy in front of Server1: [(message-id marker, delay in s
 # or a threading.Event that holds the request until it is set)]
-SCENARIO_DELAY_PROXY = {'fleetbigqueue': [(b'-0-', 600.0)], 'dupausedunpack': [(b'dpuA/testfile3.part03', 200.0)], 'dupausedlive': [(b'dplA/testfile3.part03', 900.0)], 'slotpreemptpaused': [(b'sppA/v07', 900.0)], 'slotfinishedlive': [(b'sflA/v29', 900.0)], 'failcont_alt25busy': [(b'fcBlk/Blk.part03.rar?2=', 900.0)], 'livestraggler': LIVE_STRAGGLERS, 'lightburst': [(b'lbLoad', 0.25)], 'clientthreads': [(b'ctA/', 3.0)], 'xdecomp_slow': [(b'xdzB/', 0.7)], 'damagedfilestate': [(b'?6=500000:', 20.0, True)], 'articledecoyparrestart': [(b'?9=4000000:', 15.0, True), (b'?10=4500000:', 15.0, True)], 'directrenamesubdir': [(b'drA/obf', 0.4)], 'directrenamesubdirjoin': [(b'drA/obf', 0.4)], 'slowprobe': [(b'STAT ', 5.0), (b'spA/', 0.2)],
+SCENARIO_DELAY_PROXY = {'keepnolender': [(b'knlA/Show.part%02d' % n, 1.0) for n in range(7, 20)], 'fleetbigqueue': [(b'-0-', 600.0)], 'dupausedunpack': [(b'dpuA/testfile3.part03', 200.0)], 'dupausedlive': [(b'dplA/testfile3.part03', 900.0)], 'slotpreemptpaused': [(b'sppA/v07', 900.0)], 'slotfinishedlive': [(b'sflA/v29', 900.0)], 'failcont_alt25busy': [(b'fcBlk/Blk.part03.rar?2=', 900.0)], 'livestraggler': LIVE_STRAGGLERS, 'lightburst': [(b'lbLoad', 0.25)], 'clientthreads': [(b'ctA/', 3.0)], 'xdecomp_slow': [(b'xdzB/', 0.7)], 'damagedfilestate': [(b'?6=500000:', 20.0, True)], 'articledecoyparrestart': [(b'?9=4000000:', 15.0, True), (b'?10=4500000:', 15.0, True)], 'directrenamesubdir': [(b'drA/obf', 0.4)], 'directrenamesubdirjoin': [(b'drA/obf', 0.4)], 'slowprobe': [(b'STAT ', 5.0), (b'spA/', 0.2)],
                         'directunpackkeep': [(b'rel.part03', 2.0)],
                         'directunpackkeepnointer': [(b'rel.part03', 2.0)],
                         'truncatedstate': [(b'tsA/', 0.5)],

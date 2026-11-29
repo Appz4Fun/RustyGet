@@ -1791,6 +1791,9 @@ impl NzbgetRsStreamRepairCtrl {
             }
         }
 
+        if sample_cnt >= MIN_ARTICLES {
+            crate::postproc::note_dead_volume_donor_gone(q.nzb_id(), &donor.queued_filename, dead);
+        }
         counters
             .donor_dead
             .insert(donor.queued_filename.clone(), dead);

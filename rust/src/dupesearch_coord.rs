@@ -30,7 +30,7 @@ use crate::dupesearch_nzb::{
     http_get_format_temp_path, http_get_read_and_delete, lower_key, mark_searching_pending,
     mask_newznab_text, newznab_format_query_label, newznab_format_search_info_name,
     parse_atoi_bytes, parse_dupesearch_state_line, parse_newznab_response, parse_nzb_summary,
-    parse_pending_meta, placement_available, rank_fleet_candidates, save_pending_finish,
+    parse_pending_meta, placement_available, rank_fleet_candidates_with, save_pending_finish,
     save_pending_header, save_pending_item, saved_history_backup, sort_verified_postings,
     DonorAnswer, DonorExchangeError, DonorHealthResult, DonorOptions, DonorPosting, DonorRequest,
     DonorSampleOptions, DonorServer, DonorServerExchange, FetchedArticleResult, NewznabResult,
@@ -1069,12 +1069,17 @@ pub fn fleet_probe_lanes(server_cap: i32, copies: usize) -> i32 {
 /// The kind probe's order class of a copy from its STAT check: proven
 /// healthy first, not known yet next, weak after them, and dead never
 /// ([`KIND_CLASS_DEAD`]: its kind ranks nothing).
-pub fn kind_probe_class(alive: i32, dead: bool) -> u8 {
+///
+/// `present` of `answered`: the sample the share rests on (0, 0 unknown),
+/// healthy as [`crate::dupesearch_nzb::sampled_healthy`]
+/// measures it, so a stored copy 48 of 50 alive has its kind read with the
+/// healthy ones, not after them (soak r0002).
+pub fn kind_probe_class_sampled(alive: i32, dead: bool, present: i32, answered: i32) -> u8 {
     if dead {
         KIND_CLASS_DEAD
     } else if alive < 0 {
         1
-    } else if alive.saturating_mul(10) >= crate::dupesearch_nzb::FLEET_HEALTHY_ALIVE_PERMILLE {
+    } else if crate::dupesearch_nzb::sampled_healthy(present, answered, lead_alive_permille(alive)) {
         0
     } else {
         2
@@ -1088,7 +1093,7 @@ pub fn kind_probe_skips(alive: i32, dead: bool) -> bool {
     dead && alive == 0
 }
 
-/// [`kind_probe_class`] of a copy proven dead.
+/// [`kind_probe_class_sampled`] of a copy proven dead.
 pub const KIND_CLASS_DEAD: u8 = 3;
 
 /// A copy as the early choice of a fleet's primary sees it (B1c): its
@@ -8082,7 +8087,12 @@ pub unsafe fn fleet_append(
                                                     // only a 0% copy skips its kind and key: a weak
                                                     // donor (under DupeMinAlive, "dead" for leading)
                                                     // still needs its lock and inner key (F3, F8)
-                                                    kind_probe_class(alive, kind_probe_skips(alive, dead))
+                                                    kind_probe_class_sampled(
+                                                        alive,
+                                                        kind_probe_skips(alive, dead),
+                                                        h.present,
+                                                        h.present + h.missing,
+                                                    )
                                                 }
                                             }
                                         })
@@ -8360,7 +8370,7 @@ pub unsafe fn fleet_append(
                             healthy: !dead
                                 && !locked
                                 && cut_settled(cut, &h)
-                                && alive >= crate::dupesearch_nzb::FLEET_HEALTHY_ALIVE_PERMILLE,
+                                && crate::dupesearch_nzb::sampled_healthy(h.present, h.present + h.missing, alive),
                             ease,
                             alive,
                         });
@@ -8571,6 +8581,9 @@ pub unsafe fn fleet_append(
         if candidates[i].same_as >= 0 {
             let orig = candidates[i].same_as as usize;
             candidates[i].alive = candidates[orig].alive;
+            // the sample the share rests on goes with it (failover measures
+            // health from DupeAliveSample)
+            candidates[i].health = candidates[orig].health;
             candidates[i].dead = candidates[orig].dead;
             candidates[i].kind = candidates[orig].kind;
             candidates[i].encrypted = candidates[orig].encrypted;
@@ -8589,7 +8602,19 @@ pub unsafe fn fleet_append(
     }
 
     let mut ranked_idx = vec![0usize; candidates.len()];
-    let ranked_count = rank_fleet_candidates(
+    // healthy as the probe's sample measures it (the 97.5% line with the
+    // sample's error): the ranking's tiers and the primary's gate agree
+    let cand_sampled: Vec<u8> = (0..candidates.len())
+        .map(|i| {
+            let h = &candidates[i].health;
+            u8::from(crate::dupesearch_nzb::sampled_healthy(
+                h.present,
+                h.present + h.missing,
+                lead_alive_permille(cand_alive[i]),
+            ))
+        })
+        .collect();
+    let ranked_count = rank_fleet_candidates_with(
         &cand_err,
         &cand_same_as,
         &cand_dead,
@@ -8597,6 +8622,7 @@ pub unsafe fn fleet_append(
         &cand_bytes,
         &cand_kind,
         &cand_locked,
+        Some(&cand_sampled),
         &mut ranked_idx,
     );
     ranked_idx.truncate(ranked_count);
@@ -8629,8 +8655,7 @@ pub unsafe fn fleet_append(
                     && cand_same_as[i] < 0
                     && cand_dead[i] == 0
                     && cand_locked[i] == 0
-                    && cand_alive[i] >= 0
-                    && cand_alive[i].saturating_mul(10) >= crate::dupesearch_nzb::FLEET_HEALTHY_ALIVE_PERMILLE
+                    && cand_sampled[i] != 0
             })
             .collect();
         let ease = &cand_ease;
@@ -8803,7 +8828,8 @@ pub unsafe fn fleet_append(
             }
             // how many sampled articles that share rests on, and whether its
             // check was cut at the copy's budget (a less sure share)
-            let sample_str = cand.checked.then(|| alive_sample_value(&cand.health).into_bytes());
+            let sample_str = (cand.checked || cand.same_as >= 0)
+                .then(|| alive_sample_value(&cand.health).into_bytes());
             if let (Some(sv), true) = (sample_str.as_deref(), alive_str.is_some()) {
                 params.push((ALIVE_SAMPLE_PARAM, sv));
                 // "no" replaces the early leader's "yes" once a later check
@@ -9184,6 +9210,40 @@ mod tests {
         assert_eq!(pick_lead(&[v(2, true, 3, 1000)], None), Some(2));
     }
 
+    /// Soak r0002: the stored copies probed 48 of 50 alive, the RAR5 -m3 -hp
+    /// copy 49 of 50. One article in fifty is noise: all are healthy by the
+    /// sample's bound, and ease picks a stored copy.
+    #[test]
+    fn one_dead_article_in_fifty_is_noise() {
+        use crate::dupesearch_nzb::{sampled_healthy, wilson_upper};
+        assert!(sampled_healthy(48, 50, 960) && sampled_healthy(49, 50, 980));
+        assert!(!sampled_healthy(47, 50, 940), "upper bound 97.06%");
+        assert!(sampled_healthy(38, 40, 950) && !sampled_healthy(37, 40, 930) && !sampled_healthy(34, 40, 850));
+        assert!(sampled_healthy(29, 30, 970) && !sampled_healthy(28, 30, 930));
+        assert!(sampled_healthy(96, 100, 960) && !sampled_healthy(95, 100, 950));
+        // under 30 answers the share alone decides, as before; one more
+        // article answered never turns a weak copy healthy without one more alive
+        assert!(!sampled_healthy(19, 20, 950) && sampled_healthy(20, 20, 1000));
+        assert!(!sampled_healthy(28, 29, 970) && !sampled_healthy(28, 30, 930));
+        for n in 30..=200 {
+            let floor = (0..=n).find(|&k| sampled_healthy(k, n, k * 1000 / n)).unwrap();
+            assert!(floor * 1000 >= 950 * n, "{floor} of {n} would be healthy");
+            assert!((floor..=n).all(|k| sampled_healthy(k, n, k * 1000 / n)), "monotonic in alive at {n}");
+        }
+        assert!(!sampled_healthy(0, 0, -1) && !sampled_healthy(50, 50, -1));
+        assert!((wilson_upper(48, 50) - 0.9833).abs() < 0.001);
+        // the kind probe reads a sampled-healthy copy with the healthy ones
+        assert_eq!(kind_probe_class_sampled(96, false, 48, 50), 0);
+        assert_eq!(kind_probe_class_sampled(96, false, 0, 0), 2, "no sample: the share alone");
+        assert_eq!(kind_probe_class_sampled(94, false, 47, 50), 2);
+        assert_eq!(wilson_upper(0, 0), 0.0);
+        let v = |idx, ease, alive| LeadView { idx, healthy: true, ease, alive };
+        // c03 re-RAR, c07 -m3 -hp, c08 7z store: health ties, ease decides
+        let views = [v(2, 1, 960), v(6, 3, 980), v(7, 1, 960)];
+        assert_eq!(pick_lead(&views, None), Some(2));
+        assert_eq!(pick_lead(&views, Some((6, 3))), Some(2), "c07 released first: a stored copy takes over");
+    }
+
     /// Dune on 6790: a leader released on its first answers that its whole
     /// sample then measures weak gives way to a healthy copy, whatever the
     /// ease; a healthy leader keeps the lead against an equally easy one.
@@ -9272,14 +9332,14 @@ mod tests {
         assert!(!probe_was_cut(&h(200, 40, 160), 60_000, 60_000), "every article answered");
         assert!(!probe_was_cut(&h(200, 40, 60), 20_000, 60_000), "unreached early, not cut");
         assert_eq!(alive_sample_value(&h(40, 0, 40)), "0/40");
-        assert_eq!(kind_probe_class(100, false), 0);
-        assert_eq!(kind_probe_class(-1, false), 1);
-        assert_eq!(kind_probe_class(17, true), KIND_CLASS_DEAD);
-        assert_eq!(kind_probe_class(87, false), 2);
+        assert_eq!(kind_probe_class_sampled(100, false, 0, 0), 0);
+        assert_eq!(kind_probe_class_sampled(-1, false, 0, 0), 1);
+        assert_eq!(kind_probe_class_sampled(17, true, 0, 0), KIND_CLASS_DEAD);
+        assert_eq!(kind_probe_class_sampled(87, false, 0, 0), 2);
         // review of cf714fb5: a 27% donor under DupeMinAlive still gets its
         // kind and key (a locked one must not be picked for failover)
         assert!(!kind_probe_skips(27, true) && kind_probe_skips(0, true) && !kind_probe_skips(-1, false));
-        assert_eq!(kind_probe_class(27, kind_probe_skips(27, true)), 2);
+        assert_eq!(kind_probe_class_sampled(27, kind_probe_skips(27, true), 0, 0), 2);
         assert!(FLEET_PROBE_LANES > 1 && FLEET_DEAD_EXTRA >= 20);
         // a cut check of 24 missing is still dead; of 7 missing unknown
         assert!(cut_settled(true, &h(31, 0, 24)) && !cut_settled(true, &h(31, 0, 7)));

@@ -6725,6 +6725,88 @@ def scenario_deadvolumetwolenders(daemon, t):
                _grep_log(t, 'cannot lend its dead volumes'), du_ok, integ))
 
 
+def scenario_deadlastvolume(daemon, t):
+    """Soak r0002 (c03): a RAR5 store set whose last volume is dead, large enough to carry
+    rar 7's quick-open record, listed in its nzb at its real (decoded) size, with a par2
+    index. Rebuilt from a middle sibling the volume comes out a few bytes longer (the
+    sibling's padding behind its end block), so the listed size was refused ("listed at N
+    bytes, which does not fit") and par-check failed. par2's length is what the listed size
+    is held against now: an alt in history lends the volume's video bytes, the extraction
+    ends, and the alt is never downloaded whole."""
+    if not generators.HAVE_RAR:
+        return ('deadlastvolume', None, 'SKIP: rar not installed')
+    seg = 50_000
+    movie = _payload(14_650_000, 25270)
+    with tempfile.TemporaryDirectory(prefix='dlv-') as workdir:
+        vols = generators.rar5_store_volumes_hp('movie.mkv', movie, 1_000_000, None, workdir)
+    # the case only arises when middle volumes are padded behind their end block (rar 7) and
+    # the last volume, large enough to carry a quick-open record, is not
+    padding = len(vols[1]) - len(vols[1].rstrip(b'\0'))
+    if padding == 0 or len(vols[-1]) - len(vols[-1].rstrip(b'\0')) >= padding:
+        return ('deadlastvolume', False, 'precondition: this rar pads no middle volume (padding=%d)' % padding)
+    names = ['Show.part%02d.rar' % (i + 1) for i in range(len(vols))]
+    members = []
+    for i, (vname, data) in enumerate(zip(names, vols)):
+        rel = 'dlvA/%s' % vname
+        t.write_file(os.path.join('data', rel), data)
+        parts = (len(data) + seg - 1) // seg
+        members.append((rel, vname, len(data), seg, set(range(1, parts + 1)) if i == len(vols) - 1 else set()))
+    par = generators.par2_index(list(zip(names, vols)))
+    t.write_file(os.path.join('data', 'dlvA/Show.par2'), par)
+    members.append(('dlvA/Show.par2', 'Show.par2', len(par), seg, set()))
+    alt = generators.rar3_store_volumes_valid('movie.mkv', movie, 1_400_000)
+    donor_members = []
+    for i, data in enumerate(alt):
+        vname = 'Other.part%02d.rar' % (i + 1)
+        rel = 'dlvB/%s' % vname
+        t.write_file(os.path.join('data', rel), data)
+        donor_members.append((rel, vname, len(data), 100_000, set()))
+    api = daemon.wait_ready()
+    daemon.append(api, 'Primary', build_multi_nzb(members), True, 'dlv-key', 100)
+    _ds_append(api, 'Backup', build_multi_nzb(donor_members), 'dlv-key', 90, paused=False,
+               params=[{'Name': k, 'Value': v} for k, v in
+                       [('DupeCopyKind', 'borrowable'), ('DupeVideo', 'same'), ('DupeKind', 'alt')]])
+    daemon.wait_history(api, 'Backup', timeout=60)
+    api.editqueue('GroupResume', 0, '', [g['NZBID'] for g in api.listgroups() if g['NZBName'] == 'Primary'])
+    hp = daemon.wait_history(api, 'Primary', timeout=300)
+    hb = daemon.wait_history(api, 'Backup')
+    listed = _grep_log(t, 'which does not fit a')
+    not_proven = _grep_log(t, "would be the set's last")
+    failed_over = _grep_log(t, 'Failing over Primary')
+    lent = _grep_log(t, 'from duplicate Backup')
+    integ = _verify_output(t, movie, '.mkv', dirs=(('main', 'dst'), ('main', 'inter')))
+    ok = (listed == 0 and not_proven == 0 and failed_over == 0 and lent >= 1 and integ and
+          hp['Status'].startswith('SUCCESS') and hb['Status'].startswith('DELETED'))
+    return ('deadlastvolume', ok,
+            'status=%s backup=%s size_refused=%d not_proven=%d failover_logs=%d lent_logs=%d extracted_ok=%s'
+            % (hp['Status'], hb['Status'], listed, not_proven, failed_over, lent, integ))
+
+
+def scenario_fleetleadlender(daemon, t):
+    """Soak r0002: a 50-article probe found the stored copies 48 of 50 alive and the RAR5
+    -m3 -hp copy 49 of 50, so only the compressed one passed the 97.5% line and led; it
+    could not be repaired and the release went through three primaries. The 97.5% line is
+    measured with the sample's error now (one-sided 90% Wilson upper bound from 30 answers):
+    a stored rar 38 of 40 alive is healthy, as a compressed one 40 of 40, and ease puts the
+    stored one first. A stored copy 34 of 40 alive (upper bound 91%) stays weak behind the
+    whole compressed one: health still comes first."""
+    daemon.fake_nntp.alive = set()
+    api = daemon.wait_ready()
+    reply = _fleet(daemon, [
+        ('Show.S01E01.compressed', _fleet_copy(daemon, 'lc', 'a.rar', 420_000, _rar4_head(0x33), _payload(420_000, 7901))),
+        ('Show.S01E01.store', _fleet_copy(daemon, 'la', 'b.rar', 410_000, _rar4_head(0x30), _payload(410_000, 7902), 38))],
+        key='fleet:noise')
+    chosen = next((m['Name'] for m in reply['Members'] if m['NZBID'] == reply['Chosen']), None)
+    reply2 = _fleet(daemon, [
+        ('Show.S01E02.compressed', _fleet_copy(daemon, 'mc', 'a.rar', 420_000, _rar4_head(0x33), _payload(420_000, 7904))),
+        ('Show.S01E02.store', _fleet_copy(daemon, 'ms', 'b.rar', 410_000, _rar4_head(0x30), _payload(410_000, 7905), 34))],
+        key='fleet:weak')
+    chosen2 = next((m['Name'] for m in reply2['Members'] if m['NZBID'] == reply2['Chosen']), None)
+    ok = chosen == 'Show.S01E01.store' and chosen2 == 'Show.S01E02.compressed'
+    return ('fleetleadlender', ok, 'chosen=%s weak=%s members=%s' % (
+        chosen, chosen2, [(m['Name'], m['Status'], m.get('Alive')) for m in reply['Members']]))
+
+
 def scenario_skipholetwin(daemon, t):
     """Direct unpack reads past a lost article in a stored rar volume; stream
     repair fills the volume from a twin and the extracted file is patched
@@ -17778,6 +17860,8 @@ SCENARIOS = {
     'deadvolumeothervideo': scenario_deadvolumeothervideo,
     'deadvolumeothersize': scenario_deadvolumeothersize,
     'deadvolumetwolenders': scenario_deadvolumetwolenders,
+    'deadlastvolume': scenario_deadlastvolume,
+    'fleetleadlender': scenario_fleetleadlender,
     'persistdeadprimary': scenario_persistdeadprimary,
     'persistrestart': scenario_persistrestart,
     'persistrestartdamaged': scenario_persistrestartdamaged,
@@ -17877,6 +17961,7 @@ SCENARIO_OPTIONS = {
     'corruptpartdu': WRITER_FED_OPTIONS + ['LiveParRepair=yes', 'DirectWrite=yes'],
     'corruptpartdurar5': WRITER_FED_OPTIONS + ['LiveParRepair=yes', 'DirectWrite=yes'],
     'fleetprimaryease': ['DupeArticleFallback=no', 'HealthCheck=dupe'],
+    'fleetleadlender': ['DupeArticleFallback=no', 'HealthCheck=dupe'],
     'dropdune': ['NzbDirInterval=1', 'NzbDirFileAge=2', 'DupeArticleFallback=no', 'HealthCheck=dupe'],
     'fleetnzbpassword': ['DupeArticleFallback=no', 'HealthCheck=dupe'],
     'fleettimeoutunverified': ['DupeArticleFallback=no', 'HealthCheck=dupe'],
@@ -18333,6 +18418,7 @@ SCENARIO_OPTIONS = {
     'deadvolumeothervideo': PROD_OPTIONS + ['DownloadRate=1000'],
     'deadvolumeothersize': PROD_OPTIONS + ['DownloadRate=1000'],
     'deadvolumetwolenders': PROD_OPTIONS + ['DownloadRate=1000'],
+    'deadlastvolume': PROD_OPTIONS + ['DownloadRate=1000'],
     'skipholepar': PROD_OPTIONS + ['DownloadRate=1500'],
     'persistdeadprimary': PROD_OPTIONS + ['DownloadRate=1500'],
     'persistrestart': PROD_OPTIONS + ['DownloadRate=1500'],
@@ -18453,7 +18539,7 @@ SCENARIO_FIRST_FAIL_PROXY = {'recheckfailed': ((b'?5=', b'?10=', b'?15='),),
 # scenarios with a FakeNewznab indexer (DupeSearchUrl points to it)
 
 # scenarios with a FakeNntp news server in place of nserv
-SCENARIO_FAKE_NNTP = {'watchsearchedkey', 'fleetprimaryease', 'dropfleetasync', 'droppasswordlogs', 'dropdune', 'fleetnzbpassword', 'fleettimeoutunverified', 'watchfleet', 'watchforcepick', 'watchdeadpick', 'watchswap', 'watchborrow', 'watchswaptwin', 'uucache', 'stallquit', 'joingroupreconnect', 'joingroupnogroups', 'fleetparallel', 'fleetslowurlfirst', 'fleetwide', 'fleetsamekey', 'fleetscoremax', 'fleetmerged', 'fleetslowurl', 'fleetpaused', 'fleetmostlydead', 'fleetlarge', 'fleetcopy', 'fleetbusy', 'fleetdeadtwins', 'fleetfailover', 'fleetaddbackup', 'fleetresendslow', 'fleetresend', 'fleetallerror', 'fleetotherkey', 'fleetnokey', 'fleetdeadfirst', 'fleettwins', 'fleettimeout', 'fleetone', 'fleetnodupecheck', 'fleetkindorder', 'fleetkindsingle', 'fleetkindlater', 'fleetintake', 'fleetintakelater', 'fleetencryptedlast', 'fleetencryptedheadless', 'fleetlockedlast', 'fleetencryptedpassword', 'fleetkindslowcheck', 'fleettwinvolumes', 'fleetalldead', 'fleetshutdown'}
+SCENARIO_FAKE_NNTP = {'watchsearchedkey', 'fleetprimaryease', 'fleetleadlender', 'dropfleetasync', 'droppasswordlogs', 'dropdune', 'fleetnzbpassword', 'fleettimeoutunverified', 'watchfleet', 'watchforcepick', 'watchdeadpick', 'watchswap', 'watchborrow', 'watchswaptwin', 'uucache', 'stallquit', 'joingroupreconnect', 'joingroupnogroups', 'fleetparallel', 'fleetslowurlfirst', 'fleetwide', 'fleetsamekey', 'fleetscoremax', 'fleetmerged', 'fleetslowurl', 'fleetpaused', 'fleetmostlydead', 'fleetlarge', 'fleetcopy', 'fleetbusy', 'fleetdeadtwins', 'fleetfailover', 'fleetaddbackup', 'fleetresendslow', 'fleetresend', 'fleetallerror', 'fleetotherkey', 'fleetnokey', 'fleetdeadfirst', 'fleettwins', 'fleettimeout', 'fleetone', 'fleetnodupecheck', 'fleetkindorder', 'fleetkindsingle', 'fleetkindlater', 'fleetintake', 'fleetintakelater', 'fleetencryptedlast', 'fleetencryptedheadless', 'fleetlockedlast', 'fleetencryptedpassword', 'fleetkindslowcheck', 'fleettwinvolumes', 'fleetalldead', 'fleetshutdown'}
 
 
 # --------------------------------------------------------------------------- #

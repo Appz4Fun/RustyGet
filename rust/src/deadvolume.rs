@@ -158,6 +158,23 @@ pub fn plan_with_stop(volumes: &[VolumeState], inner_size: i64) -> (Vec<Plan>, O
 /// header of its own, well over this.
 const LAST_LENGTH_SLACK: i64 = 8;
 
+/// How much shorter than rebuilt from a middle sibling a set's last RAR5 volume may be: rar 7
+/// pads each middle volume with 7 or 8 zero bytes behind its end block (measured on rar 7.00
+/// with 1, 3, 4, 5 and 6 MB volumes), which the last one lacks, and the quick-open record's
+/// copy of the shorter part's size can take a byte or two fewer (soak r0002: rebuilt 685343,
+/// par2 685335). An empty member behind the inner file would make the volume longer by its
+/// header (well over this) than one without it, so within this window the length still
+/// shows the volume ends with the inner file. OPEN ITEM (zipfast): this framing knowledge
+/// goes with the rest of this module's (see [`RAR5_END_BLOCK_LEN`]).
+const LAST_SHORTER_SLACK: i64 = 10;
+
+/// Whether `len`, par2's length of a set's last volume, fits the `size` rebuilt from a
+/// middle sibling: a little longer ([`LAST_LENGTH_SLACK`]) or shorter
+/// ([`LAST_SHORTER_SLACK`]), never long enough to hold another member's header.
+fn last_length_fits(len: i64, size: i64) -> bool {
+    len <= size + LAST_LENGTH_SLACK && size - len <= LAST_SHORTER_SLACK
+}
+
 /// Bytes of a RAR5 end-of-archive block saying no volume follows (CRC32, size, type, flags,
 /// end flags), which closes a set's last volume.
 ///
@@ -222,10 +239,19 @@ pub fn plan_with_last(
                     }
                 }
                 let encoded_size = *encoded_size;
+                // A last volume par2 gives the length of (exactly the rebuilt one's, or within
+                // its slack) is checked against that length: the rebuilt size can be a few bytes
+                // over the real one (a middle sibling's padding behind its end block), and an
+                // nzb that lists decoded sizes lists the real one (soak r0002: listed 685335,
+                // par2 685335, rebuilt 685343).
+                let listed_like = match last_length {
+                    Some(len) if closes && (bare_end || last_length_fits(len, size)) => len,
+                    _ => size,
+                };
                 // yEnc's own lines weigh more in a short last volume: a little slack on top.
-                let slack = size / 16 + if closes { 1024 } else { 0 };
-                if encoded_size > 0 && (encoded_size < size || encoded_size > size + slack) {
-                    let stop = StopReason::SizeMismatch { volume, encoded_size, expected: size };
+                let slack = listed_like / 16 + if closes { 1024 } else { 0 };
+                if encoded_size > 0 && (encoded_size < listed_like || encoded_size > listed_like + slack) {
+                    let stop = StopReason::SizeMismatch { volume, encoded_size, expected: listed_like };
                     return (out, Some(stop));
                 }
                 if packed <= 0 || offset + packed > inner_size {
@@ -233,7 +259,7 @@ pub fn plan_with_last(
                 }
                 if closes
                     && !bare_end
-                    && !last_length.is_some_and(|len| (len - size).abs() <= LAST_LENGTH_SLACK)
+                    && !last_length.is_some_and(|len| last_length_fits(len, size))
                 {
                     let stop =
                         StopReason::LastNotProven { volume, par2_length: last_length, expected: size };
@@ -1857,6 +1883,42 @@ mod tests {
         assert!(plan_with_last(&v, inner, bare.map(|l| l + 1)).0.is_empty());
         assert!(plan_with_last(&v, inner, bare.map(|l| l + 40)).0.is_empty());
         assert!(plan_with_last(&v, inner, bare.map(|l| l - 10)).0.is_empty());
+    }
+
+    /// Soak r0002 (c03, a RAR5 re-RAR): the dead last volume is 685335 bytes, as par2 and
+    /// the nzb (decoded sizes) list it, while the one rebuilt from a middle sibling comes to
+    /// 685343 (the sibling's padding behind its end block). par2's length is what the nzb's
+    /// size is held against, so the volume is placed instead of failing par-check.
+    #[test]
+    fn a_dead_last_volume_is_checked_against_its_par2_length() {
+        let listed = |encoded_size| VolumeState::Dead { encoded_size };
+        // 61 header bytes, a tail of 41 (1000 - 61 - 898) in the middle sibling
+        let v = |last| vec![first(1000, 60, 900), g(1000, 61, 898), last];
+        let inner = 900 + 898 + 500;
+        let rebuilt = 61 + 500 + 41;
+        let real = rebuilt - 8;
+        let (plans, stop) = plan_with_last(&v(listed(real)), inner, Some(real));
+        assert_eq!(stop, None);
+        assert_eq!(plans.len(), 1);
+        assert!(plans[0].last && plans[0].packed_size == 500);
+        // a raw (yEnc) size a few percent over the par2 length fits as before
+        assert_eq!(plan_with_last(&v(listed(real + real / 50 + 200)), inner, Some(real)).0.len(), 1);
+        // under par2's length, or far over it, is still a mismatch
+        assert_eq!(
+            plan_with_last(&v(listed(real - 1)), inner, Some(real)).1,
+            Some(StopReason::SizeMismatch { volume: 3, encoded_size: real - 1, expected: real })
+        );
+        assert!(plan_with_last(&v(listed(real + 2000)), inner, Some(real)).0.is_empty());
+        // without par2 the rebuilt size is what the listed one is held against
+        assert_eq!(
+            plan_with_last(&v(listed(real)), inner, None).1,
+            Some(StopReason::SizeMismatch { volume: 3, encoded_size: real, expected: rebuilt })
+        );
+        // rar 7's padding (7 or 8 bytes) and a shorter size field: up to 10 bytes shorter
+        assert_eq!(plan_with_last(&v(listed(rebuilt - 10)), inner, Some(rebuilt - 10)).0.len(), 1);
+        // a par2 length off by more than the slack proves nothing: the rebuilt size stays
+        assert!(plan_with_last(&v(listed(real)), inner, Some(rebuilt - 11)).0.is_empty());
+        assert!(plan_with_last(&v(listed(rebuilt + 9)), inner, Some(rebuilt + 9)).0.is_empty());
     }
 
     #[test]

@@ -52,6 +52,9 @@ pub const PRIMARY_PRIORITY_MAX: i32 = 899;
 pub struct MemberFacts {
     /// probed alive share in permille, `-1` unverified
     pub alive: i32,
+    /// the sample it rests on: present and answered articles
+    /// ([`crate::dupesearch_coord::ALIVE_SAMPLE_PARAM`]; 0, 0 unknown)
+    pub sample: (i32, i32),
     /// tried and failed its health check (kept as a donor): never failed over to
     pub parked: bool,
     /// archive headers encrypted and no password
@@ -88,7 +91,7 @@ impl MemberFacts {
             3
         } else if self.alive < 0 {
             2
-        } else if self.alive < crate::dupesearch_nzb::FLEET_HEALTHY_ALIVE_PERMILLE {
+        } else if !crate::dupesearch_nzb::sampled_healthy(self.sample.0, self.sample.1, self.alive) {
             1
         } else {
             0
@@ -96,18 +99,31 @@ impl MemberFacts {
     }
 }
 
+/// [`MemberFacts::sample`] from a `DupeAliveSample` value, `present/answered`:
+/// (0, 0), no sample, when missing, malformed or impossible.
+pub fn parse_alive_sample(v: Option<&[u8]>) -> (i32, i32) {
+    v.and_then(|v| {
+        let (p, a) = std::str::from_utf8(v).ok()?.trim().split_once('/')?;
+        let (p, a): (i32, i32) = (p.trim().parse().ok()?, a.trim().parse().ok()?);
+        (0 <= p && p <= a).then_some((p, a))
+    })
+    .unwrap_or((0, 0))
+}
+
 /// The failover order of a fleet's held copies (indices into `members`):
-/// probed alive share first (healthy copies, at least 97.5%, before weak
+/// probed alive share first (healthy copies, at least 97.5% as their sample
+/// measures it, [`crate::dupesearch_nzb::sampled_healthy`], before weak
 /// ones), then the ease of borrowing into (bare or split, stored, compressed,
 /// encrypted: F10), twins before alts; then unverified copies; locked copies
 /// after every extractable one; dead or parked copies last. Weak copies
 /// go by their alive share first: a 90% copy completes where a 40% one can't.
 pub fn failover_order(members: &[MemberFacts]) -> Vec<usize> {
+    let tiers: Vec<u8> = members.iter().map(MemberFacts::tier).collect();
     let mut order: Vec<usize> = (0..members.len()).collect();
     order.sort_by(|&a, &b| {
         let (x, y) = (&members[a], &members[b]);
-        let tier = x.tier().cmp(&y.tier());
-        let rest = match x.tier() {
+        let tier = tiers[a].cmp(&tiers[b]);
+        let rest = match tiers[a] {
             0 => x
                 .ease
                 .cmp(&y.ease)
@@ -402,6 +418,9 @@ mod host {
             .is_some_and(|v| v.starts_with(b"twin"));
         MemberFacts {
             alive: crate::dupecoord::alive_permille_host(host, q.ptr),
+            sample: parse_alive_sample(
+                host.nzb_get_param(q.ptr, crate::dupesearch_coord::ALIVE_SAMPLE_PARAM).as_deref(),
+            ),
             parked: host.nzb_get_param(q.ptr, crate::dupecoord::PARKED_PARAM).is_some(),
             locked: crate::dupecoord::locked_host(host, q.ptr),
             twin: kind == crate::donorkind::DonorKind::Twin || twin_label,
@@ -1176,6 +1195,40 @@ mod tests {
         assert_eq!(ids, vec![2, 3, 1, 5, 4, 6, 9, 8, 7]);
         assert!(!dead.live() && !parked.live() && unverified.live());
         assert!(locked.live() && !locked.pickable() && unverified.pickable());
+    }
+
+    /// Soak r0002: after a primary fails, a stored copy sampled 48 of 50
+    /// alive is as healthy as a compressed, encrypted one 49 of 50 (one dead
+    /// article in fifty is noise), so ease puts it first; 46 of 50 stays weak.
+    #[test]
+    fn failover_reads_health_from_the_sample() {
+        let mut rerar = m(3, 960);
+        rerar.ease = 1;
+        rerar.sample = (48, 50);
+        let mut m3aes = m(7, 980);
+        m3aes.ease = 3;
+        m3aes.sample = (49, 50);
+        let members = [m3aes, rerar];
+        let ids: Vec<i32> = failover_order(&members).into_iter().map(|i| members[i].id).collect();
+        assert_eq!(ids, vec![3, 7]);
+        rerar.sample = (46, 50);
+        rerar.alive = 920;
+        let members = [m3aes, rerar];
+        let ids: Vec<i32> = failover_order(&members).into_iter().map(|i| members[i].id).collect();
+        assert_eq!(ids, vec![7, 3]);
+        assert_eq!(parse_alive_sample(Some(b"48/50")), (48, 50));
+        assert_eq!(parse_alive_sample(Some(b" 48 / 50 ")), (48, 50));
+        assert_eq!(parse_alive_sample(None), (0, 0));
+        assert_eq!(parse_alive_sample(Some(b"50/48")), (0, 0), "reversed");
+        assert_eq!(parse_alive_sample(Some(b"x/50")), (0, 0));
+        assert_eq!(parse_alive_sample(Some(b"-1/50")), (0, 0));
+        assert_eq!(parse_alive_sample(Some(b"48")), (0, 0));
+        // no sample known: the share alone, as before
+        rerar.sample = (0, 0);
+        rerar.alive = 960;
+        let members = [m3aes, rerar];
+        let ids: Vec<i32> = failover_order(&members).into_iter().map(|i| members[i].id).collect();
+        assert_eq!(ids, vec![7, 3]);
     }
 
     /// F16a (#717 review), pinned: the alive gate first (healthy before

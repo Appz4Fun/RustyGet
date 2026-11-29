@@ -730,9 +730,61 @@ pub fn eval_fleet_member_health(
 /// Health share (permille alive) from which a fleet copy counts as healthy:
 /// 97.5%. Healthy copies go first, then the copies under it, whatever their
 /// kind (the user's rule, 2026-11-16: 97.5%+ health first, then kind). The
-/// intake, the backup rescore ([`crate::donorscore::rerank`]) and the rescue
-/// pick all use it.
+/// intake (kind probe order, ranking, primary choice) and the held copies'
+/// failover order measure it with the probe's sample ([`sampled_healthy`]);
+/// the backup rescore ([`crate::donorscore::rerank`]), the rescue pick from
+/// history, the watch swap and the NzbDir summary wording know only the
+/// share and use it alone.
 pub const FLEET_HEALTHY_ALIVE_PERMILLE: i32 = 975;
+
+/// Sampled articles from which a copy's alive share is judged by its
+/// confidence bound ([`sampled_healthy`]) rather than by the share alone.
+pub const FLEET_HEALTH_BOUND_MIN_SAMPLES: i32 = 30;
+
+/// The share a sample must still show for [`sampled_healthy`]'s bound to
+/// count: the bound only absorbs the sample's noise, it never makes a copy
+/// measured under 95% alive healthy (32 of 34 is 94%).
+pub const FLEET_HEALTH_BOUND_FLOOR_PERMILLE: i32 = 950;
+
+/// z of the one-sided 90% Wilson bound [`sampled_healthy`] uses. Smallest
+/// healthy samples: 29 of 30, 38 of 40, 48 of 50, 57 of 60, 96 of 100 (a
+/// 95% bound would take 47 of 50 and 28 of 30, a lower line in practice).
+const FLEET_HEALTH_BOUND_Z: f64 = 1.282;
+
+/// The one-sided 90% Wilson upper bound of the alive share, from `present`
+/// of `answered` sampled articles (0.0 when nothing answered).
+pub fn wilson_upper(present: i32, answered: i32) -> f64 {
+    if answered <= 0 {
+        return 0.0;
+    }
+    let n = f64::from(answered);
+    let p = f64::from(present.clamp(0, answered)) / n;
+    let z2 = FLEET_HEALTH_BOUND_Z * FLEET_HEALTH_BOUND_Z;
+    let center = p + z2 / (2.0 * n);
+    let half = FLEET_HEALTH_BOUND_Z * (p * (1.0 - p) / n + z2 / (4.0 * n * n)).sqrt();
+    (center + half) / (1.0 + z2 / n)
+}
+
+/// Whether a probed copy is healthy, at least [`FLEET_HEALTHY_ALIVE_PERMILLE`]
+/// alive (the user's rule, unchanged), measured with the sample's own error:
+/// its share (`alive_permille`, -1 unknown) reaches the line, or, from
+/// [`FLEET_HEALTH_BOUND_MIN_SAMPLES`] answered articles, the one-sided 90%
+/// upper bound of `present` of `answered` does: the sample cannot tell the
+/// copy from one 97.5% alive. Soak r0002: the stored copies probed 48 of 50
+/// alive (upper bound 98.3%) and the RAR5 -m3 -hp copy 49 of 50; one dead
+/// article in fifty is noise, so all three are healthy and the order after
+/// health (ease, then kind) picks a stored one. Under 30 answers the share
+/// alone decides, as before; and never under 95% measured
+/// ([`FLEET_HEALTH_BOUND_FLOOR_PERMILLE`]).
+pub fn sampled_healthy(present: i32, answered: i32, alive_permille: i32) -> bool {
+    if alive_permille < 0 {
+        return false;
+    }
+    alive_permille >= FLEET_HEALTHY_ALIVE_PERMILLE
+        || (answered >= FLEET_HEALTH_BOUND_MIN_SAMPLES
+            && i64::from(present) * 1000 >= i64::from(FLEET_HEALTH_BOUND_FLOOR_PERMILLE) * i64::from(answered)
+            && wilson_upper(present, answered) * 1000.0 >= f64::from(FLEET_HEALTHY_ALIVE_PERMILLE))
+}
 
 /// `Fleet::Append` candidate ranking and copy interleaving.
 /// Healthy members (at least [`FLEET_HEALTHY_ALIVE_PERMILLE`] alive) come first,
@@ -752,6 +804,24 @@ pub fn rank_fleet_candidates(
     total_bytes: &[i64],
     kind: &[u8],
     locked: &[u8],
+    out_ranked: &mut [usize],
+) -> usize {
+    rank_fleet_candidates_with(has_error, same_as, dead, alive, total_bytes, kind, locked, None, out_ranked)
+}
+
+/// [`rank_fleet_candidates`], with each copy's healthy tier taken from
+/// `sampled` (1: healthy as [`sampled_healthy`] measures it) when given,
+/// instead of its share alone.
+#[allow(clippy::too_many_arguments)]
+pub fn rank_fleet_candidates_with(
+    has_error: &[u8],
+    same_as: &[i32],
+    dead: &[u8],
+    alive: &[i32],
+    total_bytes: &[i64],
+    kind: &[u8],
+    locked: &[u8],
+    sampled: Option<&[u8]>,
     out_ranked: &mut [usize],
 ) -> usize {
     let n = has_error
@@ -788,6 +858,8 @@ pub fn rank_fleet_candidates(
             3
         } else if alive[i] < 0 {
             2
+        } else if let Some(h) = sampled.and_then(|h| h.get(i)) {
+            u8::from(*h == 0) as i32
         } else if alive[i].saturating_mul(10) < FLEET_HEALTHY_ALIVE_PERMILLE {
             1
         } else {

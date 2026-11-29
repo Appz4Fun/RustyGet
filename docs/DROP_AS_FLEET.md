@@ -204,6 +204,29 @@ badge, and shows a kept donor's `DupeParked` the same way.
   bare or split media, then a stored archive, then a compressed archive or a
   7-Zip, then an encrypted one. Health still gates: a weak plain copy never
   leads a healthy one. The backups keep their order (twins first).
+  Measuring "at least 97.5% alive" (a measurement detail, not a change of the
+  rule or its order): a probe samples about 50 articles, so one dead article
+  more or less is noise. From 30 answered articles a copy counts as healthy
+  when its share reaches 97.5% or the one-sided 90% Wilson upper bound of its
+  sample does (`dupesearch_nzb::sampled_healthy`; the smallest healthy
+  samples are 29 of 30, 38 of 40, 48 of 50, 96 of 100; 47 of 50 is weak),
+  and never a sample under 95% alive;
+  with fewer answers the share alone decides. The intake (kind probe order,
+  ranking, early lead, end-of-probe choice) and the held copies' failover
+  order (`fleethold::failover_order`, from `DupeAliveSample`) measure it so;
+  the backup rescore, the rescue pick from history, the watch swap and the
+  NzbDir summary wording know only the share and use it alone.
+  Soak r0002: the stored copies probed 48 of 50 and the RAR5 -m3 -hp copy 49
+  of 50; only that one passed the bare share, led, could not be repaired, and
+  the release went through three primaries. Scenario `fleetleadlender`.
+- **A dead last RAR5 volume is placed by its par2 length.** The volume
+  rebuilt from a middle sibling comes out a few bytes longer than the real one
+  (rar 7 pads middle volumes with 7 or 8 zero bytes behind their end block),
+  so the size the nzb lists is checked against par2's length of the volume
+  when par2 has it (up to 10 bytes under the rebuilt size, at most 8 over:
+  `deadvolume::plan_with_last`). Soak r0002 (c03): listed 685335, par2
+  685335, rebuilt 685343; the volume was refused and par-check failed.
+  Scenario `deadlastvolume`.
 
 - **Alt identity without par2 (F11).** (a) A grouped fleet reads each copy's
   archive identity, the size and CRC32 of the video its last volume's header

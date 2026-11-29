@@ -130,6 +130,14 @@ pub trait VolumeFeed: Send + 'static {
     fn stand_in_given_up(&self, _path: &Path) -> bool {
         false
     }
+    /// True when held volume `path` was released because its repair completed it, also after
+    /// the holds were given up since (another volume's repair failed): its bytes on disk are
+    /// whole, and holes handed out for it earlier no longer stand (soak r0029: the copy path
+    /// after a fallback stopped at a volume stream repair had completed, keeping 45 MB of the
+    /// 52 MB extracted). A feed that does not track repairs says false.
+    fn released_repaired(&self, _path: &Path) -> bool {
+        false
+    }
     /// Asked only of a volume this feed handed out with holes: true once it was repaired in
     /// place and released while the download goes on (not given up). Its lost ranges can then be read back into the output at once,
     /// while extraction carries on, instead of after the whole set. A feed that does not track

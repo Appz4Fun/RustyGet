@@ -2647,6 +2647,10 @@ struct DirectUnpackHoldState {
     splice_wanted: bool,
     splice_unread: Vec<Vec<u8>>,
     splice: Option<SpliceTarget>,
+    /// Full paths of held volumes released because their repair completed them (stream
+    /// repair, a borrow or par2): whole on disk, also after a later repair of other volumes
+    /// failed and the holds were given up (see `DirectUnpackFeed::released_repaired`).
+    repaired: std::collections::HashSet<Vec<u8>>,
 }
 
 /// The member a splice completes (see [`direct_unpack_abandon_for_splice`]): a bare file beside
@@ -2801,6 +2805,19 @@ impl crate::progressive_unpack::VolumeFeed for DirectUnpackFeed {
             .is_some_and(|st| st.held.iter().any(|p| p == &full))
     }
 
+    fn released_repaired(&self, path: &std::path::Path) -> bool {
+        #[cfg(unix)]
+        let full = {
+            use std::os::unix::ffi::OsStrExt;
+            path.as_os_str().as_bytes().to_vec()
+        };
+        #[cfg(not(unix))]
+        let full = path.to_string_lossy().as_bytes().to_vec();
+        direct_unpack_holds()
+            .get(&self.nzb_id)
+            .is_some_and(|st| st.repaired.contains(&full))
+    }
+
     fn repaired(&self, path: &std::path::Path) -> bool {
         #[cfg(unix)]
         let full = {
@@ -2815,7 +2832,11 @@ impl crate::progressive_unpack::VolumeFeed for DirectUnpackFeed {
         release_declared_verified(self.nzb_id);
         direct_unpack_holds()
             .get(&self.nzb_id)
-            .is_some_and(|st| !st.abandoned && !st.held.iter().any(|p| p == &full))
+            .is_some_and(|st| {
+                !st.abandoned
+                    && !st.held.iter().any(|p| p == &full)
+                    && !st.splice_unread.iter().any(|p| p == &full)
+            })
     }
 
     fn growing(&mut self, path: &std::path::Path) -> Option<Arc<crate::livewrite::LiveVolume>> {
@@ -2972,6 +2993,7 @@ pub(crate) fn direct_unpack_hold(nzb_id: i32, full_path: &[u8]) {
     let st = map.entry(nzb_id).or_default();
     if !st.held.iter().any(|p| p == full_path) {
         st.held.push(full_path.to_vec());
+        st.repaired.remove(full_path);
     }
 }
 
@@ -2982,6 +3004,7 @@ pub(crate) fn direct_unpack_hold_with_holes(nzb_id: i32, full_path: &[u8], holes
     let st = map.entry(nzb_id).or_default();
     if !st.held.iter().any(|p| p == full_path) {
         st.held.push(full_path.to_vec());
+        st.repaired.remove(full_path);
     }
     if holes.is_empty() {
         st.holes.remove(full_path);
@@ -3023,6 +3046,7 @@ fn direct_unpack_rehold(nzb_id: i32, full_path: &[u8], holes: Vec<(u64, u64)>) -
     }
     if !st.held.iter().any(|p| p == full_path) {
         st.held.push(full_path.to_vec());
+        st.repaired.remove(full_path);
     }
     st.holes.insert(full_path.to_vec(), holes);
     true
@@ -3060,6 +3084,7 @@ pub(crate) fn direct_unpack_declare_damaged(nzb_id: i32, full_path: &[u8], holes
     }
     if !st.held.iter().any(|p| p == full_path) {
         st.held.push(full_path.to_vec());
+        st.repaired.remove(full_path);
     }
     if !st.declared.iter().any(|p| p == full_path) {
         st.declared.push(full_path.to_vec());
@@ -3690,6 +3715,7 @@ pub(crate) fn direct_unpack_release_path(full_path: &[u8]) -> bool {
             drop_offered(st, &path, settled.as_ref());
             st.holes.remove(&path);
             st.released.push(hold_path_filename(&path).to_vec());
+            st.repaired.insert(path.clone());
             if st.held.is_empty() {
                 st.awaiting_repair = false;
             }
@@ -3802,14 +3828,18 @@ pub(crate) fn direct_unpack_release_if_all(nzb_id: i32, complete: &[Vec<u8>]) ->
     true
 }
 
-/// Releases every held volume of download `nzb_id` (its repair succeeded).
-pub(crate) fn direct_unpack_release_all(nzb_id: i32) {
+/// Releases every held volume of download `nzb_id`: its repair succeeded (`repaired`), or only
+/// obfuscated files that never arrived are held (they may not be volumes; not repaired).
+pub(crate) fn direct_unpack_release_all(nzb_id: i32, repaired: bool) {
     let mut map = direct_unpack_holds();
     if let Some(st) = map.get_mut(&nzb_id) {
         let held = std::mem::take(&mut st.held);
         st.holes.clear();
         for path in held {
             st.released.push(hold_path_filename(&path).to_vec());
+            if repaired {
+                st.repaired.insert(path);
+            }
         }
         st.awaiting_repair = false;
         st.resumed_after_repair = true;
@@ -3898,6 +3928,7 @@ fn publish_live_holds(
             let done = settled.iter().find(|(p, _)| *p == path.as_slice()).and_then(|(_, v)| v.as_ref());
             drop_offered(state, &path, done);
             state.released.push(hold_path_filename(&path).to_vec());
+            state.repaired.insert(path);
             released += 1;
         }
     }
@@ -7257,6 +7288,43 @@ mod live_hold_tests {
     }
 
     #[test]
+    fn a_volume_its_repair_completed_stays_repaired_after_the_holds_are_given_up() {
+        use crate::progressive_unpack::VolumeFeed;
+        let dir = std::env::temp_dir().join(format!("rg-released-repaired-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (r05, r06) = (dir.join("movie.r05"), dir.join("movie.r06"));
+        let bytes = |p: &std::path::Path| p.to_string_lossy().as_bytes().to_vec();
+        let id = 917_341;
+        let feed = super::DirectUnpackFeed { nzb_id: id, expected_volumes: 13 };
+        super::direct_unpack_hold(id, &bytes(&r05));
+        super::direct_unpack_hold(id, &bytes(&r06));
+        assert!(!feed.released_repaired(&r05));
+        // soak r0029: stream repair completed r05; par2 then failed for r06 and the holds
+        // were given up for a splice
+        assert!(super::direct_unpack_release_path(&bytes(&r05)));
+        super::direct_unpack_abandon_for_splice(id);
+        assert!(feed.released_repaired(&r05));
+        assert!(!feed.released_repaired(&r06));
+        super::direct_unpack_forget_holds(id);
+        assert!(!feed.released_repaired(&r05));
+        // held again after its release (the extraction found it damaged after all): no longer
+        // repaired, also once the holds are given up
+        super::direct_unpack_hold(id, &bytes(&r05));
+        assert!(super::direct_unpack_release_path(&bytes(&r05)));
+        assert!(feed.released_repaired(&r05));
+        super::direct_unpack_hold(id, &bytes(&r05));
+        super::direct_unpack_abandon(id);
+        assert!(!feed.released_repaired(&r05));
+        super::direct_unpack_forget_holds(id);
+        // released with only absent stand-ins held: not repaired
+        super::direct_unpack_hold(id, &bytes(&r06));
+        super::direct_unpack_release_all(id, false);
+        assert!(!feed.released_repaired(&r06));
+        super::direct_unpack_forget_holds(id);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn a_volume_remembered_after_a_restart_is_held_until_repaired() {
         use crate::progressive_unpack::{VolumeFeed, VolumeView};
         let dir = std::env::temp_dir().join(format!("rg-remember-{}", std::process::id()));
@@ -7337,7 +7405,7 @@ mod live_hold_tests {
         assert!(!direct_unpack_late_damage_unclaimed(id));
         // Resumed by post-processing, or given up: never again.
         assert!(direct_unpack_declare_damaged(id, a, vec![(0, 10)]));
-        direct_unpack_release_all(id);
+        direct_unpack_release_all(id, true);
         assert!(direct_unpack_declare_damaged(id, a, vec![(0, 10)]));
         assert!(!direct_unpack_late_damage_unclaimed(id));
         direct_unpack_forget_holds(id);
@@ -7358,7 +7426,7 @@ mod live_hold_tests {
         // After the download: post-processing repairs it first.
         assert!(direct_unpack_awaiting_repair(id));
         assert!(direct_unpack_declared_damage(id));
-        direct_unpack_release_all(id);
+        direct_unpack_release_all(id, true);
         assert!(!direct_unpack_declared_damage(id));
         // Its repair stages are over: nothing would release a new hold, and the volume is
         // repaired already. Read back at once, not held.

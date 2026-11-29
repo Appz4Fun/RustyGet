@@ -2713,6 +2713,27 @@ impl NzbgetRsStreamRepairCtrl {
                 crate::postproc::forget_dead_volume_donor_confirmed(id, donor.id);
                 revoke_live_video_match(q.host, id, donor.id);
             }
+            // A splice's own match of a copy's video with the kept output stands for that copy's
+            // twins later in the pass: one that lent only part (its own articles lost past some
+            // point) hands the rest to its twin, which has none of the download's bytes around
+            // the holes left to compare (`known_same_video`). A check that differed forgets it.
+            // (Not when the whole file it completed failed its CRC32, nor for a copy labelled
+            // another video; a twin placed before it in the donor order has had its turn.)
+            if let (true, Some(id)) = (splice, confirmed_for) {
+                if session.donor_differed() || session.whole_proven() == Some(false) {
+                    crate::postproc::forget_dead_volume_donor_confirmed(id, donor.id);
+                    revoke_live_video_match(q.host, id, donor.id);
+                } else if let (Some(true), Some(size), false) =
+                    (session.donor_identity(), session.video_confirmed_size(), donor.other_video)
+                {
+                    crate::postproc::note_dead_volume_donor_confirmed_at(
+                        id,
+                        donor.id,
+                        size,
+                        confirmation_generation,
+                    );
+                }
+            }
             if let Some(ok) = session.whole_proven() {
                 // the copy's video matched the download's own output and the whole file its
                 // CRC32: an alt

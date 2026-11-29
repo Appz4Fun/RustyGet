@@ -5439,7 +5439,7 @@ def _log_text(t):
 
 
 def _failcont(daemon, t, name, backup, die, fleet=False, twin_label='DupeCopyKind', need_live=False,
-              primary='store', blocker=False):
+              primary='store', blocker=False, twin_finishes=False):
     """The ultimate goal (extract while downloading, 2026-11-25): a stored rar
     set of movie.mkv extracts while it downloads, and the primary dies at
     ``die`` (a fraction of its data: every article from there on is gone). Its
@@ -5495,7 +5495,15 @@ def _failcont(daemon, t, name, backup, die, fleet=False, twin_label='DupeCopyKin
     and is paused while its last volume is on the way (``_paused_blocker``), with one unpack
     slot (UnpackSlots=1): its waiting extraction must hold no slot, or the primary's direct
     unpack never runs and the primary fails over to its backup, downloaded whole (6790 XB
-    copy 02/05, X54)."""
+    copy 02/05, X54).
+
+    With ``twin_finishes`` (a splice, ``backup='alt'``) the backup lost every interior article
+    past three quarters of its data (its volume headers stay), and a twin of it (Backup2: the same files
+    and par2 index, so the same par2 fingerprint) waits in history behind it: the backup lends
+    what it holds and its twin the rest, with no failover and nothing fetched beyond the
+    splice's budget (soak r0029: the splice skipped the twin, content identity not confirmed,
+    and the download failed over to another copy, downloaded whole). Both carry a par2 index
+    there (failcont_m3store's backup has none)."""
     if not generators.HAVE_RAR:
         return (name, None, 'SKIP: rar not installed')
     if backup in ('lzma2', 'lzma2aes', 'norestart') and not generators.HAVE_7Z:
@@ -5506,6 +5514,7 @@ def _failcont(daemon, t, name, backup, die, fleet=False, twin_label='DupeCopyKin
     # its tag tells the scenarios apart
     tag += {'paes': 'p', 'm3': 'k', 'rar4': 'r'}.get(
         primary, 'h' if primary == 'aes' and backup not in ('aestwin', 'aesalt') else '')
+    tag += 't' if twin_finishes else ''
     password = 'fleet-pw 9' if backup == 'aes' else None
     primary_password = 'prim-pw 3' if primary in ('aes', 'paes') else None
     if backup == 'aestwin':
@@ -5610,10 +5619,28 @@ def _failcont(daemon, t, name, backup, die, fleet=False, twin_label='DupeCopyKin
         else:
             labels = [('DupeCopyKind', 'unborrowable')]
     donor_members = []
+    donor_total = sum(len(d) for _, d in donor_vols)
+    lose_from = int(donor_total * 0.75) if twin_finishes else donor_total
+    twin_members = []
+    off = 0
     for vname, data in donor_vols:
         rel = '%sB/%s' % (tag, vname)
         t.write_file(os.path.join('data', rel), data)
-        donor_members.append((rel, vname, len(data), donor_seg, set()))
+        parts = (len(data) + donor_seg - 1) // donor_seg
+        # interior articles only: its volume headers stay, so its map is built and it lends
+        lost = {p for p in range(2, parts) if off + (p - 1) * donor_seg >= lose_from}
+        donor_members.append((rel, vname, len(data), donor_seg, lost))
+        if twin_finishes:
+            rel2 = '%sC/%s' % (tag, vname)
+            t.write_file(os.path.join('data', rel2), data)
+            twin_members.append((rel2, vname, len(data), donor_seg, set()))
+        off += len(data)
+    if twin_finishes:
+        # the same par2 index on both: the same par2 fingerprint (DupeFiles), proven twins
+        tpar = generators.par2_index(donor_vols)
+        for d, mem in (('B', donor_members), ('C', twin_members)):
+            t.write_file(os.path.join('data', '%s%s/Other.par2' % (tag, d)), tpar)
+            mem.append(('%s%s/Other.par2' % (tag, d), 'Other.par2', len(tpar), donor_seg, set()))
     if backup in ('twin', 'aestwin'):
         t.write_file(os.path.join('data', '%sB/Show.par2' % tag), par)
         donor_members.append(('%sB/Show.par2' % tag, 'Show.par2', len(par), seg, set()))
@@ -5621,7 +5648,6 @@ def _failcont(daemon, t, name, backup, die, fleet=False, twin_label='DupeCopyKin
         bpar = generators.par2_index(donor_vols)
         t.write_file(os.path.join('data', '%sB/Other.par2' % tag), bpar)
         donor_members.append(('%sB/Other.par2' % tag, 'Other.par2', len(bpar), donor_seg, set()))
-    donor_total = sum(len(d) for _, d in donor_vols)
     off = 0
     _failcont_before.offsets = {}
     for vname, data in donor_vols:
@@ -5638,11 +5664,16 @@ def _failcont(daemon, t, name, backup, die, fleet=False, twin_label='DupeCopyKin
                       [g['NZBID'] for g in api.listgroups() if g['NZBName'] == 'Primary'])
     _ds_append(api, 'Backup', build_multi_nzb(donor_members, password=password), key, 90,
                paused=False, params=[{'Name': k, 'Value': v} for k, v in labels])
+    if twin_finishes:
+        _ds_append(api, 'Backup2', build_multi_nzb(twin_members, password=password), key, 80,
+                   paused=False, params=[{'Name': k, 'Value': v} for k, v in labels])
     if fleet:
         if _params(_wait_held(api, 'Backup')).get('DupeHeld') != 'yes':
             return (name, False, 'the backup was not held by its fleet')
     else:
         daemon.wait_history(api, 'Backup', timeout=60)
+        if twin_finishes:
+            daemon.wait_history(api, 'Backup2', timeout=60)
     started = time.time()
     primary_ids = [g['NZBID'] for g in api.listgroups() if g['NZBName'] == 'Primary']
     api.editqueue('GroupResume', 0, '', primary_ids)
@@ -5660,6 +5691,7 @@ def _failcont(daemon, t, name, backup, die, fleet=False, twin_label='DupeCopyKin
     ids = _failcont_requests(t)
     a_bytes, a_count, a_again, a_par_again = _failcont_bytes(ids, tag + 'A/')
     b_bytes, b_count, b_again, b_par_again = _failcont_bytes(ids, tag + 'B/')
+    c_bytes, c_count, c_again, _ = _failcont_bytes(ids, tag + 'C/')
     failed_over = _grep_log(t, 'Failing over Primary')
     cancelled = _grep_log(t, 'Cancelling direct unpack')
     backup_unpacks = _grep_log(t, 'Directly unpacking Backup') + _grep_log(t, 'Unpacking Backup')
@@ -5690,6 +5722,10 @@ def _failcont(daemon, t, name, backup, die, fleet=False, twin_label='DupeCopyKin
         # one for one: only the articles past the frontier, one straddling it
         header_articles = 0
     b_budget = int(donor_total * (1 - die)) + (header_articles + 2) * donor_seg
+    if twin_finishes:
+        # the twin reads its own volume headers for its map (OPEN ITEM: a twin's map is the
+        # backup's, its header articles need not be fetched again)
+        b_budget += header_articles * donor_seg
     if backup in ('rar5m3', 'rar5m3aes'):
         # a restart lands at a block start before the frontier: the plan fetches from the
         # estimate less a search region (zipfast SEED_SEARCH, 2 MiB) and a block
@@ -5707,7 +5743,7 @@ def _failcont(daemon, t, name, backup, die, fleet=False, twin_label='DupeCopyKin
     b_again_ok = 0 if backup in ('twin', 'aestwin', 'rar5m3', 'rar5m3aes', 'lzma2', 'lzma2aes') else 2
     # downloaded / payload: 1.0 is the movie once; a fallback that downloads the backup whole
     # after the primary died at `die` comes to about 1 + die
-    ratio = (a_bytes + b_bytes) / float(len(movie))
+    ratio = (a_bytes + b_bytes + c_bytes) / float(len(movie))
     flip = primary in ('paes', 'm3', 'rar4') or (primary == 'aes' and backup != 'aestwin')
     if flip and not FLIP_CONTINUE.get(name):
         # OPEN ITEM (flip-continue, docs/DROP_AS_FLEET.md): the primary's own container cannot
@@ -5721,8 +5757,14 @@ def _failcont(daemon, t, name, backup, die, fleet=False, twin_label='DupeCopyKin
         # plus its headers and a few articles (a restart: its search region), the primary is
         # never fetched twice and the movie is byte-identical
         ok = (integ and winner == 'Primary' and a_again == 0 and b_again <= b_again_ok and failed_over == 0
-              and used_direct == 1 and backup_unpacks == 0 and b_bytes <= b_budget
+              and used_direct == 1 and backup_unpacks == 0 and b_bytes + c_bytes <= b_budget
               and _grep_log(t, 'Spliced the video of Backup') >= 1)
+        if twin_finishes:
+            # each lent: the backup what it holds, its twin the rest, neither twice; the twin's
+            # video was not refused for want of a check
+            ok = (ok and b_count > 0 and c_count > 0 and c_again <= b_again_ok
+                  and _grep_log(t, 'from duplicate Backup2') >= 1
+                  and _grep_log(t, 'of duplicate Backup2 for') == 0)
         if primary == 'rar4':
             # the volume in front of the dead one lost its end block with its data: once the
             # borrow made the data whole, zipfast rebuilt the block (its data CRC from the
@@ -5780,11 +5822,13 @@ def _failcont(daemon, t, name, backup, die, fleet=False, twin_label='DupeCopyKin
             'winner=%s primary=%s backup=%s secs=%.1f primary_served=%d/%d B (%d articles, %d again, '
             'par2 %d again) backup_served=%d B of %d (budget %d, %d articles, %d again, par2 %d again) '
             'twin_before_frontier=%d failover_logs=%d du_cancelled=%d du_ok=%d used_direct=%d '
-            'backup_unpacks=%d extracted_ok=%s restarts=%d as_written_mb=%s continued=%d ratio=%.3f%s'
+            'backup_unpacks=%d extracted_ok=%s restarts=%d as_written_mb=%s continued=%d ratio=%.3f%s%s'
             % (winner, hp['Status'], hb['Status'], elapsed, a_bytes, total, a_count, a_again, a_par_again,
                b_bytes, donor_total, b_budget, b_count, b_again, b_par_again, b_before, failed_over, cancelled,
                du_ok, used_direct, backup_unpacks, integ, restarts, as_written, continued, ratio,
-               '' if caught_up is None else ' caught_up=%s' % caught_up))
+               '' if caught_up is None else ' caught_up=%s' % caught_up,
+               ' twin_served=%d B (%d articles, %d again)' % (c_bytes, c_count, c_again)
+               if twin_finishes else ''))
 
 
 def _failcont_catch_up(t, api, primary_ids, names, bound=120):
@@ -6097,6 +6141,7 @@ def _rar5_volumes_args(inner_name, data, volume_size, args, workdir):
 FLIP_CONTINUE = {
     'failcont_hpstore': 'splice',
     'failcont_m3store': 'splice',
+    'failcont_splicetwin': 'splice',
     'failcont_aesalt': 'splice',
     'failcont_rar4last': 'splice',
     'failcont_paesstore': 'splice',
@@ -6124,6 +6169,13 @@ def scenario_failcont_hpstore(daemon, t):
 def scenario_failcont_m3store(daemon, t):
     """A compressed RAR5 (-m3) set dies at half: a stored alt continues it."""
     return _failcont(daemon, t, 'failcont_m3store', 'alt', 0.50, primary='m3')
+
+
+def scenario_failcont_splicetwin(daemon, t):
+    """failcont_m3store whose stored alt lost every article past three quarters of its data:
+    it lends what it holds and its twin (the same files and par2 index) finishes the splice,
+    with no failover and nothing fetched beyond the splice's budget (soak r0029)."""
+    return _failcont(daemon, t, 'failcont_splicetwin', 'alt', 0.50, primary='m3', twin_finishes=True)
 
 
 def scenario_failcont_rar4last(daemon, t):
@@ -18911,6 +18963,7 @@ SCENARIOS = {
     'failcont_paesm3': scenario_failcont_paesm3,
     'failcont_hpstore': scenario_failcont_hpstore,
     'failcont_m3store': scenario_failcont_m3store,
+    'failcont_splicetwin': scenario_failcont_splicetwin,
     'failcont_rar4last': scenario_failcont_rar4last,
     'failcont_lzma2': scenario_failcont_lzma2,
     'failcont_lzma2aes': scenario_failcont_lzma2aes,
@@ -19499,6 +19552,7 @@ SCENARIO_OPTIONS = {
     'failcont_paesm3': PROD_OPTIONS + ['DownloadRate=4000'],
     'failcont_hpstore': PROD_OPTIONS + ['DownloadRate=4000'],
     'failcont_m3store': PROD_OPTIONS + ['DownloadRate=4000'],
+    'failcont_splicetwin': PROD_OPTIONS + ['DownloadRate=4000'],
     'failcont_rar4last': PROD_OPTIONS + ['DownloadRate=4000'],
     'failcont_lzma2': PROD_OPTIONS + ['DownloadRate=4000'],
     'failcont_lzma2aes': PROD_OPTIONS + ['DownloadRate=4000'],
@@ -19587,7 +19641,7 @@ def _promote_fallback(options, mode):
 FALLBACK_MODE_BOUND = {'livegate', 'streamrestartcredit', 'wholefilerestart', 'wholefilestale'}
 # scenarios that read nserv's request log (nserv.log)
 CAPTURE_REQUESTS = {'repost', 'repairbudget', 'repairbudgettwin', 'repairbudgetsplit', 'repairbudgetsamesize', 'diskfullrestart', 'cachecommitfull', 'interdirbudget', 'interdirbudgetprio', 'altfetchonce', 'wholefileproofcost', 'dropnzbdir', 'fleetstaysqueued', 'fleetprimaryfirst'} | {
-    'failcont_twin25', 'failcont_twin50', 'failcont_twin90', 'failcont_alt25', 'failcont_alt50', 'failcont_altlive', 'failcont_alt90', 'failcont_aes25', 'failcont_aes50', 'failcont_aes90', 'failcont_compressed', 'failcont_othervideo', 'failcont_twinlabel', 'failcont_fleettwin', 'failcont_fleetalt', 'failcont_fleetaes', 'failcont_aestwin', 'failcont_aesalt', 'failcont_rar5m3', 'failcont_rar5m3aes', 'failcont_rar5m3other', 'failcont_lzma2', 'failcont_lzma2aes', 'failcont_norestart', 'weakswitchalt', 'weakswitchtwin', 'weakswitchaes', 'weakswitchm3', 'failcont_aescontainer', 'failcont_alt25busy'} | {'failcont_paesstore', 'failcont_paesm3', 'failcont_hpstore', 'failcont_m3store', 'failcont_rar4last'}
+    'failcont_twin25', 'failcont_twin50', 'failcont_twin90', 'failcont_alt25', 'failcont_alt50', 'failcont_altlive', 'failcont_alt90', 'failcont_aes25', 'failcont_aes50', 'failcont_aes90', 'failcont_compressed', 'failcont_othervideo', 'failcont_twinlabel', 'failcont_fleettwin', 'failcont_fleetalt', 'failcont_fleetaes', 'failcont_aestwin', 'failcont_aesalt', 'failcont_rar5m3', 'failcont_rar5m3aes', 'failcont_rar5m3other', 'failcont_lzma2', 'failcont_lzma2aes', 'failcont_norestart', 'weakswitchalt', 'weakswitchtwin', 'weakswitchaes', 'weakswitchm3', 'failcont_aescontainer', 'failcont_alt25busy'} | {'failcont_paesstore', 'failcont_paesm3', 'failcont_hpstore', 'failcont_m3store', 'failcont_rar4last', 'failcont_splicetwin'}
 # extra nserv arguments per scenario (-w: response latency in ms)
 SCENARIO_NSERV_ARGS = {'diskfullrestart': ['-w', '300'], 'cachecommitfull': ['-w', '100'], 'interdirbudget': ['-w', '2000'], 'interdirbudgetprio': ['-w', '2000'], 'streamtimeoutwrites': ['-w', '800'], 'fleetslowprobe': ['-x', '2000'], 'fleetprobespeed': ['-w', '300'], 'fleetprobebusy': ['-w', '300'], 'fleetprobehealthfail': ['-w', '800'], 'finaldeletemidway': ['-w', '300'], 'finaldeleterestart': ['-w', '300'], 'restartmidway': ['-w', '300'], 'xpacklatency': ['-w', '1000'], 'xpack7zmanyvols': ['-w', '300'], 'xpackrarmanyvols': ['-w', '300'], 'deadpickprobe': ['-w', '500'], 'deadpickafterreload': ['-w', '500'],
                        'deadpickpartial': ['-w', '100'], 'deadpickstray': ['-w', '500'], 'forcefailover': ['-w', '500'], 'copybackup': ['-w', '500'], 'copyoffailed': ['-w', '500'], 'deaddownloadstray2': ['-w', '300'], 'deaddownloadrestart': ['-w', '300'], 'deadbackupsonly': ['-w', '500'], 'backuporder': ['-w', '500'], 'deaddownloadlate': ['-w', '300'], 'deadpickservers': ['-w', '200'],

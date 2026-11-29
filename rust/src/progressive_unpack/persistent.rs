@@ -512,7 +512,9 @@ struct RememberedHoles {
 impl VolumeFeed for RememberedHoles {
     fn volume(&mut self, path: &Path) -> VolumeView {
         match self.inner.volume(path) {
-            VolumeView::Ready { holes } if holes.is_empty() && !self.repaired => {
+            VolumeView::Ready { holes }
+                if holes.is_empty() && !self.repaired && !self.inner.released_repaired(path) =>
+            {
                 VolumeView::Ready {
                     holes: self.holes.get(path).cloned().unwrap_or_default(),
                 }
@@ -551,6 +553,9 @@ impl VolumeFeed for RememberedHoles {
     }
     fn stand_in_given_up(&self, path: &Path) -> bool {
         self.inner.stand_in_given_up(path)
+    }
+    fn released_repaired(&self, path: &Path) -> bool {
+        self.inner.released_repaired(path)
     }
     fn repaired(&self, path: &Path) -> bool {
         self.inner.repaired(path)
@@ -2233,6 +2238,32 @@ fn the_fallback_feed_passes_a_given_up_stand_in_through() {
     };
     assert!(feed.stand_in_given_up(Path::new("x.part2.rar")));
     assert!(!feed.stand_in_given_up(Path::new("x.part3.rar")));
+}
+
+#[cfg(test)]
+#[test]
+fn the_fallback_feed_forgets_the_holes_of_a_volume_its_repair_completed() {
+    struct Repaired;
+    impl VolumeFeed for Repaired {
+        fn volume(&mut self, _path: &Path) -> VolumeView {
+            VolumeView::Ready { holes: Vec::new() }
+        }
+        fn released_repaired(&self, path: &Path) -> bool {
+            path == Path::new("x.r05")
+        }
+    }
+    // soak r0029: stream repair completed x.r05, then par2 failed for x.r06 and the holds were
+    // given up; the copy path must read x.r05 whole and stop only at x.r06
+    let hole = vec![(1000, 640_000)];
+    let mut feed = RememberedHoles {
+        inner: Box::new(Repaired),
+        holes: [(PathBuf::from("x.r05"), hole.clone()), (PathBuf::from("x.r06"), hole.clone())]
+            .into_iter()
+            .collect(),
+        repaired: false,
+    };
+    assert!(matches!(feed.volume(Path::new("x.r05")), VolumeView::Ready { holes } if holes.is_empty()));
+    assert!(matches!(feed.volume(Path::new("x.r06")), VolumeView::Ready { holes } if holes == hole));
 }
 
 #[cfg(test)]

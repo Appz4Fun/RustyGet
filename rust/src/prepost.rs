@@ -2680,7 +2680,7 @@ impl NzbgetRsPrePostProcessor {
             host.nzb_print_message(nzb.ptr, MK_INFO, &msg);
             host.post_set_int(post_ptr, crate::queuesubsys_host::POST_INT_WORKING, 1);
             if repaired || stand_ins_only {
-                crate::postproc::direct_unpack_release_all(nzb.id);
+                crate::postproc::direct_unpack_release_all(nzb.id, repaired);
             } else if splice_possible(&opts, &nzb)
                 // a copy its fleet holds is a donor: its extraction is stopped (`hold_host`)
                 && !crate::fleethold::is_held(host, nzb.ptr)

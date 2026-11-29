@@ -5469,9 +5469,9 @@ def _failcont(daemon, t, name, backup, die, fleet=False, twin_label='DupeCopyKin
     copy 02/05, X54)."""
     if not generators.HAVE_RAR:
         return (name, None, 'SKIP: rar not installed')
-    if backup in ('lzma2', 'norestart') and not generators.HAVE_7Z:
+    if backup in ('lzma2', 'lzma2aes', 'norestart') and not generators.HAVE_7Z:
         return (name, None, 'SKIP: 7z not installed')
-    tag = 'fc' + {'aestwin': 'w', 'aesalt': 'x', 'rar5m3': 'm', 'rar5m3aes': 'q', 'lzma2': 'l', 'norestart': 'n'}.get(
+    tag = 'fc' + {'aestwin': 'w', 'aesalt': 'x', 'rar5m3': 'm', 'rar5m3aes': 'q', 'lzma2': 'l', 'lzma2aes': 'y', 'norestart': 'n'}.get(
         backup, backup[0])
     # a primary the dead-volume borrow cannot rebuild as its own container (flip-continue):
     # its tag tells the scenarios apart
@@ -5485,10 +5485,16 @@ def _failcont(daemon, t, name, backup, die, fleet=False, twin_label='DupeCopyKin
         password = 'alt-pw 7'
     elif backup == 'rar5m3aes':
         password = 'alt-pw 8'
+    elif backup == 'lzma2aes':
+        password = 'alt-pw 9'
     seg = 50_000
     # a 7z LZMA2 coder stores incompressible chunks raw (borrowed by range, not restarted):
     # its movie compresses, so the frontier lies in LZMA chunks
-    movie = _text_payload(15_000_000, 25110) if backup == 'lzma2' else _payload(15_000_000, 25110)
+    # (the 7zAES alt holds video-like bytes, which LZMA2 keeps about their size: the frontier's
+    # packed position lies past zipfast's 4 MiB search region, so the restart's fetch starts
+    # inside the folder and its first block is the CBC IV)
+    movie = (_text_payload(15_000_000, 25110) if backup == 'lzma2'
+             else _payload(15_000_000, 25110))
     # RAR5, as current releases are: a dead last volume of a RAR 1.5-4 set cannot be rebuilt
     # (its header stores the whole file's checksum; deadvolume::synthesize_frame)
     with tempfile.TemporaryDirectory(prefix='fc-') as workdir:
@@ -5528,13 +5534,16 @@ def _failcont(daemon, t, name, backup, die, fleet=False, twin_label='DupeCopyKin
         # as a fleet's intake and TwinCheck label it (another container, the same video)
         labels = ([('DupeCopyKind', 'borrowable'), ('DupeVideo', 'same'), ('DupeKind', 'alt')]
                   if backup == 'alt' else [('DupeKind', 'container')])
-    elif backup in ('lzma2', 'norestart'):
+    elif backup in ('lzma2', 'lzma2aes', 'norestart'):
         with tempfile.TemporaryDirectory(prefix='fc-') as workdir:
             with open(os.path.join(workdir, 'movie.mkv'), 'wb') as f:
                 f.write(movie)
             import subprocess as _sp
-            _sp.run([generators.SEVENZIP_PATH, 'a', '-bd', '-m0=' + ('LZMA2' if backup == 'lzma2' else 'BZip2'),
-                     '-v5000000b', 'out.7z', 'movie.mkv'], cwd=workdir, check=True, capture_output=True)
+            # the 7zAES one in 1 MiB LZMA2 blocks (two threads): restart points all through it
+            method = {'norestart': 'BZip2', 'lzma2aes': 'LZMA2:d=1m:c=1m'}.get(backup, 'LZMA2')
+            _sp.run([generators.SEVENZIP_PATH, 'a', '-bd', '-m0=' + method,
+                     '-v5000000b'] + (['-p' + password, '-mmt=2'] if backup == 'lzma2aes' else [])
+                    + ['out.7z', 'movie.mkv'], cwd=workdir, check=True, capture_output=True)
             outs = sorted(n for n in os.listdir(workdir) if n.startswith('out.7z.'))
             enc = [open(os.path.join(workdir, n), 'rb').read() for n in outs]
         donor_vols = [('Other.7z.%03d' % (i + 1), d) for i, d in enumerate(enc)]
@@ -5656,7 +5665,7 @@ def _failcont(daemon, t, name, backup, die, fleet=False, twin_label='DupeCopyKin
         # a restart lands at a block start before the frontier: the plan fetches from the
         # estimate less a search region (zipfast SEED_SEARCH, 2 MiB) and a block
         b_budget += 3_000_000
-    elif backup == 'lzma2':
+    elif backup in ('lzma2', 'lzma2aes'):
         # the chunk framing is walked from the folder's start (every chunk header before
         # the frontier: each article before it is read once for them), then the folder
         # from the restart chunk to its end; never twice, never extracted from its start
@@ -5666,7 +5675,7 @@ def _failcont(daemon, t, name, backup, die, fleet=False, twin_label='DupeCopyKin
     # may sample one of its volumes of about a damaged volume's size; a sample batch it cancels
     # drops the articles in flight, which the borrow then fetches again (two at most here).
     # A restarted (compressed) alt is read by its decoder only: never twice.
-    b_again_ok = 0 if backup in ('twin', 'aestwin', 'rar5m3', 'rar5m3aes', 'lzma2') else 2
+    b_again_ok = 0 if backup in ('twin', 'aestwin', 'rar5m3', 'rar5m3aes', 'lzma2', 'lzma2aes') else 2
     # downloaded / payload: 1.0 is the movie once; a fallback that downloads the backup whole
     # after the primary died at `die` comes to about 1 + die
     ratio = (a_bytes + b_bytes) / float(len(movie))
@@ -5682,14 +5691,14 @@ def _failcont(daemon, t, name, backup, die, fleet=False, twin_label='DupeCopyKin
         # past it is spliced into the output; the alt serves at most what lies past the frontier
         # plus its headers and a few articles (a restart: its search region), the primary is
         # never fetched twice and the movie is byte-identical
-        if primary == 'rar4':
-            # OPEN ITEM (zipfast: RAR 1.5-4 header rebuild): the dead last volume is first
-            # borrowed for the container route, which cannot finish (the volume in front lost its
-            # end block); those bytes count once more before the splice reads them from memory
-            b_budget += int(donor_total * (1 - die))
         ok = (integ and winner == 'Primary' and a_again == 0 and b_again <= b_again_ok and failed_over == 0
               and used_direct == 1 and backup_unpacks == 0 and b_bytes <= b_budget
               and _grep_log(t, 'Spliced the video of Backup') >= 1)
+        if primary == 'rar4':
+            # the volume in front of the dead one lost its end block with its data: once the
+            # borrow made the data whole, zipfast rebuilt the block (its data CRC from the
+            # volume), so extraction read through it and the splice starts at the dead volume
+            ok = ok and _grep_log(t, 'Rebuilt the end block of Show.part14.rar') >= 1
     elif backup in ('compressed', 'norestart'):
         ok = (integ and winner == 'Backup' and failed_over == 1 and
               _grep_log(t, 'cannot continue the extraction of Primary') >= 1)
@@ -5721,6 +5730,18 @@ def _failcont(daemon, t, name, backup, die, fleet=False, twin_label='DupeCopyKin
               and du_ok == 1 and used_direct == 1 and a_again == 0 and b_again <= b_again_ok
               and b_bytes <= b_budget and b_before == 0 and restarts == 0
               and (not need_live or as_written > 0))
+        if backup in ('lzma2', 'lzma2aes'):
+            # the alt's LZMA2 decoder was restarted near the frontier (under 7zAES: from the
+            # decrypted chunks), never extracted from the folder's start
+            ok = ok and _grep_log(t, 'Restarted the LZMA2 decoder of backup Backup') >= 1
+            if backup == 'lzma2aes':
+                # restarted inside the folder, decoding only from there to the end (its packed
+                # bytes about the video's size, the fetch began past the folder's first block)
+                runs = re.findall(r'Restarted the LZMA2 decoder of backup Backup at (\d+) '
+                                  r'\(frontier \d+\): read [\d.]+ MB of it, decoded ([\d.]+) MB',
+                                  _log_text(t))
+                ok = (ok and bool(runs) and min(int(a) for a, _ in runs) > 0
+                      and max(float(m) for _, m in runs) * 1e6 < 0.7 * len(movie))
     if blocker:
         # the blocker stayed paused in the queue all through, its direct unpack not stopped
         blocker_state = _paused_state(api, 'Blocker')
@@ -6088,6 +6109,13 @@ def scenario_failcont_rar5m3other(daemon, t):
 
 def scenario_failcont_lzma2(daemon, t):
     return _failcont(daemon, t, 'failcont_lzma2', 'lzma2', 0.50)
+
+
+def scenario_failcont_lzma2aes(daemon, t):
+    """failcont_lzma2 with the alt's folder 7zAES-encrypted (7z -p, password in its nzb):
+    zipfast walks its chunk headers through the password (`for_folder_decrypted`) and the
+    restart's packed bytes are decrypted, the block before them as their IV."""
+    return _failcont(daemon, t, 'failcont_lzma2aes', 'lzma2aes', 0.50)
 
 
 def scenario_failcont_norestart(daemon, t):
@@ -18393,6 +18421,7 @@ SCENARIOS = {
     'failcont_m3store': scenario_failcont_m3store,
     'failcont_rar4last': scenario_failcont_rar4last,
     'failcont_lzma2': scenario_failcont_lzma2,
+    'failcont_lzma2aes': scenario_failcont_lzma2aes,
     'failcont_norestart': scenario_failcont_norestart,
     'failcont_othervideo': scenario_failcont_othervideo,
     'failcont_aescontainer': scenario_failcont_aescontainer,
@@ -18967,6 +18996,7 @@ SCENARIO_OPTIONS = {
     'failcont_m3store': PROD_OPTIONS + ['DownloadRate=4000'],
     'failcont_rar4last': PROD_OPTIONS + ['DownloadRate=4000'],
     'failcont_lzma2': PROD_OPTIONS + ['DownloadRate=4000'],
+    'failcont_lzma2aes': PROD_OPTIONS + ['DownloadRate=4000'],
     'failcont_norestart': PROD_OPTIONS + ['DownloadRate=4000'],
     'failcont_othervideo': PROD_OPTIONS + ['DownloadRate=4000'],
     'failcont_aescontainer': PROD_OPTIONS + ['DownloadRate=4000'],
@@ -19051,7 +19081,7 @@ def _promote_fallback(options, mode):
 FALLBACK_MODE_BOUND = {'livegate', 'streamrestartcredit', 'wholefilerestart', 'wholefilestale'}
 # scenarios that read nserv's request log (nserv.log)
 CAPTURE_REQUESTS = {'repost', 'repairbudget', 'repairbudgettwin', 'repairbudgetsplit', 'repairbudgetsamesize', 'diskfullrestart', 'cachecommitfull', 'interdirbudget', 'interdirbudgetprio', 'altfetchonce', 'wholefileproofcost', 'dropnzbdir', 'fleetstaysqueued', 'fleetprimaryfirst'} | {
-    'failcont_twin25', 'failcont_twin50', 'failcont_twin90', 'failcont_alt25', 'failcont_alt50', 'failcont_altlive', 'failcont_alt90', 'failcont_aes25', 'failcont_aes50', 'failcont_aes90', 'failcont_compressed', 'failcont_othervideo', 'failcont_twinlabel', 'failcont_fleettwin', 'failcont_fleetalt', 'failcont_fleetaes', 'failcont_aestwin', 'failcont_aesalt', 'failcont_rar5m3', 'failcont_rar5m3aes', 'failcont_rar5m3other', 'failcont_lzma2', 'failcont_norestart', 'weakswitchalt', 'weakswitchtwin', 'weakswitchaes', 'weakswitchm3', 'failcont_aescontainer', 'failcont_alt25busy'} | {'failcont_paesstore', 'failcont_paesm3', 'failcont_hpstore', 'failcont_m3store', 'failcont_rar4last'}
+    'failcont_twin25', 'failcont_twin50', 'failcont_twin90', 'failcont_alt25', 'failcont_alt50', 'failcont_altlive', 'failcont_alt90', 'failcont_aes25', 'failcont_aes50', 'failcont_aes90', 'failcont_compressed', 'failcont_othervideo', 'failcont_twinlabel', 'failcont_fleettwin', 'failcont_fleetalt', 'failcont_fleetaes', 'failcont_aestwin', 'failcont_aesalt', 'failcont_rar5m3', 'failcont_rar5m3aes', 'failcont_rar5m3other', 'failcont_lzma2', 'failcont_lzma2aes', 'failcont_norestart', 'weakswitchalt', 'weakswitchtwin', 'weakswitchaes', 'weakswitchm3', 'failcont_aescontainer', 'failcont_alt25busy'} | {'failcont_paesstore', 'failcont_paesm3', 'failcont_hpstore', 'failcont_m3store', 'failcont_rar4last'}
 # extra nserv arguments per scenario (-w: response latency in ms)
 SCENARIO_NSERV_ARGS = {'diskfullrestart': ['-w', '300'], 'cachecommitfull': ['-w', '100'], 'interdirbudget': ['-w', '2000'], 'interdirbudgetprio': ['-w', '2000'], 'streamtimeoutwrites': ['-w', '800'], 'fleetslowprobe': ['-x', '2000'], 'fleetprobespeed': ['-w', '300'], 'fleetprobebusy': ['-w', '300'], 'fleetprobehealthfail': ['-w', '800'], 'finaldeletemidway': ['-w', '300'], 'finaldeleterestart': ['-w', '300'], 'restartmidway': ['-w', '300'], 'xpacklatency': ['-w', '1000'], 'xpack7zmanyvols': ['-w', '300'], 'xpackrarmanyvols': ['-w', '300'], 'deadpickprobe': ['-w', '500'], 'deadpickafterreload': ['-w', '500'],
                        'deadpickpartial': ['-w', '100'], 'deadpickstray': ['-w', '500'], 'forcefailover': ['-w', '500'], 'copybackup': ['-w', '500'], 'copyoffailed': ['-w', '500'], 'deaddownloadstray2': ['-w', '300'], 'deaddownloadrestart': ['-w', '300'], 'deadbackupsonly': ['-w', '500'], 'backuporder': ['-w', '500'], 'deaddownloadlate': ['-w', '300'], 'deadpickservers': ['-w', '200'],

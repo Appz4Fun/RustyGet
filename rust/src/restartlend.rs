@@ -22,8 +22,8 @@
 //!
 //! What this does not restart, it says why (the failover then starts the backup from its first
 //! byte, as before): another coder (RAR 4.x compressed, ZIP Deflate, 7z BZip2/PPMd/... restart
-//! only at their start), 7zAES under LZMA2 (RAR5 AES under compression is decrypted on the
-//! way, its key derived once), a later member of a RAR solid
+//! only at their start; RAR5 AES under compression and 7zAES under LZMA2 are decrypted on the
+//! way), a later member of a RAR solid
 //! stream, a member with no CRC32 to prove the output, and an LZMA2 rest larger than
 //! [`LZMA2_MAX_REST`] (zipfast decodes it in one buffer).
 
@@ -270,8 +270,16 @@ pub fn restart(
     }
     let member = &map.members[index];
     // Under RAR5 AES the packed bytes are decrypted on the way (the key is derived once, from
-    // the member's salt and the password its nzb carries); 7zAES under LZMA2 is not restarted.
-    let cipher = if restart.encrypted {
+    // the member's salt and the password its nzb carries); so are 7zAES-over-LZMA2 ones (the
+    // folder's 7zAES parameters and the password; zipfast walks the chunk headers through it).
+    let aes7_password = if restart.encrypted && restart.layer == Layer::SevenZipLzma2 {
+        Some(backup.password.ok_or_else(|| {
+            "its compressed folder is encrypted (7zAES) and its nzb carries no password".to_string()
+        })?)
+    } else {
+        None
+    };
+    let cipher = if restart.encrypted && aes7_password.is_none() {
         match (&member.cipher, backup.password) {
             (
                 Some(zipfast::map::CipherParams::Rar5 {
@@ -297,7 +305,7 @@ pub fn restart(
             }
             _ => {
                 return Err(
-                    "its compressed member is encrypted with a cipher a restart does not decrypt (7zAES)"
+                    "its compressed member is encrypted with a cipher a restart does not decrypt"
                         .into(),
                 )
             }
@@ -340,7 +348,15 @@ pub fn restart(
             &mut out,
         )?,
         _ => lzma2(
-            backup, &reads, &map, index, target, frontier, known, &mut out,
+            backup,
+            &reads,
+            &map,
+            index,
+            target,
+            frontier,
+            aes7_password,
+            known,
+            &mut out,
         )?,
     };
     let decoded_crc = out
@@ -738,6 +754,7 @@ fn lzma2(
     index: usize,
     target: u64,
     frontier: u64,
+    password: Option<&str>,
     known: &mut dyn FnMut(u64, &mut [u8]) -> bool,
     out: &mut OutputFile,
 ) -> Result<(u64, bool), String> {
@@ -749,7 +766,29 @@ fn lzma2(
         .folders
         .get(slot.index as usize)
         .ok_or_else(|| "its folder is not in the map".to_string())?;
-    let plan = open_at(map, index, target, &OpenAtOptions::default()).map_err(|e| e.to_string())?;
+    // 7zAES over LZMA2: the folder's key for the packed bytes fetched; the plan's fetch starts
+    // on a block, and a fetch not at the folder's start begins with the block that is its IV
+    let aes = match (password, &folder.cipher) {
+        (None, _) => None,
+        (
+            Some(pw),
+            Some(zipfast::map::CipherParams::SevenZipAes {
+                num_cycles_power,
+                salt,
+                iv,
+            }),
+        ) => {
+            let key = zipfast::crypto::derive_7z_key(pw, salt, *num_cycles_power)
+                .ok_or_else(|| "its 7zAES key could not be derived".to_string())?;
+            Some((key, *iv))
+        }
+        (Some(_), _) => return Err("its folder's 7zAES parameters are not in the map".into()),
+    };
+    let options = OpenAtOptions {
+        decrypted_walk: aes.is_some(),
+        ..OpenAtOptions::default()
+    };
+    let plan = open_at(map, index, target, &options).map_err(|e| e.to_string())?;
     let Start::Lzma2 {
         folder_target,
         donor,
@@ -760,8 +799,9 @@ fn lzma2(
         return Err("the restart plan is not an LZMA2 one".into());
     };
     let packed_len: u64 = folder.pack_sizes.iter().sum();
-    // held at once: the packed rest, the decoded rest and the dictionary's window
-    let rest = (packed_len - plan.fetch_from)
+    // held at once: the packed rest (twice while 7zAES decrypts it), the decoded rest and the
+    // dictionary's window
+    let rest = (packed_len - plan.fetch_from) * if aes.is_some() { 2 } else { 1 }
         + (folder.unpacked_size - folder_target)
         + (folder_target - donor.start.min(folder_target));
     if rest > LZMA2_MAX_REST {
@@ -776,19 +816,33 @@ fn lzma2(
     reads.set_limit(limit);
     let first_name =
         std::ffi::OsString::from(String::from_utf8_lossy(backup.first_name).into_owned());
-    let mut builder = Lzma2IndexBuilder::for_folder(
-        Box::new(reads.volumes()),
-        folder,
-        first_name,
-        Lzma2IndexOptions::default(),
-    )
+    let mut builder = match password {
+        Some(pw) => Lzma2IndexBuilder::for_folder_decrypted(
+            Box::new(reads.volumes()),
+            folder,
+            first_name,
+            pw,
+            Lzma2IndexOptions::default(),
+        ),
+        None => Lzma2IndexBuilder::for_folder(
+            Box::new(reads.volumes()),
+            folder,
+            first_name,
+            Lzma2IndexOptions::default(),
+        ),
+    }
     .map_err(|e| e.to_string())?;
     let index_walked =
         drive(backup, reads, |cx| builder.poll_index(cx))?.map_err(|e| e.to_string())?;
     reads.set_limit(None);
-    let mut packed_from = plan.fetch_from;
-    let mut packed = vec![0u8; (packed_len - packed_from) as usize];
-    read_stream(backup, reads, &plan.spans, packed_from, &mut packed)?;
+    // the packed bytes as fetched (ciphertext under 7zAES) from `raw_from`, and as decoded
+    // (only one copy is kept: under 7zAES, of the ciphertext only its first block, the IV of
+    // the bytes after it, which a retry from further back decrypts again)
+    let mut raw_from = plan.fetch_from;
+    let mut raw = vec![0u8; (packed_len - raw_from) as usize];
+    read_stream(backup, reads, &plan.spans, raw_from, &mut raw)?;
+    let mut first_block = first_block(aes.as_ref(), raw_from, &raw);
+    let (mut packed_from, mut packed) = lzma2_plain(aes.as_ref(), raw_from, raw)?;
     // Folder output before the target as the dictionary: what the plan asks for, from the
     // member's start on (the download holds the member's output, not other members').
     let member_floor = slot.offset;
@@ -832,11 +886,27 @@ fn lzma2(
                 output: o,
             }) if tries < 4 && p < packed_from => {
                 // The nearest real restart lies before the bytes held: read from there too.
-                let mut before = vec![0u8; (packed_from - p) as usize];
-                read_stream(backup, reads, &plan.spans, p, &mut before)?;
-                before.extend_from_slice(&packed);
-                packed = before;
-                packed_from = p;
+                // Under 7zAES from the block holding it, and the block before that as its IV
+                // (the folder's own IV in its first block).
+                let q = match aes {
+                    Some(_) if p >= 16 => (p & !15) - 16,
+                    Some(_) => 0,
+                    None => p,
+                };
+                if q < raw_from {
+                    let mut before = vec![0u8; (raw_from - q) as usize];
+                    // the plan's spans start at its fetch: the folder's own cover all of it
+                    read_stream(backup, reads, &folder.packed, q, &mut before)?;
+                    // under 7zAES the block that was the IV is ciphertext again
+                    if let Some(block) = first_block {
+                        before.extend_from_slice(&block);
+                    }
+                    first_block = self::first_block(aes.as_ref(), q, &before);
+                    let (from, mut front) = lzma2_plain(aes.as_ref(), q, before)?;
+                    front.append(&mut packed);
+                    (packed_from, packed) = (from, front);
+                    raw_from = q;
+                }
                 let dict = plan.restart.dictionary.unwrap_or(0);
                 known_from = o.saturating_sub(dict).max(member_floor).min(known_from);
             }
@@ -848,6 +918,46 @@ fn lzma2(
             Err(e) => return Err(format!("no restart: {e}")),
         }
     }
+}
+
+/// The LZMA2 stream bytes of packed bytes `raw` fetched from folder offset `raw_from`, and where
+/// they start: as they are without 7zAES; under it (`aes`: key, the folder's IV) decrypted, from
+/// the folder's start with its IV, elsewhere with the first block fetched as the IV (zipfast's
+/// decrypted-walk plan starts a fetch on a block), so they start a block later.
+/// OPEN ITEM (zipfast): positioning the 7zAES CBC stream belongs in a decrypting source for
+/// `complete_lzma2`, as for the RAR5 one above.
+fn lzma2_plain(
+    aes: Option<&([u8; 32], [u8; 16])>,
+    raw_from: u64,
+    raw: Vec<u8>,
+) -> Result<(u64, Vec<u8>), String> {
+    let Some((key, folder_iv)) = aes else {
+        return Ok((raw_from, raw));
+    };
+    if raw_from % 16 != 0 {
+        return Err("its encrypted packed bytes are not block aligned".into());
+    }
+    let skip = if raw_from == 0 { 0 } else { 16 };
+    let whole = (raw.len().saturating_sub(skip)) & !15;
+    let iv: [u8; 16] = if skip == 0 {
+        *folder_iv
+    } else {
+        raw.get(..16)
+            .and_then(|b| b.try_into().ok())
+            .ok_or_else(|| "too few encrypted packed bytes for their IV".to_string())?
+    };
+    let mut stream = CbcStream { key, iv };
+    let plain = stream.decrypt(&raw[skip..skip + whole])?;
+    Ok((raw_from + skip as u64, plain))
+}
+
+/// Under 7zAES, the first block of ciphertext `raw` fetched from folder offset `raw_from` when
+/// it is the IV of the bytes after it (not at the folder's start).
+fn first_block(aes: Option<&([u8; 32], [u8; 16])>, raw_from: u64, raw: &[u8]) -> Option<[u8; 16]> {
+    if aes.is_none() || raw_from == 0 {
+        return None;
+    }
+    raw.get(..16).and_then(|b| b.try_into().ok())
 }
 
 /// Where member stream offset `at` lies in the volumes: `(volume, offset)`.

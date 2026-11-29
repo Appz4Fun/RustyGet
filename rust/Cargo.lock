@@ -1100,12 +1100,12 @@ dependencies = [
 [[package]]
 name = "zip-container"
 version = "0.1.0"
-source = "git+https://github.com/Appz4Fun/zipfast?rev=63fb822237ed8ec7e2658c2a1f6e43709b891619#63fb822237ed8ec7e2658c2a1f6e43709b891619"
+source = "git+https://github.com/Appz4Fun/zipfast?rev=ac18427022dc9f916e02672d4ed4aed7ace89318#ac18427022dc9f916e02672d4ed4aed7ace89318"
 
 [[package]]
 name = "zipfast"
 version = "0.1.0"
-source = "git+https://github.com/Appz4Fun/zipfast?rev=63fb822237ed8ec7e2658c2a1f6e43709b891619#63fb822237ed8ec7e2658c2a1f6e43709b891619"
+source = "git+https://github.com/Appz4Fun/zipfast?rev=ac18427022dc9f916e02672d4ed4aed7ace89318#ac18427022dc9f916e02672d4ed4aed7ace89318"
 dependencies = [
  "bzip2",
  "crc32fast",
@@ -1118,7 +1118,7 @@ dependencies = [
  "subtle",
  "tempfile",
  "zip-container",
- "zipview 0.1.0 (git+https://github.com/Appz4Fun/zipfast?rev=63fb822237ed8ec7e2658c2a1f6e43709b891619)",
+ "zipview 0.1.0 (git+https://github.com/Appz4Fun/zipfast?rev=ac18427022dc9f916e02672d4ed4aed7ace89318)",
  "zstd",
 ]
 
@@ -1133,7 +1133,7 @@ dependencies = [
 [[package]]
 name = "zipview"
 version = "0.1.0"
-source = "git+https://github.com/Appz4Fun/zipfast?rev=63fb822237ed8ec7e2658c2a1f6e43709b891619#63fb822237ed8ec7e2658c2a1f6e43709b891619"
+source = "git+https://github.com/Appz4Fun/zipfast?rev=ac18427022dc9f916e02672d4ed4aed7ace89318#ac18427022dc9f916e02672d4ed4aed7ace89318"
 dependencies = [
  "flate2",
  "subtle",

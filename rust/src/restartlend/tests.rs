@@ -232,6 +232,58 @@ fn lzma2_backup_restarts_at_a_chunk_before_the_frontier() {
 }
 
 #[test]
+fn lzma2_aes_backup_restarts_inside_its_folder_from_the_block_before() {
+    // 1 MiB blocks: a restart point inside the bytes first fetched; 6 MiB blocks: the nearest
+    // one lies before them (zipfast's search region is 4 MiB), so they are fetched again from
+    // the block before it
+    // (and the plain 6 MiB case: its retry reads through the folder's spans too)
+    for (tag, method, pw) in [
+        ("lzma2aes1", "-m0=LZMA2:d=1m:c=1m", Some("alt pw 9")),
+        ("lzma2aes6", "-m0=LZMA2:d=1m:c=6m", Some("alt pw 9")),
+        ("lzma2plain6", "-m0=LZMA2:d=1m:c=6m", None),
+    ] {
+        let Some(sz) = tool(&["7zz", "7z", "7za"]) else {
+            return;
+        };
+        let fx = Fixture::new(tag);
+        let movie = payload(14_000_000, 13);
+        std::fs::write(fx.dir.join("movie.mkv"), &movie).unwrap();
+        let ok = std::process::Command::new(sz)
+            .args(
+                ["a", "-bd", method, "-mmt=2", "-v1000000b"]
+                    .into_iter()
+                    .map(String::from)
+                    .chain(pw.map(|p| format!("-p{p}")))
+                    .chain(["out.7z".into(), "movie.mkv".into()]),
+            )
+            .current_dir(&fx.dir)
+            .stdout(std::process::Stdio::null())
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok);
+        std::fs::remove_file(fx.dir.join("movie.mkv")).unwrap();
+        let vols = fx.volumes("out.7z.");
+        let total: u64 = vols.iter().map(|(_, v)| v.len() as u64).sum();
+        let frontier = 12_000_000;
+        let (r, read) = run(&vols, pw, &movie, frontier, &fx.dir);
+        let r = r.unwrap_or_else(|e| panic!("{tag}: not restarted: {e}"));
+        assert_eq!(r.layer, "LZMA2");
+        assert!(r.from > 0, "{method}: a restart inside the folder, not at its start");
+        if method.ends_with("c=6m") {
+            // the block start before the frontier, before the bytes fetched first: the retry
+            assert_eq!(r.from, 6 << 20, "{method}: restarted at its second block");
+        }
+        check_decoded(&r, &movie, frontier);
+        assert!(read <= total, "{method}: read {read} of {total}");
+        if pw.is_some() {
+            let (r, _) = run(&vols, None, &movie, frontier, &fx.dir);
+            assert!(r.is_err(), "{tag}: no password, no restart");
+        }
+    }
+}
+
+#[test]
 fn a_coder_with_no_restart_point_says_why() {
     let Some(sz) = tool(&["7zz", "7z", "7za"]) else {
         return;

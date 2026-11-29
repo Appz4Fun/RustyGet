@@ -3369,6 +3369,27 @@ impl NzbgetRsStreamRepairCtrl {
                 .into_iter()
                 .filter_map(|(s, e)| Some((u64::try_from(s).ok()?, u64::try_from(e).ok()?)))
                 .collect();
+            // A RAR 1.5-4 volume's end block records its number and the CRC32 of every byte
+            // in front of it: no sibling's can be copied, but once the data in front of it is
+            // whole again (the borrow above), zipfast rebuilds it from the volume itself.
+            if let Some(data_end) = rar4_tail_only(&path(&t.filename), &holes) {
+                let spans: Vec<(u64, u64)> = holes.iter().map(|&(s, e)| (s, e - s)).collect();
+                if crate::deadvolume::restore_tail_guarded(&path(&t.filename), &spans, data_end)
+                    .is_some_and(|left| left.is_empty())
+                {
+                    t.holes.clear();
+                    if let Some(id) = self.target_nzb_id(q) {
+                        crate::postproc::note_volume_end_rebuilt(id);
+                    }
+                    let mut msg = b"Rebuilt the end block of ".to_vec();
+                    msg.extend_from_slice(&t.filename);
+                    msg.extend_from_slice(
+                        b" from its own bytes: its lost bytes lie behind the archived data",
+                    );
+                    self.print_message(q, MessageKind::Info, &msg);
+                    continue;
+                }
+            }
             let mut siblings: Vec<(u32, &Vec<u8>)> = member_names
                 .iter()
                 .filter(|n| !damaged.contains(&n.to_ascii_lowercase()))
@@ -3813,6 +3834,23 @@ fn release_completed_holds(dest_dir: &[u8], targets: &[RepairTarget]) {
     }
     #[cfg(not(unix))]
     let _ = (dest_dir, targets);
+}
+
+/// Where the data of RAR 1.5-4 volume `full` ends when `place_holes` puts its lost ranges in
+/// `holes` (`start`, `end`) at its tail (`restore_tail` refuses any that start in the data).
+fn rar4_tail_only(full: &[u8], holes: &[(u64, u64)]) -> Option<u64> {
+    use std::io::Read;
+    let path = crate::fsops::path(full);
+    let mut sig = [0u8; 7];
+    std::fs::File::open(path).ok()?.read_exact(&mut sig).ok()?;
+    if &sig != b"Rar!\x1a\x07\x00" || holes.iter().any(|&(s, e)| s >= e) {
+        return None;
+    }
+    let spans: Vec<(u64, u64)> = holes.iter().map(|&(s, e)| (s, e - s)).collect();
+    match crate::progressive_unpack::place_holes(path, &spans) {
+        crate::progressive_unpack::HolePlacement::Tail { data_end } => Some(data_end),
+        _ => None,
+    }
 }
 
 #[cfg(test)]

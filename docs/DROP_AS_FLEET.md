@@ -695,10 +695,23 @@ Now zipfast restarts its decoder near the frontier (`rust/src/restartlend.rs`,
   is what its check compares). Each restart is tried once per download and
   backup set; later borrow runs lend from the same scratch file.
 
-A coder with no restart point inside the member (RAR 4.x compressed, ZIP
-Deflate, 7z BZip2/PPMd/...), 7zAES under LZMA2, a later member of a RAR solid
-stream or a member without a CRC32 is refused with its reason, and the
-download fails over as before.
+7zAES over LZMA2 restarts the same way (zipfast #352): the chunk headers are
+walked through the password (`Lzma2IndexBuilder::for_folder_decrypted`), the
+restart's packed bytes are fetched from an AES block boundary and decrypted
+with the 16 bytes in front of them as the CBC IV (the folder's own IV at its
+start); a restart point before the bytes first fetched is fetched from the
+block before its own (`failcont_lzma2aes`, `restartlend` unit tests with 1 and
+6 MiB blocks). `failcont_lzma2aes` restarts at 7.2 MB of 15 (frontier 7.5 MB)
+and decodes only the rest; it still serves B whole (ratio 1.500,
+`farm-val-2c678cd5-179598036350dh`), as plain LZMA2 does: its video-like
+payload is stored in 64 KiB chunks, so every article before the fetch holds a
+chunk header the walk must read once.
+
+A coder with no restart point inside the member (RAR 1.5-4 compressed: every
+block after the first codes its Huffman tables as deltas of the ones before,
+so no block decodes without its predecessors; ZIP Deflate, 7z BZip2/PPMd/...),
+a later member of a RAR solid stream or a member without a CRC32 is refused
+with its reason, and the download fails over as before.
 
 zipfast #288's `fill_lost` is not used: no RustyGet path holds plaintext for a
 lost range of a feed-decoded member that is not the repaired volume's own
@@ -743,7 +756,8 @@ an AES RAR5 alt with the password only in its nzb, labelled `container`, lends
 ten dead tail volumes and the holes, and ends labelled `alt`), `failcont_compressed` (a backup a fleet
 labelled unborrowable: the clean fallback), `failcont_rar5m3` and
 `failcont_rar5m3aes` (a RAR5 -m3 alt, plain and with `-hp`, restarted near
-the frontier), `failcont_lzma2` (a 7z LZMA2 alt), `failcont_norestart` (a 7z
+the frontier), `failcont_lzma2` and `failcont_lzma2aes` (a 7z LZMA2 alt, plain and
+7zAES), `failcont_norestart` (a 7z
 BZip2 alt: no restart point, the fallback with its reason), `failcont_aestwin`
 (an AES download with an AES twin) and `failcont_aesalt` (an AES download
 with an AES alt: the fallback, see the limits), and `weakswitch{alt,aes,m3}`
@@ -787,11 +801,11 @@ this work every such A failed over and B was downloaded whole: measured on the f
 | `failcont_hpstore` | RAR5 store, `-hp` | RAR 1.5-4 store | 1.500 | 1.053 (phase 2a, splice) |
 | `failcont_aesalt` | RAR5 store, `-hp` | RAR5 store, `-hp`, other password | 1.500 | 1.033 (phase 2a, splice) |
 | `failcont_m3store` | RAR5 `-m3` | RAR 1.5-4 store | 1.500 | 1.053 (phase 2a, splice; 1.253 before zipfast emitted the decoded output at the stop) |
-| `failcont_rar4last` | RAR 1.5-4 store, last volume dead | RAR 1.5-4 store | 1.900 | 1.113 (phase 2a, splice; the container route's borrow of the last volume is fetched first, OPEN ITEM below) |
+| `failcont_rar4last` | RAR 1.5-4 store, last volume dead | RAR 1.5-4 store | 1.900 | 1.080 (phase 2a, splice at the dead volume once the end block in front of it is rebuilt; 1.113 before) |
 
 (`failcont_alt50`, a stored A and a stored B, is 1.053 for reference: B serves only what lies
 past the frontier, plus its headers. The phase 2a "after" ratios: rg-farm job
-`farm-val-22b06729-1795953206jitf`, x86_64.)
+`farm-val-22b06729-1795953206jitf`, x86_64; `failcont_rar4last` 1.080: `farm-val-b54470eb-1795977642clti`.)
 
 **What can avoid fetching anything twice, per combination.** A keeps everything it extracted
 up to its frontier F in every row; the question is only what B must serve.
@@ -799,8 +813,8 @@ up to its frontier F in every row; the question is only what B must serve.
 | B (alt) | B must serve | refetch avoided |
 |---|---|---|
 | stored, plain or AES with its password (RAR 1.5-4, RAR5, 7z Copy, ZIP store) | its packed bytes for video `F..end`, its headers (and the AES block before F) | yes: about `1 - F` of B |
-| compressed with a restart point (RAR5 methods 1-5 with or without AES; 7z LZMA2) | from F's packed position less zipfast's search region (RAR5, 2 MiB) or the chunk headers before F and the folder from the restart chunk (LZMA2), to the end (`restartlend`) | yes, but a few MB over `1 - F` (RAR5) and every article holding a chunk header before F once (LZMA2) |
-| compressed without a restart point (RAR 1.5-4 LZ/PPMd, ZIP Deflate, 7z BZip2/PPMd, 7zAES over LZMA2 today, a later member of a solid stream) | the whole member: its decoder state at F comes only from decoding its packed bytes before F, which are not output and cannot be computed from A's output | no for B: B is fetched whole (A is still never fetched again). The minimum here; an OPEN ITEM (zipfast) for 7zAES over LZMA2, whose CBC needs only the block before the restart |
+| compressed with a restart point (RAR5 methods 1-5 with or without AES; 7z LZMA2, plain or 7zAES) | from F's packed position less zipfast's search region (RAR5, 2 MiB) or the chunk headers before F and the folder from the restart chunk (LZMA2), to the end (`restartlend`) | yes, but a few MB over `1 - F` (RAR5) and every article holding a chunk header before F once (LZMA2) |
+| compressed without a restart point (RAR 1.5-4 LZ/PPMd, ZIP Deflate, 7z BZip2/PPMd, a later member of a solid stream) | the whole member: its decoder state at F comes only from decoding its packed bytes before F, which are not output and cannot be computed from A's output | no for B: B is fetched whole (A is still never fetched again). The minimum here: RAR 1.5-4 has no sound restart point (its tables after the first block are deltas), so zipfast refuses one |
 | encrypted without a password | nothing: it cannot lend | the fallback as before |
 
 A copy holding another video (`other`) is no alt and never lends; a `container` copy lends only
@@ -814,7 +828,7 @@ rows above) is the only way to skip them. A's own side:
 | A (primary) | how B's bytes get in | phase |
 |---|---|---|
 | stored plain (RAR5, RAR 1.5-4), middle volumes | its dead volumes rebuilt around them (failover-continue) | done |
-| RAR 1.5-4 stored, dead last volume | payload splice. Rebuilding the last volume needs RAR 1.5-4 header work (the last part stores the whole file's CRC32, a middle volume that lost its last article needs its end block with its own volume number); zipfast rebuilds RAR5 headers only (`Missing::Header(HeaderGap::NotRar5)`), and archive code is not added to RustyGet (library rule), so the container route is an OPEN ITEM (zipfast). A farm try of the container route borrowed the last volume but stopped at the volume before it, whose lost end block a RAR 1.5-4 set does not rebuild | 2 |
+| RAR 1.5-4 stored, dead last volume | payload splice, at the dead volume: the volume in front of it, which lost its data's end and its end block, gets the data borrowed and the block rebuilt by zipfast (`rar5::rebuild_rar4_volume_tail`, #353: its flags from an intact neighbour, its volume number from its name, its data CRC32 read from the volume once the data is whole; `deadvolume::restore_tail`), so extraction reads through it (`.partNN.rar` names only: stream repair's tail rebuilds do not read `.rar`/`.rNN` sets yet, OPEN ITEM). Rebuilding the dead last volume itself needs the whole file's CRC32 in its header; `ContainerRebuilder` rebuilds RAR5 headers only (`HeaderGap::NotRar5`), so that stays an OPEN ITEM (zipfast) | 2 |
 | RAR5 AES stored, `-p` | payload splice (below). A container rebuild was evaluated (option a: zipfast `ContainerRebuilder` encrypts held output into A's CBC stream): possible for the data, but a dead last volume needs A's keyed whole-file hash and the frame code would copy crypt records; it gives nothing the splice does not | 2 |
 | RAR5 `-hp` | payload splice. A container rebuild is impossible today: every encrypted header has a random IV and would have to be encrypted again (`Missing::Header(HeaderGap::Encrypted)` in zipfast) | 2 |
 | compressed (RAR5, RAR 1.5-4, 7z) | payload splice only: compressed data cannot be computed from plaintext. A's frontier is where its decoder stopped (its first unrepaired hole); packed bytes A downloaded past that hole are lost to it | 2 |
@@ -891,19 +905,16 @@ never a member's: one a crash left behind is removed when the copy splices again
 copy that is released again later; it extracts from its start then.
 
 OPEN ITEMs: rows not marked done still fail over and download B whole, with nothing of A fetched
-twice; a RAR 1.5-4 A with a dead last volume first borrows that volume for the container route,
-which stops at the volume in front of it (its lost end block is not rebuilt: zipfast, RAR 1.5-4
-header rebuild), so those bytes are fetched before the splice (a compressed A's frontier is
+twice (a compressed A's frontier is
 the output its decoder settled at the stop: zipfast emits every whole block decoded, short of a
 filter still open, instead of its last 4 MiB emit); the
 splice restores one file: it is refused when the alt's set holds other files too, but a download
 whose lost volumes hold files after the video that the alt does not pack is not told apart (the
 lost headers are the only record of them); a compressed A's packed bytes past its first hole are
 not used (zipfast `FeedDecoder` can skip a RAR5 hole with held output, `fill_lost`, not wired
-into direct unpack); zipfast: a restart for 7zAES over LZMA2 and for RAR 1.5-4 LZ blocks that
-start new tables.
+into direct unpack).
 
-Tests: `failcont_{paesstore,paesm3,hpstore,m3store,rar4last}` and `failcont_aesalt` (each reports `ratio=`, the bytes
+Tests: `failcont_{paesstore,paesm3,hpstore,m3store,rar4last,lzma2aes}` and `failcont_aesalt` (each reports `ratio=`, the bytes
 fetched from A and B over the movie's size). A combination not continued yet asserts the
 fallback (the movie byte-identical, nothing of A or B fetched twice, the ratio at most
 `1 + die` and a little for headers); once continued (`FLIP_CONTINUE`

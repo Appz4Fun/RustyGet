@@ -1293,9 +1293,13 @@ pub fn restore_head_guarded(path: &[u8], holes: &[(u64, u64)], index: usize) -> 
 /// header lies further in (a large member in front of a small one) is left to its repair.
 const TAIL_HEAD_MAX: u64 = 64 << 20;
 
-/// Writes back the lost tail of RAR 5.0 volume `path`: the quick-open data and end of archive
+/// Writes back the lost tail of RAR volume `path`: the quick-open data and end of archive
 /// header behind its last file's data, which ends at `data_end`, rebuilt byte for byte by
-/// zipfast (`rar5::rebuild_volume_tail`) from the volume's own headers and length. Only bytes
+/// zipfast (`rar5::rebuild_volume_tail`) from the volume's own headers and length. A RAR 1.5-4
+/// volume's end block (`rar5::rebuild_rar4_volume_tail`) also records the CRC32 of every byte
+/// in front of it, read from the volume (so none of them may be lost), and takes the set's
+/// layout from an intact neighbouring volume; one whose last file ends in it is left alone
+/// (whether volumes follow is then inferred, which zipfast does not call exact). Only bytes
 /// inside `holes` (`offset`, `len`) are written, and only when zipfast is certain of them and
 /// they agree with every tail byte that arrived. Returns the holes left (those in member data).
 /// The write is announced to live PAR as a range replacement, as for a rebuilt head.
@@ -1344,9 +1348,17 @@ fn restore_tail(
             _ => return None,
         }
     };
-    if map.format != zipfast::map::MapFormat::Rar5
-        || !matches!(map.end, VolumeEnd::Truncated { offset } if offset == data_end)
-    {
+    let rar4 = match map.format {
+        zipfast::map::MapFormat::Rar5 => false,
+        zipfast::map::MapFormat::Rar4 => true,
+        _ => return None,
+    };
+    if !matches!(map.end, VolumeEnd::Truncated { offset } if offset == data_end) {
+        return None;
+    }
+    // A RAR 1.5-4 end block records the CRC32 of every byte in front of it, data included:
+    // only rebuilt when none of them is lost.
+    if rar4 && holes.iter().any(|&(s, _)| s < data_end) {
         return None;
     }
     let last = map.members.last()?;
@@ -1372,7 +1384,32 @@ fn restore_tail(
         f.read_exact(&mut head[s..e]).ok()?;
     }
     let more = last.split_after.then_some(true);
-    let tail = zipfast::rar5::rebuild_volume_tail(&head, len, more).ok()?;
+    let tail = if rar4 {
+        let sibling = rar4_sibling_tail(file);
+        let options = zipfast::rar5::Rar4TailOptions {
+            more_volumes: more,
+            volume_number: Some(rar_volume_number(file)?),
+            sibling: sibling.as_deref(),
+        };
+        let mut data_crc = |offset: u64| -> Option<u32> {
+            let mut src = std::fs::File::open(file).ok()?.take(offset);
+            let mut hasher = crc32fast::Hasher::new();
+            let mut buf = vec![0u8; 1 << 20];
+            let mut read = 0u64;
+            loop {
+                let n = src.read(&mut buf).ok()?;
+                if n == 0 {
+                    break;
+                }
+                hasher.update(&buf[..n]);
+                read += n as u64;
+            }
+            (read == offset).then(|| hasher.finalize())
+        };
+        zipfast::rar5::rebuild_rar4_volume_tail(&head, len, options, &mut data_crc).ok()?
+    } else {
+        zipfast::rar5::rebuild_volume_tail(&head, len, more).ok()?
+    };
     let tail_len = (tail.bytes.len() as u64).checked_add(tail.padding)?;
     if !tail.exact || tail.offset != data_end || data_end.checked_add(tail_len)? != len {
         return None;
@@ -1412,6 +1449,57 @@ fn restore_tail(
         .map(|&(s, l)| (s, l.min(data_end - s)))
         .collect();
     Some((left, written))
+}
+
+/// The zero-based place of RAR volume `file` in its set, from its name (`.partNN.rar`, or
+/// `.rar` then `.r00`, `.r01`, ...). None for a name that is no volume name.
+fn rar_volume_number(file: &std::path::Path) -> Option<u32> {
+    zipfast::volume::next_volume(file)?;
+    let mut cur = file.to_path_buf();
+    let mut n = 0u32;
+    while let Some(prev) = zipfast::volume::previous_volume(&cur) {
+        n = n.checked_add(1).filter(|&n| n < 100_000)?;
+        cur = prev;
+    }
+    Some(n)
+}
+
+/// The last bytes of an intact neighbour of RAR 1.5-4 volume `file` (the one before it, else the
+/// one after it), through its end block: the set's end block flags and layout for
+/// `rebuild_rar4_volume_tail`, which checks the block's CRC (a neighbour whose own end is lost
+/// is passed over).
+fn rar4_sibling_tail(file: &std::path::Path) -> Option<Vec<u8>> {
+    use std::io::{Read, Seek, SeekFrom};
+    let candidates = [zipfast::volume::previous_volume(file), zipfast::volume::next_volume(file)];
+    candidates.into_iter().flatten().find_map(|p| {
+        let mut f = std::fs::File::open(&p).ok()?;
+        let len = f.metadata().ok()?.len();
+        let take = len.min(64);
+        f.seek(SeekFrom::Start(len - take)).ok()?;
+        let mut tail = vec![0u8; take as usize];
+        f.read_exact(&mut tail).ok()?;
+        rar4_ends_with_end_block(&tail).then_some(tail)
+    })
+}
+
+/// True when `tail` ends with a RAR 1.5-4 end of archive block whose header CRC is right.
+/// OPEN ITEM (zipfast): its own check (`sibling_end`) is private; this lets the next neighbour
+/// be tried when the first one's end is lost.
+fn rar4_ends_with_end_block(tail: &[u8]) -> bool {
+    (0..tail.len().saturating_sub(6)).rev().any(|at| {
+        let h = &tail[at..];
+        let size = u16::from_le_bytes([h[5], h[6]]) as usize;
+        let flags = u16::from_le_bytes([h[3], h[4]]);
+        // its size as its flags give it (data CRC, volume number, reserved bytes)
+        let sized = 7
+            + if flags & 0x0002 != 0 { 4 } else { 0 }
+            + if flags & 0x0008 != 0 { 2 } else { 0 }
+            + if flags & 0x0004 != 0 { 7 } else { 0 };
+        h[2] == 0x7b
+            && size == sized
+            && size == h.len()
+            && (crc32fast::hash(&h[2..]) & 0xffff) as u16 == u16::from_le_bytes([h[0], h[1]])
+    })
 }
 
 /// A volume file read only up to `limit`: the walk of its headers stops there.
@@ -2147,6 +2235,39 @@ mod tests {
         // A data end that is not the last piece's: refused.
         std::fs::write(&path, &lost).unwrap();
         assert!(restore_tail(&path, &[hole], data_end - 1).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_lost_rar4_end_block_is_rebuilt_from_the_volume_and_a_neighbour() {
+        let dir = std::env::temp_dir().join(format!("rg_tail4_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let names = ["testfile3.part01.rar", "testfile3.part02.rar", "testfile3.part03.rar"];
+        for n in names {
+            std::fs::write(dir.join(n), testdata(&format!("rarrenamer/{n}"))).unwrap();
+        }
+        let b = testdata("rarrenamer/testfile3.part02.rar");
+        let len = b.len() as u64;
+        // rar 3.0 and later end every volume with a 20-byte end block right behind the data
+        let data_end = len - 20;
+        let path = dir.join(names[1]);
+        let mut lost = b.clone();
+        lost[data_end as usize..].fill(0);
+        std::fs::write(&path, &lost).unwrap();
+        assert_eq!(
+            crate::progressive_unpack::place_holes(&path, &[(data_end, 20)]),
+            crate::progressive_unpack::HolePlacement::Tail { data_end }
+        );
+        let (left, written) = restore_tail(&path, &[(data_end, 20)], data_end).unwrap();
+        assert!(left.is_empty());
+        assert_eq!(written, Some((data_end, 20)));
+        assert_eq!(std::fs::read(&path).unwrap(), b, "byte for byte as rar wrote it");
+        // A byte the end block's data CRC covers is lost: refused before the CRC is read.
+        let mut holed = lost.clone();
+        holed[100] ^= 0xff;
+        std::fs::write(&path, &holed).unwrap();
+        assert!(restore_tail(&path, &[(100, 1), (data_end, 20)], data_end).is_none());
+        assert_eq!(std::fs::read(&path).unwrap(), holed);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

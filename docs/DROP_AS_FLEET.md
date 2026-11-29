@@ -763,7 +763,7 @@ this work every such A failed over and B was downloaded whole: measured on the f
 | `failcont_paesm3` | RAR5 store, `-p` | RAR5 `-m3` | 1.502 | 1.209 (phase 2c, splice from a restart) |
 | `failcont_hpstore` | RAR5 store, `-hp` | RAR 1.5-4 store | 1.500 | 1.053 (phase 2a, splice) |
 | `failcont_aesalt` | RAR5 store, `-hp` | RAR5 store, `-hp`, other password | 1.500 | 1.033 (phase 2a, splice) |
-| `failcont_m3store` | RAR5 `-m3` | RAR 1.5-4 store | 1.500 | 1.253 (phase 2a, splice; see the decoder flush OPEN ITEM) |
+| `failcont_m3store` | RAR5 `-m3` | RAR 1.5-4 store | 1.500 | 1.053 (phase 2a, splice; 1.253 before zipfast emitted the decoded output at the stop) |
 | `failcont_rar4last` | RAR 1.5-4 store, last volume dead | RAR 1.5-4 store | 1.900 | 1.113 (phase 2a, splice; the container route's borrow of the last volume is fetched first, OPEN ITEM below) |
 
 (`failcont_alt50`, a stored A and a stored B, is 1.053 for reference: B serves only what lies
@@ -870,9 +870,9 @@ copy that is released again later; it extracts from its start then.
 OPEN ITEMs: rows not marked done still fail over and download B whole, with nothing of A fetched
 twice; a RAR 1.5-4 A with a dead last volume first borrows that volume for the container route,
 which stops at the volume in front of it (its lost end block is not rebuilt: zipfast, RAR 1.5-4
-header rebuild), so those bytes are fetched before the splice; a compressed A's decoder emits its output every 4 MiB (zipfast rar5 `FLUSH_EVERY`) and
-drops what it decoded since when the data stops, so its frontier lags its packed bytes by up to
-that much (zipfast: emit the output decoded up to the stop, short of any pending filter); the
+header rebuild), so those bytes are fetched before the splice (a compressed A's frontier is
+the output its decoder settled at the stop: zipfast emits every whole block decoded, short of a
+filter still open, instead of its last 4 MiB emit); the
 splice restores one file: it is refused when the alt's set holds other files too, but a download
 whose lost volumes hold files after the video that the alt does not pack is not told apart (the
 lost headers are the only record of them); the keyed-CRC check (hash key derived from the alt's

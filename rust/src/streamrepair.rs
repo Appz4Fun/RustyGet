@@ -11526,7 +11526,7 @@ impl CrossPackRepairSession {
                                     restart_maps[set_index] = self.restart_map(repair_set_idx, r.clone());
                                     msg.extend_from_slice(
                                         format!(
-                                            "Restarted the {} decoder of duplicate ",
+                                            "Restarted the {} decoder of backup ",
                                             r.layer
                                         )
                                         .as_bytes(),
@@ -11550,7 +11550,7 @@ impl CrossPackRepairSession {
                                     );
                                 }
                                 Err(why) => {
-                                    msg.extend_from_slice(b"Cannot restart the compressed video of duplicate ");
+                                    msg.extend_from_slice(b"Cannot restart the compressed video of backup ");
                                     msg.extend_from_slice(donor_info_name);
                                     msg.extend_from_slice(b" near the frontier: ");
                                     msg.extend_from_slice(why.as_bytes());

@@ -5681,12 +5681,7 @@ def _failcont(daemon, t, name, backup, die, fleet=False, twin_label='DupeCopyKin
         # past it is spliced into the output; the alt serves at most what lies past the frontier
         # plus its headers and a few articles (a restart: its search region), the primary is
         # never fetched twice and the movie is byte-identical
-        if primary == 'm3':
-            # OPEN ITEM (zipfast): a compressed member's decoder emits its output every 4 MiB
-            # (rar5 FLUSH_EVERY) and drops what it decoded since when the data stops, so the
-            # frontier lags the primary's packed bytes by up to that much
-            b_budget += 4 << 20
-        elif primary == 'rar4':
+        if primary == 'rar4':
             # OPEN ITEM (zipfast: RAR 1.5-4 header rebuild): the dead last volume is first
             # borrowed for the container route, which cannot finish (the volume in front lost its
             # end block); those bytes count once more before the splice reads them from memory
@@ -6215,7 +6210,7 @@ def _weakswitch(daemon, t, name, twin, alt='store'):
     b_bytes, b_count, b_again, _ = _failcont_bytes(ids, tag + 'B/')
     switched = _grep_log(t, 'Failing over Primary to alt Backup: weak')
     continued = _grep_log(t, 'Continuing Primary at its frontier from alt Backup')
-    restarted = _grep_log(t, 'Restarted the RAR5 decoder of duplicate Backup')
+    restarted = _grep_log(t, 'Restarted the RAR5 decoder of backup Backup')
     integ = _verify_output(t, movie, '.mkv', dirs=(('main', 'dst'), ('main', 'inter')))
     fetched = a_bytes + b_bytes
     if twin:

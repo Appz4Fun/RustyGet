@@ -2942,6 +2942,42 @@ def scenario_streamdeaddonor(daemon, t):
     return ('streamdeaddonor', ok, 'status=%s skipped_logs=%d integrity=%s' % (h['Status'], skipped, integ))
 
 
+def scenario_streamtwinheads(daemon, t):
+    """A twin lost only the FIRST article of every volume (repair soak r0003,
+    copy c02: 20 volumes, 25% dead here). Before stream repair reads from a
+    duplicate it STATs a sample of its articles; with equal volumes an even
+    spread over the whole posting lands on volume heads only, so this twin
+    looked dead ("none of 10 sampled articles exists") and was skipped. The
+    sample now leaves each volume's first and last article out, so the twin
+    stays a donor and its middle articles fill the primary's two holes."""
+    vols, vol_size, seg = 20, 400_000, 100_000
+    data = _payload(vols * vol_size, 7303)
+    pieces = generators.split_bytes(data, [vol_size] * (vols - 1))
+    primary_members, donor_members, payloads = [], [], {}
+    holes = {5: {2}, 12: {3}}            # middle articles of two volumes
+    for i, piece in enumerate(pieces, 1):
+        name = 'movie.mkv.%03d' % i
+        payloads[name] = piece
+        for sub, members, miss in (('thA', primary_members, holes.get(i, set())),
+                                   ('thB', donor_members, {1})):
+            rel = '%s/%s' % (sub, name)
+            t.write_file(os.path.join('data', rel), piece)
+            members.append((rel, name, len(piece), seg, miss))
+    api = daemon.wait_ready()
+    daemon.append(api, 'TwinHeads', build_multi_nzb(donor_members), True, 'th-key', 50)
+    daemon.append(api, 'RelTh', build_multi_nzb(primary_members), False, 'th-key', 100)
+    h = daemon.wait_history(api, 'RelTh')
+    skipped = _grep_log(t, 'Skipping duplicate TwinHeads for stream repair')
+    repaired = _grep_log(t, 'donor article(s)')
+    both_dirs = (('main', 'dst'), ('main', 'inter'))
+    integ = (_verify_output(t, data, '.mkv', dirs=both_dirs)
+             or all(_verify_output(t, piece, name, dirs=both_dirs)
+                    for name, piece in payloads.items()))
+    ok = skipped == 0 and repaired >= 1 and integ and 'SUCCESS' in h['Status']
+    return ('streamtwinheads', ok, 'status=%s skipped_logs=%d repair_logs=%d integrity=%s'
+            % (h['Status'], skipped, repaired, integ))
+
+
 def scenario_liveoverlap(daemon, t):
     """DupeArticleFallback=live: FileA (differently-segmented donor queued)
     completes with a hole while the big FileB still downloads (the global
@@ -17193,6 +17229,7 @@ SCENARIOS = {
     'streamrestartcredit': scenario_streamrestartcredit,
     'streamtimeout': scenario_streamtimeout,
     'streamdeaddonor': scenario_streamdeaddonor,
+    'streamtwinheads': scenario_streamtwinheads,
     'streamslowprogress': scenario_streamslowprogress,
     'streamtooslow': scenario_streamtooslow,
     'streammaxrun': scenario_streammaxrun,
@@ -17740,6 +17777,7 @@ SCENARIO_OPTIONS = {
     'queuebatchstart': ['Server1.Connections=30'],
     'streamrestartcredit': ['DupeArticleFallback=stream', 'ParCheck=auto'],
     'streamdeaddonor': ['DupeArticleFallback=stream', 'ParCheck=auto'],
+    'streamtwinheads': ['DupeArticleFallback=stream', 'ParCheck=auto'],
     'rejectnextserver': ['DupeArticleFallback=article', 'ArticleRetries=0'],
     'backbonemiss': ['DupeCheck=no', 'ArticleRetries=0', 'DetailTarget=log', 'Server1.Backbone=TestBone'],
     'backendauto': ['DupeCheck=no', 'ArticleRetries=0', 'DetailTarget=log'],

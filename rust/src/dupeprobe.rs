@@ -27,6 +27,41 @@ pub fn sample_indexes(total: usize, count: i32) -> Vec<usize> {
     indexes
 }
 
+/// Spreads `count` aliveness samples over the articles of a posting's files
+/// (`file_counts[f]` articles in file `f`) and returns `(file, article)` pairs.
+///
+/// A file of three or more articles lends only its interior articles to the
+/// spread: its first and last are left out. Those are the volume header and
+/// tail articles, which a re-RAR rewrites and which can be lost on their own.
+/// With equal volumes, a plain even spread over the whole posting can land on
+/// nothing else: 20 volumes of 10 articles sampled 10 times hits the first
+/// article of every second volume, so a twin missing only those (88% alive)
+/// looked dead. Header-only damage is no measure of what a copy can lend, so
+/// it must not make it look dead. A file of one or two articles is sampled
+/// whole, and a posting with fewer than `MIN_ARTICLES` interior articles is
+/// sampled whole too, so a small posting is still probed. TwinCheck's
+/// identity sample reads header articles on purpose and does not use this.
+pub fn interior_sample_positions(file_counts: &[usize], count: i32) -> Vec<(usize, usize)> {
+    let interior = |cnt: usize| if cnt >= 3 { (1, cnt - 2) } else { (0, cnt) };
+    let interior_total: usize = file_counts.iter().map(|&c| interior(c).1).sum();
+    let whole = interior_total < MIN_ARTICLES as usize;
+    let span = |cnt: usize| if whole { (0, cnt) } else { interior(cnt) };
+    let total: usize = file_counts.iter().map(|&c| span(c).1).sum();
+    let mut out = Vec::new();
+    for pos in sample_indexes(total, count) {
+        let mut offset = 0usize;
+        for (f, &cnt) in file_counts.iter().enumerate() {
+            let (first, len) = span(cnt);
+            if pos < offset + len {
+                out.push((f, first + pos - offset));
+                break;
+            }
+            offset += len;
+        }
+    }
+    out
+}
+
 /// Classifies an NNTP `STAT` response for `DupeProbe::Classify`.
 pub fn classify(response: Option<&[u8]>) -> i32 {
     let Some(resp) = response else {
@@ -1552,6 +1587,53 @@ mod tests {
         assert!(is_dead(1, 3, 3));
         assert!(!is_dead(2, 3, 3));
         assert!(!is_dead(0, 2, 3));
+    }
+
+    #[test]
+    fn interior_sample_skips_volume_heads_and_tails() {
+        // r0003 c02: 20 volumes of 10 articles, the first of each missing.
+        // The old spread over all 200 articles hit only volume heads.
+        let heads: Vec<usize> = sample_indexes(200, SAMPLE_COUNT)
+            .into_iter()
+            .map(|p| p % 10)
+            .collect();
+        assert_eq!(heads, vec![0; 10]);
+
+        let counts = vec![10usize; 20];
+        let picks = interior_sample_positions(&counts, SAMPLE_COUNT);
+        assert_eq!(picks.len(), 10);
+        for &(f, a) in &picks {
+            assert!(f < 20 && a >= 1 && a <= 8, "({f}, {a}) is a head or tail");
+        }
+        // spread over the posting, not bunched in one volume
+        assert!(picks.first().unwrap().0 <= 1);
+        assert_eq!(picks.last().unwrap().0, 19);
+        let mut files: Vec<usize> = picks.iter().map(|p| p.0).collect();
+        files.dedup();
+        assert_eq!(files.len(), 10);
+        // a copy with only its heads lost is alive on every sample
+        let alive = picks.iter().filter(|&&(_, a)| a != 0).count() as i32;
+        assert!(!is_dead(alive, 1, 1));
+
+        // small files are sampled whole; nothing is out of range
+        assert_eq!(interior_sample_positions(&[1, 2], 10), vec![(0, 0), (1, 0), (1, 1)]);
+        // fewer than MIN_ARTICLES interior articles: the whole posting
+        assert_eq!(interior_sample_positions(&[3], 10), vec![(0, 0), (0, 1), (0, 2)]);
+        assert_eq!(interior_sample_positions(&[5], 10).len(), 5);
+        assert_eq!(interior_sample_positions(&[3, 3, 3], 10).len(), 9);
+        // four interior articles are enough
+        assert_eq!(
+            interior_sample_positions(&[3, 3, 3, 3], 10),
+            vec![(0, 1), (1, 1), (2, 1), (3, 1)]
+        );
+        for n in 0..40usize {
+            let counts = vec![n, 1, n / 2, 7];
+            for (f, a) in interior_sample_positions(&counts, 10) {
+                assert!(a < counts[f]);
+            }
+        }
+        assert!(interior_sample_positions(&[], 10).is_empty());
+        assert!(interior_sample_positions(&[0, 0], 10).is_empty());
     }
 
     #[test]

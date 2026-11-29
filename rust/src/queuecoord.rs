@@ -7276,26 +7276,20 @@ impl NzbgetRsQueueCoordinator {
             return;
         }
 
-        let indexes = crate::dupeprobe::sample_indexes(total, DUPE_PROBE_SAMPLE_COUNT);
-        let mut samples: Vec<(Vec<u8>, Vec<Vec<u8>>)> = Vec::with_capacity(indexes.len());
-        for pos in indexes {
-            let mut offset = 0usize;
-            for f in &mut files {
-                let count = f.total_articles.max(0) as usize;
-                if pos >= offset + count {
-                    offset += count;
-                    continue;
-                }
-                if f.articles_len == 0 {
-                    *f = self.ensure_articles_loaded(host, opts, nzb, f.ptr);
-                }
-                let idx = pos - offset;
-                if idx < f.articles_len {
-                    let art = host.article_at(f.ptr, idx);
-                    let groups = host.file_groups(f.ptr);
-                    samples.push((art.message_id, groups));
-                }
-                break;
+        // Interior articles only, so a posting that lost just its volume
+        // headers is not abandoned as dead (dupeprobe::interior_sample_positions).
+        let counts: Vec<usize> = files.iter().map(|f| f.total_articles.max(0) as usize).collect();
+        let picks = crate::dupeprobe::interior_sample_positions(&counts, DUPE_PROBE_SAMPLE_COUNT);
+        let mut samples: Vec<(Vec<u8>, Vec<Vec<u8>>)> = Vec::with_capacity(picks.len());
+        for (fi, idx) in picks {
+            let f = &mut files[fi];
+            if f.articles_len == 0 {
+                *f = self.ensure_articles_loaded(host, opts, nzb, f.ptr);
+            }
+            if idx < f.articles_len {
+                let art = host.article_at(f.ptr, idx);
+                let groups = host.file_groups(f.ptr);
+                samples.push((art.message_id, groups));
             }
         }
         if samples.len() < DUPE_PROBE_MIN_ARTICLES {

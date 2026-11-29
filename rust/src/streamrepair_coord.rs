@@ -18,7 +18,9 @@ use crate::articlefetcher::{
 };
 use crate::dupecoord::same_name_or_key;
 use crate::dupefallback::NzbgetRsByteRange;
-use crate::dupeprobe::{sample_indexes, NzbgetRsDupeProbe, MIN_ARTICLES, SAMPLE_COUNT};
+use crate::dupeprobe::{
+    interior_sample_positions, NzbgetRsDupeProbe, MIN_ARTICLES, SAMPLE_COUNT,
+};
 use crate::nntp::BatchRequest;
 use crate::streamrepair::{
     build_donor_key, classify_remaining_hole_target, compute_positional_rank,
@@ -1597,27 +1599,19 @@ impl NzbgetRsStreamRepairCtrl {
             }
         }
 
-        let mut total_arts: usize = 0;
-        for df in &selected {
-            total_arts = total_arts.saturating_add(df.total_articles.max(0) as usize);
-        }
-        let indexes = sample_indexes(total_arts, SAMPLE_COUNT);
+        // Interior articles only: header-only damage (a lost first article
+        // of every volume) leaves what a donor lends intact.
+        let counts: Vec<usize> = selected
+            .iter()
+            .map(|df| df.total_articles.max(0) as usize)
+            .collect();
         let mut probe = NzbgetRsDupeProbe::new(0, false, 0);
         let mut sample_cnt: i32 = 0;
-        for pos in indexes {
-            let mut offset = 0usize;
-            for df in &selected {
-                let cnt = df.total_articles.max(0) as usize;
-                if pos >= offset + cnt {
-                    offset += cnt;
-                    continue;
-                }
-                let idx = pos - offset;
-                if idx < df.article_msg_ids.len() {
-                    probe.add_sample(df.article_msg_ids[idx].clone(), (*df.groups).clone());
-                    sample_cnt += 1;
-                }
-                break;
+        for (f, idx) in interior_sample_positions(&counts, SAMPLE_COUNT) {
+            let df = selected[f];
+            if idx < df.article_msg_ids.len() {
+                probe.add_sample(df.article_msg_ids[idx].clone(), (*df.groups).clone());
+                sample_cnt += 1;
             }
         }
 

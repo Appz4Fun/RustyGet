@@ -1362,6 +1362,7 @@ impl HistoryCoord<'_> {
             self.host
                 .finish_retry(nzb_ptr, &requeued, !reset_failed && !reprocess);
 
+        crate::dupecoord::note_returned_to_finish(nzb_id);
         self.move_to_queue(hist_ptr, hidx, nzb_ptr, hist_name, reprocess || is_completed);
 
         if pause_extra_pars {

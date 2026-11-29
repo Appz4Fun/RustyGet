@@ -7677,11 +7677,13 @@ def scenario_streamretry(daemon, t):
             % (h['Status'], h['Health'], h2['Status'], h2['Health']))
 
 
-def _retry_parked_release(daemon, t):
+def _retry_parked_release(daemon, t, before_return=None, after_return=None):
     """The release of the B22 and B29 scenarios: parked for health (no par2,
     HealthCheck=park: a whole volume is gone, health < 85%) after one finished
     volume kept a hole, then "Download remaining files" (HistoryReturn). Returns
-    the parked status, the final history entry and a byte check of a volume."""
+    the parked status, the final history entry and a byte check of a volume.
+    ``before_return(api)`` and ``after_return(api)`` are called right before
+    and right after the HistoryReturn."""
     seg_primary, seg_donor = 500_000, 300_000
     small, big = 1_500_000, 6_000_000
     members = [
@@ -7703,7 +7705,11 @@ def _retry_parked_release(daemon, t):
     h = daemon.wait_history(api, 'RelRK')
     nzbid = h['NZBID']
     parked = h['Status']
+    if before_return:
+        before_return(api)
     api.editqueue('HistoryReturn', 0, '', [nzbid])
+    if after_return:
+        after_return(api)
     time.sleep(3)
     deadline = time.time() + 180
     while time.time() < deadline and any(g['NZBID'] == nzbid for g in api.listgroups()):
@@ -7727,6 +7733,41 @@ def scenario_retrykeepsjobs(daemon, t):
     ok = parked.startswith('FAILURE') and repaired >= 1 and intact('Rel.part01.rar')
     return ('retrykeepsjobs', ok, 'parked=%s status=%s repaired_logs=%d intact=%s'
             % (parked, h2['Status'], repaired, intact('Rel.part01.rar')))
+
+
+# holds the last article of the duplicate DonRK (downloaded again once RelRK parks)
+# until post-processing is paused, so DonRK waits in post-processing when RelRK is returned
+_RK_EARLY_HOLD = threading.Event()
+
+
+def scenario_retrykeepsjobsearly(daemon, t):
+    """B22 with "Download remaining files" chosen while the duplicate, downloaded
+    again when the release parked, is still in post-processing: the duplicate
+    then succeeds and is on disk, and the returned release must download the
+    rest and be repaired all the same, as when the duplicate had finished a
+    moment before. It used to be stopped as a copy whose release is on disk
+    (DELETED/DUPE): the outcome hung on whether the duplicate's
+    post-processing was still running when the release was returned."""
+    def before_return(api):
+        api.pausepost()
+        _RK_EARLY_HOLD.set()
+        deadline = time.time() + 60
+        while time.time() < deadline and _grep_log(t, 'Collection DonRK completely downloaded') == 0:
+            time.sleep(0.2)
+    _RK_EARLY_HOLD.clear()
+    try:
+        parked, h2, intact = _retry_parked_release(daemon, t, before_return,
+                                                   lambda api: api.resumepost())
+    finally:
+        _RK_EARLY_HOLD.set()
+    waited = _grep_log(t, 'Collection DonRK completely downloaded')
+    repaired = _grep_log(t, 'of Rel.part01.rar from duplicate DonRK')
+    stopped = _grep_log(t, 'Stopping RelRK')
+    ok = parked.startswith('FAILURE') and waited == 1 and repaired >= 1 and stopped == 0 \
+        and intact('Rel.part01.rar')
+    return ('retrykeepsjobsearly', ok,
+            'parked=%s status=%s donor_done_logs=%d repaired_logs=%d stop_logs=%d intact=%s'
+            % (parked, h2['Status'], waited, repaired, stopped, intact('Rel.part01.rar')))
 
 
 def scenario_retryparkedname(daemon, t):
@@ -17885,6 +17926,7 @@ SCENARIOS = {
     'streamretry': scenario_streamretry,
     'streamgrouped': scenario_streamgrouped,
     'retrykeepsjobs': scenario_retrykeepsjobs,
+    'retrykeepsjobsearly': scenario_retrykeepsjobsearly,
     'retryparkedname': scenario_retryparkedname,
     'healthlastarticle': scenario_healthlastarticle,
     'wholefilerestart': scenario_wholefilerestart,
@@ -18398,6 +18440,7 @@ SCENARIO_OPTIONS = {
     # Finish the retained first volume before missing articles trigger parking.
     # Parallel requests can otherwise cancel before any article is retained.
     'retrykeepsjobs': ['DupeArticleFallback=stream', 'ParCheck=auto', 'HealthCheck=park', 'Server1.Connections=1'],
+    'retrykeepsjobsearly': ['DupeArticleFallback=stream', 'ParCheck=auto', 'HealthCheck=park', 'Server1.Connections=1'],
     'retryparkedname': ['DupeArticleFallback=stream', 'ParCheck=auto', 'HealthCheck=park', 'Server1.Connections=1'],
     'healthlastarticle': ['DupeArticleFallback=stream', 'ParCheck=auto', 'HealthCheck=park', 'Server1.Connections=1'],
     'streamslowprogress': ['DupeArticleFallback=stream', 'ParCheck=auto', 'DupeStreamTimeout=5'],
@@ -18890,6 +18933,7 @@ SCENARIO_DELAY_PROXY = {'fleetbigqueue': [(b'-0-', 600.0)], 'dupausedunpack': [(
                                                 (b'srSlow/f2.mkv?5=', _SR_SLOW_HOLD), (b'srSlow/', 3.0)],
                         'restartfailover': [(b'rfA/', 0.4)],
                         'ondiskstop': [(b'odB/', 1.0)],
+                        'retrykeepsjobsearly': [(b'rkB/x.part03.rar?20=', _RK_EARLY_HOLD)],
                         'ondiskstoprepairfirst': [(b'ocC/', 0.5)],
                         'ondiskstopsamename': [(b'osnB/', 1.5)],
                         'ondiskstopsamenamenointer': [(b'osiB/', 1.5)],

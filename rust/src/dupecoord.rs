@@ -1585,6 +1585,28 @@ pub(crate) fn nzb_found_host(
     }
 }
 
+/// Downloads returned from history to finish them ("Download remaining files", "Retry failed
+/// articles", "Post-process again") that are still in the queue. Another copy of the release
+/// that succeeds and is on disk doesn't stop them: had it succeeded a moment before the
+/// return, the return would have gone ahead too, so the outcome must not depend on whether
+/// that copy's post-processing was still running when the download was returned.
+static RETURNED_TO_FINISH: std::sync::Mutex<BTreeSet<i32>> =
+    std::sync::Mutex::new(BTreeSet::new());
+
+fn returned_to_finish_set() -> std::sync::MutexGuard<'static, BTreeSet<i32>> {
+    RETURNED_TO_FINISH.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Marks download `id` as returned from history to finish it (see [`RETURNED_TO_FINISH`]).
+pub(crate) fn note_returned_to_finish(id: i32) {
+    returned_to_finish_set().insert(id);
+}
+
+/// Whether download `id` was returned from history to finish it and is still queued.
+fn returned_to_finish(id: i32) -> bool {
+    returned_to_finish_set().contains(&id)
+}
+
 #[cfg(unix)]
 pub(crate) fn nzb_completed_host(
     host: &crate::queuesubsys_host::QueueSubsysHost,
@@ -1600,6 +1622,8 @@ pub(crate) fn nzb_completed_host(
     crate::fleethold::unboost_host(host, nzb_ptr);
     let opts = host.opts();
     let nzb = host.nzb_snap(nzb_ptr, false);
+    // it left the queue
+    returned_to_finish_set().remove(&nzb.id);
 
     let mut dbg = b"Processing duplicates for ".to_vec();
     dbg.extend_from_slice(&nzb.name);
@@ -1645,6 +1669,7 @@ pub(crate) fn nzb_completed_host(
                 && queued.delete_status == DeleteStatus::None
                 && queued.dupe_mode != DupeMode::Force
                 && queued.dupe_key.eq_ignore_ascii_case(&nzb.dupe_key)
+                && !returned_to_finish(queued.id)
             {
                 let mut msg = b"Stopping ".to_vec();
                 msg.extend_from_slice(&queued.name);

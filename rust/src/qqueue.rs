@@ -28,8 +28,7 @@ pub fn drop_nzb(p: usize) {
     }
     let n = p as *mut NzbScalars;
     unsafe {
-        let post = crate::qnzb::swap_slot(n, crate::qnzb::Slot::Post, 0);
-        crate::qnzb::nzbget_rs_post_free(post as *mut crate::qnzb::Post);
+        crate::qnzb::replace_post(n, std::ptr::null_mut());
         let files = crate::qnzb::swap_slot(n, crate::qnzb::Slot::FileList, 0);
         nzbget_rs_ptrlist_free(files as *mut PtrList);
         crate::qnzb::nzbget_rs_nzb_scalars_free(n);

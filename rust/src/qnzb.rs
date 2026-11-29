@@ -1503,7 +1503,19 @@ fn set_post_nzb(p: *const Post, nzb: *mut NzbScalars) {
 pub(crate) unsafe fn enter_post_process(p: *mut NzbScalars) {
     let post = nzbget_rs_post_new();
     set_post_nzb(post, p);
+    replace_post(p, post);
+}
+
+/// Puts `post` (null for none) in the collection's post job slot and frees the job it held.
+/// Both happen under the scalar lock, which [`nzb_snapshot`] also holds while it reads the
+/// job's flags: the scanner and post job threads snapshot without the queue lock, so a
+/// snapshot can run while the queue thread leaves post-processing. Holders of the job's
+/// handle (`NzbSnap::post_info_ptr`) keep the C++ `PostInfo*` contract: the queue lock, or
+/// the job's own thread while the job runs.
+pub(crate) fn replace_post(p: *const NzbScalars, post: *mut Post) {
+    let _scalars = data(p).scalar_lock();
     let old = swap_slot(p, Slot::Post, post as usize);
+    // freeing a post job takes no lock, so the scalar lock stays a leaf
     unsafe { nzbget_rs_post_free(old as *mut Post) };
 }
 
@@ -1513,8 +1525,7 @@ pub(crate) unsafe fn enter_post_process(p: *mut NzbScalars) {
 /// # Safety
 /// `p` is a live collection; the caller holds the queue lock.
 pub(crate) unsafe fn leave_post_process(p: *mut NzbScalars) {
-    let old = swap_slot(p, Slot::Post, 0);
-    unsafe { nzbget_rs_post_free(old as *mut Post) };
+    replace_post(p, std::ptr::null_mut());
     with_scalars(p, |s| {
         s.unpackTried = false;
         s.lastUnpackStatus = 0;
@@ -2720,8 +2731,8 @@ pub(crate) fn nzb_dupe_key(nzb: NzbRef) -> Vec<u8> {
 }
 
 /// A copy of a collection's fields and the values computed from them.
-/// A none handle gives the default snapshot. The caller holds the queue
-/// lock.
+/// A none handle gives the default snapshot. The collection must stay in the queue
+/// meanwhile; its post job may come and go on another thread ([`replace_post`]).
 pub(crate) fn nzb_snapshot(
     nzb: NzbRef,
     text_status: TextStatus,
@@ -2735,14 +2746,23 @@ pub(crate) fn nzb_snapshot(
     }
     let p = scalars(nzb).cast_const();
     // One consistent copy: the writers (see `NzbData::scalar_lock`) are on other threads.
-    let copy = {
+    // The post job's flags are read under the same lock: leaving post-processing frees the
+    // job under it.
+    let (copy, post, post_vals) = {
         let _scalars = data(p).scalar_lock();
-        unsafe { std::ptr::read(p) }
+        let post = slot(p, Slot::Post) as *const Post;
+        let post_vals = (!post.is_null()).then(|| {
+            let vals = &unsafe { &*post }.vals;
+            [PostInt::Working, PostInt::Stage, PostInt::ForceParFull, PostInt::ForceRepair]
+                .map(|f| vals[PostField::Int(f).index()].load(std::sync::atomic::Ordering::SeqCst))
+        });
+        (unsafe { std::ptr::read(p) }, post, post_vals)
     };
     let s = &copy;
     let script_total = script_total_status(nzb);
-    let post = slot(p, Slot::Post) as *const Post;
-    let post_flag = |f| !post.is_null() && post_get(post, PostField::Int(f)) != 0;
+    // by the order above: working, stage, force par full, force repair
+    let post_val = |i: usize| post_vals.map_or(0, |v| v[i]);
+    let post_flag = |i| post_val(i) != 0;
     let unpack_thread = slot(p, Slot::UnpackJob);
     let live_repair_thread = slot(p, Slot::LiveRepairJob);
     let message_count = slot(p, Slot::MessageCount) as isize as c_int;
@@ -2814,11 +2834,11 @@ pub(crate) fn nzb_snapshot(
         dead_pick_probed: s.deadPickProbed,
         dupe_no_par_noted: s.dupeNoParNoted,
         has_post_info: !post.is_null(),
-        post_working: post_flag(PostInt::Working),
-        post_stage: if post.is_null() {
+        post_working: post_flag(0),
+        post_stage: if post_vals.is_none() {
             PostStage::default()
         } else {
-            PostStage::from(post_get(post, PostField::Int(PostInt::Stage)) as c_int)
+            PostStage::from(post_val(1) as c_int)
         },
         has_live_repair_thread: live_repair_thread != 0,
         live_repair_thread_ptr: live_repair_thread,
@@ -2853,8 +2873,8 @@ pub(crate) fn nzb_snapshot(
         cleanup_disk: s.cleanupDisk,
         unpack_tried: s.unpackTried,
         par_full: s.parFull,
-        force_par_full: post_flag(PostInt::ForceParFull),
-        force_repair: post_flag(PostInt::ForceRepair),
+        force_par_full: post_flag(2),
+        force_repair: post_flag(3),
         par_repaired: s.parRepaired,
         last_unpack_status: UnpackStatus::from(s.lastUnpackStatus),
         message_count,
@@ -3328,6 +3348,39 @@ mod tests {
             act(nzb, NzbAction::LeavePostProcess);
             nzbget_rs_nzb_scalars_free(n as *mut NzbScalars);
         }
+    }
+
+    /// Entering and leaving post-processing on one thread while another snapshots the
+    /// collection, as the queue thread and the scanner or a post job thread do (they snapshot
+    /// without the queue lock): the snapshot must never read a freed post job.
+    /// ThreadSanitizer (or ASan) shows the use after free; a plain run checks values.
+    #[test]
+    fn post_job_entered_and_left_while_snapshotting() {
+        let n = nzbget_rs_nzb_scalars_new() as usize;
+        const ROUNDS: i32 = 2000;
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let writer = {
+            let stop = stop.clone();
+            std::thread::spawn(move || {
+                let nzb = NzbRef::from_addr(n);
+                for i in 0..ROUNDS {
+                    act(nzb, NzbAction::EnterPostProcess);
+                    set_int(nzb, NzbInt::PostForceFlags, i % 4);
+                    act(nzb, NzbAction::LeavePostProcess);
+                }
+                stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            })
+        };
+        let nzb = NzbRef::from_addr(n);
+        while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+            let s = nzb_snapshot(nzb, TextStatus::Off);
+            assert_eq!(s.has_post_info, s.post_info_ptr.is_some());
+            assert!(s.has_post_info || !(s.force_par_full || s.force_repair || s.post_working));
+        }
+        writer.join().unwrap();
+        let s = nzb_snapshot(nzb, TextStatus::Off);
+        assert!(!s.has_post_info && s.post_info_ptr.is_none());
+        unsafe { nzbget_rs_nzb_scalars_free(n as *mut NzbScalars) };
     }
 
     #[test]

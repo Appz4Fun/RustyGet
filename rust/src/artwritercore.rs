@@ -1468,6 +1468,10 @@ pub(crate) fn article_writer_flush_cache_guarded(
                     b"; it will be downloaded again",
                 ]);
                 log_error(&message);
+                #[cfg(unix)]
+                if error.raw_os_error() == Some(libc::ENOSPC) {
+                    crate::lifecycle::pause_for_full_disk(cstr::until_nul(output_filename));
+                }
                 uncommitted(index);
                 discard(index);
             }

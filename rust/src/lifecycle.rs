@@ -1107,6 +1107,28 @@ pub(crate) fn disk_service_interval_active() -> c_int {
     }
 }
 
+/// A cached article could not be written: the disk of `output_filename` is full (ENOSPC).
+/// With `DiskSpace` on, downloading pauses now, as the disk service does at its next check
+/// (up to a second later, and never when the full volume still reports `DiskSpace` MB
+/// free: a full APFS volume reports about 2 MB). Meanwhile the articles fetched again after
+/// the loss were lost again: an article lost more than `MAX_LOST_REFETCHES` times counts as
+/// failed, a hole in the output (cachecommitfull on macOS under load: 3 articles).
+#[cfg(unix)]
+pub(crate) fn pause_for_full_disk(output_filename: &[u8]) {
+    let disk_space = crate::options::active_options().map_or(0, |o| o.scalars().disk_space);
+    let Some(ws) = crate::ffi::active_workstate() else {
+        return;
+    };
+    if disk_space <= 0 || ws.pause_download() {
+        return;
+    }
+    let mut wm = b"No space left on device writing ".to_vec();
+    wm.extend_from_slice(output_filename);
+    wm.extend_from_slice(b". Pausing download");
+    dm_emit_active_log(3, &wm);
+    ws.set_pause_download(true);
+}
+
 #[cfg(unix)]
 pub(crate) fn disk_service_work_active() {
     dm_emit_active_log(0, b"Disk service work");

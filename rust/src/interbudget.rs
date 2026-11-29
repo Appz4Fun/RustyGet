@@ -39,9 +39,18 @@ pub(crate) fn need_bytes(remaining: i64, paused: i64, unpack: i64) -> i64 {
     (left.saturating_mul(MARGIN_PERCENT) / 100).saturating_add(unpack.max(0))
 }
 
-/// Whether a download has started: some of it came (or failed), or an article is in flight.
-pub(crate) fn started(success: i64, failed: i64, active_downloads: i32) -> bool {
-    success.saturating_add(failed) > 0 || active_downloads > 0
+/// Whether a download has started: some of it came (or failed), an article is in flight, or
+/// it downloaded bytes before (`downloaded`, DownloadedSize, counted per article). The success
+/// and failed sizes count completed files only, so a download of one big file read as not
+/// started whenever no article of it was in flight: between articles, while the cache waited
+/// on a full disk, or after every finished article was lost to a failed cache write and handed
+/// back for a new fetch. The budget then held it as a new download ("Holding ...: needs 35 MB
+/// in InterDir, 24 MB free"), its output already on the disk; with no download running no
+/// low-space check ran either, so `DiskSpace` never paused it (cachecommitfull: always on
+/// macOS, whose HFS+ image allocates the DirectWrite output whole; under load on Linux).
+/// A download returned from history starts over with DownloadedSize 0.
+pub(crate) fn started(success: i64, failed: i64, active_downloads: i32, downloaded: i64) -> bool {
+    success.saturating_add(failed) > 0 || active_downloads > 0 || downloaded > 0
 }
 
 /// Whether an unstarted download that needs `need` bytes may start: `avail` bytes are free,
@@ -287,10 +296,12 @@ mod tests {
 
     #[test]
     fn started_means_bytes_came_or_an_article_is_in_flight() {
-        assert!(!started(0, 0, 0));
-        assert!(started(1, 0, 0));
-        assert!(started(0, 1, 0));
-        assert!(started(0, 0, 1));
+        assert!(!started(0, 0, 0, 0));
+        assert!(started(1, 0, 0, 0));
+        assert!(started(0, 1, 0, 0));
+        assert!(started(0, 0, 1, 0));
+        // every finished article handed back after a failed cache write: still started
+        assert!(started(0, 0, 0, 10_500_000));
     }
 
     #[test]

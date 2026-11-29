@@ -1753,6 +1753,7 @@ fn relocate_unwritten_job_dirs(
             i64::from(nzb.success_articles),
             i64::from(nzb.failed_articles),
             nzb.active_downloads,
+            nzb.downloaded_size,
         );
         if should_rename_unwritten_job_dir(
             nzb.kind,
@@ -8429,11 +8430,12 @@ fn interdir_budget_skips(
     entry: &PickEntry,
     now: i64,
 ) -> bool {
-    let Some((id, _, _, success, failed, active)) = host.nzb_budget_fields(entry.ptr) else {
+    let Some((id, _, _, success, failed, active, downloaded)) = host.nzb_budget_fields(entry.ptr)
+    else {
         return false;
     };
     // FORCE starts regardless: never skipped for a held download ranked above it.
-    !crate::interbudget::started(success, failed, active)
+    !crate::interbudget::started(success, failed, active, downloaded)
         && !entry.snap(host).force_priority
         && crate::interbudget::held_now(now, id, (entry.has_extra_priority, entry.priority, std::cmp::Reverse(entry.index)))
 }
@@ -8452,11 +8454,12 @@ fn interdir_budget_admits(
     now: i64,
     dupe_held: &mut dyn FnMut(&PickEntry) -> bool,
 ) -> bool {
-    let Some((_, remaining, paused, success, failed, active)) = host.nzb_budget_fields(entry.ptr)
+    let Some((_, remaining, paused, success, failed, active, downloaded)) =
+        host.nzb_budget_fields(entry.ptr)
     else {
         return true;
     };
-    if crate::interbudget::started(success, failed, active) {
+    if crate::interbudget::started(success, failed, active, downloaded) {
         return true;
     }
     let unpack_on = crate::interbudget::unpack_on();
@@ -8475,9 +8478,9 @@ fn interdir_budget_admits(
         queue
             .iter()
             .filter_map(|e| {
-                let (id, remaining, paused, success, failed, active) =
+                let (id, remaining, paused, success, failed, active, downloaded) =
                     host.nzb_budget_fields(e.ptr)?;
-                let started = crate::interbudget::started(success, failed, active);
+                let started = crate::interbudget::started(success, failed, active, downloaded);
                 let reserve = if started && (active > 0 || !dupe_held(e)) {
                     let snap = e.snap(host);
                     let unpack = interdir_unpack_bytes(snap, unpack_on);

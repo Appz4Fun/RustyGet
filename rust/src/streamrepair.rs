@@ -11893,10 +11893,10 @@ impl CrossPackRepairSession {
         );
         donor_sources.set_fetch_budget(None);
         let want = want?;
-        if want.others > 0 {
+        if want.others() > 0 {
             return Ok(Err(format!(
                 "its set holds {} other file(s); the download's lost volumes may too",
-                want.others
+                want.others()
             )));
         }
         let mut adapter = DiskTargetFileSetAdapter {

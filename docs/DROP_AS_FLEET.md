@@ -853,7 +853,7 @@ copies the member's output to its frontier into the splice file (`splice_member`
 (`VolumeFeed::splice`). Post-processing takes the job back and runs a stream repair whose only
 target is that bare file (`run_splice`); the cross-pack session fills it through the one payload
 map and, once it is whole, checks it against the CRC32 the donor's member header records
-(`restartlend::member_crc`, keyed under RAR5 AES with the donor's password; `prove_whole`). Only a
+(zipfast `MemberMap::member_check_by_size`, keyed under RAR5 AES with the donor's password; `prove_whole`). Only a
 match moves the file into place as the directly unpacked member (a copy whose headers give no
 check, unread or keyed with a password it does not carry, leaves the check to the next copy's
 headers; the matching copy is recorded as an alt, `DupeLiveVideo=same:<id>`); post-processing then sets the par
@@ -875,9 +875,7 @@ the output its decoder settled at the stop: zipfast emits every whole block deco
 filter still open, instead of its last 4 MiB emit); the
 splice restores one file: it is refused when the alt's set holds other files too, but a download
 whose lost volumes hold files after the video that the alt does not pack is not told apart (the
-lost headers are the only record of them); the keyed-CRC check (hash key derived from the alt's
-password, CRC32 tweaked) is glue around zipfast's crypto in RustyGet (zipfast: a member-checks
-helper that takes the output's CRC32 and the password); a compressed A's packed bytes past its first hole are
+lost headers are the only record of them); a compressed A's packed bytes past its first hole are
 not used (zipfast `FeedDecoder` can skip a RAR5 hole with held output, `fill_lost`, not wired
 into direct unpack); zipfast: a restart for 7zAES over LZMA2 and for RAR 1.5-4 LZ blocks that
 start new tables.

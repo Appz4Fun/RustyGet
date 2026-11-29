@@ -806,12 +806,15 @@ pub fn rank_fleet_candidates(
     locked: &[u8],
     out_ranked: &mut [usize],
 ) -> usize {
-    rank_fleet_candidates_with(has_error, same_as, dead, alive, total_bytes, kind, locked, None, out_ranked)
+    rank_fleet_candidates_with(has_error, same_as, dead, alive, total_bytes, kind, locked, None, None, out_ranked)
 }
 
 /// [`rank_fleet_candidates`], with each copy's healthy tier taken from
 /// `sampled` (1: healthy as [`sampled_healthy`] measures it) when given,
-/// instead of its share alone.
+/// instead of its share alone; and copies marked in `unrepairable` (1: it
+/// misses more than its par2 holds and can borrow nothing, the rule failover
+/// ranks by, [`crate::fleethold::MemberFacts::unrepairable`]) after every
+/// copy that may complete, the unknown ones included, before locked ones.
 #[allow(clippy::too_many_arguments)]
 pub fn rank_fleet_candidates_with(
     has_error: &[u8],
@@ -822,6 +825,7 @@ pub fn rank_fleet_candidates_with(
     kind: &[u8],
     locked: &[u8],
     sampled: Option<&[u8]>,
+    unrepairable: Option<&[u8]>,
     out_ranked: &mut [usize],
 ) -> usize {
     let n = has_error
@@ -851,10 +855,12 @@ pub fn rank_fleet_candidates_with(
     // that can, however whole it is.
     let tier = |i: usize| -> i32 {
         if has_error[i] != 0 {
-            5
+            6
         } else if dead[i] != 0 {
-            4
+            5
         } else if locked[i] != 0 {
+            4
+        } else if unrepairable.and_then(|u| u.get(i)).is_some_and(|&u| u != 0) {
             3
         } else if alive[i] < 0 {
             2

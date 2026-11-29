@@ -957,6 +957,32 @@ fn lender_verified(
         || crate::postproc::dead_volume_donor_confirmed(nzb_id, backup.id).is_some()
 }
 
+/// Whether held copy `backup` carries on the running extraction of `nzb` at once: its video is
+/// proven the same ([`lender_verified`]), it lends by range (a twin, or stored, or stored and
+/// encrypted with the password its nzb carries) and no check or restart refused it. The fleet
+/// picks such a copy first while an extraction runs (`fleethold::next_held_host`).
+#[cfg(unix)]
+pub(crate) fn proven_range_lender(
+    host: &crate::queuesubsys_host::QueueSubsysHost,
+    nzb: &crate::queuesubsys_host::NzbSnap,
+    backup: &crate::queuesubsys_host::NzbSnap,
+) -> bool {
+    use crate::donorkind::DonorKind;
+    // (a proven twin only: a near twin, `twin:N/M`, proves nothing of the video)
+    let by_range = host
+        .nzb_get_param(backup.ptr, b"DupeKind")
+        .is_some_and(|k| k.trim_ascii() == b"twin")
+        || matches!(
+            DonorKind::from_param(host.nzb_get_param(backup.ptr, crate::donorkind::KIND_PARAM).as_deref()),
+            DonorKind::Twin | DonorKind::Borrowable | DonorKind::EncryptedBorrowable
+        );
+    by_range
+        && !crate::dupecoord::locked_host(host, backup.ptr)
+        && !crate::postproc::dead_volume_donor_cannot_lend(nzb.id, &backup.queued_filename)
+        && crate::restartlend::refusal(nzb.id, &backup.queued_filename).is_none()
+        && lender_verified(host, nzb, backup)
+}
+
 /// Whether download `nzb_id`, kept on `backup_id` whose video is not verified, may stay kept
 /// at `now` with `recovered` articles borrowed, `borrowing` (a dead-volume borrow under way)
 /// and `gone` (the backup's articles are gone from every server,
@@ -976,6 +1002,9 @@ fn unverified_keep_open(
 ) -> bool {
     let mut g = UNVERIFIED_KEEP.lock().unwrap_or_else(|e| e.into_inner());
     let map = g.get_or_insert_with(Default::default);
+    // a keep on another backup is over: the live repair asks only the backup kept on now
+    // (`unverified_keep_backup`)
+    map.retain(|&(id, b), _| id != nzb_id || b == backup_id);
     // (last seen lending or borrowing, last article landed or the keep, articles then)
     let e = map.entry((nzb_id, backup_id)).or_insert((now, now, recovered));
     if recovered > e.2 {
@@ -987,6 +1016,29 @@ fn unverified_keep_open(
         return true;
     }
     now - e.0 < UNVERIFIED_KEEP_SECS
+}
+
+/// The backup download `nzb_id` is kept on while its video is not verified (an open
+/// [`unverified_keep_open`] wait), if any. The live repair asks it first after the twins: the
+/// wait ends when it lends nothing, so it must be asked (soak r0042, r0045 and r0048: the
+/// repair spent the whole wait on other copies, never reached the backup and the primary
+/// failed over, its extraction and downloaded bytes thrown away).
+pub(crate) fn unverified_keep_backup(nzb_id: i32) -> Option<i32> {
+    UNVERIFIED_KEEP
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()?
+        .keys()
+        .find(|&&(id, _)| id == nzb_id)
+        .map(|&(_, backup)| backup)
+}
+
+/// Forgets every unverified keep of download `nzb_id`: its backup is verified now, or cannot
+/// carry the extraction on.
+fn end_unverified_keeps_of(nzb_id: i32) {
+    if let Some(g) = UNVERIFIED_KEEP.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        g.retain(|&(id, _), _| id != nzb_id);
+    }
 }
 
 /// Forgets the unverified keep of download `nzb_id` on `backup_id`: it ended, or the backup
@@ -6925,12 +6977,12 @@ impl NzbgetRsQueueCoordinator {
             backup_cannot_lend(host, &nzb, &backup_nzb),
         );
         if !covers {
-            end_unverified_keep(nzb.id, backup_nzb.id);
+            end_unverified_keeps_of(nzb.id);
         }
         if covers {
             let verified = lender_verified(host, &nzb, &backup_nzb);
             if verified {
-                end_unverified_keep(nzb.id, backup_nzb.id);
+                end_unverified_keeps_of(nzb.id);
             }
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)

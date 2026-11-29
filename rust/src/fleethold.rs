@@ -636,10 +636,27 @@ mod host {
         if !holds_in_queue(host, nzb) {
             return None;
         }
-        held_in_order(host, dq_ptr, &nzb.dupe_key, nzb.ptr)
+        let ready: Vec<(NzbSnap, MemberFacts)> = held_in_order(host, dq_ptr, &nzb.dupe_key, nzb.ptr)
             .into_iter()
-            .find(|(q, f)| f.pickable() && !is_probing(host, q.ptr))
-            .map(|(q, _)| q)
+            .filter(|(q, f)| f.pickable() && !is_probing(host, q.ptr))
+            .collect();
+        // Soak r0045: the primary's extraction ran when its articles vanished, and the copy
+        // first in failover order (a stored zip, the easiest to borrow into) had no verified
+        // video, while a held stored RAR alt of it did. Kept on the unverified copy, the
+        // primary borrowed nothing within the wait and failed over, fetching the movie again.
+        // While an extraction runs, the copy that carries it on is the one to pick: a held copy
+        // proven to hold the same video that lends by range comes first, within the health
+        // tier failover would pick from (a weak or unrepairable copy never jumps a healthy one:
+        // a failover downloads it whole).
+        if nzb.direct_unpack_status == crate::status::DirectUnpackStatus::Running {
+            let first_tier = ready.first().map(|(_, f)| f.tier());
+            if let Some((q, _)) = ready.iter().find(|(q, f)| {
+                Some(f.tier()) == first_tier && crate::queuecoord::proven_range_lender(host, nzb, q)
+            }) {
+                return Some(q.clone());
+            }
+        }
+        ready.into_iter().next().map(|(q, _)| q)
     }
 
     /// Pauses or resumes every file of a copy: through the queue editor when

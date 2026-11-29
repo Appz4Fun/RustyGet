@@ -401,6 +401,18 @@ fn donor_tier(twin: bool, same_video: bool, kind: crate::donorkind::DonorKind) -
     }
 }
 
+/// Where a donor of `order` ([`donor_tier`]) goes in a live pass, lowest first: one whose video
+/// already failed this download's dead-volume check (`mismatch_seen`) behind every copy not yet
+/// checked; the backup the download is kept on while its video is not verified (`kept`,
+/// `queuecoord::unverified_keep_backup`) right behind the twins and the copies labelled the
+/// same video (proven alts lend first), ahead of every other copy. The keep ends when nothing
+/// is borrowed within its wait, so the pass must ask it before the copies that come after it (soak r0042, r0045 and r0048: a
+/// pass spent the wait reading every volume header of copies whose identity it could not
+/// confirm, never reached the backup, and the primary failed over to fetch the movie again).
+fn donor_rank(mismatch_seen: bool, order: u8, kept: bool) -> (bool, u8, bool) {
+    (mismatch_seen, if kept { order.min(1) } else { order }, kept)
+}
+
 /// A download in the queue or in history, by NZBID, and whether it is in history.
 fn find_queued_or_history(
     host: &crate::queuesubsys_host::QueueSubsysHost,
@@ -1383,11 +1395,13 @@ impl NzbgetRsStreamRepairCtrl {
         // it "could not lend" and the download failed over to it, while the labelled alt behind
         // it was never tried (functional `deadvolumetwolenders`).
         let own_id = q.host.nzb_snap(nzb_ptr, false).id;
+        let kept_on = crate::queuecoord::unverified_keep_backup(own_id);
         // (keys read once: another run may record a check meanwhile)
         donors.sort_by_cached_key(|d| {
-            (
+            donor_rank(
                 crate::postproc::dead_volume_donor_mismatch_seen(own_id, &d.queued_filename),
                 d.order,
+                kept_on == Some(d.id),
             )
         });
 
@@ -4080,6 +4094,29 @@ mod tests {
         .map(|&(twin, same, kind)| donor_tier(twin, same, kind))
         .collect();
         assert_eq!(tiers, vec![0, 1, 2, 2, 3, 4, 5]);
+    }
+
+    /// Soak r0042, r0045 and r0048: the backup a download is kept on while its video is not
+    /// verified is asked right behind the twins and the copies labelled the same video, ahead
+    /// of every other copy; a copy whose video failed the check stays behind.
+    #[test]
+    fn the_backup_a_download_is_kept_on_is_asked_right_behind_the_twins() {
+        // (name, mismatch seen, tier, kept)
+        let mut donors = [
+            ("unknown", false, 4u8, false),
+            ("kept-bare", false, 4, true),
+            ("stored", false, 2, false),
+            ("labelled-alt", false, 1, false),
+            ("twin", false, 0, false),
+            ("mismatched", true, 1, false),
+        ];
+        donors.sort_by_key(|&(_, m, o, k)| donor_rank(m, o, k));
+        let names: Vec<&str> = donors.iter().map(|d| d.0).collect();
+        assert_eq!(names, ["twin", "labelled-alt", "kept-bare", "stored", "unknown", "mismatched"]);
+        // a kept twin stays among the twins, ahead of every alt
+        assert!(donor_rank(false, 0, true) < donor_rank(false, 1, false));
+        // a kept backup whose video failed the check goes behind the unchecked copies
+        assert!(donor_rank(true, 4, true) > donor_rank(false, 5, false));
     }
 
     #[test]

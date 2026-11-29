@@ -1142,9 +1142,10 @@ pub fn candidate_unrepairable(
         twin,
         kind: crate::donorkind::DonorKind::of(twin, packing) as u8,
         ease: crate::donorkind::primary_ease(packing, head, password),
-        encrypted_7z: matches!(packing, crate::donorkind::Packing::Unborrowable)
-            && password
-            && crate::donorkind::is_7z_name(head),
+        encrypted_7z: packing == crate::donorkind::Packing::Encrypted7z
+            || (packing == crate::donorkind::Packing::Unborrowable
+                && password
+                && crate::donorkind::is_7z_name(head)),
         par_size,
         size: summary.total_bytes,
         ..Default::default()
@@ -2607,7 +2608,7 @@ fn probe_one_copy(
                     // unread head (missing, or no time left) gives the
                     // same answer instead of "unknown", which ranked
                     // such a copy ahead of whole encrypted copies
-                    packing = Packing::Unborrowable;
+                    packing = Packing::Encrypted7z;
                 }
             }
             packing
@@ -8497,6 +8498,9 @@ pub unsafe fn fleet_append(
                                 (crate::fleethold::EASE_PARAM, &ease_s),
                             ];
                             params.push((ALIVE_CUT_PARAM, if cut { b"yes" } else { b"no" }));
+                            if packing == crate::donorkind::Packing::Encrypted7z {
+                                params.push((crate::donorkind::ENCRYPTED_7Z_PARAM, b"yes"));
+                            }
                             let old_id = leader.map_or(0, |(_, _, id)| id);
                             // the leader's own probe now measures it weak, or unrepairable
                             let old_view = leader.and_then(|(li, _, _)| views.iter().find(|v| v.idx == li));
@@ -8993,6 +8997,15 @@ pub unsafe fn fleet_append(
             if holds {
                 params.push((crate::fleethold::EASE_PARAM, &ease));
             }
+            // an encrypted 7-Zip by its signature too (an obfuscated set), for
+            // failover's unrepairable rule (`fleethold::MemberFacts::encrypted_7z`)
+            if probed
+                .get(idx)
+                .and_then(Option::as_ref)
+                .is_some_and(|(_, p)| *p == crate::donorkind::Packing::Encrypted7z)
+            {
+                params.push((crate::donorkind::ENCRYPTED_7Z_PARAM, b"yes"));
+            }
             let add_name = fleet_ensure_nzb_ext(&member.name);
             let member_score = fleet_calc_member_add_score(running_id, lowest, top, rank);
             entry.nzb_id = if cand.pre_added != 0 {
@@ -9351,7 +9364,13 @@ mod tests {
         m3.heads = vec![head(b"Movie.7z.001", 50 * MB)];
         m3.meta.insert(b"password".to_vec(), b"pw".to_vec());
         assert!(summary_password_known(&m3), "the fixture carries a password");
-        assert!(!candidate_unrepairable(&m3, Packing::Unborrowable, false, 980, &sample), "encrypted 7-Zip");
+        assert!(!candidate_unrepairable(&m3, Packing::Encrypted7z, false, 980, &sample), "encrypted 7-Zip");
+        // (the older name test, for a caller's own Unborrowable guess)
+        assert!(!candidate_unrepairable(&m3, Packing::Unborrowable, false, 980, &sample), "by its name");
+        // under obfuscated names it is known by the 7-Zip signature its probe read
+        m3.heads = vec![head(b"a8f3k2q9z", 50 * MB)];
+        assert!(!candidate_unrepairable(&m3, Packing::Encrypted7z, false, 980, &sample), "signature");
+        assert!(candidate_unrepairable(&m3, Packing::Unborrowable, false, 980, &sample), "a compressed RAR is judged");
 
         let v = |idx, healthy, ease, alive, unrepairable| LeadView { idx, healthy, ease, alive, unrepairable };
         // the only healthy copy so far cannot be repaired: nothing leads yet

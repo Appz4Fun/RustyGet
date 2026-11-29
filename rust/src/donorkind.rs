@@ -22,6 +22,11 @@ pub const KIND_PARAM: &[u8] = b"DupeCopyKind";
 /// [`locked`]): only while no password is at hand.
 pub const LOCKED_PARAM: &[u8] = b"DupeLocked";
 
+/// "yes" on a fleet copy whose kind probe found it an encrypted 7-Zip
+/// ([`Packing::Encrypted7z`]): by its signature too, so failover sees one
+/// posted under obfuscated names (`fleethold::MemberFacts::encrypted_7z`).
+pub const ENCRYPTED_7Z_PARAM: &[u8] = b"DupeEncrypted7z";
+
 /// The nzb parameter holding the archive password (from the nzb's meta, a
 /// `{{password}}` in its name, or set later by the user).
 pub const PASSWORD_PARAM: &[u8] = b"*Unpack:Password";
@@ -73,9 +78,16 @@ pub enum Packing {
     /// unrecognised start, or the first article could not be read (except a
     /// 7-Zip whose nzb carries a password, which is unborrowable either way).
     Unknown,
-    /// Compressed, encrypted without a known password, or a 7-Zip whose nzb
-    /// carries a password (encrypted: borrowing means decrypting it whole).
+    /// Compressed, or encrypted without a known password.
     Unborrowable,
+    /// A 7-Zip whose nzb carries a password, known by its signature in the
+    /// first article read or by its name (`x.7z`, `x.7z.001`): encrypted, so
+    /// borrowing means decrypting it whole, and its kind is unborrowable; its
+    /// headers are at its end, so how it is packed (stored or compressed) is
+    /// not known, and a stored one takes borrowed bytes by range. Kept apart
+    /// from [`Packing::Unborrowable`] so a set under obfuscated names is
+    /// still recognised ([`ENCRYPTED_7Z_PARAM`]).
+    Encrypted7z,
     /// RAR headers encrypted and not readable: no password, a password that
     /// does not open them, or the media inside is compressed or could not be
     /// found. Its kind is unborrowable; without a password it is also
@@ -122,7 +134,7 @@ impl DonorKind {
             Packing::Borrowable => DonorKind::Borrowable,
             Packing::EncryptedBorrowable { .. } => DonorKind::EncryptedBorrowable,
             Packing::Unknown => DonorKind::Unknown,
-            Packing::Unborrowable | Packing::HeadersEncrypted => DonorKind::Unborrowable,
+            Packing::Unborrowable | Packing::Encrypted7z | Packing::HeadersEncrypted => DonorKind::Unborrowable,
         }
     }
 
@@ -383,7 +395,7 @@ pub fn packing_of_head(data: &[u8], name: &[u8], password: Option<&[u8]>) -> Pac
         // has to decrypt and decompress the whole archive to borrow from it,
         // the slowest donor there is, so it ranks with the unborrowable ones.
         return if password_known {
-            Packing::Unborrowable
+            Packing::Encrypted7z
         } else {
             Packing::Unknown
         };
@@ -391,7 +403,7 @@ pub fn packing_of_head(data: &[u8], name: &[u8], password: Option<&[u8]>) -> Pac
     // a later piece of a split 7-Zip (x.7z.003) has no signature; a password
     // in the nzb makes it unborrowable all the same
     if password_known && is_7z_name(name) {
-        return Packing::Unborrowable;
+        return Packing::Encrypted7z;
     }
     let ext = extension(name);
     if MEDIA_EXTS.contains(&ext.as_slice()) || media_magic(data) {
@@ -413,7 +425,8 @@ pub fn packing_of_head(data: &[u8], name: &[u8], password: Option<&[u8]>) -> Pac
 /// `packing`.
 pub fn primary_ease(packing: Packing, head_name: &[u8], password_known: bool) -> u8 {
     match packing {
-        Packing::HeadersEncrypted | Packing::EncryptedBorrowable { .. } => 3,
+        Packing::HeadersEncrypted | Packing::EncryptedBorrowable { .. } | Packing::Encrypted7z => 3,
+        // (a caller's own 7-Zip guess from the name, as before)
         Packing::Unborrowable if password_known && is_7z_name(head_name) => 3,
         Packing::Unborrowable | Packing::Unknown => 2,
         Packing::Borrowable => {
@@ -458,9 +471,10 @@ mod tests {
         let body = [0x5au8; 64];
         assert_eq!(
             packing_of_head(&body, b"x.7z.003", Some(b"pw")),
-            Packing::Unborrowable
+            Packing::Encrypted7z
         );
-        assert_eq!(packing_of_head(&body, b"x.7z", Some(b"pw")), Packing::Unborrowable);
+        assert_eq!(packing_of_head(&body, b"x.7z", Some(b"pw")), Packing::Encrypted7z);
+        assert_eq!(DonorKind::of(false, Packing::Encrypted7z), DonorKind::Unborrowable);
         // without a password a 7-Zip piece stays unknown
         assert_eq!(packing_of_head(&body, b"x.7z.003", None), Packing::Unknown);
     }
@@ -607,6 +621,7 @@ mod tests {
         assert_eq!(primary_ease(Packing::Unborrowable, b"movie.rar", false), 2);
         assert_eq!(primary_ease(Packing::Unknown, b"movie.7z", false), 2);
         assert_eq!(primary_ease(Packing::Unborrowable, b"movie.7z.001", true), 3);
+        assert_eq!(primary_ease(Packing::Encrypted7z, b"a8f3k2q9z", true), 3);
         assert_eq!(primary_ease(Packing::HeadersEncrypted, b"movie.rar", false), 3);
         assert_eq!(
             primary_ease(Packing::EncryptedBorrowable { headers_encrypted: false }, b"movie.rar", true),
@@ -706,7 +721,16 @@ mod tests {
             packing_of_head(
                 &[b'7', b'z', 0xbc, 0xaf, 0x27, 0x1c, 0, 4],
                 b"a.7z.001", Some(b"pw")),
-            Packing::Unborrowable
+            Packing::Encrypted7z
+        );
+        // by its signature under an obfuscated name too (soak r0023's open item)
+        assert_eq!(
+            packing_of_head(&[b'7', b'z', 0xbc, 0xaf, 0x27, 0x1c, 0, 4], b"a8f3k2q9z", Some(b"pw")),
+            Packing::Encrypted7z
+        );
+        assert_eq!(
+            packing_of_head(&[b'7', b'z', 0xbc, 0xaf, 0x27, 0x1c, 0, 4], b"a8f3k2q9z", None),
+            Packing::Unknown
         );
         assert_eq!(
             packing_of_head(b"anything", b"Movie.2020.mkv", None),

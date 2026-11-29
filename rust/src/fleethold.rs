@@ -69,11 +69,15 @@ pub struct MemberFacts {
     /// same files as that copy (`DupeSampled` `twin:hdr`, `rerar:<tail>`: a re-RAR lends its middle
     /// articles, or `samefiles`: stream repair copies whole files of it)
     pub sampled_same_files: bool,
-    /// an encrypted 7-Zip set named as one (`.7z`, `.7z.001`; its nzb
-    /// carries the password): labelled unborrowable because its first
-    /// article cannot tell how it is packed, though a stored one takes
-    /// borrowed bytes by range. A set under obfuscated names is not seen
-    /// (OPEN ITEM: the probe would have to record the 7-Zip signature)
+    /// an encrypted 7-Zip set (its nzb carries the password), named as one
+    /// (`.7z`, `.7z.001`) or found one by the kind probe from the 7-Zip
+    /// signature in its first article
+    /// ([`crate::donorkind::ENCRYPTED_7Z_PARAM`], so under obfuscated names
+    /// too): labelled unborrowable because its first article cannot tell how
+    /// it is packed, though a stored one takes borrowed bytes by range. An
+    /// obfuscated set whose first volume's first article the probe could not
+    /// read (or did not read: names that do not sort it first) is not seen,
+    /// and stays `unknown`, never judged either
     pub encrypted_7z: bool,
     /// bytes of the files its nzb lists as par2 (index and recovery volumes)
     /// and of all its files (a file counts as par2 by its name); `par_size`
@@ -536,8 +540,11 @@ mod host {
         // judged unrepairable without them; a file snapshot per file, per
         // refresh, for each such held copy
         if f.ease == 3 && f.unrepairable() {
-            f.encrypted_7z = (0..host.nzb_file_len(q.ptr))
-                .any(|i| crate::donorkind::is_7z_name(&host.file_snap(host.nzb_file_at(q.ptr, i)).filename));
+            f.encrypted_7z = host
+                .nzb_get_param(q.ptr, crate::donorkind::ENCRYPTED_7Z_PARAM)
+                .is_some_and(|v| v.trim_ascii() == b"yes")
+                || (0..host.nzb_file_len(q.ptr))
+                    .any(|i| crate::donorkind::is_7z_name(&host.file_snap(host.nzb_file_at(q.ptr, i)).filename));
         }
         // and the par2 names only for a copy that may be fragile (unknown
         // packing, measured, missing articles, nothing proving its files)

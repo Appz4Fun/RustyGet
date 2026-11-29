@@ -17032,6 +17032,77 @@ def scenario_fleetfragilelast(daemon, t):
             % (order, kinds, seven_dead, seven_parts, alt_dead, alt_parts, released, new_order))
 
 
+def scenario_fleetencrypted7zobfuscated(daemon, t):
+    """An encrypted 7-Zip posted under obfuscated names (a8f3k2q9z.001 ...,
+    no `.7z` in any name), its password in the nzb, a par2 index and no
+    recovery volumes, about 80% alive. Its kind probe knows it by the 7-Zip
+    signature in its first article (`DupeEncrypted7z=yes`), so failover does
+    not judge it unrepairable, as with a set named x.7z.001 (its headers are
+    at its end: how it is packed is not known, and a stored one takes
+    borrowed bytes by range); it orders by health, ahead of a stored RAR5 alt
+    about 70% alive. Before, the signature was not kept, the copy was judged
+    unrepairable and went after the alt. The 97.5% health line is unchanged."""
+    if not generators.HAVE_RAR or not generators.HAVE_7Z:
+        return ('fleetencrypted7zobfuscated', None, 'SKIP: rar or 7z not installed')
+    movie = _payload(6_000_000, 16301)
+    rel = 'Obf7z.Movie.2024.1080p.WEB-DL.x264-GRP'
+    key = 'dupes:obf7z.movie.2024.1080p.web.dl.x264.grp'
+    password = 'obf-pw'
+
+    def split_copy(tag, names, vols, seg, gone, par_name, pad=0, pw=None):
+        members, dead_count, part_count = [], 0, 0
+        for vname, data in zip(names, vols):
+            rp = tag + '/' + vname
+            t.write_file(os.path.join('data', rp), data)
+            parts = (len(data) + seg - 1) // seg
+            # never a volume's first article (its header: the kind probe reads it)
+            dead = {p for p in range(2, parts + 1) if gone(part_count + p)}
+            dead_count += len(dead)
+            part_count += parts
+            members.append((rp, vname, len(data), seg, dead))
+        par = generators.par2_index(list(zip(names, vols)), pad=pad)
+        t.write_file(os.path.join('data', tag + '/rel.par2'), par)
+        members.append((tag + '/rel.par2', par_name, len(par), 500_000, set()))
+        return build_multi_nzb(members, password=pw), dead_count, part_count
+
+    path = _place_copy(t, 'o7A', movie, 'movie.mkv')
+    par = generators.par2_index([('Obf7z.Movie.mkv', movie)])
+    t.write_file(os.path.join('data', 'o7A/rel.par2'), par)
+    primary = build_multi_nzb([(path, 'Obf7z.Movie.mkv', len(movie), 100_000, set()),
+                               ('o7A/rel.par2', 'Obf7z.Movie.par2', len(par), 500_000, set())])
+    with tempfile.TemporaryDirectory(prefix='o7r-') as workdir:
+        rvols = generators.rar5_method_volumes('movie.mkv', movie, 1_000_000, 0, workdir)
+    rnames = ['Obf7z.Alt.part%02d.rar' % (i + 1) for i in range(len(rvols))]
+    # stored RAR5 (an alt of the bare primary): every third article gone, about 70% alive
+    alt, alt_dead, alt_parts = split_copy('o7S', rnames, rvols, 100_000, lambda n: n % 3 == 0,
+                                          'Obf7z.Alt.par2', pad=200_000)
+    with tempfile.TemporaryDirectory(prefix='o7z-') as workdir:
+        whole = generators.seven_zip_lzma_encrypted([('movie.mkv', movie)], workdir, password)
+    zvols = [whole[i:i + 1_000_000] for i in range(0, len(whole), 1_000_000)]
+    znames = ['a8f3k2q9z.%03d' % (i + 1) for i in range(len(zvols))]
+    # every fifth article gone, about 80% alive; an index only (pad=0)
+    enc, enc_dead, enc_parts = split_copy('o7E', znames, zvols, 50_000, lambda n: n % 5 == 0,
+                                          'a8f3k2q9z.par2', pw=password)
+    api = daemon.wait_ready()
+    api.pausedownload()
+    _fleet(daemon, [(rel + '_2.nzb', enc), (rel + '_1.nzb', alt), (rel + '.nzb', primary)], key=key, timeout=60)
+    items = _wait_probed(api, key, 3)
+    order = {g['NZBName']: int(_params(g).get('DupeFleetOrder', '-1')) for g in items}
+    facts = {g['NZBName']: (_params(g).get('DupeCopyKind'), _params(g).get('DupeAlive'),
+                            _params(g).get('DupeEncrypted7z')) for g in items}
+    enc_alive = float(facts.get(rel + '_2', (None, '-1', None))[1] or '-1')
+    alt_alive = float(facts.get(rel + '_1', (None, '-1', None))[1] or '-1')
+    ok = (len(order) == 3 and order.get(rel) == 0 and
+          facts.get(rel + '_2', ('', '', ''))[0] == 'unborrowable' and
+          facts.get(rel + '_2', ('', '', ''))[2] == 'yes' and
+          facts.get(rel + '_1', ('', '', ''))[0] == 'borrowable' and
+          facts.get(rel + '_1', ('', '', ''))[2] is None and
+          enc_alive > alt_alive > 0 and enc_alive < 97.5 and
+          order.get(rel + '_2') == 1 and order.get(rel + '_1') == 2)
+    return ('fleetencrypted7zobfuscated', ok, 'order=%s facts=%s enc dead=%d/%d alt dead=%d/%d'
+            % (order, facts, enc_dead, enc_parts, alt_dead, alt_parts))
+
+
 def scenario_fleetunrepairablelead(daemon, t):
     """Soak r0023, the first primary: a RAR5 -m3 copy (compressed:
     unborrowable) with a par2 index and no recovery volumes, one article of
@@ -18227,6 +18298,7 @@ SCENARIOS = {
     'fleetfailoverorder': scenario_fleetfailoverorder,
     'fleetunrepairablelast': scenario_fleetunrepairablelast,
     'fleetfragilelast': scenario_fleetfragilelast,
+    'fleetencrypted7zobfuscated': scenario_fleetencrypted7zobfuscated,
     'fleetunrepairablelead': scenario_fleetunrepairablelead,
     'fleetprimaryfirst': scenario_fleetprimaryfirst,
     'fleetprobespeed': scenario_fleetprobespeed,
@@ -18809,6 +18881,8 @@ SCENARIO_OPTIONS = {
                               'DupeHealthMax=200'],
     'fleetfragilelast': ['HealthCheck=dupe', 'DupeArticleFallback=article', 'DupeHealthMin=200',
                          'DupeHealthMax=200'],
+    'fleetencrypted7zobfuscated': ['HealthCheck=dupe', 'DupeArticleFallback=article', 'DupeHealthMin=200',
+                                   'DupeHealthMax=200'],
     'fleetunrepairablelead': ['HealthCheck=dupe', 'DupeArticleFallback=article', 'DupeHealthMin=200',
                               'DupeHealthMax=200'],
     'fleetprimaryfirst': ['HealthCheck=dupe', 'DupeArticleFallback=article'],

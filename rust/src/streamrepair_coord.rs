@@ -2196,6 +2196,9 @@ impl NzbgetRsStreamRepairCtrl {
         let queued: Vec<Vec<u8>> = self.queued_data_files(q).into_iter().map(|(n, _)| n).collect();
         session.set_queued_members(&queued, &mut emit_msg);
         session.set_whole_proof(splice);
+        if let Some(id) = splice_id {
+            session.set_splice_owner(id);
+        }
         let mut proven: Option<(bool, Vec<u8>)> = None;
         // A volume that lost only its headers is rebuilt and written back as the session
         // starts, before any donor pass would report it: it is repaired already.
@@ -2206,7 +2209,9 @@ impl NzbgetRsStreamRepairCtrl {
         }
 
         let mut tried_postings: BTreeSet<Vec<u8>> = BTreeSet::new();
-        let allow_decompress = !self.live_mode && opts.allow_decompress_opt;
+        // A splice restarts a compressed copy near the frontier or leaves it to the fallback,
+        // which downloads it whole anyway: decompressing it whole here only spends the same.
+        let allow_decompress = !self.live_mode && opts.allow_decompress_opt && !splice;
 
         for donor in donors {
             // A pass stopping for a newly dead volume probes no further donor, nor one whose holes

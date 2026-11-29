@@ -760,7 +760,7 @@ this work every such A failed over and B was downloaded whole: measured on the f
 | scenario | A (primary) | B (alt) | before | after |
 |---|---|---|---|---|
 | `failcont_paesstore` | RAR5 store, `-p` (AES data, plain headers) | RAR 1.5-4 store | 1.500 | 1.080 (phase 2b, splice) |
-| `failcont_paesm3` | RAR5 store, `-p` | RAR5 `-m3` | 1.502 | OPEN ITEM (phase 2) |
+| `failcont_paesm3` | RAR5 store, `-p` | RAR5 `-m3` | 1.502 | 1.209 (phase 2c, splice from a restart) |
 | `failcont_hpstore` | RAR5 store, `-hp` | RAR 1.5-4 store | 1.500 | 1.053 (phase 2a, splice) |
 | `failcont_aesalt` | RAR5 store, `-hp` | RAR5 store, `-hp`, other password | 1.500 | 1.033 (phase 2a, splice) |
 | `failcont_m3store` | RAR5 `-m3` | RAR 1.5-4 store | 1.500 | 1.253 (phase 2a, splice; see the decoder flush OPEN ITEM) |
@@ -841,7 +841,10 @@ as above. Nothing is downloaded again; the local re-extraction to the frontier i
 Phases: 1 the design, the scenarios and their baseline; 2a the splice on the progressive path
 from a stored B (done: `failcont_hpstore`, `failcont_aesalt`, `failcont_m3store`,
 `failcont_rar4last`); 2b the splice on the persistent path (done: `failcont_paesstore`); 2c a
-restartable compressed B (`failcont_paesm3`).
+restartable compressed B (done: `failcont_paesm3`): the splice run restarts B's RAR5 or LZMA2
+decoder near the frontier (`restartlend`, the download's own output before it as the window; the
+splice download owns the restart as a dead-volume download does) and never decompresses B whole,
+which the fallback would download anyway.
 
 How 2a runs: post-processing finds the dead volumes not repaired and, when the download has
 other copies, keeps the extraction thread instead of abandoning it (`direct_unpack_abandon_for_splice`).

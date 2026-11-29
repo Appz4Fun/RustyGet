@@ -10624,6 +10624,9 @@ pub struct CrossPackRepairSession {
     /// The outcome of that check: `Some(true)` matched, `Some(false)` differed or could not be
     /// made.
     whole_proven: Option<bool>,
+    /// The download a splice target belongs to (0: none): it owns the restarts of this run
+    /// as the dead-volume download otherwise does.
+    splice_nzb_id: i32,
     /// Set by `exec_lzma2_raw_repair` when the 7z it probed has no raw chunks at all.
     lzma2_compressed_throughout: bool,
     /// The last raw-LZMA2 attempt read a 7z header whose inner file has another size than the
@@ -10882,6 +10885,7 @@ impl CrossPackRepairSession {
             donor_compressed: false,
             whole_proof: false,
             whole_proven: None,
+            splice_nzb_id: 0,
             lzma2_compressed_throughout: false,
             lzma2_other_size: false,
             media_repair_set: None,
@@ -11095,6 +11099,20 @@ impl CrossPackRepairSession {
         self.whole_proof = on;
     }
 
+    /// The download whose splice target this run fills: a compressed copy may then be
+    /// restarted near its frontier, as for a dead tail.
+    pub fn set_splice_owner(&mut self, nzb_id: i32) {
+        self.splice_nzb_id = nzb_id;
+    }
+
+    fn restart_owner(&self) -> i32 {
+        if self.dead_nzb_id > 0 {
+            self.dead_nzb_id
+        } else {
+            self.splice_nzb_id
+        }
+    }
+
     /// Whether the whole target matched the CRC32 its donor's member records; None while no
     /// donor completed it.
     pub fn whole_proven(&self) -> Option<bool> {
@@ -11290,7 +11308,7 @@ impl CrossPackRepairSession {
                             .min();
                         // (a copy labelled another video lends no earlier restart's output either)
                         let restartable = self.donor_restartable;
-                        let earlier = crate::restartlend::earlier(self.dead_nzb_id, &restart_key)
+                        let earlier = crate::restartlend::earlier(self.restart_owner(), &restart_key)
                             .filter(|e| {
                                 (restartable || e.is_err())
                                     && earlier_restart_reusable(
@@ -11448,13 +11466,13 @@ impl CrossPackRepairSession {
                                 && set_skips[set_index].as_ref().is_some_and(is_coded_7z_skip));
                         // a restart whose reads failed a moment ago waits before it is tried
                         // again, and says nothing of the backup meanwhile
-                        let waiting = self.dead_nzb_id > 0
-                            && crate::restartlend::transient_waiting(self.dead_nzb_id, &restart_key);
+                        let waiting = self.restart_owner() > 0
+                            && crate::restartlend::transient_waiting(self.restart_owner(), &restart_key);
                         restart_retry[set_index] |= waiting;
                         if !allow_decompress
                             && set_maps[set_index].is_none()
                             && compressed_layer
-                            && self.dead_nzb_id > 0
+                            && self.restart_owner() > 0
                             && self.is_video_set(repair_set_idx)
                             // only for dead volumes (a dead tail): scattered holes are left to
                             // donors that lend by range, which a restart from the first hole
@@ -11464,9 +11482,11 @@ impl CrossPackRepairSession {
                             // the cut is a dead tail, holes before it come from the same decode)
                             && (self.has_pending_dead_fills()
                                 || self.dying_at_frontier(repair_set_idx)
-                                || crate::frontiercut::is_cut(self.dead_nzb_id))
+                                || crate::frontiercut::is_cut(self.restart_owner())
+                                // a splice target: everything past the frontier is missing
+                                || self.splice_nzb_id > 0)
                             && self.donor_restartable
-                            && crate::restartlend::earlier(self.dead_nzb_id, &restart_key).is_none()
+                            && crate::restartlend::earlier(self.restart_owner(), &restart_key).is_none()
                             && !waiting
                             && !env_cell.borrow_mut().is_stopped()
                         {
@@ -11526,10 +11546,10 @@ impl CrossPackRepairSession {
                             // verdict on the backup: a later run tries again.
                             restart_retry[set_index] = result.as_ref().is_err_and(|why| {
                                 crate::restartlend::transient(why)
-                                    && !crate::restartlend::transient_gave_up(self.dead_nzb_id, &restart_key)
+                                    && !crate::restartlend::transient_gave_up(self.restart_owner(), &restart_key)
                             });
                             if !restart_retry[set_index] {
-                                crate::restartlend::keep(self.dead_nzb_id, &restart_key, result);
+                                crate::restartlend::keep(self.restart_owner(), &restart_key, result);
                             }
                             set_compressed[set_index] = restart_maps[set_index].is_none();
                         }

@@ -107,7 +107,7 @@ With `DupeBorrowFirst=no`, the download's own par2 comes first: when it can repa
 
 ### Time limits
 
-`DupeStreamTimeout` (default 60 seconds) stops a repair that goes that long without recovering anything. Waiting for a free connection doesn't count. It also stops a repair that would take more than three times as long as downloading the release again, and any repair after five times the timeout.
+`DupeStreamTimeout` (default 60 seconds) stops a repair that goes that long without recovering anything. Waiting for a free connection doesn't count, and neither does reading a duplicate's archive headers when the servers answer that they're gone: the repair finishes with that duplicate and goes on to the next one. It also stops a repair that would take more than three times as long as downloading the release again, and any repair after five times the timeout.
 
 ### Live repair
 

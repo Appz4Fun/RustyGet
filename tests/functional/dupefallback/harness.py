@@ -14382,6 +14382,53 @@ def _allheads_release(daemon, t, tag, par, alt, twin, alt_first_alive=False):
     return ok and h['Status'].startswith('SUCCESS'), detail
 
 
+def scenario_headlessdonorfirst(daemon, t):
+    """Soak r0038 (c04): the first duplicate in donor order lost the first
+    article of every volume (a RAR5 store alt whose headers come back only
+    from its quick-open records), and each of those lost articles is slow to
+    answer, as a lost article is that every server is asked for. A bare copy
+    of the same mkv behind it lends at once. The download (a RAR5 store set of
+    other volume sizes, two lost articles, no par2) must be completed from a
+    duplicate: before, the headless alt took the whole pass reading its lost
+    headers, the pass stopped as "nothing recovered" and the bare copy was
+    never asked."""
+    import subprocess as _sp
+    if not generators.HAVE_RAR:
+        return ('headlessdonorfirst', None, 'SKIP: rar not installed')
+    movie = _payload(9_000_000, 14200)
+
+    def rar_set(sub, vol_kb, base):
+        work = t.path('data', sub)
+        os.makedirs(work, exist_ok=True)
+        t.write_file(os.path.join('data', sub, 'movie.mkv'), movie)
+        _sp.run([generators.RAR_PATH, 'a', '-m0', '-ma5', '-v%dk' % vol_kb, '-idq', base + '.rar', 'movie.mkv'],
+                cwd=work, check=True, capture_output=True)
+        os.remove(os.path.join(work, 'movie.mkv'))
+        return work, sorted(n for n in os.listdir(work) if n.endswith('.rar'))
+    work, names = rar_set('hdA', 1500, 'Rel')
+    # two lost articles in the middle of the second and fourth volumes
+    lost = {1: {5}, 3: {7}}
+    members = [('hdA/%s' % n, n, os.path.getsize(os.path.join(work, n)), 100_000, lost.get(i, set()))
+               for i, n in enumerate(names)]
+    bwork, bnames = rar_set('hdB', 1100, 'Oth')
+    # every first article lost (the delay proxy holds each request for one)
+    bmembers = [('hdB/%s' % n, n, os.path.getsize(os.path.join(bwork, n)), 90_000, {1}) for n in bnames]
+    cp = _place_copy(t, 'hdC', movie, 'movie.mkv')
+    api = daemon.wait_ready()
+    _ds_append(api, 'HeadlessAlt', build_multi_nzb(bmembers), 'hd-key', 60)
+    _ds_append(api, 'BareCopy', build_nzb(cp, 'Bare.Movie.mkv', len(movie), 100_000, set()), 'hd-key', 40)
+    daemon.append(api, 'RelHD', build_multi_nzb(members), False, 'hd-key', 100)
+    h = daemon.wait_history(api, 'RelHD', timeout=400)
+    ok = _verify_output(t, movie, '.mkv', dirs=(('main', 'dst'), ('main', 'inter')))
+    stopped = _grep_log(t, '(option DupeStreamTimeout)')
+    detail = 'status=%s mkv_identical=%s vols=%d alt_vols=%d stopped_logs=%d delayed=%d' % (
+        h['Status'], ok, len(names), len(bnames), stopped, daemon.proxy.delayed)
+    lent = _grep_log(t, 'from duplicate HeadlessAlt (cross-packing)') + _grep_log(t, 'from duplicate BareCopy (cross-packing)')
+    detail += ' lent_logs=%d' % lent
+    return ('headlessdonorfirst', ok and h['Status'].startswith('SUCCESS') and stopped == 0 and lent >= 1
+            and daemon.proxy.delayed > 0, detail)
+
+
 def scenario_allheadspar(daemon, t):
     """Every RAR volume and every par2 file (index included) lost article 1; no
     duplicate. The vol files keep the set's description in their last
@@ -18131,6 +18178,7 @@ SCENARIOS = {
     'queuebatchstart': scenario_queuebatchstart,
     'streamrestartcredit': scenario_streamrestartcredit,
     'streamtimeout': scenario_streamtimeout,
+    'headlessdonorfirst': scenario_headlessdonorfirst,
     'streamdeaddonor': scenario_streamdeaddonor,
     'streamtwinheads': scenario_streamtwinheads,
     'streamslowprogress': scenario_streamslowprogress,
@@ -18730,6 +18778,7 @@ SCENARIO_OPTIONS = {
     'streammaxrun': ['DupeArticleFallback=stream', 'ParCheck=auto', 'DupeStreamTimeout=8'],
     'streamstarved': ['DupeArticleFallback=stream', 'ParCheck=auto', 'DupeStreamTimeout=5', 'Server1.Connections=2'],
     'streamtimeout': ['DupeArticleFallback=stream', 'ParCheck=auto', 'DupeStreamTimeout=5'],
+    'headlessdonorfirst': ['DupeArticleFallback=stream', 'ParCheck=auto', 'DupeStreamTimeout=10', 'Unpack=yes'],
     # liveoverlap: the DownloadRate throttle (KB/s) keeps the big FileB
     # downloading long enough that FileA's live repair provably overlaps it
     'liveoverlap': ['DupeArticleFallback=live', 'ParCheck=auto', 'DownloadRate=8000'],
@@ -19227,6 +19276,7 @@ SCENARIO_DELAY_PROXY = {'keepnolender': [(b'knlA/Show.part%02d' % n, 1.0) for n 
                         'streamstarved': [(b'busy/', 2.0)],
                         'keepreturned': [(b'krA/', 0.4)],
                         'streamtimeout': [(b'slowB/', 8.0)],
+                        'headlessdonorfirst': [(b'.rar?1=0:90000', 6.0)],
                         'streamslowprogress': [(b'slowA/', 2.0), (b'slowB/', 0.5)],
                         'streamtooslow': [(b'slowB/', 1.0), (b'warm/', 0.2)],
                         'streamslowparfailed': [(b'spfB/', 1.0), (b'spfA/', 0.1)],

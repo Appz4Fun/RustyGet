@@ -827,6 +827,13 @@ pub struct NzbgetRsStreamRepairCtrl {
     /// Donor bytes this run fetched from the network (every donor, the same-bytes probes
     /// included), not yet added to the download's [`BORROW_FETCHED_PARAM`].
     borrow_fetched: Arc<AtomicU64>,
+    /// Reads of a donor volume's first or last article (where its archive headers lie), single
+    /// or batched, answered as gone from every server: the donor is answering, which the
+    /// stream-repair watchdog counts as activity (soak r0038: a donor whose every volume lost its
+    /// first article spent the pass on 430 replies while its payload map was built, the pass
+    /// stopped as "nothing recovered" and the copies behind it in donor order were never asked).
+    /// A lost middle article does not count: a donor whose payload is gone still stops the pass.
+    map_reads_answered: Arc<AtomicU64>,
     /// Fetch workers a live repair takes once the download has nothing left to fetch (0 until
     /// a live repair runs), and when the queue was last asked (see `widen_when_drained`).
     drained_workers: AtomicI32,
@@ -885,6 +892,9 @@ impl NzbgetRsStreamRepairCtrl {
         let missing = !fetched.success
             && !fetched.transient
             && message_id.as_deref().is_some_and(crate::articlefetcher::known_missing_everywhere);
+        if missing && edge {
+            self.map_reads_answered.fetch_add(1, Ordering::SeqCst);
+        }
         let article = FetchedDonorArticle {
             success: fetched.success,
             offset: fetched.offset,
@@ -919,6 +929,7 @@ impl NzbgetRsStreamRepairCtrl {
             recreate_owed: Mutex::new(Default::default()),
             fetch_stats: Mutex::new(DonorFetchStats::default()),
             borrow_fetched: Arc::new(AtomicU64::new(0)),
+            map_reads_answered: Arc::new(AtomicU64::new(0)),
             drained_workers: AtomicI32::new(0),
             drain_checked: Mutex::new(None),
             tls_enabled,
@@ -1571,8 +1582,15 @@ impl NzbgetRsStreamRepairCtrl {
         let slow_reason = Arc::clone(&self.slow_reason);
         let single_fetched = Arc::clone(&self.borrow_fetched);
         let batch_fetched = self.batch_fetcher.fetched_counter();
-        let donor_bytes =
-            move || single_fetched.load(Ordering::SeqCst).wrapping_add(batch_fetched.load(Ordering::Relaxed));
+        let map_reads_answered = Arc::clone(&self.map_reads_answered);
+        // bytes arrived, or a volume's first or last article answered "gone everywhere" (see
+        // `map_reads_answered`)
+        let donor_bytes = move || {
+            single_fetched
+                .load(Ordering::SeqCst)
+                .wrapping_add(batch_fetched.load(Ordering::Relaxed))
+                .wrapping_add(map_reads_answered.load(Ordering::SeqCst))
+        };
         let alternative_bytes = opts.alternative_bytes;
         let stop_job = q.stop_handle();
 
@@ -2426,6 +2444,9 @@ impl NzbgetRsStreamRepairCtrl {
                         && !fetched.transient
                         && !fetched.timed_out
                         && crate::articlefetcher::known_missing_everywhere(msg_id);
+                    if missing && is_edge_part(part_index as usize, df.article_msg_ids.len()) {
+                        self.ctrl.map_reads_answered.fetch_add(1, Ordering::SeqCst);
+                    }
                     Some(FetchedDonorArticle {
                         success: fetched.success,
                         offset: fetched.offset,

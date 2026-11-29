@@ -3719,7 +3719,11 @@ pub fn donor_calc_read_chunk(
 /// `fetching`: donor article bytes arrived since the last tick. A cross-packing pass
 /// credits what it recovered when a donor's wave is read, so a wave still arriving over
 /// a slow link is progress, not a stall (soak r0014: 35.6 MB fetched in 84 s, stopped
-/// at 60 s as "nothing recovered").
+/// at 60 s as "nothing recovered"). So is a read of a donor volume's first or last article
+/// (its archive headers) answered as gone from every server: the donor answers, it is not
+/// stalled (soak r0038: a donor whose every volume lost its first article took the whole
+/// pass building its payload map and the copies behind it were never asked). A timeout is
+/// no answer, and a lost middle article is no progress.
 ///
 /// `alternative_bytes`: what the download must fetch instead when this pass stops. While
 /// par2 may still repair, that is about the bytes still missing (as many recovery

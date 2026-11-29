@@ -2741,6 +2741,12 @@ impl crate::progressive_unpack::VolumeFeed for DirectUnpackFeed {
         self.expected_volumes
     }
 
+    fn stand_in_given_up(&self, path: &std::path::Path) -> bool {
+        direct_unpack_gave_up(self.nzb_id)
+            && direct_unpack_virtual(self.nzb_id, &path_bytes(path))
+                .is_some_and(|v| !v.holes.is_empty())
+    }
+
     fn has_borrowed(&self) -> bool {
         direct_unpack_holds()
             .get(&self.nzb_id)
@@ -3135,6 +3141,13 @@ fn direct_unpack_download_finished(nzb_id: i32) -> bool {
     direct_unpack_holds()
         .get(&nzb_id)
         .is_some_and(|st| st.download_finished)
+}
+
+/// True once post-processing gave the damaged volumes of `nzb_id` up: for a splice, or abandoned.
+fn direct_unpack_gave_up(nzb_id: i32) -> bool {
+    direct_unpack_holds()
+        .get(&nzb_id)
+        .is_some_and(|st| st.splice_wanted || st.abandoned)
 }
 
 fn direct_unpack_abandoned(nzb_id: i32) -> bool {
@@ -7199,6 +7212,47 @@ mod live_hold_tests {
         assert!(!super::dead_volume_borrow_underway(id));
         assert!(matches!(feed.volume(&vol), VolumeView::Ready { ref holes } if holes.is_empty()));
         super::direct_unpack_forget_holds(id);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_stand_in_with_holes_is_given_up_with_the_repair() {
+        use crate::progressive_unpack::{VolumeFeed, VolumeView};
+        let dir = std::env::temp_dir().join(format!("rg-offer-gaveup-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let vol = dir.join("movie.part02.rar");
+        let full = vol.to_string_lossy().as_bytes().to_vec();
+        let scratch = dir.join(String::from_utf8(crate::deadvolume::scratch_name(b"movie.part02.rar")).unwrap());
+        std::fs::write(&scratch, vec![0u8; 8]).unwrap();
+        let mut feed = super::DirectUnpackFeed { nzb_id: 0, expected_volumes: 6 };
+        for (id, splice) in [(917_331, true), (917_332, false)] {
+            feed.nzb_id = id;
+            super::direct_unpack_hold(id, &full);
+            super::direct_unpack_offer_virtual(
+                id,
+                &full,
+                crate::deadvolume::VirtualVolume {
+                    head: vec![1, 2],
+                    data: scratch.clone(),
+                    data_len: 8,
+                    tail: Vec::new(),
+                    holes: vec![(2, 8)],
+                },
+            );
+            assert!(matches!(feed.volume(&vol), VolumeView::Virtual(_)));
+            assert!(!feed.stand_in_given_up(&vol));
+            // soak r0028: par2 failed and nothing lends the volume; the copy path waits for a
+            // holed stand-in to finish, so it must learn that nothing will finish it
+            if splice {
+                super::direct_unpack_abandon_for_splice(id);
+            } else {
+                super::direct_unpack_abandon(id);
+            }
+            assert!(feed.stand_in_given_up(&vol), "splice {splice}");
+            // the persistent session still reads it as handed over (past its holes)
+            assert!(matches!(feed.volume(&vol), VolumeView::Virtual(_)));
+            super::direct_unpack_forget_holds(id);
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -122,6 +122,14 @@ pub trait VolumeFeed: Send + 'static {
     fn still_held(&self, _path: &Path) -> bool {
         true
     }
+    /// True when `path` is a dead volume handed over before its borrow finished (a stand-in
+    /// with holes) and the repair gave its volumes up since (a splice takes over, or the
+    /// extraction is abandoned): nothing fills those holes any more, so a reader that waits for
+    /// the finished stand-in (the copy path) takes the volume as missing instead (soak r0028:
+    /// it waited for ever).
+    fn stand_in_given_up(&self, _path: &Path) -> bool {
+        false
+    }
     /// Asked only of a volume this feed handed out with holes: true once it was repaired in
     /// place and released while the download goes on (not given up). Its lost ranges can then be read back into the output at once,
     /// while extraction carries on, instead of after the whole set. A feed that does not track
@@ -2637,7 +2645,9 @@ impl<'s> Driver<'s> {
                 match feed.volume(path) {
                     // Started being written since: the provider hands it over now.
                     VolumeView::NotYet => *asked && feed.growing(path).is_some(),
-                    VolumeView::Virtual(v) if !v.holes.is_empty() => !*holed_waits,
+                    VolumeView::Virtual(v) if !v.holes.is_empty() => {
+                        !*holed_waits || feed.stand_in_given_up(path)
+                    }
                     _ => true,
                 }
             }
@@ -3255,6 +3265,9 @@ impl VolumeSource for FeedProvider {
             // A dead volume handed over before its borrow finished: this path patches holes
             // only from volumes on disk, so it waits for the finished volume.
             VolumeView::Virtual(v) if !v.holes.is_empty() => {
+                if feed.stand_in_given_up(&path) {
+                    return Ok(VolumeAnswer::Missing);
+                }
                 *self.pending.lock().unwrap_or_else(|e| e.into_inner()) =
                     Some((path, cx.waker().clone(), true, true));
                 Ok(VolumeAnswer::Wait)
@@ -3821,7 +3834,19 @@ impl RangeSource for WrittenSource {
                 // Never reported (lost, or repaired since): the finished volume's answer.
                 return v.read_at(offset, buf, cx);
             }
-            let view = self.feed.lock().unwrap_or_else(|e| e.into_inner()).volume(&self.path);
+            let view = {
+                let mut feed = self.feed.lock().unwrap_or_else(|e| e.into_inner());
+                match feed.volume(&self.path) {
+                    // a stand-in this path would wait for, given up: read as missing
+                    VolumeView::Virtual(v)
+                        if !(v.holes.is_empty() || (!self.expose_backing && self.served.is_empty()))
+                            && feed.stand_in_given_up(&self.path) =>
+                    {
+                        VolumeView::Missing
+                    }
+                    view => view,
+                }
+            };
             match view {
                 VolumeView::Ready { holes } => {
                     self.finish(holes)?;

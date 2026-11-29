@@ -4412,6 +4412,68 @@ impl VolumeFeed for WithVirtual {
     }
 }
 
+/// Soak r0028: the copy path parked on a dead volume handed over before its borrow finished
+/// (a stand-in with holes) waits for the finished stand-in. Once the repair gives the volumes
+/// up (`stand_in_given_up`), nothing will finish it: the parked session must wake and end at
+/// that volume instead of waiting for ever.
+#[test]
+fn a_parked_copy_path_ends_at_a_stand_in_the_repair_gave_up() {
+    struct GivenUp {
+        dead: PathBuf,
+        stand_in: crate::deadvolume::VirtualVolume,
+        gave_up: Arc<AtomicBool>,
+    }
+    impl VolumeFeed for GivenUp {
+        fn volume(&mut self, path: &Path) -> VolumeView {
+            if path == self.dead {
+                return VolumeView::Virtual(self.stand_in.clone());
+            }
+            if path.is_file() {
+                VolumeView::Ready { holes: Vec::new() }
+            } else {
+                VolumeView::Missing
+            }
+        }
+        fn stand_in_given_up(&self, path: &Path) -> bool {
+            path == self.dead && self.gave_up.load(Ordering::Acquire)
+        }
+    }
+    let t = TestDir::new("standin-gaveup");
+    let data = pattern(600_000);
+    let vols = rar5_volumes("movie.mkv", &data, 100_000);
+    let first = write_set(&t.dl(), &vols);
+    let dead = t.dl().join(volume_name(2, vols.len()));
+    std::fs::remove_file(&dead).unwrap();
+    let scratch = t.0.join("standin.data");
+    std::fs::write(&scratch, vec![0u8; 100_000]).unwrap();
+    let gave_up = Arc::new(AtomicBool::new(false));
+    let feed = GivenUp {
+        dead: dead.clone(),
+        stand_in: crate::deadvolume::VirtualVolume {
+            head: vec![0u8; 64],
+            data: scratch,
+            data_len: 100_000,
+            tail: Vec::new(),
+            holes: vec![(64, 100_000)],
+        },
+        gave_up: gave_up.clone(),
+    };
+    let (tx, rx) = std::sync::mpsc::channel();
+    let out = t.out();
+    let runner = std::thread::spawn(move || {
+        let (r, log) = run(&first, &out, Box::new(feed));
+        let _ = tx.send((r.is_ok(), log));
+    });
+    // parked at the stand-in: nothing comes back while it may still be finished
+    assert!(rx.recv_timeout(Duration::from_millis(1_500)).is_err(), "it did not wait");
+    gave_up.store(true, Ordering::Release);
+    let (ok, log) = rx
+        .recv_timeout(Duration::from_secs(30))
+        .expect("the parked session never woke after the give-up");
+    runner.join().unwrap();
+    assert!(!ok, "a volume given up cannot complete the set: {log:?}");
+}
+
 fn geometry_of(bytes: &[u8]) -> crate::deadvolume::Geometry {
     struct Mem<'a>(&'a [u8]);
     impl crate::rarreader::Source for Mem<'_> {

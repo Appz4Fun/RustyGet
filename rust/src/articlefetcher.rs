@@ -4,7 +4,7 @@
 use crate::cstr;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{c_char, c_int, CStr};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -1528,6 +1528,9 @@ pub struct BatchFetcherPool {
     host: &'static dyn NntpHost,
     state: Arc<Mutex<BatchPoolState>>,
     batch: ArticleBatchFetcher,
+    /// Article bytes received since the last [`Self::take_fetched_bytes`], also those of a
+    /// batch cancelled before they were read.
+    fetched_bytes: Arc<AtomicU64>,
 }
 
 impl BatchFetcherPool {
@@ -1540,6 +1543,8 @@ impl BatchFetcherPool {
         }));
         let state_fetch = Arc::clone(&state);
         let state_stop = Arc::clone(&state);
+        let fetched_bytes = Arc::new(AtomicU64::new(0));
+        let fetched_count = Arc::clone(&fetched_bytes);
         let stop_hook: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
             if let Ok(guard) = state_stop.lock() {
                 guard.inline_fetcher.stop();
@@ -1559,6 +1564,7 @@ impl BatchFetcherPool {
                     }
                 };
                 let fetched = fetcher.fetch(&req.message_id, &req.groups);
+                fetched_count.fetch_add(fetched.data.len() as u64, Ordering::Relaxed);
                 Ok(BatchFetchedArticle {
                     data: fetched.data,
                     offset: fetched.offset,
@@ -1570,7 +1576,12 @@ impl BatchFetcherPool {
             },
             Some(stop_hook),
         );
-        Self { host, state, batch }
+        Self { host, state, batch, fetched_bytes }
+    }
+
+    /// Article bytes received since the last call, and resets the count.
+    pub fn take_fetched_bytes(&self) -> u64 {
+        self.fetched_bytes.swap(0, Ordering::Relaxed)
     }
 
     pub fn worker_count(&self) -> i32 {

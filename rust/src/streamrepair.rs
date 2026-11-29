@@ -7091,6 +7091,13 @@ pub fn verify_donor_file(
                     missing += 1;
                     continue;
                 }
+                // The yEnc header names the donor file's whole decoded size; another size than
+                // the damaged file's (known from its own articles) is another file, as sure as
+                // different bytes.
+                if fetched.file_size > 0 && fetched.file_size != target_decoded_size {
+                    M1_CONFIRMED_MISMATCHES.with(|c| c.set(c.get() + 1));
+                    M1_SIZE_MISMATCHES.with(|c| c.set(c.get() + 1));
+                }
                 batch_client.cancel_remaining();
                 return false;
             }
@@ -10397,6 +10404,36 @@ impl CrossPackRepairSession {
         &self.target_holes
     }
 
+    /// Whether a donor could fill anything now: a hole whose every piece lies in a member this
+    /// run may patch (the ones [`RepairSetData::patch_from_donor_set`] keeps), a dead volume waiting
+    /// for its bytes, or a video dying at its frontier (a restart's case). When nothing is, no
+    /// donor is mapped: a map reads the first and last article of every volume of the donor
+    /// (soak r0005: every donor mapped in each of three passes whose only hole lay in a file
+    /// already tried live, 110 MB for nothing).
+    pub fn has_patchable_holes(&self) -> bool {
+        if self.has_pending_dead_fills()
+            || (self.dead_nzb_id > 0 && crate::frontiercut::is_cut(self.dead_nzb_id))
+        {
+            return true;
+        }
+        (0..self.repair_sets.len()).any(|i| {
+            let set = &self.repair_sets[i];
+            let Some(map) = &set.map else {
+                return false;
+            };
+            self.dying_at_frontier(i)
+                || set.inner_holes.iter().any(|hole| {
+                    map.map_from_inner(*hole).iter().all(|piece| {
+                        self.member_targets
+                            .get(piece.member_index as usize)
+                            .copied()
+                            .unwrap_or(-1)
+                            >= 0
+                    })
+                })
+        })
+    }
+
     /// See `donor_identity`: what the donor of the last [`Self::process_donor`] call showed.
     pub fn donor_identity(&self) -> Option<bool> {
         self.donor_identity
@@ -12796,6 +12833,15 @@ const M1_MAX_SIBLING_CANDIDATES: i32 = 32;
 const M1_MAX_INTACT_PROOF_FILES: i32 = 2;
 const M1_DONOR_FAILURE_BAIL: i32 = 5;
 const M1_UNPROVEN_DONOR_BAIL: i32 = 2;
+/// Files of a duplicate not proven byte-identical yet that the same-bytes pass probes for one
+/// damaged file once two probes found donor files of another decoded size than ours: one can
+/// be a twin's last volume, two are not a twin (its other files have our sizes), so that
+/// duplicate is another packing (soak r0001: 17 files probed per damaged volume of each
+/// compressed alt, 76 and 87 MB fetched for nothing), whose container bytes never match; its
+/// video is borrowed through the payload map instead. Files of our size that differ say
+/// nothing yet (a twin under random names in another order, `repostobfuscated`): those are
+/// probed up to [`M1_MAX_SIBLING_CANDIDATES`].
+const M1_UNPROVEN_CANDIDATES: i32 = 2;
 
 #[allow(clippy::too_many_arguments)]
 fn patch_disk_file_from_donor(
@@ -13209,6 +13255,7 @@ fn repair_file_with_context(
     claimed: &mut [u8],
     verified: &mut bool,
     donor_proven: bool,
+    cap_on_other_size: bool,
     env: &mut dyn M1DonorEnv,
     write_root: &crate::parlive::SourceWriteContext,
 ) -> M1RepairOutcome {
@@ -13287,12 +13334,19 @@ fn repair_file_with_context(
     let mut patched = false;
     let mut spent_fetches = false;
     let mut probed = 0i32;
+    let size_mismatches_before = m1_size_mismatches();
 
     for cand_idx in candidates {
         if env.is_stopped() || targets[target_idx].holes.is_empty() {
             break;
         }
         if *verified && probed >= M1_MAX_DONOR_CANDIDATES {
+            break;
+        }
+        if cap_on_other_size
+            && probed >= M1_UNPROVEN_CANDIDATES
+            && m1_size_mismatches() >= size_mismatches_before + 2
+        {
             break;
         }
 
@@ -13373,6 +13427,12 @@ thread_local! {
     /// Probes of the current thread that compared donor bytes against ours and found them
     /// different: a confirmed mismatch, unlike a probe that could not be fetched.
     static M1_CONFIRMED_MISMATCHES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Those of them whose donor file has another decoded size than ours.
+    static M1_SIZE_MISMATCHES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+fn m1_size_mismatches() -> u64 {
+    M1_SIZE_MISMATCHES.with(|c| c.get())
 }
 
 fn m1_confirmed_mismatches() -> u64 {
@@ -13384,6 +13444,54 @@ fn m1_known_not_same_bytes(dest_dir: &[u8], donor_info_name: &[u8]) -> bool {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .contains(&(dest_dir.to_vec(), donor_info_name.to_vec()))
+}
+
+/// Per download directory and duplicate: the damaged files whose same-bytes probes of the
+/// duplicate found different bytes (see [`process_m1_donor`]), and whether a file of it was
+/// proven byte-identical.
+#[derive(Default)]
+struct M1DonorMemo {
+    mismatched: std::collections::BTreeSet<Vec<u8>>,
+    same: bool,
+}
+
+static M1_DONOR_MEMO: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<(Vec<u8>, Vec<u8>), M1DonorMemo>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+fn with_m1_memo<R>(dest_dir: &[u8], donor_info_name: &[u8], f: impl FnOnce(&mut M1DonorMemo) -> R) -> R {
+    let mut map = M1_DONOR_MEMO.lock().unwrap_or_else(|e| e.into_inner());
+    if map.len() > 4096 {
+        map.clear();
+    }
+    f(map.entry((dest_dir.to_vec(), donor_info_name.to_vec())).or_default())
+}
+
+/// Records `target` as a damaged file without a byte-identical match in the duplicate; returns
+/// how many such files it has now (0 once a file of it was proven byte-identical).
+fn m1_note_mismatched_target(dest_dir: &[u8], donor_info_name: &[u8], target: &[u8]) -> usize {
+    with_m1_memo(dest_dir, donor_info_name, |m| {
+        if m.same {
+            return 0;
+        }
+        m.mismatched.insert(target.to_vec());
+        m.mismatched.len()
+    })
+}
+
+fn m1_known_same_bytes(dest_dir: &[u8], donor_info_name: &[u8]) -> bool {
+    M1_DONOR_MEMO
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&(dest_dir.to_vec(), donor_info_name.to_vec()))
+        .is_some_and(|m| m.same)
+}
+
+fn m1_mark_same_bytes(dest_dir: &[u8], donor_info_name: &[u8]) {
+    with_m1_memo(dest_dir, donor_info_name, |m| {
+        m.same = true;
+        m.mismatched.clear();
+    });
 }
 
 fn m1_mark_not_same_bytes(dest_dir: &[u8], donor_info_name: &[u8]) {
@@ -13408,6 +13516,7 @@ pub fn process_m1_donor(
     donor_file_is_par: &[u8],
     donor_file_steps_hashes: &[u64],
     donor_article_sizes: &[Vec<i32>],
+    known_twin: bool,
     env: &mut dyn M1DonorEnv,
 ) {
     if env.is_stopped() {
@@ -13432,7 +13541,9 @@ pub fn process_m1_donor(
     let mut proven_sets = std::collections::BTreeSet::<(Vec<u8>, Vec<u8>)>::new();
     let mut disproven_sets = std::collections::BTreeSet::<(Vec<u8>, Vec<u8>)>::new();
     let mut consecutive_failures = 0i32;
-    let mut donor_proven = false;
+    // A twin (TwinCheck's label, or the same par2 file list) holds the download's files: its
+    // files are probed as many as before, and its mismatches never write it off.
+    let mut donor_proven = known_twin;
     let mismatches_before = m1_confirmed_mismatches();
 
     for round in 0..2 {
@@ -13514,6 +13625,8 @@ pub fn process_m1_donor(
 
             let claimed_before = claimed.clone();
             let mut verified = false;
+            let mismatches_at_target = m1_confirmed_mismatches();
+            let cap_on_other_size = !(donor_proven || m1_known_same_bytes(dest_dir, donor_info_name));
             let outcome = repair_file_with_context(
                 dest_dir,
                 live_mode,
@@ -13529,10 +13642,30 @@ pub fn process_m1_donor(
                 &mut claimed,
                 &mut verified,
                 set_proven,
+                cap_on_other_size,
                 env,
                 &write_root,
             );
             donor_proven |= verified;
+            if verified {
+                m1_mark_same_bytes(dest_dir, donor_info_name);
+            }
+            // Damaged files whose probes of this duplicate compared different bytes count
+            // across repair runs (each dead volume starts a run of its own): the second one
+            // marks it a different packing for the rest of the download, as within one run.
+            if outcome == M1RepairOutcome::Unproductive
+                && !donor_proven
+                && m1_confirmed_mismatches() > mismatches_at_target
+                && m1_note_mismatched_target(dest_dir, donor_info_name, &targets[target_idx].filename)
+                    >= M1_UNPROVEN_DONOR_BAIL as usize
+            {
+                m1_mark_not_same_bytes(dest_dir, donor_info_name);
+                let mut msg = b"Skipping remaining files for duplicate ".to_vec();
+                msg.extend_from_slice(donor_info_name);
+                msg.extend_from_slice(b" (damaged files of this download without a byte-identical match in it)");
+                env.emit_message_bytes(TargetMessageKind::Info, &msg);
+                return;
+            }
             if verified {
                 let our_set = volume_set_key(&targets[target_idx].filename);
                 if !our_set.is_empty() {
@@ -13581,6 +13714,21 @@ pub fn process_m1_donor(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The same-bytes pass drops a duplicate after two damaged files of the download found no
+    /// byte-identical file in it, counted across repair runs; a proven match clears the count.
+    #[test]
+    fn m1_mismatched_files_count_across_runs_until_a_match() {
+        let dest = b"/tmp/m1memo-test-dest".as_slice();
+        let donor = b"Donor.Copy".as_slice();
+        assert_eq!(m1_note_mismatched_target(dest, donor, b"a.part07.rar"), 1);
+        assert_eq!(m1_note_mismatched_target(dest, donor, b"a.part07.rar"), 1, "the same file again");
+        assert_eq!(m1_note_mismatched_target(dest, donor, b"a.part09.rar"), 2);
+        assert!(!m1_known_same_bytes(dest, donor));
+        m1_mark_same_bytes(dest, donor);
+        assert!(m1_known_same_bytes(dest, donor));
+        assert_eq!(m1_note_mismatched_target(dest, donor, b"a.part11.rar"), 0);
+    }
 
     /// A restart for a dying download is tried only when the queue keeps it to borrow and its
     /// lost video bytes are the tail of what arrived: one run (gaps under a MiB joined) reaching

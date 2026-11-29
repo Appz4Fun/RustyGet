@@ -7,7 +7,7 @@ use crate::cstr;
 use crate::options::OptStr;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::CStr;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -105,6 +105,12 @@ struct CandSnap {
     /// Labelled another video (see [`other_video_label`]): never restarted, and a match never
     /// carries over to later runs.
     other_video: bool,
+    /// Its par2 fingerprint (`DupeFiles`), as TwinCheck stored it.
+    files_fp: Vec<u8>,
+    /// TwinCheck labelled it a twin of the download (`DupeKind=twin`).
+    twin_label: bool,
+    /// The fleet's packing kind (`DupeCopyKind`).
+    kind: crate::donorkind::DonorKind,
     /// A fleet found its video compressed (or encrypted with no password): it can lend only
     /// through a restart near the frontier (`restartlend`) or a whole decompression.
     unborrowable: bool,
@@ -309,13 +315,14 @@ struct DonorSource {
     /// Labelled as not a twin of this download (see [`other_container`]): its volume files are
     /// never compared with this download's or copied over them.
     other_container: bool,
-    /// Labelled as holding the same video (see [`same_video_label`]): comes first in the donor
-    /// order.
-    same_video_label: bool,
     /// Labelled as holding another video (see [`other_video_label`]): a check that matched in
     /// an earlier run never lets later runs lend it unchecked, and its compressed video is
     /// never restarted near the frontier (`restartlend`).
     other_video: bool,
+    /// Its place in AGENTS.md's donor order ([`donor_tier`]).
+    order: u8,
+    /// A twin of the download (see [`donor_tier`]): the same-bytes pass treats it as proven.
+    twin: bool,
 }
 
 /// Whether a copy's labels say it holds the same video as the download: TwinCheck's `twin` or
@@ -347,6 +354,35 @@ pub(crate) fn other_video_label(twin_label: Option<&[u8]>, video: Option<&[u8]>)
     let trimmed = |v: Option<&[u8]>| v.map(|v| cstr::until_nul(v).trim_ascii().to_vec());
     trimmed(twin_label).as_deref() == Some(b"other")
         || trimmed(video).as_deref() == Some(crate::dupesearch_coord::VIDEO_DIFFERENT)
+}
+
+/// What two par2 fingerprints (`DupeFiles`, TwinCheck's) say of a copy: `Some(true)` when both
+/// are known and equal (the same files: a twin), `Some(false)` when both are known and differ,
+/// `None` when either is unknown (`lost`, `none` or missing). Only equality is used: a
+/// fingerprint salvaged from part of a damaged par2 set can differ from a twin's whole one, so
+/// a difference is left to TwinCheck's label (`DupeKind`).
+fn files_relation(own: &[u8], other: &[u8]) -> Option<bool> {
+    let known = |fp: &[u8]| !fp.is_empty() && fp != b"lost" && fp != b"none";
+    (known(own) && known(other)).then(|| own == other)
+}
+
+/// AGENTS.md's donor order, lowest first: twins of the download (TwinCheck's `twin`, or the
+/// same par2 file list), then copies labelled the same video that are not known compressed
+/// (alts lending by range), then unlabelled ones that lend by range (a fleet twin or stored
+/// packing, then stored with a known password), then ones of unknown packing, then compressed
+/// ones, labelled or not (restarted or extracted whole).
+fn donor_tier(twin: bool, same_video: bool, kind: crate::donorkind::DonorKind) -> u8 {
+    use crate::donorkind::DonorKind;
+    if twin {
+        return 0;
+    }
+    match kind {
+        DonorKind::Unborrowable => 5,
+        _ if same_video => 1,
+        DonorKind::Twin | DonorKind::Borrowable => 2,
+        DonorKind::EncryptedBorrowable => 3,
+        DonorKind::Unknown => 4,
+    }
 }
 
 /// A download in the queue or in history, by NZBID, and whether it is in history.
@@ -500,6 +536,11 @@ struct RunCounters {
     holes_remain: bool,
     donor_dead: BTreeMap<Vec<u8>, bool>,
 }
+
+/// Bytes of duplicates' articles a download's stream repairs fetched from the network (the
+/// payload maps, identity checks, same-bytes probes and borrows), as a decimal count. RPC's
+/// `DownloadedSize` counts only the download's own articles; this is what it borrowed on top.
+pub(crate) const BORROW_FETCHED_PARAM: &[u8] = b"DupeBorrowFetched";
 
 /// Donor articles fetched one at a time, by message id: each repair wave builds its donor's
 /// map again and reads every volume's first article for it (39 of them per wave in A2 on
@@ -748,6 +789,9 @@ pub struct NzbgetRsStreamRepairCtrl {
     recreate_owed: Mutex<std::collections::BTreeSet<Vec<u8>>>,
     /// What borrowing from the current donor cost in fetches, logged after each donor.
     fetch_stats: Mutex<DonorFetchStats>,
+    /// Donor bytes this run fetched from the network (every donor, the same-bytes probes
+    /// included), not yet added to the download's [`BORROW_FETCHED_PARAM`].
+    borrow_fetched: AtomicU64,
     /// Fetch workers a live repair takes once the download has nothing left to fetch (0 until
     /// a live repair runs), and when the queue was last asked (see `widen_when_drained`).
     drained_workers: AtomicI32,
@@ -835,6 +879,7 @@ impl NzbgetRsStreamRepairCtrl {
             finishing_volume: AtomicBool::new(false),
             recreate_owed: Mutex::new(Default::default()),
             fetch_stats: Mutex::new(DonorFetchStats::default()),
+            borrow_fetched: AtomicU64::new(0),
             drained_workers: AtomicI32::new(0),
             drain_checked: Mutex::new(None),
             tls_enabled,
@@ -1043,6 +1088,15 @@ impl NzbgetRsStreamRepairCtrl {
                 unborrowable: crate::donorkind::DonorKind::from_param(
                     host.nzb_get_param(cand, crate::donorkind::KIND_PARAM).as_deref(),
                 ) == crate::donorkind::DonorKind::Unborrowable,
+                twin_label: host
+                    .nzb_get_param(cand, b"DupeKind")
+                    .is_some_and(|k| cstr::until_nul(&k).trim_ascii() == b"twin"),
+                files_fp: host
+                    .nzb_get_param(cand, b"DupeFiles")
+                    .map_or_else(Vec::new, |p| cstr::until_nul(&p).trim_ascii().to_vec()),
+                kind: crate::donorkind::DonorKind::from_param(
+                    host.nzb_get_param(cand, crate::donorkind::KIND_PARAM).as_deref(),
+                ),
             },
         ))
     }
@@ -1192,7 +1246,13 @@ impl NzbgetRsStreamRepairCtrl {
             same_video_label: bool,
             other_video: bool,
             unborrowable: bool,
+            twin: bool,
+            kind: crate::donorkind::DonorKind,
         }
+        let own_files_fp = q
+            .host
+            .nzb_get_param(nzb_ptr, b"DupeFiles")
+            .map_or_else(Vec::new, |p| cstr::until_nul(&p).trim_ascii().to_vec());
         let mut cand_rows: Vec<CandRow> = Vec::new();
         for (from_history, count) in [(false, queue_count), (true, history_count)] {
             for idx in 0..count {
@@ -1208,6 +1268,7 @@ impl NzbgetRsStreamRepairCtrl {
                 if !same_name_or_key(&cand.name, &cand.dupe_key, &nzb_name, &own_dupe_key) {
                     continue;
                 }
+                let files = files_relation(&own_files_fp, &cand.files_fp);
                 cand_rows.push(CandRow {
                     dupe_score: cand.dupe_score,
                     id: cand.id,
@@ -1219,6 +1280,8 @@ impl NzbgetRsStreamRepairCtrl {
                     same_video_label: cand.same_video_label,
                     other_video: cand.other_video,
                     unborrowable: cand.unborrowable,
+                    twin: files == Some(true) || cand.twin_label,
+                    kind: cand.kind,
                 });
             }
         }
@@ -1249,15 +1312,15 @@ impl NzbgetRsStreamRepairCtrl {
                 info_name: row.info_name,
                 password: row.password,
                 other_container: row.other_container,
-                same_video_label: row.same_video_label,
                 other_video: row.other_video,
+                order: donor_tier(row.twin, row.same_video_label, row.kind),
+                twin: row.twin,
             });
         }
-        // Donor order: a copy labelled the same video (a proven twin, an alt, or the fleet
-        // intake's same video) comes before the others, and one whose video already failed this
-        // download's dead-volume check goes behind every copy not yet checked. (Within those
-        // groups the dupe score still decides: twins are not yet put ahead of alts, nor alts
-        // lending by range ahead of ones extracted whole, as AGENTS.md prefers.) A pass is cut short by each new dead
+        // Donor order (AGENTS.md): twins, then copies labelled the same video that lend by range,
+        // then unlabelled copies by packing, compressed ones last ([`donor_tier`]); one whose
+        // video already failed this download's dead-volume check goes behind every copy not yet
+        // checked, and the dupe score decides within a tier. A pass is cut short by each new dead
         // volume, so by score alone the same mismatched copy was checked pass after pass until
         // it "could not lend" and the download failed over to it, while the labelled alt behind
         // it was never tried (functional `deadvolumetwolenders`).
@@ -1266,7 +1329,7 @@ impl NzbgetRsStreamRepairCtrl {
         donors.sort_by_cached_key(|d| {
             (
                 crate::postproc::dead_volume_donor_mismatch_seen(own_id, &d.queued_filename),
-                !d.same_video_label,
+                d.order,
             )
         });
 
@@ -1338,6 +1401,7 @@ impl NzbgetRsStreamRepairCtrl {
 
     fn compute_positional_ranks(
         &self,
+        q: JobQueue<'_>,
         dest_dir: &[u8],
         targets: &mut [RepairTarget],
         member_names: &[Vec<u8>],
@@ -1354,6 +1418,16 @@ impl NzbgetRsStreamRepairCtrl {
             sizes.push(sz);
             name_refs.push(m.as_slice());
         }
+        // While the download runs, the files still queued count too (at their decoded size,
+        // else their listed one): a volume's rank among the finished files alone is not its
+        // rank in the post, so a twin under other names would be probed file by file.
+        let queued = self.queued_data_files(q);
+        for (name, size) in &queued {
+            if !member_names.iter().any(|m| m == name) {
+                sizes.push(*size);
+                name_refs.push(name.as_slice());
+            }
+        }
         for target in targets.iter_mut() {
             let (rank, win) = compute_positional_rank(
                 &name_refs,
@@ -1364,6 +1438,29 @@ impl NzbgetRsStreamRepairCtrl {
             target.positional_rank = rank;
             target.positional_window = win;
         }
+    }
+
+    /// The download's data files still in the queue, with their decoded size (their listed
+    /// size before an article arrived); none after the download (all files finished).
+    fn queued_data_files(&self, q: JobQueue<'_>) -> Vec<(Vec<u8>, i64)> {
+        if !self.live_mode {
+            return Vec::new();
+        }
+        let host = q.host;
+        host.with_locked_queue(|dq_ptr| {
+            let nzb = host.queue_find_by_id(dq_ptr, q.nzb_id());
+            if nzb.is_none() {
+                return Vec::new();
+            }
+            (0..host.nzb_file_len(nzb))
+                .map(|i| host.file_snap(host.nzb_file_at(nzb, i)))
+                .filter(|f| !f.ptr.is_none() && !f.par_file && !f.deleted)
+                .map(|f| {
+                    let size = if f.decoded_file_size > 0 { f.decoded_file_size } else { f.size };
+                    (cstr::until_nul(&f.filename).to_vec(), size)
+                })
+                .collect()
+        })
     }
 
     fn start_watchdog(
@@ -1866,6 +1963,7 @@ impl NzbgetRsStreamRepairCtrl {
                 &donor_file_is_par,
                 &donor_file_steps_hashes,
                 &donor_article_sizes,
+                donor.twin,
                 &mut env,
             );
 
@@ -2078,10 +2176,12 @@ impl NzbgetRsStreamRepairCtrl {
         let allow_decompress = !self.live_mode && opts.allow_decompress_opt;
 
         for donor in donors {
-            // A pass stopping for a newly dead volume probes no further donor.
+            // A pass stopping for a newly dead volume probes no further donor, nor one whose holes
+            // no donor may fill now.
             if self.host_is_stopped(q)
                 || self.yielding.load(Ordering::SeqCst)
                 || !session.has_inner_holes()
+                || !session.has_patchable_holes()
             {
                 break;
             }
@@ -2206,6 +2306,7 @@ impl NzbgetRsStreamRepairCtrl {
                         let mut st = self.ctrl.fetch_stats.lock().unwrap_or_else(|e| e.into_inner());
                         st.singles += 1;
                         st.bytes += fetched.data.len() as u64;
+                        self.ctrl.borrow_fetched.fetch_add(fetched.data.len() as u64, Ordering::SeqCst);
                         st.waited += started.elapsed();
                     }
                     Some(FetchedDonorArticle {
@@ -2560,6 +2661,7 @@ impl NzbgetRsStreamRepairCtrl {
                 return;
             };
             let nzb_ptr = snap.nzb_ptr;
+            self.publish_borrow_fetched(host, nzb_ptr);
             let mut job_count = snap.job_count;
 
             for target in targets {
@@ -2695,6 +2797,23 @@ impl NzbgetRsStreamRepairCtrl {
         });
     }
 
+    /// Adds the donor bytes fetched since the last call to the download's
+    /// [`BORROW_FETCHED_PARAM`] (under the queue lock): `DownloadedSize` counts only the
+    /// download's own articles.
+    fn publish_borrow_fetched(&self, host: &crate::queuesubsys_host::QueueSubsysHost, nzb_ptr: NzbRef) {
+        // Batched articles count as they arrive, so those of a cancelled batch count too.
+        let fetched = self.borrow_fetched.swap(0, Ordering::SeqCst) + self.batch_fetcher.take_fetched_bytes();
+        if fetched == 0 {
+            return;
+        }
+        let before = host
+            .nzb_get_param(nzb_ptr, BORROW_FETCHED_PARAM)
+            .and_then(|v| std::str::from_utf8(cstr::until_nul(&v)).ok()?.trim().parse::<u64>().ok())
+            .unwrap_or(0);
+        let total = before.saturating_add(fetched).to_string();
+        host.nzb_set_param(nzb_ptr, BORROW_FETCHED_PARAM, Some(total.as_bytes()));
+    }
+
     /// Writes one live pass's results to the job; returns the job, 0 when this thread no
     /// longer holds it.
     fn record_live_pass(
@@ -2710,6 +2829,7 @@ impl NzbgetRsStreamRepairCtrl {
         if nzb_ptr.is_none() {
             return NzbRef::NONE;
         }
+        self.publish_borrow_fetched(host, nzb_ptr);
         let ns = host.nzb_snap(nzb_ptr, false);
         let rec_bytes = counters.recovered_bytes;
         if ns.live_repair_thread_ptr != q.thread_ptr() {
@@ -2857,7 +2977,7 @@ impl NzbgetRsStreamRepairCtrl {
             self.print_message(q, MessageKind::Info, &msg);
         } else {
             let wd_handle = self.start_watchdog(q, &opts, &targets);
-            self.compute_positional_ranks(&dest_dir, &mut targets, &member_names);
+            self.compute_positional_ranks(q, &dest_dir, &mut targets, &member_names);
             self.exec_repair(
                 q,
                 &opts,
@@ -3258,7 +3378,7 @@ impl NzbgetRsStreamRepairCtrl {
                 None
             });
             let wd_handle = self.start_watchdog(q, &opts, &targets);
-            self.compute_positional_ranks(&dest_dir, &mut targets, &member_names);
+            self.compute_positional_ranks(q, &dest_dir, &mut targets, &member_names);
             {
                 // Only the dead volumes this pass can place count as taken: one it cannot place
                 // yet (an earlier volume is still downloading) stops it once it can be.
@@ -3572,6 +3692,31 @@ mod tests {
         // the files), keep the whole-file pass.
         assert!(!other_container(Some(b"twin"), None));
         assert!(!other_container(None, None));
+    }
+
+    /// Par2 fingerprints: equal and known is a twin, known and different another container,
+    /// and an unknown one (lost, none, missing) says nothing. Donors follow AGENTS.md's order.
+    #[test]
+    fn par2_fingerprints_and_donor_order() {
+        use crate::donorkind::DonorKind;
+        assert_eq!(files_relation(b"82ed-29", b"82ed-29"), Some(true));
+        assert_eq!(files_relation(b"82ed-29", b"81e3-21"), Some(false));
+        assert_eq!(files_relation(b"82ed-29", b"lost"), None);
+        assert_eq!(files_relation(b"none", b"none"), None);
+        assert_eq!(files_relation(b"", b"82ed-29"), None);
+        let tiers: Vec<u8> = [
+            (true, false, DonorKind::Unborrowable),
+            (false, true, DonorKind::Unknown),
+            (false, false, DonorKind::Twin),
+            (false, false, DonorKind::Borrowable),
+            (false, false, DonorKind::EncryptedBorrowable),
+            (false, false, DonorKind::Unknown),
+            (false, true, DonorKind::Unborrowable),
+        ]
+        .iter()
+        .map(|&(twin, same, kind)| donor_tier(twin, same, kind))
+        .collect();
+        assert_eq!(tiers, vec![0, 1, 2, 2, 3, 4, 5]);
     }
 
     #[test]

@@ -6486,6 +6486,166 @@ def scenario_altfetchonce(daemon, t):
                costs))
 
 
+def _repair_budget(daemon, t, tag, primary_holes):
+    """A download that loses a few articles in several volumes, and five other packings of the
+    same movie in history, unlabelled, as the repair soak's releases are (soak r0001-r0005): a
+    stored rar of other volume sizes (the range lender), an LZMA2 7z, a stored Info-ZIP split and
+    a stored 7z split whose volumes are about the download's size (so the same-bytes pass finds
+    files of its size in them), and bare split files. ``primary_holes``: {volume index: parts}.
+    Returns (history, extracted ok, served bytes per copy, data articles asked twice, lost bytes,
+    donor A's edge bytes, movie size)."""
+    import shutil as _sh
+    import tempfile as _tf
+    seg = 200_000
+    movie = _payload(40_000_000, 23121)
+    copies = []
+    # P: the download, stored rar of 2 MB volumes
+    vols = generators.rar3_store_volumes_valid('movie.mkv', movie, 2_000_000)
+    copies.append(('P', [('Show.part%02d.rar' % (i + 1), d) for i, d in enumerate(vols)], seg, primary_holes))
+    # A: stored rar of 5 MB volumes, its holes elsewhere
+    vols = generators.rar3_store_volumes_valid('movie.mkv', movie, 5_000_000)
+    copies.append(('A', [('Alt.part%02d.rar' % (i + 1), d) for i, d in enumerate(vols)], 250_000, {1: {6}, 6: {12}}))
+    # B: LZMA2 7z split in 2 MB pieces (compressed: lends only extracted whole)
+    work = _tf.mkdtemp(prefix='rb7z-')
+    try:
+        packed = generators.seven_zip_lzma([('movie.mkv', movie)], work)
+    finally:
+        _sh.rmtree(work, ignore_errors=True)
+    pieces = generators.split_bytes(packed, [2_000_000] * (len(packed) // 2_000_000))
+    copies.append(('B', [('Lz.7z.%03d' % (i + 1), d) for i, d in enumerate(pieces)], seg, {3: {2}}))
+    # C: stored Info-ZIP split of 2.05 MB volumes
+    zv = generators.zip_store_infozip_split([('movie.mkv', movie)], 2_050_000)
+    names = ['Zp.z%02d' % (i + 1) for i in range(len(zv) - 1)] + ['Zp.zip']
+    copies.append(('C', list(zip(names, zv)), seg, {5: {4}}))
+    # D: stored 7z split of 1950 KB volumes
+    copies.append(('D', [('Sz' + n, d) for n, d in _prod_7z_set(t, tag, movie, volume_kb=1950)], seg, {2: {7}}))
+    # E: bare split files of 10 MB
+    pieces = generators.split_bytes(movie, [10_000_000] * 3)
+    copies.append(('E', [('movie.mkv.%03d' % (i + 1), d) for i, d in enumerate(pieces)], seg, {0: {9}}))
+    nzbs, lost, edges = {}, 0, 0
+    for c, files, cseg, holes in copies:
+        members = []
+        for i, (name, data) in enumerate(files):
+            rel = '%s%s/%s' % (tag, c, name)
+            t.write_file(os.path.join('data', rel), data)
+            missing = set(holes.get(i, ()))
+            members.append((rel, name, len(data), cseg, missing))
+            parts = (len(data) + cseg - 1) // cseg
+            if c == 'P':
+                lost += sum(min(cseg, len(data) - (k - 1) * cseg) for k in missing)
+            if c == 'A':
+                edges += cseg + (len(data) - (parts - 1) * cseg if parts > 1 else 0)
+        nzbs[c] = build_multi_nzb(members)
+    api = daemon.wait_ready()
+    daemon.append(api, 'Primary', nzbs['P'], True, tag + '-key', 100)
+    for score, c in zip((90, 80, 70, 60, 50), 'ABCDE'):
+        _ds_append(api, 'Copy' + c, nzbs[c], tag + '-key', score, paused=False)
+    for c in 'ABCDE':
+        daemon.wait_history(api, 'Copy' + c, timeout=60)
+    before = len(_failcont_requests(t))
+    api.editqueue('GroupResume', 0, '', [g['NZBID'] for g in api.listgroups() if g['NZBName'] == 'Primary'])
+    hp = daemon.wait_history(api, 'Primary', timeout=400)
+    integ = _verify_output(t, movie, '.mkv', dirs=(('main', 'dst'), ('main', 'inter')))
+    ids = _failcont_requests(t)[before:]
+    served = {c: _failcont_bytes(ids, tag + c + '/')[0] for c in 'PABCDE'}
+    donor_ids = [m for m in ids if not m.startswith(tag + 'P/') and '.par2?' not in m]
+    twice = sorted({m for m in donor_ids if donor_ids.count(m) > 1})
+    return hp, integ, served, twice, lost, edges, len(movie)
+
+
+def scenario_repairbudget(daemon, t):
+    """Repair soak r0001-r0005 (2026-11-29): every release downloaded 2.7x-6.7x the movie,
+    though its output was right. A download that loses one article in each of three volumes
+    borrows them from five other packings in history: the same-bytes pass probed every file of
+    about its size in each of them, once per damaged volume, and every repair pass mapped every
+    packing (the first and last article of each of its volumes), also passes that could patch
+    nothing. Now a packing with no byte-identical file is probed for two files at most and
+    dropped after two damaged files across runs, and donors are mapped in AGENTS.md's order
+    only while a hole can be patched. The donor bytes stay within what is lost, one map of the
+    range lender (its first and last article per volume), the batch margin around each hole and
+    the same-bytes probes allowed for the other packings (two files of two probes per damaged
+    file, two damaged files, for each of the three whose volumes are about the download's size);
+    no donor article is fetched twice; RPC reports the borrowed bytes in DupeBorrowFetched."""
+    tag = 'rbg'
+    hp, integ, served, twice, lost, edges, movie_size = _repair_budget(daemon, t, tag, {3: {4}, 8: {6}, 14: {2}})
+    seg = 200_000
+    donor = sum(v for c, v in served.items() if c != 'P')
+    margin = 3 * (2 * 2 + 2) * 250_000
+    probes = 3 * 2 * 2 * 2 * seg
+    bound = lost + edges + margin + probes
+    params = {p['Name']: p['Value'] for p in hp.get('Parameters', [])}
+    reported = int(params.get('DupeBorrowFetched', '0') or 0)
+    ratio = (served['P'] + donor) / movie_size
+    ok = (integ and hp['Status'].startswith('SUCCESS') and donor <= bound and not twice
+          and reported >= donor * 9 // 10)
+    return ('repairbudget', ok,
+            'status=%s extracted_ok=%s ratio=%.3f donor_bytes=%d bound=%d (lost %d + edges %d + margin %d + '
+            'probes %d) served=%s asked_twice=%d %s DupeBorrowFetched=%d'
+            % (hp['Status'], integ, ratio, donor, bound, lost, edges, margin, probes, served, len(twice),
+               twice[:4], reported))
+
+
+def scenario_repairbudgettwin(daemon, t):
+    """repairbudget's download with a twin in history: the same rar volumes and par2 index,
+    posted again under obfuscated names (so only their order and size pair them up), with
+    holes elsewhere, and an LZMA2 7z alt of about the same volume sizes. TwinCheck proves the
+    twin by its par2 file list; the twin comes first and lends each lost article one for one
+    (the same-bytes pass, its candidate files not capped and its mismatches never counted), so
+    the twin serves little more than what is lost and the alt is never mapped or probed beyond
+    the probes allowed for a copy not proven."""
+    import shutil as _sh
+    import tempfile as _tf
+    tag = 'rbt'
+    seg = 200_000
+    movie = _payload(40_000_000, 23122)
+    vols = generators.rar3_store_volumes_valid('movie.mkv', movie, 2_000_000)
+    files = [('Show.part%02d.rar' % (i + 1), d) for i, d in enumerate(vols)]
+    par = generators.par2_index(files)
+    work = _tf.mkdtemp(prefix='rbt7z-')
+    try:
+        packed = generators.seven_zip_lzma([('movie.mkv', movie)], work)
+    finally:
+        _sh.rmtree(work, ignore_errors=True)
+    lz = generators.split_bytes(packed, [2_000_000] * (len(packed) // 2_000_000))
+    p_holes = {3: {4}, 8: {6}, 14: {2}}
+    specs = [('P', [(n, n, d) for n, d in files] + [('Show.par2', 'Show.par2', par)], p_holes),
+             ('T', [('x%02d' % (i + 1), 'b9e1c4.%02d' % (i + 1), d) for i, (n, d) in enumerate(files)]
+              + [('x.par2', 'b9e1c4.par2', par)], {2: {3}, 9: {5}}),
+             ('B', [('Lz.7z.%03d' % (i + 1), 'Lz.7z.%03d' % (i + 1), d) for i, d in enumerate(lz)], {4: {2}})]
+    nzbs, lost = {}, 0
+    for c, cfiles, holes in specs:
+        members = []
+        for i, (path, name, data) in enumerate(cfiles):
+            rel = '%s%s/%s' % (tag, c, path)
+            t.write_file(os.path.join('data', rel), data)
+            missing = set(holes.get(i, ()))
+            members.append((rel, name, len(data), seg, missing))
+            if c == 'P':
+                lost += sum(min(seg, len(data) - (k - 1) * seg) for k in missing)
+        nzbs[c] = build_multi_nzb(members)
+    api = daemon.wait_ready()
+    daemon.append(api, 'Primary', nzbs['P'], True, tag + '-key', 100)
+    _ds_append(api, 'CopyB', nzbs['B'], tag + '-key', 90, paused=False)
+    _ds_append(api, 'CopyT', nzbs['T'], tag + '-key', 80, paused=False)
+    for c in 'BT':
+        daemon.wait_history(api, 'Copy' + c, timeout=60)
+    before = len(_failcont_requests(t))
+    api.editqueue('GroupResume', 0, '', [g['NZBID'] for g in api.listgroups() if g['NZBName'] == 'Primary'])
+    hp = daemon.wait_history(api, 'Primary', timeout=400)
+    integ = _verify_output(t, movie, '.mkv', dirs=(('main', 'dst'), ('main', 'inter')))
+    ids = _failcont_requests(t)[before:]
+    served = {c: _failcont_bytes(ids, tag + c + '/')[0] for c in 'PTB'}
+    one_for_one = len(re.findall(r'Recovered [\d.]+ MB \(\d+ donor article\(s\)\) of Show\.part\d+\.rar from duplicate CopyT\n',
+                                 _log_text(t)))
+    t_bound = lost + 3 * (8 + 2 * 2 + 2) * seg
+    b_bound = 3 * 2 * 2 * seg
+    ok = (integ and hp['Status'].startswith('SUCCESS') and one_for_one >= 3 and served['T'] <= t_bound
+          and served['B'] <= b_bound)
+    return ('repairbudgettwin', ok,
+            'status=%s extracted_ok=%s twin_one_for_one=%d served=%s twin_bound=%d alt_bound=%d lost=%d'
+            % (hp['Status'], integ, one_for_one, served, t_bound, b_bound, lost))
+
+
 def scenario_deadvolumetwincheck(daemon, t):
     """deadvolumenestednopar without injected labels: TwinCheck itself must
     label the nested backup (another container, by its sampled articles: its
@@ -17613,6 +17773,8 @@ SCENARIOS = {
     'deadvolumeunlabelled': scenario_deadvolumeunlabelled,
     'deadvolumetwincheck': scenario_deadvolumetwincheck,
     'altfetchonce': scenario_altfetchonce,
+    'repairbudget': scenario_repairbudget,
+    'repairbudgettwin': scenario_repairbudgettwin,
     'deadvolumeothervideo': scenario_deadvolumeothervideo,
     'deadvolumeothersize': scenario_deadvolumeothersize,
     'deadvolumetwolenders': scenario_deadvolumetwolenders,
@@ -18166,6 +18328,8 @@ SCENARIO_OPTIONS = {
     'deadvolumeunlabelled': PROD_OPTIONS + ['DownloadRate=4000'],
     'deadvolumetwincheck': PROD_OPTIONS + ['DownloadRate=1000'],
     'altfetchonce': PROD_OPTIONS + ['DownloadRate=8000'],
+    'repairbudget': PROD_OPTIONS + ['DownloadRate=8000'],
+    'repairbudgettwin': PROD_OPTIONS + ['DownloadRate=8000'],
     'deadvolumeothervideo': PROD_OPTIONS + ['DownloadRate=1000'],
     'deadvolumeothersize': PROD_OPTIONS + ['DownloadRate=1000'],
     'deadvolumetwolenders': PROD_OPTIONS + ['DownloadRate=1000'],
@@ -18216,7 +18380,7 @@ def _promote_fallback(options, mode):
 # finished job is rightly not redone
 FALLBACK_MODE_BOUND = {'livegate', 'streamrestartcredit', 'wholefilerestart', 'wholefilestale'}
 # scenarios that read nserv's request log (nserv.log)
-CAPTURE_REQUESTS = {'repost', 'diskfullrestart', 'cachecommitfull', 'interdirbudget', 'interdirbudgetprio', 'altfetchonce', 'wholefileproofcost', 'dropnzbdir', 'fleetstaysqueued', 'fleetprimaryfirst'} | {
+CAPTURE_REQUESTS = {'repost', 'repairbudget', 'repairbudgettwin', 'diskfullrestart', 'cachecommitfull', 'interdirbudget', 'interdirbudgetprio', 'altfetchonce', 'wholefileproofcost', 'dropnzbdir', 'fleetstaysqueued', 'fleetprimaryfirst'} | {
     'failcont_twin25', 'failcont_twin50', 'failcont_twin90', 'failcont_alt25', 'failcont_alt50', 'failcont_altlive', 'failcont_alt90', 'failcont_aes25', 'failcont_aes50', 'failcont_aes90', 'failcont_compressed', 'failcont_othervideo', 'failcont_twinlabel', 'failcont_fleettwin', 'failcont_fleetalt', 'failcont_fleetaes', 'failcont_aestwin', 'failcont_aesalt', 'failcont_rar5m3', 'failcont_rar5m3aes', 'failcont_rar5m3other', 'failcont_lzma2', 'failcont_norestart', 'weakswitchalt', 'weakswitchtwin', 'weakswitchaes', 'weakswitchm3', 'failcont_aescontainer', 'failcont_alt25busy'}
 # extra nserv arguments per scenario (-w: response latency in ms)
 SCENARIO_NSERV_ARGS = {'diskfullrestart': ['-w', '300'], 'cachecommitfull': ['-w', '100'], 'interdirbudget': ['-w', '2000'], 'interdirbudgetprio': ['-w', '2000'], 'streamtimeoutwrites': ['-w', '800'], 'fleetslowprobe': ['-x', '2000'], 'fleetprobespeed': ['-w', '300'], 'fleetprobebusy': ['-w', '300'], 'fleetprobehealthfail': ['-w', '800'], 'finaldeletemidway': ['-w', '300'], 'finaldeleterestart': ['-w', '300'], 'restartmidway': ['-w', '300'], 'xpacklatency': ['-w', '1000'], 'xpack7zmanyvols': ['-w', '300'], 'xpackrarmanyvols': ['-w', '300'], 'deadpickprobe': ['-w', '500'], 'deadpickafterreload': ['-w', '500'],

@@ -2369,6 +2369,36 @@ pub(crate) fn live_start_context_matches(
             || !nzb.post_working && nzb.post_stage == PostStage::Queued)
 }
 
+/// Whether a completed file of download `nzb` may still be handed to its running live PAR
+/// session (`resolve_live_completed_file`): as for a start ([`live_start_context_matches`]),
+/// and also while post-processing only holds the job for direct unpack. A download that ends
+/// while its extraction runs is queued for post-processing marked working at stage Queued,
+/// with no post-processing thread and no par decision yet, until the extraction finishes or
+/// post-processing takes the job back. Post-processing waits for these completions
+/// (`postproc::live_par_work_idle`) before it decides whether live PAR covers the download.
+/// Before, a completion drained in that window was dropped: under load the last volumes
+/// were never completed for live PAR, a slice rebuilt ahead in one stayed waiting for its
+/// file to complete, and the par-check read the whole set again (liveparrarobfuscated).
+#[cfg(unix)]
+pub(crate) fn live_completion_context_matches(
+    nzb: &crate::queuesubsys_host::NzbSnap,
+    post: Option<&crate::queuesubsys_host::PostSnap>,
+    root: &std::path::Path,
+) -> bool {
+    if live_start_context_matches(nzb, root, true) {
+        return true;
+    }
+    !nzb.deleting
+        && !nzb.many_dupe_files
+        && crate::fsops::path(&nzb.dest_dir) == root
+        && nzb.has_post_info
+        && nzb.post_stage == PostStage::Queued
+        && nzb.par_status <= crate::status::NzbParStatus::Skipped
+        && post.is_some_and(|ps| {
+            ps.working && !ps.deleted && !ps.has_post_thread && ps.stage == PostStage::Queued
+        })
+}
+
 #[cfg(unix)]
 fn snapshot_file_articles(
     host: &crate::queuesubsys_host::QueueSubsysHost,
@@ -4374,7 +4404,8 @@ impl NzbgetRsQueueCoordinator {
                 return;
             }
             let nzb = host.nzb_snap(ptr, false);
-            if !live_start_context_matches(&nzb, &file.base_dir, true) {
+            let post = nzb.has_post_info.then(|| host.post_snap(nzb.post_info_ptr));
+            if !live_completion_context_matches(&nzb, post.as_ref(), &file.base_dir) {
                 return;
             }
             let Some(id) = file.queued_id else {

@@ -450,6 +450,66 @@ fn live_capture_current_policy_root_and_ordinary_takeover_are_required() {
 }
 
 #[test]
+fn live_completion_is_taken_while_direct_unpack_holds_the_post_job() {
+    // A download that ends while direct unpack runs is queued for post-processing marked
+    // working at stage Queued, with no post-processing thread: post-processing waits for
+    // the live completions then, so they must not be dropped (liveparrarobfuscated: the
+    // last volumes were never completed for live PAR and the par-check ran). A session
+    // still does not start then, and once post-processing owns the job (a thread, another
+    // stage, a par decision) completions are dropped as before.
+    use crate::queuesubsys_host::{NzbSnap, PostSnap};
+    use crate::status::{NzbParStatus, PostStage};
+    let root = Path::new("/capture-root");
+    let mut nzb = NzbSnap {
+        dest_dir: b"/capture-root".to_vec(),
+        has_post_info: true,
+        post_working: true,
+        post_stage: PostStage::Queued,
+        ..Default::default()
+    };
+    let mut post = PostSnap {
+        working: true,
+        stage: PostStage::Queued,
+        ..Default::default()
+    };
+    let matches = |nzb: &NzbSnap, post: Option<&PostSnap>| {
+        crate::queuecoord::live_completion_context_matches(nzb, post, root)
+    };
+    assert!(matches(&nzb, Some(&post)), "held for direct unpack: completion dropped");
+    assert!(
+        !crate::queuecoord::live_start_context_matches(&nzb, root, true),
+        "held for direct unpack: a session start admitted"
+    );
+    assert!(!matches(&nzb, None));
+    post.has_post_thread = true;
+    assert!(!matches(&nzb, Some(&post)), "post-processing thread attached");
+    post.has_post_thread = false;
+    post.deleted = true;
+    assert!(!matches(&nzb, Some(&post)));
+    post.deleted = false;
+    nzb.post_stage = PostStage::ParRenaming;
+    post.stage = PostStage::ParRenaming;
+    assert!(!matches(&nzb, Some(&post)), "post-processing stage taken");
+    nzb.post_stage = PostStage::Queued;
+    post.stage = PostStage::Queued;
+    nzb.par_status = NzbParStatus::Success;
+    assert!(!matches(&nzb, Some(&post)), "par decision made");
+    nzb.par_status = NzbParStatus::None;
+    nzb.deleting = true;
+    assert!(!matches(&nzb, Some(&post)));
+    nzb.deleting = false;
+    nzb.dest_dir = b"/changed-root".to_vec();
+    assert!(!matches(&nzb, Some(&post)));
+    nzb.dest_dir = b"/capture-root".to_vec();
+    // Not held: the start rule decides.
+    nzb.post_working = false;
+    post.working = false;
+    assert!(matches(&nzb, Some(&post)));
+    nzb.has_post_info = false;
+    assert!(matches(&nzb, None));
+}
+
+#[test]
 fn live_capture_stop_cancels_unpublished_engine_and_fences_restart() {
     let fx = super::live_lifecycle_tests::Fixture::new();
     let set = fx.set();

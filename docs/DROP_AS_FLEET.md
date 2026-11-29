@@ -744,6 +744,21 @@ so no block decodes without its predecessors; ZIP Deflate, 7z BZip2/PPMd/...),
 a later member of a RAR solid stream or a member without a CRC32 is refused
 with its reason, and the download fails over as before.
 
+A splice (soak r0046) does not read a compressed copy that a fleet measured
+as missing articles (`DupeAlive` under 1000 per mille or a `DupeAliveSample`
+with fewer present than answered): a restart decodes from the frontier to the
+end, so one lost article past it stops the restart after its fetch has been
+paid. A copy labelled `unborrowable` (it lends by no range) is skipped before
+its headers are read ("Skipping copy ... for the splice"), unless the splice is
+already filled and waits for a copy's checksum (its headers give that without a
+restart); one of unknown packing that turns out compressed while it is mapped is
+not restarted. A compressed copy with no missing articles measured still restarts
+(`failcont_paesm3`; `failcont_paesm3damaged` checks the skip). The measurement
+does not say where the missing articles lie, so this is a heuristic: a copy
+whose only holes lie before the frontier is skipped too, though its restart
+would have run to the end (OPEN ITEM: the fleet probe would have to record the
+positions of the articles it found missing).
+
 zipfast #288's `fill_lost` is not used: no RustyGet path holds plaintext for a
 lost range of a feed-decoded member that is not the repaired volume's own
 bytes (repairs patch packed bytes, which a stored layer reads once more and a

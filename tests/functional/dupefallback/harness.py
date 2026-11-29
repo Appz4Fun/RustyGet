@@ -5439,7 +5439,7 @@ def _log_text(t):
 
 
 def _failcont(daemon, t, name, backup, die, fleet=False, twin_label='DupeCopyKind', need_live=False,
-              primary='store', blocker=False, twin_finishes=False, keep_pick=False, heads_kept=False):
+              primary='store', blocker=False, twin_finishes=False, keep_pick=False, heads_kept=False, damaged_backup=False):
     """The ultimate goal (extract while downloading, 2026-11-25): a stored rar
     set of movie.mkv extracts while it downloads, and the primary dies at
     ``die`` (a fraction of its data: every article from there on is gone). Its
@@ -5631,7 +5631,10 @@ def _failcont(daemon, t, name, backup, die, fleet=False, twin_label='DupeCopyKin
             labels = [('DupeCopyKind', 'unborrowable')]
     donor_members = []
     donor_total = sum(len(d) for _, d in donor_vols)
-    lose_from = int(donor_total * 0.75) if twin_finishes else donor_total
+    lose_from = int(donor_total * 0.75) if (twin_finishes or damaged_backup) else donor_total
+    if damaged_backup:
+        # as a fleet measured it: articles of it missing
+        labels = labels + [('DupeAlive', '96'), ('DupeAliveSample', '48/50')]
     twin_members = []
     off = 0
     for vname, data in donor_vols:
@@ -5775,7 +5778,18 @@ def _failcont(daemon, t, name, backup, die, fleet=False, twin_label='DupeCopyKin
     # after the primary died at `die` comes to about 1 + die
     ratio = (a_bytes + b_bytes + c_bytes) / float(len(movie))
     flip = primary in ('paes', 'm3', 'rar4') or (primary == 'aes' and backup != 'aestwin')
-    if flip and not FLIP_CONTINUE.get(name):
+    if damaged_backup:
+        # soak r0046: a compressed copy that misses articles is not read for the splice (its
+        # restart would stop at a lost article past the frontier): no restart tried, nothing
+        # borrowed from it before the fallback
+        # (the backup misses its last quarter and no copy has par2 recovery: the release fails,
+        # writes no wrong movie, and the primary is never fetched twice)
+        ok = (_grep_log(t, 'Skipping copy Backup for the splice') >= 1
+              and _grep_log(t, 'Cannot restart the compressed video') == 0
+              and _grep_log(t, 'Restarted the') == 0
+              and _grep_log(t, 'Fetch cost of borrowing from Backup') == 0
+              and not integ and winner not in ('Primary', 'Backup') and a_again == 0)
+    elif flip and not FLIP_CONTINUE.get(name):
         # OPEN ITEM (flip-continue, docs/DROP_AS_FLEET.md): the primary's own container cannot
         # be rebuilt around the alt's bytes, so the release completes from the alt, whole;
         # nothing of the primary is fetched twice
@@ -6211,6 +6225,14 @@ def scenario_failcont_paesm3(daemon, t):
 def scenario_failcont_hpstore(daemon, t):
     """A -hp RAR5 store set (headers encrypted too) dies at half: a stored alt continues it."""
     return _failcont(daemon, t, 'failcont_hpstore', 'alt', 0.50, primary='aes')
+
+
+def scenario_failcont_paesm3damaged(daemon, t):
+    """failcont_paesm3 whose compressed alt lost interior articles past three quarters of its
+    data, as its fleet measurement says (96%, a sampled miss): the splice skips it instead of
+    restarting it (soak r0046: three such copies read 74 MB and recovered nothing)."""
+    return _failcont(daemon, t, 'failcont_paesm3damaged', 'rar5m3', 0.50, primary='paes',
+                     damaged_backup=True)
 
 
 def scenario_failcont_m3store(daemon, t):
@@ -19112,6 +19134,7 @@ SCENARIOS = {
     'failcont_rar5m3aes': scenario_failcont_rar5m3aes,
     'failcont_paesstore': scenario_failcont_paesstore,
     'failcont_paesm3': scenario_failcont_paesm3,
+    'failcont_paesm3damaged': scenario_failcont_paesm3damaged,
     'failcont_hpstore': scenario_failcont_hpstore,
     'failcont_m3store': scenario_failcont_m3store,
     'failcont_splicetwin': scenario_failcont_splicetwin,
@@ -19706,6 +19729,7 @@ SCENARIO_OPTIONS = {
     'failcont_rar5m3aes': PROD_OPTIONS + ['DownloadRate=4000'],
     'failcont_paesstore': PROD_OPTIONS + ['DownloadRate=4000'],
     'failcont_paesm3': PROD_OPTIONS + ['DownloadRate=4000'],
+    'failcont_paesm3damaged': PROD_OPTIONS + ['DownloadRate=4000'],
     'failcont_hpstore': PROD_OPTIONS + ['DownloadRate=4000'],
     'failcont_m3store': PROD_OPTIONS + ['DownloadRate=4000'],
     'failcont_splicetwin': PROD_OPTIONS + ['DownloadRate=4000'],
@@ -19799,7 +19823,7 @@ def _promote_fallback(options, mode):
 FALLBACK_MODE_BOUND = {'livegate', 'streamrestartcredit', 'wholefilerestart', 'wholefilestale'}
 # scenarios that read nserv's request log (nserv.log)
 CAPTURE_REQUESTS = {'repost', 'repairbudget', 'repairbudgettwin', 'repairbudgetsplit', 'repairbudgetsamesize', 'diskfullrestart', 'cachecommitfull', 'interdirbudget', 'interdirbudgetprio', 'altfetchonce', 'wholefileproofcost', 'dropnzbdir', 'fleetstaysqueued', 'fleetprimaryfirst'} | {
-    'failcont_twin25', 'failcont_twin50', 'failcont_twin90', 'failcont_alt25', 'failcont_alt50', 'failcont_altlive', 'failcont_alt90', 'failcont_aes25', 'failcont_aes50', 'failcont_aes90', 'failcont_compressed', 'failcont_othervideo', 'failcont_twinlabel', 'failcont_fleettwin', 'failcont_fleetalt', 'failcont_fleetaes', 'failcont_aestwin', 'failcont_aesalt', 'failcont_rar5m3', 'failcont_rar5m3aes', 'failcont_rar5m3other', 'failcont_lzma2', 'failcont_lzma2aes', 'failcont_norestart', 'weakswitchalt', 'weakswitchtwin', 'weakswitchaes', 'weakswitchm3', 'failcont_aescontainer', 'failcont_alt25busy'} | {'failcont_paesstore', 'failcont_paesm3', 'failcont_hpstore', 'failcont_m3store', 'failcont_rar4last', 'failcont_splicetwin', 'failcont_keepverified', 'failcont_keepheads'}
+    'failcont_twin25', 'failcont_twin50', 'failcont_twin90', 'failcont_alt25', 'failcont_alt50', 'failcont_altlive', 'failcont_alt90', 'failcont_aes25', 'failcont_aes50', 'failcont_aes90', 'failcont_compressed', 'failcont_othervideo', 'failcont_twinlabel', 'failcont_fleettwin', 'failcont_fleetalt', 'failcont_fleetaes', 'failcont_aestwin', 'failcont_aesalt', 'failcont_rar5m3', 'failcont_rar5m3aes', 'failcont_rar5m3other', 'failcont_lzma2', 'failcont_lzma2aes', 'failcont_norestart', 'weakswitchalt', 'weakswitchtwin', 'weakswitchaes', 'weakswitchm3', 'failcont_aescontainer', 'failcont_alt25busy'} | {'failcont_paesstore', 'failcont_paesm3', 'failcont_paesm3damaged', 'failcont_hpstore', 'failcont_m3store', 'failcont_rar4last', 'failcont_splicetwin', 'failcont_keepverified', 'failcont_keepheads'}
 # extra nserv arguments per scenario (-w: response latency in ms)
 SCENARIO_NSERV_ARGS = {'diskfullrestart': ['-w', '300'], 'cachecommitfull': ['-w', '100'], 'interdirbudget': ['-w', '2000'], 'interdirbudgetprio': ['-w', '2000'], 'streamtimeoutwrites': ['-w', '800'], 'fleetslowprobe': ['-x', '2000'], 'fleetprobespeed': ['-w', '300'], 'fleetprobebusy': ['-w', '300'], 'fleetprobehealthfail': ['-w', '800'], 'finaldeletemidway': ['-w', '300'], 'finaldeleterestart': ['-w', '300'], 'restartmidway': ['-w', '300'], 'xpacklatency': ['-w', '1000'], 'xpack7zmanyvols': ['-w', '300'], 'xpackrarmanyvols': ['-w', '300'], 'deadpickprobe': ['-w', '500'], 'deadpickafterreload': ['-w', '500'],
                        'deadpickpartial': ['-w', '100'], 'deadpickstray': ['-w', '500'], 'forcefailover': ['-w', '500'], 'copybackup': ['-w', '500'], 'copyoffailed': ['-w', '500'], 'deaddownloadstray2': ['-w', '300'], 'deaddownloadrestart': ['-w', '300'], 'deadbackupsonly': ['-w', '500'], 'backuporder': ['-w', '500'], 'deaddownloadlate': ['-w', '300'], 'deadpickservers': ['-w', '200'],

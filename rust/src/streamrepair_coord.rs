@@ -114,6 +114,20 @@ struct CandSnap {
     /// A fleet found its video compressed (or encrypted with no password): it can lend only
     /// through a restart near the frontier (`restartlend`) or a whole decompression.
     unborrowable: bool,
+    /// The fleet measured articles of it missing ([`measured_damaged`]).
+    damaged: bool,
+}
+
+/// Whether a copy's fleet measurement found articles of it missing: an alive share below
+/// 100% (`DupeAlive`) or a sampled article that did not answer (`DupeAliveSample`). Such a
+/// copy cannot run a compressed decode through to the end of its video: the restart a splice
+/// would try near the frontier stops at the first lost article past it (soak r0046: three
+/// compressed copies of 96 to 98% read 74 MB in a splice, each restart failing on a hole in
+/// its own volumes, and recovered nothing).
+fn measured_damaged(alive: Option<&[u8]>, sample: Option<&[u8]>) -> bool {
+    let permille = alive.map_or(-1, crate::dupecoord::parse_alive_permille_bytes);
+    let (present, answered) = crate::fleethold::parse_alive_sample(sample.map(cstr::until_nul));
+    (0..1000).contains(&permille) || present < answered
 }
 
 #[derive(Clone, Debug)]
@@ -323,6 +337,10 @@ struct DonorSource {
     order: u8,
     /// A twin of the download (see [`donor_tier`]): the same-bytes pass treats it as proven.
     twin: bool,
+    /// A fleet found its video compressed ([`CandSnap::unborrowable`]).
+    unborrowable: bool,
+    /// The fleet measured articles of it missing ([`measured_damaged`]).
+    damaged: bool,
     /// Its par2 fingerprint (`DupeFiles`): two donors with the same known one are twins of
     /// each other ([`files_relation`]), so a video match of one stands for the other.
     files_fp: Vec<u8>,
@@ -1150,6 +1168,10 @@ impl NzbgetRsStreamRepairCtrl {
                 unborrowable: crate::donorkind::DonorKind::from_param(
                     host.nzb_get_param(cand, crate::donorkind::KIND_PARAM).as_deref(),
                 ) == crate::donorkind::DonorKind::Unborrowable,
+                damaged: measured_damaged(
+                    host.nzb_get_param(cand, crate::dupesearch_coord::ALIVE_PARAM).as_deref(),
+                    host.nzb_get_param(cand, crate::dupesearch_coord::ALIVE_SAMPLE_PARAM).as_deref(),
+                ),
                 twin_label: host
                     .nzb_get_param(cand, b"DupeKind")
                     .is_some_and(|k| cstr::until_nul(&k).trim_ascii() == b"twin"),
@@ -1309,6 +1331,7 @@ impl NzbgetRsStreamRepairCtrl {
             same_video_label: bool,
             other_video: bool,
             unborrowable: bool,
+            damaged: bool,
             twin: bool,
             kind: crate::donorkind::DonorKind,
             files_fp: Vec<u8>,
@@ -1348,6 +1371,7 @@ impl NzbgetRsStreamRepairCtrl {
                     same_video_label: cand.same_video_label,
                     other_video: cand.other_video,
                     unborrowable: cand.unborrowable,
+                    damaged: cand.damaged,
                     twin: files == Some(true) || cand.twin_label,
                     kind: cand.kind,
                     files_fp: cand.files_fp,
@@ -1384,6 +1408,8 @@ impl NzbgetRsStreamRepairCtrl {
                 other_video: row.other_video,
                 order: donor_tier(row.twin, row.same_video_label, row.kind),
                 twin: row.twin,
+                unborrowable: row.unborrowable,
+                damaged: row.damaged,
                 files_fp: row.files_fp,
             });
         }
@@ -2337,6 +2363,18 @@ impl NzbgetRsStreamRepairCtrl {
             {
                 break;
             }
+            // A compressed copy lends a splice only through a restart near the frontier, which
+            // a copy missing articles cannot run to the end: nothing of it is read. (A filled
+            // splice waiting for a check still reads its headers: the check needs no restart.)
+            if splice && !awaiting_check && donor.unborrowable && donor.damaged {
+                let mut msg = b"Skipping copy ".to_vec();
+                msg.extend_from_slice(&donor.info_name);
+                msg.extend_from_slice(
+                    b" for the splice: it lends by no range (compressed or locked) and misses articles a restart would need",
+                );
+                self.print_message(q, MessageKind::Info, &msg);
+                continue;
+            }
 
             let Some(donor_nzb) = self.parse_donor(q, &donor.queued_filename, &opts.par_ignore_ext)
             else {
@@ -2667,7 +2705,8 @@ impl NzbgetRsStreamRepairCtrl {
                     .filter(|_| !donor.other_video)
                     .and_then(|id| known_same_video(id, donor.id, &donor.files_fp, &donor_prints)),
             );
-            session.set_donor_restartable(!donor.other_video);
+            // A splice restarts a compressed copy only when its decode can run to the end.
+            session.set_donor_restartable(!donor.other_video && !(splice && donor.damaged));
             session.set_map_memo_donor(donor.id);
             session.process_donor(
                 &donor.queued_filename,
@@ -3954,6 +3993,26 @@ fn rar4_tail_only(full: &[u8], holes: &[(u64, u64)]) -> Option<u64> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn measured_damaged_reads_the_fleet_measurement() {
+        use super::measured_damaged;
+        // nothing measured: not damaged
+        assert!(!measured_damaged(None, None));
+        assert!(!measured_damaged(Some(b"100"), Some(b"50/50")));
+        assert!(!measured_damaged(Some(b"100\0"), Some(b"50/50\0")));
+        // 99.96 rounds to 1000 per mille: only a sampled miss marks it
+        assert!(!measured_damaged(Some(b"99.96"), None));
+        assert!(measured_damaged(Some(b"99.96"), Some(b"49/50")));
+        assert!(measured_damaged(Some(b"96"), None));
+        assert!(measured_damaged(Some(b"0"), None));
+        assert!(measured_damaged(None, Some(b"48/50")));
+        // no answers, or a malformed value, is no evidence
+        assert!(!measured_damaged(None, Some(b"0/0")));
+        assert!(!measured_damaged(Some(b"x"), Some(b"5/3")));
+        assert!(!measured_damaged(Some(b""), Some(b"")));
+    }
+
     use super::*;
 
     /// The memos are process-wide: their tests take turns.

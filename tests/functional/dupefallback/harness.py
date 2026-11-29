@@ -6512,7 +6512,9 @@ def scenario_altfetchonce(daemon, t):
     borrows read must reach the network once (no message-id asked twice), and the donor bytes
     fetched stay within the borrowed range plus one first and last article per donor volume,
     plus the batch margin around each hole (DONOR_PATCH_MARGIN_PARTS articles each side, and
-    the article each hole edge falls in)."""
+    the article each hole edge falls in). Every other alt volume is posted in 40 KB articles:
+    a set posted alike has its middle volumes derived from its first and last, fetching none
+    of their edges, and the second map would then have nothing to take from the store."""
     tag = 'afo'
     seg = 100_000
     donor_seg = 50_000
@@ -6536,10 +6538,11 @@ def scenario_altfetchonce(daemon, t):
         name = 'Other.part%02d.rar' % (i + 1)
         rel = '%sB/%s' % (tag, name)
         t.write_file(os.path.join('data', rel), data)
-        donor_members.append((rel, name, len(data), donor_seg, set()))
-        parts = (len(data) + donor_seg - 1) // donor_seg
-        last = len(data) - (parts - 1) * donor_seg
-        edges += donor_seg + (last if parts > 1 else 0)
+        vseg = donor_seg if i % 2 == 0 else 40_000
+        donor_members.append((rel, name, len(data), vseg, set()))
+        parts = (len(data) + vseg - 1) // vseg
+        last = len(data) - (parts - 1) * vseg
+        edges += vseg + (last if parts > 1 else 0)
     api = daemon.wait_ready()
     daemon.append(api, 'Primary', build_multi_nzb(members), True, tag + '-key', 100)
     _ds_append(api, 'Backup', build_multi_nzb(donor_members), tag + '-key', 90, paused=False,
@@ -6620,9 +6623,12 @@ def _repair_budget(daemon, t, tag, primary_holes):
             if c == 'P':
                 lost += sum(min(cseg, len(data) - (k - 1) * cseg) for k in missing)
             if c == 'A':
-                # a map reads each volume's first article, and the last volume's end
+                # a map reads the first volume's first article and the last volume's first
+                # article and end: zipfast derives the middle volumes' headers (2026-11-29: every
+                # volume's first article was read)
                 last_vol = i == len(files) - 1
-                edges += cseg + (len(data) - (parts - 1) * cseg if parts > 1 and last_vol else 0)
+                if i == 0 or last_vol:
+                    edges += cseg + (len(data) - (parts - 1) * cseg if parts > 1 and last_vol else 0)
         nzbs[c] = build_multi_nzb(members)
     api = daemon.wait_ready()
     daemon.append(api, 'Primary', nzbs['P'], True, tag + '-key', 100)
@@ -6650,8 +6656,9 @@ def scenario_repairbudget(daemon, t):
     nothing. Now a packing with no byte-identical file is probed for two files at most and
     dropped after two damaged files across runs, and donors are mapped in AGENTS.md's order
     only while a hole can be patched. The donor bytes stay within what is lost, one map of the
-    range lender (the first article of each volume, whose file runs on into the next, and the
-    end of the last: 2026-11-29 a map still read every volume's end), the batch margin and
+    range lender (the first article of the first volume and the first and last articles of the
+    last: zipfast derives the middle volumes' headers from them; 2026-11-29 a map still read
+    every volume's end, and then every volume's first article), the batch margin and
     the same-bytes probes allowed for the other packings (two files of two probes per damaged
     file, two damaged files, for each of the three whose volumes are about the download's size);
     no donor article is fetched twice; RPC reports the borrowed bytes in DupeBorrowFetched."""

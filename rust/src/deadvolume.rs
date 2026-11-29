@@ -153,45 +153,22 @@ pub fn plan_with_stop(volumes: &[VolumeState], inner_size: i64) -> (Vec<Plan>, O
     plan_with_last(volumes, inner_size, None)
 }
 
-/// How far a rebuilt last volume may be off its par2 length: its header's size fields can
-/// shrink a byte or two with the shorter part. Another member behind the inner file needs a
-/// header of its own, well over this.
-const LAST_LENGTH_SLACK: i64 = 8;
-
-/// How much shorter than rebuilt from a middle sibling a set's last RAR5 volume may be: rar 7
-/// pads each middle volume with 7 or 8 zero bytes behind its end block (measured on rar 7.00
-/// with 1, 3, 4, 5 and 6 MB volumes), which the last one lacks, and the quick-open record's
-/// copy of the shorter part's size can take a byte or two fewer (soak r0002: rebuilt 685343,
-/// par2 685335). An empty member behind the inner file would make the volume longer by its
-/// header (well over this) than one without it, so within this window the length still
-/// shows the volume ends with the inner file. OPEN ITEM (zipfast): this framing knowledge
-/// goes with the rest of this module's (see [`RAR5_END_BLOCK_LEN`]).
-const LAST_SHORTER_SLACK: i64 = 10;
-
-/// Whether `len`, par2's length of a set's last volume, fits the `size` rebuilt from a
-/// middle sibling: a little longer ([`LAST_LENGTH_SLACK`]) or shorter
-/// ([`LAST_SHORTER_SLACK`]), never long enough to hold another member's header.
-fn last_length_fits(len: i64, size: i64) -> bool {
-    len <= size + LAST_LENGTH_SLACK && size - len <= LAST_SHORTER_SLACK
+/// Which length par2 gives a set's dead last RAR5 volume fits, rebuilt from a middle sibling
+/// whose part's data starts at `data_offset` and is followed by `tail_len` bytes: zipfast's
+/// [`zipfast::map::rar5_last_volume_len`] (rar 7 pads each middle volume behind its end block,
+/// which the last one lacks; within its margins no other member's header fits behind the inner
+/// file). None for a length that fits neither build, or no length.
+fn last_volume_fit(
+    data_offset: i64,
+    packed: i64,
+    tail_len: i64,
+    last_length: Option<i64>,
+) -> (zipfast::map::LastVolumeLen, Option<zipfast::map::LastVolumeFit>) {
+    let u = |v: i64| u64::try_from(v).unwrap_or(0);
+    let lengths = zipfast::map::rar5_last_volume_len(u(data_offset), u(packed), u(tail_len));
+    let fit = last_length.and_then(|len| u64::try_from(len).ok()).and_then(|len| lengths.fit(len));
+    (lengths, fit)
 }
-
-/// Bytes of a RAR5 end-of-archive block saying no volume follows (CRC32, size, type, flags,
-/// end flags), which closes a set's last volume.
-///
-/// OPEN ITEM (zipfast): RAR5 framing knowledge kept in RustyGet, like the sibling-template
-/// choice in `streamrepair::plan_dead_fills`. Dead-volume planning and header rebuilding (this
-/// module) belong in zipfast (a "frame of volume N from sibling M"
-/// call that also knows a last volume's end block); tracked in
-/// ~/rustyget-requests/library-migration.md. Until zipfast has it, this stays here.
-const RAR5_END_BLOCK_LEN: i64 = 8;
-
-/// How much shorter than a sibling's head plus its part and an end block a set's last RAR5
-/// volume may be: its size fields can take a byte or two fewer. What this relies on: rar writes
-/// the last volume's head like its siblings' (the same records, so within these two bytes). A
-/// last volume whose head lacks a record the sibling's has (a locator) comes out more than two
-/// bytes short and is left dead (par2 or the backup's whole volume restore it), since an empty
-/// member behind the inner file could make up that length.
-const BARE_END_SHORTER: i64 = 2;
 
 /// [`plan_with_stop`], also planning a dead last volume the inner file ends in when
 /// `last_length` (the volume's exact length, from par2) shows it holds that end and nothing
@@ -226,18 +203,19 @@ pub fn plan_with_last(
                 }
                 let packed = if closes { inner_size - offset } else { g.packed_size };
                 let mut size = g.data_offset + packed + g.tail_len();
-                let mut bare_end = false;
                 // A set's last volume may end with just its end block: what follows a middle
                 // sibling's part (a quick-open record, padding to the volume size, as rar 7
                 // writes them) need not be in it. par2's length tells which: exactly that, or a
                 // byte or two shorter, never longer.
-                if closes {
-                    let bare = g.data_offset + packed + RAR5_END_BLOCK_LEN;
-                    if last_length.is_some_and(|len| len <= bare && bare - len <= BARE_END_SHORTER) {
-                        size = bare;
-                        bare_end = true;
+                let fit = if closes {
+                    let (lengths, fit) = last_volume_fit(g.data_offset, packed, g.tail_len(), last_length);
+                    if fit == Some(zipfast::map::LastVolumeFit::Bare) {
+                        size = lengths.bare as i64;
                     }
-                }
+                    fit
+                } else {
+                    None
+                };
                 let encoded_size = *encoded_size;
                 // A last volume par2 gives the length of (exactly the rebuilt one's, or within
                 // its slack) is checked against that length: the rebuilt size can be a few bytes
@@ -245,7 +223,7 @@ pub fn plan_with_last(
                 // nzb that lists decoded sizes lists the real one (soak r0002: listed 685335,
                 // par2 685335, rebuilt 685343).
                 let listed_like = match last_length {
-                    Some(len) if closes && (bare_end || last_length_fits(len, size)) => len,
+                    Some(len) if fit.is_some() => len,
                     _ => size,
                 };
                 // yEnc's own lines weigh more in a short last volume: a little slack on top.
@@ -257,10 +235,7 @@ pub fn plan_with_last(
                 if packed <= 0 || offset + packed > inner_size {
                     return (out, Some(StopReason::PastInnerEnd { volume }));
                 }
-                if closes
-                    && !bare_end
-                    && !last_length.is_some_and(|len| last_length_fits(len, size))
-                {
+                if closes && fit.is_none() {
                     let stop =
                         StopReason::LastNotProven { volume, par2_length: last_length, expected: size };
                     return (out, Some(stop));
@@ -1877,7 +1852,7 @@ mod tests {
             }]
         );
         // Size fields a byte or two shorter.
-        assert_eq!(plan_with_last(&v, inner, bare.map(|l| l - BARE_END_SHORTER)).0.len(), 1);
+        assert_eq!(plan_with_last(&v, inner, bare.map(|l| l - zipfast::map::LastVolumeLen::BARE_SHORTER as i64)).0.len(), 1);
         // Anything longer leaves room for another member behind the inner file, and anything
         // much shorter may be a head without the sibling's locator plus such a member: kept dead.
         assert!(plan_with_last(&v, inner, bare.map(|l| l + 1)).0.is_empty());

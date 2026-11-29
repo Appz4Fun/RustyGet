@@ -182,13 +182,8 @@ fn read_prefix(source: &mut dyn Source, offset: u64, len: usize) -> Vec<u8> {
     Vec::new()
 }
 
-/// Maps the volume behind `source`.
-fn walk(source: &mut dyn Source, size: u64, password: Option<&str>) -> Result<VolumeMap, MapError> {
-    let shared = Arc::new(Mutex::new(Shared {
-        len: size,
-        want: None,
-        have: (0, Vec::new()),
-    }));
+/// The map options of every volume read here.
+fn map_options(password: Option<&str>) -> MapOptions {
     let mut options = MapOptions::new("volume.rar").password(password);
     // The C++ reader had no header budget: a volume of a few hundred
     // thousand small files must still be listed.
@@ -204,6 +199,17 @@ fn walk(source: &mut dyn Source, size: u64, password: Option<&str>) -> Result<Vo
     // run ahead of what it asks for, as they could fetch articles of data.
     limits.provider_wakes = limits.provider_wakes.max(1 << 32);
     limits.source_requests = limits.source_requests.max(1 << 33);
+    options
+}
+
+/// Maps the volume behind `source`.
+fn walk(source: &mut dyn Source, size: u64, password: Option<&str>) -> Result<VolumeMap, MapError> {
+    let options = map_options(password);
+    let shared = Arc::new(Mutex::new(Shared {
+        len: size,
+        want: None,
+        have: (0, Vec::new()),
+    }));
     let mut builder = VolumeMapBuilder::new(Box::new(Bridge(shared.clone())), options);
     let mut cx = Context::from_waker(Waker::noop());
     loop {
@@ -310,11 +316,8 @@ pub fn read_from(
         return false;
     }
     let size = size as u64;
-    let password = password
-        .filter(|p| volume.has_password && !p.is_empty())
-        .map(String::from_utf8_lossy);
-    let password = password.as_deref();
-    let map = match walk(source, size, password) {
+    let password = header_password(volume, password);
+    let map = match walk(source, size, password.as_deref()) {
         Ok(map) => map,
         // the headers are encrypted, the password just does not open them
         Err(MapError::WrongPassword) => {
@@ -323,6 +326,27 @@ pub fn read_from(
         }
         Err(_) => return false,
     };
+    fill_from_map(volume, &map, files)
+}
+
+/// The password headers are decrypted with: only a volume read with one.
+fn header_password(volume: &Volume, password: Option<&[u8]>) -> Option<String> {
+    password
+        .filter(|p| volume.has_password && !p.is_empty())
+        .map(|p| String::from_utf8_lossy(p).into_owned())
+}
+
+/// The RAR version a map's format is, as [`detect_version`] reports it.
+fn map_version(map: &VolumeMap) -> i32 {
+    match map.format {
+        zipfast::map::MapFormat::Rar5 => 5,
+        _ => 3,
+    }
+}
+
+/// Reports `map` in the C++ reader's shapes, as [`read_from`] does; true when the map
+/// reached the volume's end header.
+fn fill_from_map(volume: &mut Volume, map: &VolumeMap, files: &mut dyn Files) -> bool {
     if map.header_encrypted {
         volume.encrypted = true;
     }
@@ -345,6 +369,58 @@ pub fn read_from(
         files.set_data_offset(m.packed.end as i64);
     }
     complete
+}
+
+/// Maps a volume `size` bytes long from its first bytes, `head`, alone, when they hold
+/// every part header it has (zipfast's `MemberMap::from_volume_head`): Some with what
+/// [`read_from`] would report, None when more of the volume must be read. Encrypted
+/// headers are read with `password` when `volume.has_password` is set.
+pub fn read_head(
+    volume: &mut Volume,
+    head: &[u8],
+    size: i64,
+    password: Option<&[u8]>,
+    files: &mut dyn Files,
+) -> Option<bool> {
+    let map = head_map(volume, head, size, password)?;
+    volume.version = map_version(&map);
+    Some(fill_from_map(volume, &map, files))
+}
+
+/// The map [`read_head`] reports, for [`zipfast::map::derive_uniform_rar`].
+pub fn head_map(
+    volume: &Volume,
+    head: &[u8],
+    size: i64,
+    password: Option<&[u8]>,
+) -> Option<VolumeMap> {
+    let size = u64::try_from(size).ok()?;
+    let password = header_password(volume, password);
+    zipfast::map::MemberMap::from_volume_head(head, size, map_options(password.as_deref()))
+        .ok()
+        .flatten()
+}
+
+/// The headers of one volume, any part of it, as [`read_from`] would map them from the
+/// bytes in `head`, whatever they lack: for the last volume of a set given to
+/// [`zipfast::map::derive_uniform_rar`], which needs only its first part header.
+pub fn prefix_map(volume: &Volume, head: &[u8], password: Option<&[u8]>) -> Option<VolumeMap> {
+    let password = header_password(volume, password);
+    zipfast::map::MemberMap::from_volume(head, map_options(password.as_deref())).ok()
+}
+
+/// Reports a map zipfast derived without reading the volume
+/// ([`zipfast::map::derive_uniform_rar`]) as [`read_head`] would report the volume's
+/// first article.
+pub fn derived(has_password: bool, map: &VolumeMap) -> (Volume, Vec<RarFile>) {
+    let mut volume = Volume {
+        has_password,
+        version: map_version(map),
+        ..Volume::default()
+    };
+    let mut files = Vec::new();
+    fill_from_map(&mut volume, map, &mut files);
+    (volume, files)
 }
 
 impl Files for Vec<RarFile> {

@@ -4499,6 +4499,23 @@ pub trait ContentSourceSet {
     /// repair read a byte. Only articles the map asks for anyway are fetched.
     fn prefetch_member_edges(&self, _heads: &[i32], _tails: &[i32]) {}
 
+    /// Whether `members` were posted alike: as many articles each, of about the same encoded
+    /// size, as the volumes of a split whose every volume but the last is as long as the
+    /// first. Only then may [`Self::presize_member`] give them the first one's size.
+    fn posted_alike(&self, _members: &[i32]) -> bool {
+        false
+    }
+
+    /// Gives `member` the length `size` its siblings say it has, so that learning it fetches
+    /// no article, its articles `article_len` decoded bytes each when the posting is cut
+    /// evenly (0: unknown). False when the member cannot take it: a source that does not
+    /// fetch its size, or one whose size is known and differs. A wrong size is caught when an
+    /// article of the member is fetched, since every yEnc part carries its file's size: the
+    /// member is then unreadable, never misread.
+    fn presize_member(&self, _member: i32, _size: i64, _article_len: i64) -> bool {
+        false
+    }
+
     fn on_rar_volume_parsed(
         &self,
         _member_name: &[u8],
@@ -4556,57 +4573,41 @@ fn rebuilt_rar5_head(name: &[u8], source: &dyn ContentSource) -> Option<Vec<u8>>
     None
 }
 
-/// A RAR volume read only as far as its first article reaches (see
-/// [`ContentSource::head_extent`]): reads past `fence` fail, so the reader stops there with the
-/// headers it found.
-struct FencedRarAdapter<'a> {
-    source: &'a dyn ContentSource,
-    fence: i64,
-}
-
-impl crate::rarreader::Source for FencedRarAdapter<'_> {
-    fn size(&mut self) -> i64 {
-        self.source.size()
+/// The first article of a member, when it is cached (see [`ContentSource::head_extent`]) and
+/// the member runs past it.
+fn cached_head(source: &dyn ContentSource) -> Option<Vec<u8>> {
+    let size = source.size();
+    let fence = source.head_extent()?;
+    if fence <= 0 || fence >= size {
+        return None;
     }
-    fn read(&mut self, offset: i64, buf: &mut [u8]) -> bool {
-        offset >= 0
-            && offset.saturating_add(buf.len() as i64) <= self.fence
-            && self.source.read(offset, buf).is_ok()
-    }
+    let mut head = vec![0u8; usize::try_from(fence).ok()?];
+    source.read(0, &mut head).ok()?;
+    Some(head)
 }
 
 /// Reads the headers of a duplicate's RAR volume from its first article alone, when that is
-/// all a payload map needs: the last file it lists continues into the next volume, and its
-/// data runs past the first article, so nothing follows it in this volume but the end block
-/// (and service records), which the map never uses. A file split across volumes is always
-/// the last of its volume. None when more must be read (a volume of several files whose
-/// headers lie further in, the last volume of a set, headers longer than the article): the
-/// caller reads the volume as before. Soak r0001: the end blocks of a 29-volume alt, one
-/// more article per volume, were 4.5 MB of a 25 MB map for 1.9 MB borrowed.
+/// all a payload map needs (zipfast's `MemberMap::from_volume_head`): the last file it lists
+/// continues into the next volume and its data runs past the first article, so nothing
+/// follows it in this volume but the end block (and service records), which the map never
+/// uses. None when more must be read (a volume of several files whose headers lie further
+/// in, the last volume of a set, headers longer than the article): the caller reads the
+/// volume as before. Soak r0001: the end blocks of a 29-volume alt, one more article per
+/// volume, were 4.5 MB of a 25 MB map for 1.9 MB borrowed.
 fn read_rar_head_only(
     source: &dyn ContentSource,
     has_password: bool,
     password: Option<&[u8]>,
 ) -> Option<(crate::rarreader::Volume, Vec<crate::rarreader::RarFile>)> {
     // (sizing a duplicate's member fetches its first article)
-    let size = source.size();
-    let fence = source.head_extent()?;
-    if fence <= 0 || fence >= size {
-        return None;
-    }
+    let head = cached_head(source)?;
     let mut vol = crate::rarreader::Volume {
         has_password,
         ..crate::rarreader::Volume::default()
     };
     let mut files = Vec::new();
-    let mut fenced = FencedRarAdapter { source, fence };
-    let complete = crate::rarreader::read_from(&mut vol, &mut fenced, password, &mut files);
-    let continues_past = files.last().is_some_and(|last| {
-        last.split_after
-            && last.data_offset >= 0
-            && last.data_offset.saturating_add(last.packed_size) > fence
-    });
-    (complete || continues_past).then_some((vol, files))
+    crate::rarreader::read_head(&mut vol, &head, source.size(), password, &mut files)?;
+    Some((vol, files))
 }
 
 impl crate::rarreader::Source for ContentSourceRarAdapter<'_> {
@@ -6849,6 +6850,29 @@ impl DonorMemberSource {
         true
     }
 
+    /// See [`ContentSourceSet::presize_member`].
+    pub fn presize(&mut self, size: i64, article_len: i64) -> bool {
+        if self.size >= 0 {
+            return self.size == size;
+        }
+        if self.bad || self.article_sizes.is_empty() || size <= 0 || !self.cache.is_empty() {
+            return false;
+        }
+        self.size = size;
+        match uniform_donor_ranges(&self.article_sizes, size, article_len) {
+            Some(exact) => {
+                self.ranges = exact;
+                self.exact = true;
+            }
+            None => self.ranges = estimate_donor_ranges(&self.article_sizes, size),
+        }
+        if self.ranges.is_empty() {
+            self.size = -1;
+            return false;
+        }
+        true
+    }
+
     pub fn size_with_transport(&mut self, transport: &mut dyn DonorArticleTransport) -> i64 {
         if self.ensure_init(transport) {
             self.size
@@ -7691,6 +7715,14 @@ impl ContentSourceSet for MemoSources<'_> {
     fn prefetch_member_edges(&self, heads: &[i32], tails: &[i32]) {
         self.sources.prefetch_member_edges(heads, tails);
     }
+
+    fn posted_alike(&self, members: &[i32]) -> bool {
+        self.sources.posted_alike(members)
+    }
+
+    fn presize_member(&self, member: i32, size: i64, article_len: i64) -> bool {
+        self.sources.presize_member(member, size, article_len)
+    }
 }
 
 /// The source set of a nested archive: one source per volume of it.
@@ -8137,6 +8169,64 @@ impl ContentMapper {
         }
     }
 
+    /// Gives the middle volumes of a split posted alike their lengths without fetching their
+    /// first articles for them ([`zipfast::map::derive_uniform_split`]): every volume of
+    /// 7-Zip's `-v`, `split -b` or zip's `-s` is as long as the first but the last. A split 7z's
+    /// start header (in the first article) or a split ZIP's end record (in the last volume's
+    /// tail, which the map reads anyway) confirms the lengths; a plain split has only the rule,
+    /// and a wrong length is caught when an article is fetched (see
+    /// [`ContentSourceSet::presize_member`]). Does nothing for a set not posted alike, or one
+    /// zipfast refuses.
+    fn presize_uniform_split(set: &MemberSet, sources: &dyn ContentSourceSet) {
+        let n = set.members.len();
+        if n < 3 || !sources.posted_alike(&set.members[..n - 1]) {
+            return;
+        }
+        let Some(first) = sources.get_source(set.members[0]) else {
+            return;
+        };
+        let first_len = first.size();
+        let Some(article_len) = first.head_extent() else {
+            return;
+        };
+        let Some(last) = sources.get_source(set.members[n - 1]) else {
+            return;
+        };
+        let last_len = last.size();
+        let (Ok(first_len_u), Ok(last_len_u)) = (u64::try_from(first_len), u64::try_from(last_len))
+        else {
+            return;
+        };
+        let mut head = [0u8; 32];
+        let mut tail = Vec::new();
+        let kind = match set.format {
+            MemberFormat::SevenZip => {
+                if first.read(0, &mut head).is_err() {
+                    return;
+                }
+                zipfast::map::SplitKind::SevenZip { first_head: &head }
+            }
+            MemberFormat::Zip => {
+                tail.resize(last_len.clamp(0, 4096) as usize, 0);
+                if last.read(last_len - tail.len() as i64, &mut tail).is_err() {
+                    return;
+                }
+                zipfast::map::SplitKind::Zip { last_tail: &tail }
+            }
+            _ => zipfast::map::SplitKind::Bare,
+        };
+        let Ok(split) = zipfast::map::derive_uniform_split(kind, first_len_u, last_len_u, n as u32)
+        else {
+            return;
+        };
+        for (k, range) in split.volumes.iter().enumerate().take(n - 1).skip(1) {
+            let len = (range.end - range.start) as i64;
+            if !sources.presize_member(set.members[k], len, article_len) {
+                return;
+            }
+        }
+    }
+
     fn build_bare_map(
         members: &[SetMember],
         set: &MemberSet,
@@ -8172,6 +8262,7 @@ impl ContentMapper {
         if inner_bytes.is_empty() {
             return Err(MapError::NotMedia);
         }
+        Self::presize_uniform_split(set, sources);
         let mut map = ContentMap::default();
         map.set_inner_name_bytes(&inner_bytes);
         let mut inner_offset = 0i64;
@@ -8204,6 +8295,73 @@ impl ContentMapper {
         Ok(map)
     }
 
+    /// The middle volumes of a RAR set posted alike, derived by zipfast from the first and last
+    /// volumes' headers ([`zipfast::map::derive_uniform_rar`]) instead of read, so their first
+    /// articles are not fetched for the map: every volume of rar's `-v` is as long as the first
+    /// but the last, and its headers follow from the last one's. zipfast checks the rule (a
+    /// stored member's parts add up to its size); a wrong length is caught when an article of
+    /// the volume is fetched (see [`ContentSourceSet::presize_member`]). Soak r0001: the map of
+    /// a 29-volume alt read 27 first articles, 0.21x of the movie, to lend 1.9 MB. None when the
+    /// set is not posted alike or zipfast refuses: the volumes are then read as before.
+    fn derive_rar_middles(
+        members: &[SetMember],
+        set: &MemberSet,
+        sources: &dyn ContentSourceSet,
+        has_password: bool,
+        password: Option<&[u8]>,
+    ) -> Option<
+        Vec<(
+            usize,
+            (crate::rarreader::Volume, Vec<crate::rarreader::RarFile>),
+        )>,
+    > {
+        let n = set.members.len();
+        if n < 3 || !sources.posted_alike(&set.members[..n - 1]) {
+            return None;
+        }
+        let probe = crate::rarreader::Volume {
+            has_password,
+            ..crate::rarreader::Volume::default()
+        };
+        let first_source = sources.get_source(set.members[0])?;
+        let volume_len = first_source.size();
+        let first_head = cached_head(first_source)?;
+        let first = crate::rarreader::head_map(&probe, &first_head, volume_len, password)?;
+        let last_member = set.members[n - 1];
+        // The last volume is read whole for the map anyway: its first and last articles.
+        sources.prefetch_member_edges(&[last_member], &[last_member]);
+        let last_source = sources.get_source(last_member)?;
+        let last_len = last_source.size();
+        let mut last_head =
+            vec![0u8; usize::try_from(last_source.head_extent()?.min(last_len)).ok()?];
+        last_source.read(0, &mut last_head).ok()?;
+        let last = crate::rarreader::prefix_map(&probe, &last_head, password)?;
+        let derived = zipfast::map::derive_uniform_rar(&zipfast::map::UniformRarSet {
+            first: &first,
+            volume_len: u64::try_from(volume_len).ok()?,
+            last: &last,
+            count: u32::try_from(n).ok()?,
+            read: &[],
+        })
+        .ok()?;
+        let article_len = first_head.len() as i64;
+        let mut out = Vec::with_capacity(derived.len());
+        for d in &derived {
+            let k = d.volume as usize;
+            let member_index = *set.members.get(k)?;
+            if !sources.presize_member(member_index, i64::try_from(d.len).ok()?, article_len) {
+                return None;
+            }
+            let volume = crate::rarreader::derived(has_password, &d.map);
+            let member_name = members
+                .get(member_index as usize)
+                .map_or(&[][..], |m| m.name.as_slice());
+            sources.on_rar_volume_parsed(member_name, &volume.0, &volume.1);
+            out.push((k, volume));
+        }
+        Some(out)
+    }
+
     fn build_rar_map(
         members: &[SetMember],
         set: &MemberSet,
@@ -8220,6 +8378,10 @@ impl ContentMapper {
         for (i, &member_index) in set.members.iter().enumerate() {
             if sources.aborted() {
                 return Err(MapError::Aborted);
+            }
+            if volumes[i].is_some() {
+                // derived with the first volume (`derive_rar_middles`)
+                continue;
             }
             let source = sources.get_source(member_index);
             if sources.aborted() {
@@ -8285,6 +8447,18 @@ impl ContentMapper {
                     // `prefetch_member_edges`). Not before: a set that fails at its first
                     // volume (encrypted headers, no password) fetches no more than before.
                     edges_fetched = true;
+                    if i == 0 {
+                        let has_password = password.is_some_and(|pw| !pw.is_empty());
+                        let password = password.filter(|_| tls_enabled);
+                        if let Some(derived) =
+                            Self::derive_rar_middles(members, set, sources, has_password, password)
+                        {
+                            for (k, volume) in derived {
+                                volumes[k] = Some(volume);
+                            }
+                            continue;
+                        }
+                    }
                     // Only the last volume's end is fetched with them: every other volume of a
                     // split payload is read from its first article (`read_rar_head_only`), and
                     // one that is not fetches its end on its own.
@@ -8404,6 +8578,7 @@ impl ContentMapper {
         sources: &dyn ContentSourceSet,
         pick: &mut LayerPick,
     ) -> Result<ContentMap, MapError> {
+        Self::presize_uniform_split(set, sources);
         let mut member_sizes = Vec::with_capacity(set.members.len());
         for &member_index in &set.members {
             let Some(source) = sources.get_source(member_index) else {
@@ -8448,6 +8623,7 @@ impl ContentMapper {
         password: Option<&[u8]>,
         pick: &mut LayerPick,
     ) -> Result<ContentMap, MapError> {
+        Self::presize_uniform_split(set, sources);
         let mut member_sizes = Vec::with_capacity(set.members.len());
         for &member_index in &set.members {
             let Some(source) = sources.get_source(member_index) else {
@@ -9249,6 +9425,36 @@ impl ContentSourceSet for DonorSetSources<'_, '_> {
 
     fn aborted(&self) -> bool {
         self.shared.env.borrow_mut().is_stopped()
+    }
+
+    fn posted_alike(&self, members: &[i32]) -> bool {
+        let posting = |m: i32| {
+            let slot = usize::try_from(m)
+                .ok()
+                .and_then(|m| self.article_sizes.get(m))?;
+            Some((
+                slot.len(),
+                slot.iter().map(|&a| i64::from(a.max(0))).sum::<i64>(),
+            ))
+        };
+        let Some((count, bytes)) = members.first().and_then(|&m| posting(m)) else {
+            return false;
+        };
+        // yEnc escapes a byte or two in a hundred, a little more or less in each volume.
+        count > 0
+            && bytes > 0
+            && members.iter().all(|&m| {
+                posting(m).is_some_and(|(c, b)| c == count && (b - bytes).abs() * 50 <= bytes)
+            })
+    }
+
+    fn presize_member(&self, member: i32, size: i64, article_len: i64) -> bool {
+        self.get_source(member).is_some()
+            && self
+                .slots
+                .get(member as usize)
+                .and_then(|c| c.get())
+                .is_some_and(|slot| slot.inner.borrow_mut().presize(size, article_len))
     }
 
     fn prefetch_member_edges(&self, heads: &[i32], tails: &[i32]) {
@@ -21389,37 +21595,56 @@ mod dead_volume_fill_tests {
     fn rar5_set(name: &str, data: &[u8], chunk: usize) -> Vec<Vec<u8>> {
         let parts: Vec<&[u8]> = data.chunks(chunk).collect();
         let n = parts.len();
-        parts
-            .iter()
-            .enumerate()
-            .map(|(i, part)| {
-                let mut out = b"Rar!\x1a\x07\x01\x00".to_vec();
-                let mut f = Vec::new();
-                vint(1 | if i > 0 { 2 } else { 0 }, &mut f);
-                if i > 0 {
-                    vint(i as u64, &mut f);
-                }
-                out.extend(block(1, 0, &f, &[], false));
-                let last = i + 1 == n;
-                let crc = if last { crc32fast::hash(data) } else { crc32fast::hash(part) };
-                let mut f = Vec::new();
-                vint(0x6, &mut f);
-                vint(data.len() as u64, &mut f);
-                vint(0o644, &mut f);
-                f.extend_from_slice(&1_700_000_000u32.to_le_bytes());
-                f.extend_from_slice(&crc.to_le_bytes());
-                vint(0, &mut f);
-                vint(1, &mut f);
-                vint(name.len() as u64, &mut f);
-                f.extend_from_slice(name.as_bytes());
-                let flags = if i > 0 { 0x8 } else { 0 } | if last { 0 } else { 0x10 };
-                out.extend(block(2, flags, &f, part, true));
-                let mut e = Vec::new();
-                vint(u64::from(!last), &mut e);
-                out.extend(block(5, 0, &e, &[], false));
-                out
-            })
-            .collect()
+        parts.iter().enumerate().map(|(i, part)| rar5_volume(name, data, i, n, part)).collect()
+    }
+
+    /// Volume `i` of `n` of a stored RAR5 set of `data`, holding `part`.
+    fn rar5_volume(name: &str, data: &[u8], i: usize, n: usize, part: &[u8]) -> Vec<u8> {
+        let mut out = b"Rar!\x1a\x07\x01\x00".to_vec();
+        let mut f = Vec::new();
+        vint(1 | if i > 0 { 2 } else { 0 }, &mut f);
+        if i > 0 {
+            vint(i as u64, &mut f);
+        }
+        out.extend(block(1, 0, &f, &[], false));
+        let last = i + 1 == n;
+        let crc = if last { crc32fast::hash(data) } else { crc32fast::hash(part) };
+        let mut f = Vec::new();
+        vint(0x6, &mut f);
+        vint(data.len() as u64, &mut f);
+        vint(0o644, &mut f);
+        f.extend_from_slice(&1_700_000_000u32.to_le_bytes());
+        f.extend_from_slice(&crc.to_le_bytes());
+        vint(0, &mut f);
+        vint(1, &mut f);
+        vint(name.len() as u64, &mut f);
+        f.extend_from_slice(name.as_bytes());
+        let flags = if i > 0 { 0x8 } else { 0 } | if last { 0 } else { 0x10 };
+        out.extend(block(2, flags, &f, part, true));
+        let mut e = Vec::new();
+        vint(u64::from(!last), &mut e);
+        out.extend(block(5, 0, &e, &[], false));
+        out
+    }
+
+    /// A stored RAR5 set of `data` whose every volume but the last is `volume_len` bytes, as
+    /// rar's `-v` writes it (the first volume's part is longer: it records no volume number).
+    fn rar5_uniform_set(name: &str, data: &[u8], volume_len: usize) -> Vec<Vec<u8>> {
+        let mut parts = Vec::new();
+        let mut at = 0;
+        while at < data.len() {
+            let i = parts.len();
+            // the size fields barely move with the part's length: three tries settle it
+            let mut len = (data.len() - at).min(volume_len);
+            for _ in 0..3 {
+                let v = rar5_volume(name, data, i, usize::MAX, &data[at..at + len]);
+                len = (len + volume_len).saturating_sub(v.len()).min(data.len() - at);
+            }
+            parts.push(at..at + len);
+            at += len;
+        }
+        let n = parts.len();
+        parts.iter().enumerate().map(|(i, r)| rar5_volume(name, data, i, n, &data[r.clone()])).collect()
     }
 
     /// Three donor members of 20 articles of 100 bytes, fetched one by one or in batches
@@ -21654,8 +21879,15 @@ mod dead_volume_fill_tests {
         // 6790: a split 7z of 207 volumes cost 207 single fetches (one per volume, for its
         // size), 231 s one after another. Once the first volume reads, the same articles of
         // the others come in one batch, and the map is the one the single fetches built.
+        // (pieces of two sizes, not posted alike: see `presize_uniform_split` for a split that is)
         let data: Vec<u8> = (0..60_000u32).map(|i| (i.wrapping_mul(2654435761) >> 11) as u8).collect();
-        let split: Vec<Vec<u8>> = data.chunks(2_500).map(<[u8]>::to_vec).collect();
+        let mut split: Vec<Vec<u8>> = Vec::new();
+        let mut rest = &data[..];
+        while !rest.is_empty() {
+            let take = rest.len().min(if split.len() % 2 == 0 { 2_500 } else { 2_000 });
+            split.push(rest[..take].to_vec());
+            rest = &rest[take..];
+        }
         let split_names: Vec<String> = (1..=split.len()).map(|i| format!("Movie.mkv.{i:03}")).collect();
         let (one_by_one, env) = map_volume_donor(&split_names, split.clone(), false);
         assert_eq!(env.singles.len(), split.len());
@@ -21676,12 +21908,15 @@ mod dead_volume_fill_tests {
         assert_eq!(batched.runs(), one_by_one.runs());
         assert_eq!(batched.inner_size(), data.len() as i64);
         assert!(env.singles.iter().all(|&(m, _)| m == 0), "singles {:?}", env.singles);
-        assert_eq!(env.multi_batches.len(), 1);
-        let mut fetched: std::collections::BTreeSet<(i32, i32)> = env.multi_batches[0].iter().copied().collect();
+        // The last volume's edges first, for the uniform derivation (refused here: this set's
+        // first volume is shorter than the others, which rar never writes), then the rest.
+        assert_eq!(env.multi_batches.len(), 2);
+        let batched_parts: Vec<(i32, i32)> = env.multi_batches.concat();
+        let mut fetched: std::collections::BTreeSet<(i32, i32)> = batched_parts.iter().copied().collect();
         fetched.extend(env.singles.iter().copied());
-        // the batch fetches what the single fetches asked for, nothing more
+        // the batches fetch what the single fetches asked for, nothing more
         assert_eq!(fetched, asked);
-        assert_eq!(fetched.len(), env.multi_batches[0].len() + env.singles.len());
+        assert_eq!(fetched.len(), batched_parts.len() + env.singles.len());
         // Each volume but the last is mapped from its first article: the file it holds runs
         // on into the next volume, so its end block is never fetched (soak r0001: those were
         // 4.5 MB of a 25 MB map).
@@ -21689,6 +21924,105 @@ mod dead_volume_fill_tests {
         let tails: Vec<(i32, i32)> = asked.iter().copied().filter(|&(_, p)| p > 0).collect();
         assert!(tails.iter().all(|&(m, _)| m == last), "tails {tails:?}");
         assert_eq!(asked.len(), rar.len() + tails.len(), "asked {asked:?}");
+    }
+
+    #[test]
+    fn a_uniform_rar_donor_is_mapped_from_its_first_and_last_volumes() {
+        // Soak r0001: the map of a 29-volume alt read 27 middle volumes' first articles (0.21x
+        // of the movie) to lend 1.9 MB. Every volume of rar's -v is as long as the first but the
+        // last: zipfast derives the middle ones' headers from the first and last volumes'.
+        let data: Vec<u8> = (0..2_000_000u32)
+            .map(|i| (i.wrapping_mul(2654435761) >> 11) as u8)
+            .collect();
+        let rar = rar5_uniform_set("Movie.mkv", &data, 200_000);
+        let n = rar.len();
+        assert!(n >= 10);
+        assert!(rar[..n - 1].iter().all(|v| v.len() == 200_000));
+        let names: Vec<String> = (1..=n).map(|i| format!("Movie.part{i:02}.rar")).collect();
+        for batching in [false, true] {
+            let (map, env) = map_volume_donor(&names, rar.clone(), batching);
+            assert_eq!(map.inner_size(), data.len() as i64);
+            let mut fetched: std::collections::BTreeSet<(i32, i32)> =
+                env.singles.iter().copied().collect();
+            fetched.extend(env.multi_batches.concat());
+            let last = n as i32 - 1;
+            let last_parts = (rar[n - 1].len() as i32 + 9_999) / 10_000;
+            let expected: std::collections::BTreeSet<(i32, i32)> =
+                [(0, 0), (last, 0), (last, last_parts - 1)]
+                    .into_iter()
+                    .collect();
+            assert_eq!(fetched, expected, "batching {batching}");
+            // every byte of the movie maps to where the set holds it
+            let mut at = 0i64;
+            for run in map.runs() {
+                assert_eq!(run.inner_offset, at);
+                let volume = &rar[run.member_index as usize];
+                let from = run.member_offset as usize;
+                assert_eq!(
+                    volume[from..from + run.size as usize],
+                    data[at as usize..(at + run.size) as usize],
+                    "volume {}",
+                    run.member_index
+                );
+                at += run.size;
+            }
+            assert_eq!(at, data.len() as i64);
+        }
+    }
+
+    #[test]
+    fn a_uniform_split_donor_is_sized_from_its_first_and_last_pieces() {
+        let data: Vec<u8> = (0..60_000u32)
+            .map(|i| (i.wrapping_mul(2654435761) >> 11) as u8)
+            .collect();
+        let split: Vec<Vec<u8>> = data.chunks(2_500).map(<[u8]>::to_vec).collect();
+        let names: Vec<String> = (1..=split.len())
+            .map(|i| format!("Movie.mkv.{i:03}"))
+            .collect();
+        let (map, env) = map_volume_donor(&names, split.clone(), true);
+        assert_eq!(map.inner_size(), data.len() as i64);
+        assert_eq!(env.singles, vec![(0, 0), (split.len() as i32 - 1, 0)]);
+        assert!(env.multi_batches.is_empty());
+        let runs: Vec<(i64, i32, i64)> = map
+            .runs()
+            .iter()
+            .map(|r| (r.inner_offset, r.member_index, r.size))
+            .collect();
+        let expected: Vec<(i64, i32, i64)> = split
+            .iter()
+            .enumerate()
+            .map(|(i, p)| (i as i64 * 2_500, i as i32, p.len() as i64))
+            .collect();
+        assert_eq!(runs, expected);
+    }
+
+    #[test]
+    fn a_wrong_derived_size_makes_the_member_unreadable_not_misread() {
+        let volumes: Vec<Vec<u8>> = (0..3u8).map(|v| vec![v; 25_000]).collect();
+        let mut env = VolumeDonor::new(volumes, 10_000, false);
+        let sizes = env.sizes();
+        let mut env_ref: &mut dyn CrossPackDonorEnv = &mut env;
+        let cell = std::cell::RefCell::new(env_ref);
+        let sources = DonorSetSources::new(&cell, sizes);
+        assert!(sources.posted_alike(&[0, 1, 2]));
+        assert!(sources.presize_member(1, 24_000, 10_000));
+        // sized now: another size is refused, the same accepted
+        assert!(!sources.presize_member(1, 25_000, 10_000));
+        assert!(sources.presize_member(1, 24_000, 10_000));
+        let source = sources.get_source(1).unwrap();
+        assert_eq!(source.size(), 24_000);
+        let mut buf = [0u8; 100];
+        assert!(
+            source.read(15_000, &mut buf).is_err(),
+            "the fetched article says 25000 bytes"
+        );
+        assert!(
+            source.read(100, &mut buf).is_err(),
+            "the member stays unreadable"
+        );
+        drop(sources);
+        env_ref = cell.into_inner();
+        let _ = env_ref;
     }
 
     #[test]

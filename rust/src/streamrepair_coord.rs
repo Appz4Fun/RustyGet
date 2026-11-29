@@ -2282,10 +2282,23 @@ impl NzbgetRsStreamRepairCtrl {
         }
         let mut proven: Option<(bool, Vec<u8>)> = None;
         // A volume that lost only its headers is rebuilt and written back as the session
-        // starts, before any donor pass would report it: it is repaired already.
+        // starts, before any donor pass would report it: it is repaired already. A lost
+        // volume of a split given its length and a file (`presize_dead_split_pieces`) is one
+        // hole now: the job keeps it even when no donor pass follows, or a later pass would
+        // take the file's zeros for the download's own bytes.
         for (t, holes) in targets.iter_mut().zip(session.target_holes()) {
             if holes.is_empty() {
                 t.holes.clear();
+            } else if t.holes.is_empty() {
+                t.holes = holes.clone();
+                // the file is there now, as long as the volume: once borrowed whole it is
+                // repaired, not a file no duplicate could supply
+                if t.decoded_file_size <= 0 {
+                    if let Some(end) = holes.iter().map(|h| h.offset + h.size).max() {
+                        t.decoded_file_size = end;
+                        t.recreated = true;
+                    }
+                }
             }
         }
 

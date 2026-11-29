@@ -14429,6 +14429,100 @@ def scenario_headlessdonorfirst(daemon, t):
             and daemon.proxy.delayed > 0, detail)
 
 
+def scenario_splitdeadpiece(daemon, t):
+    """Soak r0045 (c12): a bare split (movie.mkv.001 ...) lost one whole piece
+    and has no par2 recovery (its index is lost too); a stored RAR5 alt of the
+    same mkv is whole. The lost piece must be borrowed from the alt: before,
+    the download's own map refused the set ("member movie.mkv.003
+    unreadable"), nothing was borrowed and the join failed."""
+    return _split_dead_piece(daemon, t, 'splitdeadpiece')
+
+
+def scenario_splitdeadpiecelive(daemon, t):
+    """splitdeadpiece while the split is joined as it downloads (direct unpack
+    and the live repair, as in the soak): the lost piece is borrowed and the
+    join completes."""
+    return _split_dead_piece(daemon, t, 'splitdeadpiecelive')
+
+
+def scenario_split7zdeadvolume(daemon, t):
+    """Soak r0031/r0038 (c08): a split 7-Zip copy (x.7z.001 ..., Copy method,
+    7-Zip's own LZMA-packed header) lost one whole middle volume and has no par2
+    recovery; a bare copy of the same mkv is whole. Before, the download's map
+    stopped at the lost volume ("member unreadable") and nothing was borrowed.
+    Now the volume is taken as long as the first (the start header's archive
+    length confirms it) and borrowed whole."""
+    if not generators.HAVE_7Z:
+        return ('split7zdeadvolume', None, 'SKIP: 7z not installed')
+    movie = _payload(9_000_000, 14310)
+    with tempfile.TemporaryDirectory(prefix='s7d-') as workdir:
+        whole = generators._seven_zip_pack([('movie.mkv', movie)], workdir, 'out.7z', [], method='Copy')
+    vols = [whole[i:i + 1_500_000] for i in range(0, len(whole), 1_500_000)]
+    members = []
+    for i, v in enumerate(vols):
+        name = 'Rel.7z.%03d' % (i + 1)
+        rel = 's7A/' + name
+        t.write_file(os.path.join('data', rel), v)
+        parts = (len(v) + 99_999) // 100_000
+        # the third volume lost whole, one lost article in the fifth
+        dead = set(range(1, parts + 1)) if i == 2 else ({4} if i == 4 else set())
+        members.append((rel, name, len(v), 100_000, dead))
+    cp = _place_copy(t, 's7B', movie, 'movie.mkv')
+    api = daemon.wait_ready()
+    _ds_append(api, 'BareCopy', build_nzb(cp, 'Bare.Movie.mkv', len(movie), 100_000, set()), 's7-key', 60)
+    daemon.append(api, 'RelS7', build_multi_nzb(members), False, 's7-key', 100)
+    h = daemon.wait_history(api, 'RelS7', timeout=400)
+    ok = _verify_output(t, movie, '.mkv', dirs=(('main', 'dst'), ('main', 'inter')))
+    unreadable = _grep_log(t, 'unreadable; left to par-repair')
+    lent = _grep_log(t, 'from duplicate BareCopy (cross-packing)')
+    presized = _grep_log(t, 'Lost volume Rel.7z.003 of a split taken as long as its first')
+    unsupplied = _grep_log(t, 'Stream repair of Rel.7z.003: no duplicate could supply the file')
+    detail = 'status=%s mkv_identical=%s vols=%d unreadable_logs=%d lent_logs=%d presized=%d unsupplied=%d' % (
+        h['Status'], ok, len(vols), unreadable, lent, presized, unsupplied)
+    return ('split7zdeadvolume', ok and h['Status'].startswith('SUCCESS') and unreadable == 0 and lent >= 1
+            and presized == 1 and unsupplied == 0, detail)
+
+
+def _split_dead_piece(daemon, t, label):
+    import subprocess as _sp
+    if not generators.HAVE_RAR:
+        return (label, None, 'SKIP: rar not installed')
+    movie = _payload(9_000_000, 14300)
+    pieces = generators.split_bytes(movie, [2_000_000] * 4)
+    members = []
+    for i, p in enumerate(pieces):
+        name = 'movie.mkv.%03d' % (i + 1)
+        rel = 'sdA/' + name
+        t.write_file(os.path.join('data', rel), p)
+        parts = (len(p) + 99_999) // 100_000
+        # the third piece lost whole, one lost article in the fourth
+        dead = set(range(1, parts + 1)) if i == 2 else ({7} if i == 3 else set())
+        members.append((rel, name, len(p), 100_000, dead))
+    par = generators.par2_index([('movie.mkv.%03d' % (i + 1), p) for i, p in enumerate(pieces)])
+    t.write_file(os.path.join('data', 'sdA/movie.par2'), par)
+    members.append(('sdA/movie.par2', 'movie.mkv.par2', len(par), 500_000, {1}))
+    work = t.path('data', 'sdB')
+    os.makedirs(work, exist_ok=True)
+    t.write_file(os.path.join('data', 'sdB', 'movie.mkv'), movie)
+    _sp.run([generators.RAR_PATH, 'a', '-m0', '-ma5', '-v1500k', '-idq', 'Alt.rar', 'movie.mkv'],
+            cwd=work, check=True, capture_output=True)
+    os.remove(os.path.join(work, 'movie.mkv'))
+    bnames = sorted(n for n in os.listdir(work) if n.endswith('.rar'))
+    bmembers = [('sdB/%s' % n, n, os.path.getsize(os.path.join(work, n)), 100_000, set()) for n in bnames]
+    api = daemon.wait_ready()
+    _ds_append(api, 'StoredAlt', build_multi_nzb(bmembers), 'sd-key', 60)
+    daemon.append(api, 'RelSD', build_multi_nzb(members), False, 'sd-key', 100)
+    h = daemon.wait_history(api, 'RelSD', timeout=400)
+    ok = _verify_output(t, movie, '.mkv', dirs=(('main', 'dst'), ('main', 'inter')))
+    unreadable = _grep_log(t, 'unreadable; left to par-repair')
+    lent = _grep_log(t, 'from duplicate StoredAlt (cross-packing)')
+    unsupplied = _grep_log(t, 'Stream repair of movie.mkv.003: no duplicate could supply the file')
+    detail = 'status=%s mkv_identical=%s unreadable_logs=%d lent_logs=%d unsupplied=%d' % (
+        h['Status'], ok, unreadable, lent, unsupplied)
+    return (label, ok and h['Status'].startswith('SUCCESS') and unreadable == 0 and lent >= 1
+            and unsupplied == 0, detail)
+
+
 def scenario_allheadspar(daemon, t):
     """Every RAR volume and every par2 file (index included) lost article 1; no
     duplicate. The vol files keep the set's description in their last
@@ -18355,6 +18449,9 @@ SCENARIOS = {
     'streamrestartcredit': scenario_streamrestartcredit,
     'streamtimeout': scenario_streamtimeout,
     'headlessdonorfirst': scenario_headlessdonorfirst,
+    'splitdeadpiece': scenario_splitdeadpiece,
+    'splitdeadpiecelive': scenario_splitdeadpiecelive,
+    'split7zdeadvolume': scenario_split7zdeadvolume,
     'streamdeaddonor': scenario_streamdeaddonor,
     'streamtwinheads': scenario_streamtwinheads,
     'streamslowprogress': scenario_streamslowprogress,
@@ -18959,6 +19056,10 @@ SCENARIO_OPTIONS = {
     'streamstarved': ['DupeArticleFallback=stream', 'ParCheck=auto', 'DupeStreamTimeout=5', 'Server1.Connections=2'],
     'streamtimeout': ['DupeArticleFallback=stream', 'ParCheck=auto', 'DupeStreamTimeout=5'],
     'headlessdonorfirst': ['DupeArticleFallback=stream', 'ParCheck=auto', 'DupeStreamTimeout=10', 'Unpack=yes'],
+    'splitdeadpiece': ['DupeArticleFallback=stream', 'ParCheck=auto', 'Unpack=yes'],
+    'split7zdeadvolume': ['DupeArticleFallback=stream', 'ParCheck=auto', 'Unpack=yes'],
+    'splitdeadpiecelive': ['DupeArticleFallback=stream', 'ParCheck=auto', 'Unpack=yes', 'DirectUnpack=yes',
+                           'DownloadRate=8000'],
     # liveoverlap: the DownloadRate throttle (KB/s) keeps the big FileB
     # downloading long enough that FileA's live repair provably overlaps it
     'liveoverlap': ['DupeArticleFallback=live', 'ParCheck=auto', 'DownloadRate=8000'],

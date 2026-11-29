@@ -9876,6 +9876,142 @@ fn par2_length_of(dest_dir: &[u8], name: &[u8]) -> Option<i64> {
     })
 }
 
+/// `name` as a volume of a byte split (`movie.mkv.003`, or a split 7-Zip's `x.7z.003`): its
+/// stem, its number (1 the first) and whether it is a 7-Zip's.
+fn split_piece_number(name: &[u8]) -> Option<(&[u8], u32, bool)> {
+    let dot = name.iter().rposition(|&b| b == b'.')?;
+    let digits = &name[dot + 1..];
+    let stem = &name[..dot];
+    let seven_zip = stem.len() > 3 && stem[stem.len() - 3..].eq_ignore_ascii_case(b".7z");
+    if digits.len() < 3 || !digits.iter().all(u8::is_ascii_digit) || !(seven_zip || is_stream_eligible(stem)) {
+        return None;
+    }
+    let n = std::str::from_utf8(digits).ok()?.parse::<u32>().ok()?;
+    (n > 0).then_some((stem, n, seven_zip))
+}
+
+/// Gives a lost middle volume of a byte split of the download (`movie.mkv.003`, or a split
+/// 7-Zip's `x.7z.003`, of which no article arrived) its length and a file to borrow into, so
+/// the split still maps and the volume is borrowed whole from an alt's video (soak r0045:
+/// a bare split that lost its seventh piece mapped nothing, "member ... unreadable", and failed
+/// though an alt held the video; r0031 and r0038: a split 7-Zip copy that lost a volume, the
+/// same). Every volume of `split -b` or 7-Zip's `-v` but the last is as long as the first
+/// ([`zipfast::map::derive_uniform_split`] checks the rule against the first and last
+/// volumes' lengths, and a 7-Zip's against the archive length its start header records): the
+/// lost volume gets the first's length, a sparse file of it on disk and one hole over all of
+/// it. Its bytes are taken only where an alt's video matches the download's own around
+/// them, so a wrong length borrows nothing. Not for the first or the last volume (their
+/// lengths are not known), nor when a volume on disk breaks the rule.
+fn presize_dead_split_pieces(
+    dest_dir: &[u8],
+    set_members: &mut [SetMember],
+    member_holes: &mut [Vec<NzbgetRsByteRange>],
+    member_targets: &[i32],
+    targets: &[CrossPackTargetInput],
+    target_holes: &mut [Vec<NzbgetRsByteRange>],
+    emit_msg: &mut dyn FnMut(TargetMessageKind, &[u8]),
+) -> Vec<Vec<u8>> {
+    let mut made_files = Vec::new();
+    let path_of = |name: &[u8]| {
+        crate::artwritercore::article_writer_format_dest_file_path(
+            dest_dir,
+            std::path::MAIN_SEPARATOR as u8,
+            name,
+        )
+    };
+    let dead = |name: &[u8]| {
+        targets.iter().any(|t| {
+            t.filename.eq_ignore_ascii_case(name)
+                && (t.all_articles_failed || (t.decoded_file_size <= 0 && t.holes.is_empty()))
+        })
+    };
+    for m in 0..set_members.len() {
+        let Some((stem, n, seven_zip)) = split_piece_number(&set_members[m].name) else {
+            continue;
+        };
+        // (its hole must reach the job, through its repair target, or the zeros would pass
+        // for the download's own bytes in a later pass)
+        let Some(t) = member_targets.get(m).and_then(|&t| usize::try_from(t).ok()) else {
+            continue;
+        };
+        if n == 1 || set_members[m].size > 0 || !dead(&set_members[m].name) || t >= target_holes.len() {
+            continue;
+        }
+        // the pieces of this split, by number
+        let pieces: Vec<(u32, usize)> = (0..set_members.len())
+            .filter_map(|k| {
+                let (s, kn, _) = split_piece_number(&set_members[k].name)?;
+                s.eq_ignore_ascii_case(stem).then_some((kn, k))
+            })
+            .collect();
+        let count = pieces.len() as u32;
+        let last = pieces.iter().map(|&(kn, _)| kn).max().unwrap_or(0);
+        if n >= last || last != count || (1..=count).any(|k| pieces.iter().all(|&(kn, _)| kn != k)) {
+            continue;
+        }
+        let size_of = |kn: u32| pieces.iter().find(|&&(x, _)| x == kn).map_or(0, |&(_, k)| set_members[k].size);
+        let (first_len, last_len) = (size_of(1), size_of(last));
+        let (Ok(first_u), Ok(last_u)) = (u64::try_from(first_len), u64::try_from(last_len)) else {
+            continue;
+        };
+        // a split 7-Zip's start header, from its first volume on disk
+        let mut head = [0u8; 32];
+        if seven_zip {
+            let Some(first_k) = pieces.iter().find(|&&(kn, _)| kn == 1).map(|&(_, k)| k) else {
+                continue;
+            };
+            let head_lost = member_holes[first_k].iter().any(|r| r.offset < 32 && r.size > 0);
+            let read = !head_lost
+                && std::fs::File::open(crate::fsops::path(&path_of(&set_members[first_k].name)))
+                    .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut head))
+                    .is_ok();
+            if !read {
+                continue;
+            }
+        }
+        let kind = if seven_zip {
+            zipfast::map::SplitKind::SevenZip { first_head: &head }
+        } else {
+            zipfast::map::SplitKind::Bare
+        };
+        if first_len <= 0
+            || last_len <= 0
+            || zipfast::map::derive_uniform_split(kind, first_u, last_u, count).is_err()
+            // every middle piece on disk as long as the first
+            || pieces
+                .iter()
+                .any(|&(kn, k)| kn != 1 && kn != last && set_members[k].size > 0 && set_members[k].size != first_len)
+        {
+            continue;
+        }
+        let path = path_of(&set_members[m].name);
+        if file_size_bytes(&path) > 0 {
+            continue;
+        }
+        let made = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(crate::fsops::path(&path))
+            .and_then(|f| f.set_len(first_u));
+        if made.is_err() {
+            continue;
+        }
+        set_members[m].size = first_len;
+        let whole = vec![NzbgetRsByteRange { offset: 0, size: first_len }];
+        member_holes[m] = whole.clone();
+        target_holes[t] = whole;
+        made_files.push(path);
+        let mut msg = b"Lost volume ".to_vec();
+        msg.extend_from_slice(&set_members[m].name);
+        msg.extend_from_slice(
+            format!(" of a split taken as long as its first ({first_len} bytes), to be borrowed whole").as_bytes(),
+        );
+        emit_msg(TargetMessageKind::Info, &msg);
+    }
+    made_files
+}
+
 /// Finds whole dead volumes of stored RAR sets, plans where their inner bytes belong (see
 /// [`crate::deadvolume::plan`]) and adds a repair set that borrows those bytes into scratch
 /// files, one pseudo member per dead volume.
@@ -10864,6 +11000,16 @@ impl CrossPackRepairSession {
             set_members.push(SetMember::new(member_name, size));
             member_holes.push(holes_i);
         }
+        let mut target_holes = target_holes;
+        let presized = presize_dead_split_pieces(
+            dest_dir,
+            &mut set_members,
+            &mut member_holes,
+            &member_targets,
+            targets,
+            &mut target_holes,
+            emit_msg,
+        );
 
         let disk_sources =
             DiskSourceSet::with_callbacks(dest_dir, &set_members, aborted_cb, rar_volume_cb);
@@ -10878,7 +11024,6 @@ impl CrossPackRepairSession {
         );
 
         let mut repair_sets = repair_sets;
-        let mut target_holes = target_holes;
         // A password set on the download does not stop the borrow: planning reads the archive's
         // own headers and borrows only stored, unencrypted data.
         let dead_fills = if dead_context.nzb_id.is_none() {
@@ -10931,6 +11076,10 @@ impl CrossPackRepairSession {
             }
         }
         if !any_mapped && dead_fills.is_empty() {
+            // nothing borrows into a lost volume given a file above: it goes again
+            for path in &presized {
+                let _ = std::fs::remove_file(crate::fsops::path(path));
+            }
             return None;
         }
 

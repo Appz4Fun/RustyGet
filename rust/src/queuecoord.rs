@@ -6321,7 +6321,16 @@ impl NzbgetRsQueueCoordinator {
                     queued.post_stage,
                     queued.has_extra_priority,
                     self_completed_empty,
-                    queued.direct_unpack_status,
+                    // a copy its fleet holds downloads nothing: an extraction of it still
+                    // winding down (the hold stops it, `fleethold::hold_host`) keeps no other
+                    // copy from downloading
+                    if queued.direct_unpack_status == DirectUnpackStatus::Running
+                        && crate::fleethold::is_held(host, queued.ptr)
+                    {
+                        DirectUnpackStatus::None
+                    } else {
+                        queued.direct_unpack_status
+                    },
                 ) {
                     return true;
                 }

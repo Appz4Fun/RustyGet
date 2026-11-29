@@ -14311,6 +14311,117 @@ def scenario_pardamagerepairable(daemon, t):
     return ('pardamagerepairable', ok, 'primary=%s failover_logs=%d' % (hp['Status'], over))
 
 
+def _promoted_backup(daemon, t, name, tag, holes, cut):
+    """repair soak r0006/r0009: a fleet primary (a stored RAR5 set extracting live, par2 with
+    no recovery block) loses articles while it downloads and fails over to its held backup (the
+    same movie compressed, rar -m3: it cannot continue the primary's extraction; borrowing is
+    off, so nothing repairs the primary). The primary stays in the queue, held as a donor; the
+    backup is released and must download at once.
+
+    The primary's direct unpack used to go on waiting for the next volume of a copy that no
+    longer downloads, and a copy of the key that extracts counts as active, so the promoted
+    backup sat QUEUED with nothing downloading until a restart (45+ minutes in the soak).
+    ``holes`` maps a volume number to the parts it lost (the par2 failover); ``cut`` is a
+    fraction of the primary's data past which every article is gone (the soak's takedown).
+    Passes when the backup fetches articles within seconds of the failover and the movie it
+    completes is byte-identical."""
+    if not generators.HAVE_RAR:
+        return (name, None, 'SKIP: rar not installed')
+    import subprocess as _sp
+    seg = 50_000
+    movie = _payload(15_000_000, 25190)
+    with tempfile.TemporaryDirectory(prefix='pb-') as workdir:
+        vols = generators.rar5_store_volumes_hp('movie.mkv', movie, 1_000_000, None, workdir)
+    total = sum(len(v) for v in vols)
+    names = ['Show.part%02d.rar' % (i + 1) for i in range(len(vols))]
+    members, base = [], 0
+    for i, (vname, data) in enumerate(zip(names, vols)):
+        rel = '%sA/%s' % (tag, vname)
+        t.write_file(os.path.join('data', rel), data)
+        parts = (len(data) + seg - 1) // seg
+        dead = set(holes.get(i + 1, ()))
+        if cut is not None:
+            dead |= {p for p in range(1, parts + 1) if base + (p - 1) * seg + seg > int(total * cut)}
+        members.append((rel, vname, len(data), seg, dead))
+        base += len(data)
+    # an index only: no recovery block, par-repair can fix nothing
+    par = generators.par2_index(list(zip(names, vols)))
+    t.write_file(os.path.join('data', '%sA/Show.par2' % tag), par)
+    members.append(('%sA/Show.par2' % tag, 'Show.par2', len(par), seg, set()))
+    with tempfile.TemporaryDirectory(prefix='pb-') as workdir:
+        with open(os.path.join(workdir, 'movie.mkv'), 'wb') as f:
+            f.write(movie)
+        _sp.run([generators.RAR_PATH, 'a', '-idq', '-m3', '-ma5', '-v5000000b', 'out.rar', 'movie.mkv'],
+                cwd=workdir, check=True, capture_output=True)
+        outs = sorted((n for n in os.listdir(workdir) if n.startswith('out')),
+                      key=lambda n: int(''.join(c for c in n if c.isdigit()) or 0))
+        enc = [open(os.path.join(workdir, n), 'rb').read() for n in outs]
+    donor_members = []
+    for i, data in enumerate(enc):
+        vname = 'Other.part%d.rar' % (i + 1)
+        rel = '%sB/%s' % (tag, vname)
+        t.write_file(os.path.join('data', rel), data)
+        donor_members.append((rel, vname, len(data), 100_000, set()))
+    api = daemon.wait_ready()
+    key = 'dupes:show.promoted.' + tag
+    daemon.append(api, 'Primary', build_multi_nzb(members), True, key, 100)
+    _ds_append(api, 'Backup', build_multi_nzb(donor_members), key, 90, paused=False,
+               params=[{'Name': 'DupeCopyKind', 'Value': 'unborrowable'}])
+    if _params(_wait_held(api, 'Backup')).get('DupeHeld') != 'yes':
+        return (name, False, 'the backup was not held by its fleet')
+    api.editqueue('GroupResume', 0, '', [g['NZBID'] for g in api.listgroups() if g['NZBName'] == 'Primary'])
+
+    def backup_done():
+        g = _ds_group(api, 'Backup')
+        if g is None:
+            h = next((h for h in api.history() if h.get('NZBName') == 'Backup'), None)
+            return (10 ** 9, h['Status'] if h else 'gone')
+        return (int(g.get('SuccessArticles', 0)) + int(g.get('FailedArticles', 0)), g['Status'])
+
+    # the failover (or the primary's own end, which this scenario must not reach)
+    deadline = time.time() + 240
+    while time.time() < deadline and _grep_log(t, 'Failing over Primary') == 0:
+        if not _ds_group(api, 'Primary'):
+            break
+        time.sleep(0.2)
+    if _grep_log(t, 'Failing over Primary') == 0:
+        hp = next((h for h in api.history() if h.get('NZBName') == 'Primary'), {})
+        return (name, False, 'no failover (primary %s)' % hp.get('Status', 'still queued'))
+    over_at = time.time()
+    tried0, _ = backup_done()
+    # progress within seconds: the backup's own articles arrive (or it already finished)
+    first = None
+    while time.time() < over_at + 30:
+        tried, state = backup_done()
+        if tried > tried0:
+            first = time.time() - over_at
+            break
+        time.sleep(0.2)
+    if first is None:
+        g = _ds_group(api, 'Backup') or {}
+        p = _ds_group(api, 'Primary') or {}
+        return (name, False, 'STALL: backup %s, %s of %s MB left, %d active, nothing fetched 30 s after '
+                'the failover; primary %s %s' % (
+                    g.get('Status'), g.get('RemainingSizeMB'), g.get('FileSizeMB'), int(g.get('ActiveDownloads', 0)),
+                    p.get('Status'), 'held' if _params(p).get('DupeHeld') == 'yes' else 'not held'))
+    hb = daemon.wait_history(api, 'Backup', timeout=240)
+    deadline = time.time() + 120
+    while not hb['Status'].startswith(('SUCCESS', 'FAILURE')) and time.time() < deadline:
+        time.sleep(0.5)
+        hb = daemon.wait_history(api, 'Backup', timeout=60)
+    integ = _verify_output(t, movie, '.mkv', dirs=(('main', 'dst'), ('main', 'inter')))
+    ok = first <= 10 and hb['Status'].startswith('SUCCESS') and integ
+    return (name, ok, 'first_backup_article=%.1fs backup=%s extracted_ok=%s' % (first, hb['Status'], integ))
+
+
+def scenario_promotedbackupholes(daemon, t):
+    return _promoted_backup(daemon, t, 'promotedbackupholes', 'pbh', {4: {3, 4}, 5: {2}}, None)
+
+
+def scenario_promotedbackupcut(daemon, t):
+    return _promoted_backup(daemon, t, 'promotedbackupcut', 'pbc', {}, 0.5)
+
+
 def _livepar_release(t, tag, seed, missing, recovery, size=2_000_000, block=524288, volumes=1):
     """8 data files of <size> (50 KB articles) with a par2 set of <block> blocks and
     <recovery> recovery blocks in <volumes> volumes; <missing> maps a data file number to the
@@ -17938,6 +18049,8 @@ SCENARIOS = {
     'twinaltsampled': scenario_twinaltsampled,
     'twinparrepair': scenario_twinparrepair,
     'pardamagerepairable': scenario_pardamagerepairable,
+    'promotedbackupholes': scenario_promotedbackupholes,
+    'promotedbackupcut': scenario_promotedbackupcut,
     'liveparnocache': scenario_liveparnocache,
     'liveparobfuscated': scenario_liveparobfuscated,
     'liveparplanned': scenario_liveparplanned,
@@ -18573,6 +18686,12 @@ SCENARIO_OPTIONS = {
     'failcont_aes50': PROD_OPTIONS + ['DownloadRate=4000'],
     'failcont_aes90': PROD_OPTIONS + ['DownloadRate=4000'],
     'failcont_compressed': PROD_OPTIONS + ['DownloadRate=4000'],
+    # no borrowing: nothing repairs the primary's lost articles, so it fails over (par2
+    # damage, or its dead download) while its direct unpack runs
+    'promotedbackupholes': [o for o in PROD_OPTIONS if not o.startswith('DupeArticleFallback=')]
+    + ['DupeArticleFallback=no', 'DownloadRate=4000'],
+    'promotedbackupcut': [o for o in PROD_OPTIONS if not o.startswith('DupeArticleFallback=')]
+    + ['DupeArticleFallback=no', 'DownloadRate=4000'],
     'failcont_aestwin': PROD_OPTIONS + ['DownloadRate=4000'],
     'failcont_aesalt': PROD_OPTIONS + ['DownloadRate=4000'],
     'failcont_rar5m3': PROD_OPTIONS + ['DownloadRate=4000'],

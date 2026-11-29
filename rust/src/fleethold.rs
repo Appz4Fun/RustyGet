@@ -678,6 +678,7 @@ mod host {
                     }
                 }
                 host.nzb_set_param(q.ptr, HELD_FILES_PARAM, Some(held_files_param(&paused_now).as_bytes()));
+                stop_held_extraction(host, dq_ptr, q.ptr);
             } else {
                 // still being added: nothing of it is the user's yet; the
                 // release resumes it as a fresh copy (extra pars paused)
@@ -694,6 +695,26 @@ mod host {
             host.nzb_print_message(q.ptr, crate::queuesubsys_host::MK_INFO, &crate::releasename::log_name(&msg));
         }
         host.nzb_set_int(q.ptr, crate::queuesubsys_host::NZB_INT_CHANGED, 1);
+    }
+
+    /// A copy the hold pauses downloads no more volume: its direct unpack would wait for its
+    /// next one for ever, and a copy of the key that extracts counts as active
+    /// (`queuecoord::is_queued_dupe_active`), so the copy the fleet releases in its place
+    /// never got an article (repair soak r0006/r0009: the promoted backup sat QUEUED with
+    /// nothing downloading until a restart). Its live repair would go on borrowing for a copy
+    /// that no longer downloads, and a writer-fed extraction left registered keeps the article
+    /// cache writing early (`livewrite::any_wanted`). All three stop, as the weak-primary
+    /// switch stopped them before it failed over; the other failovers (par2 damage, dead
+    /// download, health) held the copy with its extraction running.
+    fn stop_held_extraction(host: &QueueSubsysHost, dq_ptr: usize, ptr: NzbRef) {
+        let n = host.nzb_snap(ptr, false);
+        if n.has_unpack_thread {
+            host.direct_unpack_stop(dq_ptr, ptr);
+        }
+        if n.has_live_repair_thread {
+            host.live_repair_stop(ptr);
+        }
+        crate::livewrite::forget(n.id);
     }
 
     /// Takes a copy out of its fleet's hold: its own priority back (the

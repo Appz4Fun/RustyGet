@@ -158,7 +158,18 @@ impl DlHost<'_> {
         crate::log::log_active_bytes(kind, msg);
     }
 
-    fn log_nzb(&self, nzb_ptr: NzbRef, kind: i32, msg: &[u8]) {
+    /// Prints `msg` to the collection the file belongs to now, read under the queue lock: a
+    /// merge moves the file into another collection and frees its old one while the article
+    /// is written (the C++ writer also asked `m_fileInfo->GetNzbInfo()` at each message).
+    /// Never called with the queue lock held (see [`Self::log_nzb_locked`]) nor the file's
+    /// output lock (a file snapshot takes that one under the queue lock).
+    fn log_nzb(&self, kind: i32, msg: &[u8]) {
+        self.qh.with_locked_queue(|_| self.log_nzb_locked(kind, msg));
+    }
+
+    /// [`Self::log_nzb`] with the queue lock held.
+    fn log_nzb_locked(&self, kind: i32, msg: &[u8]) {
+        let nzb_ptr = self.qh.file_nzb(self.file_ptr);
         if nzb_ptr.is_none() {
             crate::log::log_active_bytes(kind, msg);
         } else {
@@ -1713,7 +1724,9 @@ impl RsArticleWriter {
         !self.cached_ptr.is_null()
     }
 
-    fn build_filenames_locked(&mut self, host: &DlHost<'_>) {
+    /// `dest_dir` is the collection's folder, read under the queue lock before the output
+    /// lock (held here) was taken.
+    fn build_filenames_locked(&mut self, host: &DlHost<'_>, dest_dir: &[u8]) {
         let mut ints = [0i32; 4];
         let mut strs = [std::ptr::null::<c_char>(); 3];
         host.op45(
@@ -1734,7 +1747,6 @@ impl RsArticleWriter {
             Some(opts) => (opts.scalars().direct_write != 0, opts.str_bytes(OptStr::TempDir).to_vec()),
             None => (false, Vec::new()),
         };
-        let dest_dir = unsafe { cstr_or_empty(strs[0]) };
         let existing_out = unsafe { cstr_or_empty(strs[1]) };
         let file_filename = unsafe { cstr_or_empty(strs[2]) };
 
@@ -1742,7 +1754,7 @@ impl RsArticleWriter {
         let mut ofn_c_opt: Option<Vec<u8>> = None;
         if let Some(built) = article_writer_build_output_filenames(
             &tmp_dir,
-            &dest_dir,
+            dest_dir,
             crate::paths::PATH_SEPARATOR,
             file_id,
             part_num,
@@ -1823,7 +1835,7 @@ impl RsArticleWriter {
                             end.unwrap_or(-1),
                         );
                     if !unambiguous && context.invalidate_identity() {
-                        host.log_nzb(fsnap.nzb_ptr, MK_DETAIL,
+                        host.log_nzb_locked(MK_DETAIL,
                         b"Live PAR source identity changed before write; ordinary repair retained");
                     }
                 }
@@ -1838,7 +1850,6 @@ impl RsArticleWriter {
         if self.write_context.is_none() {
             return false;
         }
-        let nzb_ptr = fsnap.nzb_ptr;
         let (
             dupe_check,
             direct_write_opt,
@@ -1915,6 +1926,8 @@ impl RsArticleWriter {
             if direct_write_opt && !is_dupe_fallback {
                 let out_fn_ref = &self.output_filename;
                 let created = std::cell::Cell::new(false);
+                // printed after the output lock is released (see `DlHost::log_nzb`)
+                let create_err = std::cell::RefCell::new(Vec::new());
                 let ok = host.with_output_guard(true, || {
                     let mut cints = [0i32; 4];
                     let mut cstrs = [std::ptr::null::<c_char>(); 3];
@@ -1939,9 +1952,7 @@ impl RsArticleWriter {
                                 file_size,
                                 self.write_context.as_ref().unwrap(),
                             ) {
-                                if !err.is_empty() {
-                                    host.log_nzb(nzb_ptr, MK_ERROR, &err);
-                                }
+                                *create_err.borrow_mut() = err;
                                 return false;
                             }
                             created.set(true);
@@ -1959,6 +1970,10 @@ impl RsArticleWriter {
                     }
                     true
                 });
+                let create_err = create_err.into_inner();
+                if !create_err.is_empty() {
+                    host.log_nzb(MK_ERROR, &create_err);
+                }
                 if !ok {
                     return false;
                 }
@@ -2090,7 +2105,6 @@ impl RsArticleWriter {
                 let mut errmsg = Vec::new();
                 if !crate::fsops::force_directories(&dest_dir, &mut errmsg, &crate::fsops::posix_stat) {
                     host.log_nzb(
-                        nzb_ptr,
                         MK_ERROR,
                         &join_c_slices(&[b"Could not create directory ", &dest_dir, b": ", &errmsg]),
                     );
@@ -2130,7 +2144,7 @@ impl RsArticleWriter {
                         b": ",
                         &err_msg,
                     ]);
-                    host.log_nzb(nzb_ptr, MK_ERROR, &msg);
+                    host.log_nzb(MK_ERROR, &msg);
                     return false;
                 }
             }
@@ -2202,7 +2216,6 @@ impl RsArticleWriter {
             let nzb = host.qh.nzb_snap(fsnap.nzb_ptr, false);
             (fsnap, nzb, host.qh.article_snap(host.article_ptr))
         });
-        let nzb_ptr = fsnap.nzb_ptr;
         let (direct_write_opt, skip_write_opt, raw_article) = match crate::options::active_options()
         {
             Some(opts) => {
@@ -2231,7 +2244,7 @@ impl RsArticleWriter {
             has_cached,
             &self.temp_filename,
             &self.result_filename,
-            |msg| host.log_nzb(nzb_ptr, MK_ERROR, msg),
+            |msg| host.log_nzb(MK_ERROR, msg),
         );
 
         let live_tee = self.live_tee.take();
@@ -2335,7 +2348,6 @@ impl RsArticleWriter {
 
     fn report_completion_status(
         host: &DlHost<'_>,
-        nzb_ptr: NzbRef,
         total_articles: i32,
         success_articles: i32,
         missed_articles: i32,
@@ -2349,7 +2361,6 @@ impl RsArticleWriter {
             failed_articles,
         ) {
             1 => host.log_nzb(
-                nzb_ptr,
                 MK_INFO,
                 &join_c_slices(&[b"Successfully downloaded ", info_filename]),
             ),
@@ -2360,13 +2371,11 @@ impl RsArticleWriter {
                     total_articles
                 );
                 host.log_nzb(
-                    nzb_ptr,
                     MK_WARNING,
                     &join_c_slices(&[p.as_bytes(), info_filename, b"\""]),
                 );
             }
             _ => host.log_nzb(
-                nzb_ptr,
                 MK_INFO,
                 &join_c_slices(&[b"Partially downloaded ", info_filename]),
             ),
@@ -2376,7 +2385,6 @@ impl RsArticleWriter {
     fn cleanup_old_data(
         &self,
         host: &DlHost<'_>,
-        nzb_ptr: NzbRef,
         articles_len: usize,
         is_hard_linked: bool,
         inter_dir_empty: bool,
@@ -2469,7 +2477,7 @@ impl RsArticleWriter {
                 b": ",
                 &move_error,
             ]);
-            host.log_nzb(nzb_ptr, MK_ERROR, &msg);
+            host.log_nzb(MK_ERROR, &msg);
         }
         if res.checked_old_dest_dir.is_some() {
             host.log(
@@ -2497,7 +2505,7 @@ impl RsArticleWriter {
     fn process_articles_locked(&mut self, host: &DlHost<'_>) {
         let mut meta_ints = [0i32; 16];
         let mut meta_strs = [std::ptr::null::<c_char>(); 4];
-        let nzb_ptr = NzbRef::from_addr(host.op45(
+        host.op45(
             9,
             0,
             0,
@@ -2506,7 +2514,7 @@ impl RsArticleWriter {
             meta_ints.as_mut_ptr(),
             std::ptr::null_mut(),
             meta_strs.as_mut_ptr(),
-        ));
+        );
         let total_articles = meta_ints[15].max(0) as usize;
 
         struct FinArtMeta {
@@ -2665,7 +2673,7 @@ impl RsArticleWriter {
                     std::ptr::null_mut(),
                 );
             },
-            |msg| host.log_nzb(nzb_ptr, MK_ERROR, msg),
+            |msg| host.log_nzb(MK_ERROR, msg),
         );
         self.proc_outfile = outfile_cell.into_inner();
         self.proc_crc = crc;
@@ -2759,7 +2767,7 @@ impl RsArticleWriter {
             &self.output_filename,
             is_hard_linked,
             inter_dir_empty,
-            |msg| host.log_nzb(nzb_ptr, MK_ERROR, msg),
+            |msg| host.log_nzb_locked(MK_ERROR, msg),
         );
         if let Some(new_ofn) = updated_ofn {
             let new_c = nul_vec(&new_ofn);
@@ -2828,7 +2836,7 @@ impl RsArticleWriter {
 
         let mut ints = [0i32; 16];
         let mut strs = [std::ptr::null::<c_char>(); 4];
-        let nzb_ptr = NzbRef::from_addr(host.op45(
+        host.op45(
             9,
             0,
             0,
@@ -2837,7 +2845,7 @@ impl RsArticleWriter {
             ints.as_mut_ptr(),
             std::ptr::null_mut(),
             strs.as_mut_ptr(),
-        ));
+        );
         let nzb_name = unsafe { cstr_or_empty(strs[0]) };
         let nzb_dest_dir = unsafe { cstr_or_empty(strs[1]) };
         let filename = unsafe { cstr_or_empty(strs[2]) };
@@ -2941,7 +2949,6 @@ impl RsArticleWriter {
             if !skip_disk_write {
                 self.cleanup_old_data(
                     host,
-                    nzb_ptr,
                     articles_len,
                     is_hard_linked,
                     inter_dir_empty,
@@ -2952,7 +2959,6 @@ impl RsArticleWriter {
             }
             Self::report_completion_status(
                 host,
-                nzb_ptr,
                 total_articles,
                 success_articles,
                 missed_articles,
@@ -2965,7 +2971,6 @@ impl RsArticleWriter {
         if skip_disk_write {
             Self::report_completion_status(
                 host,
-                nzb_ptr,
                 total_articles,
                 success_articles,
                 missed_articles,
@@ -2994,7 +2999,7 @@ impl RsArticleWriter {
                 b": ",
                 &dir_err,
             ]);
-            host.log_nzb(nzb_ptr, MK_ERROR, &msg);
+            host.log_nzb(MK_ERROR, &msg);
             return (false, false);
         }
 
@@ -3058,7 +3063,7 @@ impl RsArticleWriter {
                 b": ",
                 &force_dirs_err,
             ]);
-            host.log_nzb(nzb_ptr, MK_ERROR, &msg);
+            host.log_nzb(MK_ERROR, &msg);
         }
         if !setup.ok {
             if setup.error_kind != 0 {
@@ -3081,7 +3086,7 @@ impl RsArticleWriter {
                     b": ",
                     &err_msg,
                 ]);
-                host.log_nzb(nzb_ptr, MK_ERROR, &msg);
+                host.log_nzb(MK_ERROR, &msg);
             }
             return (false, false);
         }
@@ -3118,7 +3123,6 @@ impl RsArticleWriter {
         if self.commit_error {
             drop(outfile_opt);
             host.log_nzb(
-                nzb_ptr,
                 MK_ERROR,
                 &join_c_slices(&[b"Could not commit all article data for ", &full_info_path]),
             );
@@ -3128,7 +3132,6 @@ impl RsArticleWriter {
         if let Some(outfile) = outfile_opt {
             if !outfile.flush_and_close() {
                 host.log_nzb(
-                    nzb_ptr,
                     MK_ERROR,
                     &join_c_slices(&[
                         b"Could not flush completed output file ",
@@ -3178,14 +3181,13 @@ impl RsArticleWriter {
                         b": ",
                         &err_msg,
                     ]);
-                    host.log_nzb(nzb_ptr, MK_ERROR, &msg);
+                    host.log_nzb(MK_ERROR, &msg);
                 }
             }
         }
 
         self.cleanup_old_data(
             host,
-            nzb_ptr,
             articles_len,
             is_hard_linked,
             inter_dir_empty,
@@ -3208,7 +3210,6 @@ impl RsArticleWriter {
         );
         Self::report_completion_status(
             host,
-            nzb_ptr,
             post_meta[7],
             post_meta[4],
             post_meta[6],
@@ -3529,6 +3530,12 @@ impl NzbgetRsArticleDownloader {
 
     pub(crate) fn last_update_time(&self) -> i64 {
         self.last_update_time.load(Ordering::SeqCst)
+    }
+
+    /// Marks the download running its request from now on (as its thread does).
+    #[cfg(test)]
+    pub(crate) fn test_mark_running(&self) {
+        self.set_status(AD_RUNNING, true);
     }
 
     /// When the request running now started (`liveorder::now_ms`); `None` before the first.
@@ -4929,9 +4936,11 @@ impl NzbgetRsArticleDownloader {
         self.set_status(AD_RUNNING, false);
 
         if self.file_ptr.is_some() && self.article_ptr != 0 {
+            // (the queue lock before the output lock: a file snapshot takes them in that order)
+            let dest_dir = qh.with_locked_queue(|_| qh.nzb_snap(qh.file_nzb(self.file_ptr), false).dest_dir);
             host.with_output_guard(false, || {
                 let mut w = self.worker.lock().unwrap_or_else(|e| e.into_inner());
-                w.writer.build_filenames_locked(&host);
+                w.writer.build_filenames_locked(&host, &dest_dir);
             });
         }
 
@@ -5550,6 +5559,58 @@ impl NzbgetRsArticleDownloader {
 mod tests {
     use super::*;
     use std::os::unix::ffi::OsStrExt;
+
+    /// The article writer read its file's collection under the queue lock and printed its
+    /// messages there after the lock was released. The user may merge the download into
+    /// another one meanwhile, which moves the file and frees its old collection (a merge does
+    /// not wait for running downloads), so the message was written into freed memory. A
+    /// message now goes to the collection the file is in when it is printed, as in C++.
+    #[cfg(unix)]
+    #[test]
+    fn a_writer_message_after_its_download_was_merged_goes_to_the_merged_download() {
+        use crate::qqueue;
+        use crate::queuesubsys_host::{NzbRef, QueueSubsysHost, MK_ERROR};
+        let _s = qqueue::tests::serial();
+        qqueue::daemon_queue_init();
+        let qh = QueueSubsysHost::active();
+        let qc = crate::queuecoord::NzbgetRsQueueCoordinator::new();
+        let (ha, a) = qqueue::new_nzb_handle();
+        let (hb, b) = qqueue::new_nzb_handle();
+        let (a, b) = (NzbRef::from_addr(a), NzbRef::from_addr(b));
+        qqueue::with_current_locked(|dq| unsafe {
+            qqueue::queue_add_handle(dq, ha);
+            qqueue::queue_add_handle(dq, hb);
+        });
+        crate::qnzb::add_stub_file(a, 9_001, false, None, false);
+        let file = qh.nzb_file_at(a, 0);
+        let stopped = AtomicBool::new(false);
+        let host = super::DlHost {
+            qh: &qh,
+            file_ptr: file,
+            article_ptr: 0,
+            stopped: &stopped,
+        };
+        // the writer reads its file's collection under the lock (`start`, `finish`, op 9/0)...
+        let read_before = qh.with_locked_queue(|_| qh.file_snap(file).nzb_ptr);
+        assert_eq!(read_before, a);
+        // ...the user merges the download into another one (`a` is freed)...
+        assert!(qqueue::with_current_locked(|dq| qc.merge_queue_entries(&qh, dq, b, a)));
+        // ...and the writer reports a failed write
+        let msg = b"Could not rename file x.tmp to x: No such file or directory";
+        host.log_nzb(MK_ERROR, msg);
+        assert_eq!(qqueue::with_current_locked(|_| qh.file_nzb(file)), b);
+        let kept = qqueue::with_current_locked(|_| qh.nzb_cached_messages_slice(b, 0, 100));
+        assert!(
+            kept.iter().any(|m| m.3.as_bytes() == msg),
+            "the message is kept with the download the file was merged into"
+        );
+        qqueue::with_current_locked(|dq| {
+            while qqueue::queue_len(dq) > 0 {
+                qqueue::queue_remove(dq, qqueue::queue_at(dq, 0));
+            }
+        });
+        qqueue::daemon_queue_final();
+    }
 
     #[test]
     fn only_whole_flushed_articles_are_reported_to_live_extraction() {

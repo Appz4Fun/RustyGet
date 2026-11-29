@@ -874,6 +874,19 @@ fn test_coord_pass_delay() {
     }
 }
 
+/// Test hook: microseconds [`NzbgetRsQueueCoordinator::restart_stragglers_running_for`]
+/// sleeps before it takes the queue lock, so a test can end downloads in that gap.
+#[cfg(test)]
+static STRAGGLER_TEST_PAUSE_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(test)]
+fn straggler_test_pause() {
+    let us = STRAGGLER_TEST_PAUSE_US.load(std::sync::atomic::Ordering::SeqCst);
+    if us > 0 {
+        std::thread::sleep(std::time::Duration::from_micros(us));
+    }
+}
+
 /// Set while the download next in line waits for its dead-pick probe's connection (see
 /// `dupeprobe::probe_waiting_for_connection`): the queue has work left, so it neither idles
 /// nor, in standalone mode, ends with the download unfinished.
@@ -4102,24 +4115,38 @@ impl NzbgetRsQueueCoordinator {
             return;
         };
         let after = crate::liveorder::hedge_threshold(median);
-        let slow: Vec<_> = self
-            .active_downloads
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .filter(|ad| {
-                ad.status() == crate::queuesubsys_host::AD_RUNNING
-                    && !ad.stopped.load(std::sync::atomic::Ordering::SeqCst)
-                    && ad
-                        .running_since_ms()
-                        .is_some_and(|t| now.saturating_sub(t) >= after)
-            })
-            .cloned()
-            .collect();
-        if slow.is_empty() {
-            return;
-        }
+        self.restart_stragglers_running_for(host, now, after, median);
+    }
+
+    /// [`Self::restart_live_stragglers`] once its threshold is known: asks again for each
+    /// article of a live extraction's window running for `after` ms or longer.
+    fn restart_stragglers_running_for(
+        &self,
+        host: &crate::queuesubsys_host::QueueSubsysHost,
+        now: u64,
+        after: u64,
+        median: u64,
+    ) {
+        #[cfg(test)]
+        straggler_test_pause();
+        // The running downloads are read under the queue lock: a download that ended is taken
+        // off the list and its file freed (`delete_downloader`) in one locked section, so every
+        // download read here has its file still.
         host.with_locked_queue(|_| {
+            let slow: Vec<_> = self
+                .active_downloads
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .filter(|ad| {
+                    ad.status() == crate::queuesubsys_host::AD_RUNNING
+                        && !ad.stopped.load(std::sync::atomic::Ordering::SeqCst)
+                        && ad
+                            .running_since_ms()
+                            .is_some_and(|t| now.saturating_sub(t) >= after)
+                })
+                .cloned()
+                .collect();
             let mut orders: Vec<(i32, Option<LiveOrder>)> = Vec::new();
             for ad in slow {
                 let f = host.file_snap(ad.file_ptr);
@@ -8621,6 +8648,73 @@ mod tests {
         stop.store(true, Ordering::SeqCst);
         reaper.join().unwrap();
         qqueue::with_current_locked(reap);
+        qqueue::daemon_queue_final();
+    }
+
+    /// A download that ends is taken off the running list and its file freed under the
+    /// queue lock (`delete_downloader`). The live-extraction straggler check read that list
+    /// before it took the queue lock, so a download ending in between left it a freed file
+    /// to read (`file_snap`). It reads the list under the queue lock now.
+    #[cfg(unix)]
+    #[test]
+    fn a_straggler_check_never_reads_the_file_of_a_download_that_ended_meanwhile() {
+        use crate::articledl::NzbgetRsArticleDownloader;
+        use crate::qqueue;
+        use crate::queuesubsys_host::QueueSubsysHost;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        const ROUNDS: usize = 300;
+        let _s = qqueue::tests::serial();
+        qqueue::daemon_queue_init();
+        let qc = Arc::new(super::NzbgetRsQueueCoordinator::new());
+        // what `delete_downloader` does when a download ends: off the list, file freed
+        fn end_all(qc: &super::NzbgetRsQueueCoordinator) {
+            let ended: Vec<_> = qc
+                .active_downloads
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .drain(..)
+                .collect();
+            for ad in ended {
+                unsafe { crate::qfile::nzbget_rs_file_free(ad.file_ptr.addr() as *mut _) };
+            }
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        let ender = {
+            let (stop, qc) = (stop.clone(), qc.clone());
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::SeqCst) {
+                    qqueue::with_current_locked(|_| end_all(&qc));
+                    std::thread::yield_now();
+                }
+            })
+        };
+        super::STRAGGLER_TEST_PAUSE_US.store(200, Ordering::SeqCst);
+        let host = QueueSubsysHost::active();
+        for _ in 0..ROUNDS {
+            let file = crate::qfile::nzbget_rs_file_new(0);
+            let ad = NzbgetRsArticleDownloader::new_for_queue(
+                FileRef::from_addr(file as usize),
+                0,
+                false,
+                false,
+                0,
+                b"straggler".to_vec(),
+            );
+            ad.test_mark_running();
+            qqueue::with_current_locked(|_| {
+                qc.active_downloads
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(Arc::new(ad));
+            });
+            // (every running download counts as slow)
+            qc.restart_stragglers_running_for(&host, crate::liveorder::now_ms(), 0, 1);
+        }
+        super::STRAGGLER_TEST_PAUSE_US.store(0, Ordering::SeqCst);
+        stop.store(true, Ordering::SeqCst);
+        ender.join().unwrap();
+        qqueue::with_current_locked(|_| end_all(&qc));
         qqueue::daemon_queue_final();
     }
 

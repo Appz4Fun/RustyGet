@@ -875,6 +875,65 @@ thread_local! {
     static WRITER_NAMES: std::cell::RefCell<[CString; 4]> = std::cell::RefCell::new(Default::default());
 }
 
+/// Whether collection `nzb`'s folder is its final folder (no InterDir, now or when it was
+/// queued): only then does a hard-linked output's copy in it go (artwritercore); a folder an
+/// earlier InterDir named stays intermediate after InterDir was emptied
+/// (unpack::job_dir_is_intermediate).
+///
+/// # Safety
+/// `nzb` is null or a live collection, read under the queue lock.
+unsafe fn nzb_dir_is_final(nzb: *const crate::qnzb::NzbScalars, inter: &[u8]) -> bool {
+    let dest = if nzb.is_null() {
+        ptr::null()
+    } else {
+        unsafe { crate::qnzb::nzbget_rs_nzb_text(nzb, 3) }
+    };
+    if dest.is_null() {
+        inter.is_empty()
+    } else {
+        let dest = unsafe { CStr::from_ptr(dest) }.to_bytes();
+        let id = unsafe { (*nzb).id };
+        !crate::unpack::job_dir_is_intermediate(dest, inter, crate::paths::PATH_SEPARATOR, Some(id))
+    }
+}
+
+/// What the article writer needs of a file's collection, copied under the queue lock with the
+/// file's collection read there too: the user may merge the download into another one while
+/// an article is written, which moves the file and frees its old collection.
+struct NzbSide {
+    nzb: usize,
+    name: CString,
+    dest: CString,
+    skip_disk_write: bool,
+    dir_is_final: bool,
+}
+
+impl NzbSide {
+    /// With the queue lock held.
+    fn read_locked(file: &File, inter: &[u8]) -> Self {
+        let nzb = file.get(field::NZB) as usize as *const crate::qnzb::NzbScalars;
+        let text = |id: c_int| {
+            let p = if nzb.is_null() {
+                ptr::null()
+            } else {
+                unsafe { crate::qnzb::nzbget_rs_nzb_text(nzb, id) }
+            };
+            if p.is_null() {
+                CString::default()
+            } else {
+                unsafe { CStr::from_ptr(p) }.to_owned()
+            }
+        };
+        Self {
+            nzb: nzb as usize,
+            name: text(2),
+            dest: text(3),
+            skip_disk_write: !nzb.is_null() && unsafe { (*nzb).skipDiskWrite },
+            dir_is_final: unsafe { nzb_dir_is_final(nzb, inter) },
+        }
+    }
+}
+
 /// Holds a file's output lock while it lives (the C++ `FileOutputGuard`).
 struct OutputGuard<'a>(&'a File, bool);
 
@@ -954,17 +1013,8 @@ pub(crate) unsafe fn host_output_op(
     // the download's folder is its final folder (no InterDir, now or when it was queued): only
     // then does a hard-linked output's copy in it go (artwritercore); a folder an earlier
     // InterDir named stays intermediate after InterDir was emptied (unpack::job_dir_is_intermediate)
-    let inter_dir_empty = || {
-        let inter = opts.as_ref().map_or(&[][..], |o| o.str_bytes(OptStr::InterDir));
-        let dest = nzb_text(3);
-        if nzb.is_null() || dest.is_null() {
-            inter.is_empty()
-        } else {
-            let dest = unsafe { std::ffi::CStr::from_ptr(dest) }.to_bytes();
-            let id = unsafe { (*nzb).id };
-            !crate::unpack::job_dir_is_intermediate(dest, inter, crate::paths::PATH_SEPARATOR, Some(id))
-        }
-    };
+    let inter = opts.as_ref().map_or(&[][..], |o| o.str_bytes(OptStr::InterDir));
+    let inter_dir_empty = || unsafe { nzb_dir_is_final(nzb, inter) };
     let hard_linked = || file.lock().texts[text::HARD_LINK_PATH as usize].as_bytes() != b"";
     let flag = |b: bool| c_int::from(b);
     match a1 {
@@ -991,7 +1041,11 @@ pub(crate) unsafe fn host_output_op(
                 ) as c_int;
                 *ints.add(2) = flag(file.get(FORCE_DIRECT_WRITE) != 0);
                 *ints.add(3) = flag(file.get(OUTPUT_INITIALIZED) != 0);
-                *strs = nzb_text(3);
+                // No collection folder: it can't be read safely here. The caller holds the
+                // output lock, which a file snapshot takes under the queue lock, so the queue
+                // lock can't be taken here, and without it a merge may free the collection.
+                // The writer reads the folder under the queue lock before the output lock.
+                *strs = ptr::null();
                 *strs.add(1) = text(text::OUTPUT_FILENAME);
                 *strs.add(2) = text(text::FILENAME);
             }
@@ -1101,16 +1155,12 @@ pub(crate) unsafe fn host_output_op(
                         unsafe { CStr::from_ptr(p) }.to_owned()
                     }
                 };
-                let (n_name, n_dest, f_name) = {
+                let (side, f_name) = {
                     let _g = crate::qqueue::CurrentQueueLock::acquire();
-                    (
-                        cstr(nzb_text(2)),
-                        cstr(nzb_text(3)),
-                        cstr(text(text::FILENAME)),
-                    )
+                    (NzbSide::read_locked(file, inter), cstr(text(text::FILENAME)))
                 };
                 let f_out = file.lock().texts[text::OUTPUT_FILENAME as usize].clone();
-                let skip_write = (!nzb.is_null() && unsafe { (*nzb).skipDiskWrite })
+                let skip_write = side.skip_disk_write
                     || opts.as_ref().is_some_and(|o| o.scalars().skip_write != 0);
                 unsafe {
                     *ints = flag(direct_write);
@@ -1122,7 +1172,7 @@ pub(crate) unsafe fn host_output_op(
                     *ints.add(6) = file.get(MISSED_ARTICLES) as c_int;
                     *ints.add(7) = file.get(TOTAL_ARTICLES) as c_int;
                     *ints.add(8) = flag(hard_linked());
-                    *ints.add(9) = flag(inter_dir_empty());
+                    *ints.add(9) = flag(side.dir_is_final);
                     *ints.add(10) =
                         flag(opts.as_ref().is_some_and(|o| o.scalars().raw_article != 0));
                     *ints.add(11) = flag(skip_write);
@@ -1140,12 +1190,12 @@ pub(crate) unsafe fn host_output_op(
                 }
                 WRITER_NAMES.with(|names| {
                     let mut names = names.borrow_mut();
-                    *names = [n_name, n_dest, f_name, f_out];
+                    *names = [side.name, side.dest, f_name, f_out];
                     for (i, s) in names.iter().enumerate() {
                         unsafe { *strs.add(i) = s.as_ptr() };
                     }
                 });
-                nzb as usize
+                side.nzb
             }
             2 => {
                 let _g = crate::qqueue::CurrentQueueLock::acquire();

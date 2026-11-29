@@ -2820,6 +2820,21 @@ impl QueueSubsysHost {
         }
     }
 
+    /// The collection a file belongs to now (one field read). A merge moves files to another
+    /// collection and frees the old one, so read it under the queue lock and use it there.
+    pub fn file_nzb(&self, file_ptr: FileRef) -> NzbRef {
+        if file_ptr.is_none() || !self.use_active {
+            return NzbRef::NONE;
+        }
+        let addr = unsafe {
+            crate::qfile::nzbget_rs_file_get(
+                file_ptr.addr() as *const crate::qfile::File,
+                crate::qfile::field::NZB,
+            )
+        };
+        NzbRef::from_addr(addr as usize)
+    }
+
     pub fn file_groups(&self, file_ptr: FileRef) -> Vec<Vec<u8>> {
         if self.use_active {
             return unsafe { crate::qfile::groups(file_ptr.addr() as *const crate::qfile::File) };

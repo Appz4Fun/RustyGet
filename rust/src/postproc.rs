@@ -2640,6 +2640,37 @@ struct DirectUnpackHoldState {
     /// volume held after this (the job is not picked for post-processing again until direct
     /// unpack ends).
     resumed_after_repair: bool,
+    /// The repair could not rebuild the damaged volumes as the download's own container
+    /// (encrypted, compressed): the extraction is to keep its output to its frontier and have
+    /// the rest of the member spliced in from another copy's video (flip-continue). The volumes
+    /// held at that moment are answered missing, never read with their holes.
+    splice_wanted: bool,
+    splice_unread: Vec<Vec<u8>>,
+    splice: Option<SpliceTarget>,
+}
+
+/// The member a splice completes (see [`direct_unpack_abandon_for_splice`]): a bare file beside
+/// the volumes holding the extraction's own output, with the bytes still missing as holes.
+#[derive(Clone, Debug)]
+pub(crate) struct SpliceTarget {
+    /// File name inside the download's directory.
+    pub name: Vec<u8>,
+    pub size: u64,
+    /// The extraction's frontier: every byte from here on is missing.
+    pub frontier: u64,
+    /// Missing ranges (`offset`, `len`), sorted.
+    pub holes: Vec<(u64, u64)>,
+    pub state: SpliceState,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SpliceState {
+    /// Waiting for the repair to fill it.
+    Pending,
+    /// The repair run that fills it started.
+    Repairing,
+    Filled,
+    Failed,
 }
 
 /// The names of a RAR set's volumes in order, from its first volume `first` (`count` of them at
@@ -2684,6 +2715,12 @@ impl crate::progressive_unpack::VolumeFeed for DirectUnpackFeed {
         let full = path.to_string_lossy().as_bytes().to_vec();
         if let Some(v) = direct_unpack_virtual(self.nzb_id, &full) {
             return VolumeView::Virtual(v);
+        }
+        if direct_unpack_holds()
+            .get(&self.nzb_id)
+            .is_some_and(|st| st.splice_wanted && st.splice_unread.iter().any(|p| p == &full))
+        {
+            return VolumeView::Missing;
         }
         match direct_unpack_hole_view(&full) {
             Some(holes) if !holes.is_empty() => VolumeView::Ready { holes },
@@ -2817,9 +2854,71 @@ impl crate::progressive_unpack::VolumeFeed for DirectUnpackFeed {
         }
     }
 
+    fn splice(
+        &mut self,
+        name: &[u8],
+        size: u64,
+        frontier: u64,
+        holes: Vec<(u64, u64)>,
+        is_cancelled: &mut dyn FnMut() -> bool,
+    ) -> bool {
+        {
+            let mut map = direct_unpack_holds();
+            let Some(st) = map.get_mut(&self.nzb_id) else {
+                return false;
+            };
+            if !st.splice_wanted || st.splice.is_some() {
+                return false;
+            }
+            st.splice = Some(SpliceTarget {
+                name: name.to_vec(),
+                size,
+                frontier,
+                holes,
+                state: SpliceState::Pending,
+            });
+            // post-processing comes back for it: the repair stage fills it
+            st.awaiting_repair = true;
+        }
+        loop {
+            let state = direct_unpack_holds()
+                .get(&self.nzb_id)
+                .and_then(|st| st.splice.as_ref().map(|t| t.state));
+            match state {
+                Some(SpliceState::Filled) => return true,
+                Some(SpliceState::Pending | SpliceState::Repairing) if !is_cancelled() => {
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                _ => {
+                    // given up (cancelled): no repair run may take the file on any more
+                    direct_unpack_splice_done(self.nzb_id, false);
+                    return false;
+                }
+            }
+        }
+    }
+
+    fn can_splice(&self) -> bool {
+        direct_unpack_holds()
+            .get(&self.nzb_id)
+            .is_some_and(|st| st.splice_wanted && st.splice.is_none())
+    }
+
+    fn splice_placed(&mut self, placed: bool) {
+        if placed {
+            spliced().insert(self.nzb_id);
+        } else {
+            spliced().remove(&self.nzb_id);
+        }
+    }
+
     fn wait_repaired(&mut self, is_cancelled: &mut dyn FnMut() -> bool) -> bool {
         loop {
-            if direct_unpack_abandoned(self.nzb_id) || is_cancelled() {
+            // volumes given up for a splice were not repaired
+            if direct_unpack_abandoned(self.nzb_id)
+                || is_cancelled()
+                || direct_unpack_holds().get(&self.nzb_id).is_some_and(|st| st.splice_wanted)
+            {
                 return false;
             }
             release_declared_verified(self.nzb_id);
@@ -4434,6 +4533,88 @@ pub(crate) fn direct_unpack_abandon(nzb_id: i32) {
         st.awaiting_repair = false;
         st.abandoned = true;
     }
+}
+
+/// As [`direct_unpack_abandon`], when the damaged volumes cannot be rebuilt as the download's own
+/// container: the extraction keeps what it wrote of the member it stands in and asks for the
+/// rest from another copy's video (flip-continue, `VolumeFeed::splice`). The volumes held now
+/// are never read with their holes: they count as missing.
+pub(crate) fn direct_unpack_abandon_for_splice(nzb_id: i32) {
+    let mut map = direct_unpack_holds();
+    if let Some(st) = map.get_mut(&nzb_id) {
+        st.splice_unread = std::mem::take(&mut st.held);
+        st.holes.clear();
+        st.awaiting_repair = false;
+        // not `abandoned`: that stops the extraction thread, which must go on to the splice
+        st.splice_wanted = true;
+    }
+}
+
+/// The splice target direct unpack of `nzb_id` registered and waits on, while no repair run
+/// has taken it on yet.
+pub(crate) fn direct_unpack_splice_pending(nzb_id: i32) -> bool {
+    direct_unpack_holds()
+        .get(&nzb_id)
+        .and_then(|st| st.splice.as_ref())
+        .is_some_and(|t| t.state == SpliceState::Pending)
+}
+
+/// The splice target of `nzb_id` a repair run fills now (marking it taken on), if any.
+pub(crate) fn direct_unpack_take_splice(nzb_id: i32) -> Option<SpliceTarget> {
+    let mut map = direct_unpack_holds();
+    let t = map.get_mut(&nzb_id)?.splice.as_mut()?;
+    if matches!(t.state, SpliceState::Pending | SpliceState::Repairing) {
+        t.state = SpliceState::Repairing;
+        Some(t.clone())
+    } else {
+        None
+    }
+}
+
+/// The repair run filling the splice target of `nzb_id` ended: `filled` when every byte is in
+/// and proven.
+pub(crate) fn direct_unpack_splice_done(nzb_id: i32, filled: bool) {
+    let mut map = direct_unpack_holds();
+    let Some(st) = map.get_mut(&nzb_id) else {
+        return;
+    };
+    // the extraction goes on (or gives up) by itself: post-processing waits for it to end
+    st.awaiting_repair = false;
+    if let Some(t) = st.splice.as_mut() {
+        if t.state == SpliceState::Repairing || t.state == SpliceState::Pending {
+            t.state = if filled { SpliceState::Filled } else { SpliceState::Failed };
+        }
+    }
+}
+
+fn spliced() -> std::sync::MutexGuard<'static, std::collections::HashSet<i32>> {
+    static SET: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<i32>>> =
+        std::sync::OnceLock::new();
+    SET.get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+/// True while direct unpack of `nzb_id` has a splice target registered (whatever its state).
+pub(crate) fn direct_unpack_has_splice(nzb_id: i32) -> bool {
+    direct_unpack_holds()
+        .get(&nzb_id)
+        .is_some_and(|st| st.splice.is_some())
+}
+
+/// True when the splice of `nzb_id` was given up (its extraction ended, for one by a fleet
+/// hold): the repair run filling it stops.
+pub(crate) fn direct_unpack_splice_dropped(nzb_id: i32) -> bool {
+    direct_unpack_holds()
+        .get(&nzb_id)
+        .and_then(|st| st.splice.as_ref())
+        .is_some_and(|t| t.state == SpliceState::Failed)
+}
+
+/// Takes the mark that direct unpack of `nzb_id` completed a member with an alt's video
+/// spliced in: its dead volumes were never rebuilt, and the member's own check verified it.
+pub(crate) fn take_direct_unpack_spliced(nzb_id: i32) -> bool {
+    spliced().remove(&nzb_id)
 }
 
 /// True when the unpack thread of `nzb_id` is parked until post-processing repaired the download.

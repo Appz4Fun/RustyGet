@@ -870,6 +870,76 @@ fn build_map(backup: &mut Backup<'_>, reads: &Reads) -> Result<MemberMap, String
         .map_err(|e| format!("its headers could not be mapped: {e}"))
 }
 
+/// The CRC32 the backup's member of `size` bytes records for its whole output, read from its
+/// headers alone, as a check of the same video completed from other bytes (flip-continue: the
+/// download's own output to its frontier, the rest lent by range). A RAR5 AES member keeps it
+/// keyed: the hash key derived from the password its nzb carries comes with it, and the CRC32
+/// of the output is tweaked with it before it is compared ([`MemberCrc::matches`]).
+pub fn member_crc(backup: &mut Backup<'_>, size: u64) -> Result<MemberCrc, String> {
+    let reads = Reads::new(backup.sizes.to_vec());
+    let map = build_map(backup, &reads)?;
+    let member = map
+        .members
+        .iter()
+        .find(|m| !m.is_dir && m.unpacked_size == Some(size))
+        .ok_or_else(|| "it holds no member of the video's size".to_string())?;
+    let crc = member
+        .checks
+        .as_ref()
+        .and_then(|c| c.crc32)
+        .or_else(|| {
+            member
+                .folder
+                .and_then(|slot| map.folders.get(slot.index as usize))
+                .filter(|f| f.members == 1)
+                .and_then(|f| f.crc32)
+        })
+        .ok_or_else(|| "its member records no CRC32 of its output".to_string())?;
+    let hash_key = if member.checks.as_ref().is_some_and(|c| c.keyed) {
+        match (&member.cipher, backup.password) {
+            (
+                Some(zipfast::map::CipherParams::Rar5 {
+                    kdf_count, salt, check, ..
+                }),
+                Some(pw),
+            ) => Some(
+                zipfast::crypto::derive_rar5_key_and_hash_key(pw, *kdf_count, salt, *check)
+                    .ok_or_else(|| "its password does not open its member".to_string())?
+                    .1,
+            ),
+            _ => return Err("its member's CRC32 is keyed with a password it does not carry".into()),
+        }
+    } else {
+        None
+    };
+    let others = map
+        .members
+        .iter()
+        .filter(|m| !m.is_dir && !std::ptr::eq(*m, member))
+        .count();
+    Ok(MemberCrc { crc, hash_key, others })
+}
+
+/// A member's recorded CRC32 ([`member_crc`]).
+#[derive(Clone, Debug)]
+pub struct MemberCrc {
+    pub crc: u32,
+    hash_key: Option<[u8; 32]>,
+    /// Files the backup's set holds besides that member.
+    pub others: usize,
+}
+
+impl MemberCrc {
+    /// Whether output whose plain CRC32 is `crc` is the member's.
+    pub fn matches(&self, crc: u32) -> bool {
+        let crc = match &self.hash_key {
+            Some(k) => zipfast::crypto::rar5_tweak_crc32(crc, k),
+            None => crc,
+        };
+        crc == self.crc
+    }
+}
+
 /// Polls `poll` to completion, reading what each pending read asks for in between.
 fn drive<T>(
     backup: &mut Backup<'_>,

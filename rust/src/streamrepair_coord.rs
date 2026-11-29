@@ -2126,7 +2126,8 @@ impl NzbgetRsStreamRepairCtrl {
         donors: &[DonorSource],
         member_names: &[Vec<u8>],
         counters: &mut RunCounters,
-    ) {
+        splice: bool,
+    ) -> Option<(bool, Vec<u8>)> {
         let member_name_refs: Vec<&[u8]> = member_names.iter().map(|m| m.as_slice()).collect();
         let target_inputs: Vec<CrossPackTargetInput> = targets
             .iter()
@@ -2145,7 +2146,10 @@ impl NzbgetRsStreamRepairCtrl {
         let pw =
             (!counters.target_password.is_empty()).then_some(counters.target_password.as_slice());
 
-        let aborted = || self.host_is_stopped(q) || self.yield_stops_now();
+        // A splice whose extraction ended (a fleet hold stops it) is filled no further.
+        let splice_id = if splice { self.target_nzb_id(q) } else { None };
+        let dropped = || splice_id.is_some_and(crate::postproc::direct_unpack_splice_dropped);
+        let aborted = || self.host_is_stopped(q) || self.yield_stops_now() || dropped();
         let mut emit_msg = |kind: TargetMessageKind, text: &[u8]| {
             self.print_message(q, map_target_msg_kind(kind), text);
         };
@@ -2164,7 +2168,8 @@ impl NzbgetRsStreamRepairCtrl {
 
         let (pending_data_files, nzb_id) = self.pending_data_files(q);
         // Only direct unpack reads a rebuilt dead volume: without it nothing is borrowed.
-        let nzb_id = nzb_id.filter(|_| direct_unpack_on());
+        // (a splice target is a bare file: there are no dead volumes to rebuild in its run)
+        let nzb_id = nzb_id.filter(|_| direct_unpack_on() && !splice);
         let dead_nzb_id = nzb_id;
         // After direct unpack ended without them, finished dead volumes are written as real
         // volumes for the ordinary unpack.
@@ -2185,11 +2190,13 @@ impl NzbgetRsStreamRepairCtrl {
             rar_vol_ref,
             dead_context,
         ) else {
-            return;
+            return None;
         };
         // Live: a split whose other volumes are still downloading has no video size yet.
         let queued: Vec<Vec<u8>> = self.queued_data_files(q).into_iter().map(|(n, _)| n).collect();
         session.set_queued_members(&queued, &mut emit_msg);
+        session.set_whole_proof(splice);
+        let mut proven: Option<(bool, Vec<u8>)> = None;
         // A volume that lost only its headers is rebuilt and written back as the session
         // starts, before any donor pass would report it: it is repaired already.
         for (t, holes) in targets.iter_mut().zip(session.target_holes()) {
@@ -2204,10 +2211,13 @@ impl NzbgetRsStreamRepairCtrl {
         for donor in donors {
             // A pass stopping for a newly dead volume probes no further donor, nor one whose holes
             // no donor may fill now.
+            // A splice target filled by a copy that gave no check of it is checked against the
+            // next copy's headers.
+            let awaiting_check = splice && !session.has_inner_holes();
             if self.host_is_stopped(q)
+                || dropped()
                 || self.yielding.load(Ordering::SeqCst)
-                || !session.has_inner_holes()
-                || !session.has_patchable_holes()
+                || (!awaiting_check && (!session.has_inner_holes() || !session.has_patchable_holes()))
             {
                 break;
             }
@@ -2246,6 +2256,7 @@ impl NzbgetRsStreamRepairCtrl {
                 targets: &'a mut [RepairTarget],
                 recovered_bytes: &'a mut i64,
                 recovered_holes: &'a mut i32,
+                splice_id: Option<i32>,
             }
 
             impl NativeCrossPackEnv<'_> {
@@ -2284,7 +2295,9 @@ impl NzbgetRsStreamRepairCtrl {
                     // the yield is raised as soon as one turns up.
                     let new_dead = self.ctrl.yield_for_new_dead(self.q);
                     self.ctrl.widen_when_drained(self.q);
-                    self.ctrl.host_is_stopped(self.q) || (new_dead && self.ctrl.yield_stops_now())
+                    self.ctrl.host_is_stopped(self.q)
+                        || (new_dead && self.ctrl.yield_stops_now())
+                        || self.splice_id.is_some_and(crate::postproc::direct_unpack_splice_dropped)
                 }
 
                 fn set_finishing_volume(&mut self, on: bool) {
@@ -2507,6 +2520,7 @@ impl NzbgetRsStreamRepairCtrl {
                 targets,
                 recovered_bytes: &mut counters.recovered_bytes,
                 recovered_holes: &mut counters.recovered_holes,
+                splice_id,
             };
 
             // Borrowing dead volumes: a yield waits for this donor's first dead volume (its
@@ -2589,7 +2603,17 @@ impl NzbgetRsStreamRepairCtrl {
                 crate::postproc::forget_dead_volume_donor_confirmed(id, donor.id);
                 revoke_live_video_match(q.host, id, donor.id);
             }
+            if let Some(ok) = session.whole_proven() {
+                // the copy's video matched the download's own output and the whole file its
+                // CRC32: an alt
+                if let (true, Some(id)) = (ok, self.target_nzb_id(q)) {
+                    note_live_video_match(q.host, id, donor.id, counters.confirmation_generation);
+                }
+                proven = Some((ok, donor.info_name.clone()));
+                break;
+            }
         }
+        proven
     }
 
     fn report_remaining_holes(
@@ -2960,6 +2984,15 @@ impl NzbgetRsStreamRepairCtrl {
     fn run_post(&self, q: JobQueue<'_>) {
         // (self.nzb_id is set for a live repair only)
         let _running = self.pending_data_files(q).1.map(RunningRepair::mark);
+        // Direct unpack kept its output of the member the download died in and waits for
+        // another copy's video to complete it (flip-continue): this run fills that file only.
+        if let Some(id) = self.target_nzb_id(q) {
+            if let Some(splice) = crate::postproc::direct_unpack_take_splice(id) {
+                let filled = self.run_splice(q, &splice);
+                crate::postproc::direct_unpack_splice_done(id, filled);
+                return;
+            }
+        }
         // Direct unpack already extracted the whole archive (dead volumes read in place from
         // what the live repair borrowed): borrowing those volumes again into files nothing
         // reads only spends downloads.
@@ -3034,6 +3067,7 @@ impl NzbgetRsStreamRepairCtrl {
                     &donors,
                     &member_names,
                     &mut counters,
+                    false,
                 );
             
             }
@@ -3064,6 +3098,98 @@ impl NzbgetRsStreamRepairCtrl {
             crate::postproc::direct_unpack_release_if_all(id, &complete);
         }
     
+    }
+
+    /// Completes direct unpack's output `splice` (a bare file beside the volumes: the member's
+    /// bytes to the extraction's frontier, the rest missing) from another copy's video, mapped by
+    /// its payload through every container around it, and checks the whole file against the
+    /// CRC32 the copy's member records. True when it is whole and matched.
+    fn run_splice(&self, q: JobQueue<'_>, splice: &crate::postproc::SpliceTarget) -> bool {
+        let mut counters = RunCounters::default();
+        let Some((nzb_name, dest_dir, _, donors, _)) = q.host.with_locked_queue(|dq_ptr| {
+            self.collect_targets_and_donors(q, dq_ptr, true, false, &mut counters)
+        }) else {
+            return false;
+        };
+        let size = i64::try_from(splice.size).unwrap_or(0);
+        let holes: Vec<NzbgetRsByteRange> = splice
+            .holes
+            .iter()
+            .filter_map(|&(o, l)| {
+                Some(NzbgetRsByteRange { offset: i64::try_from(o).ok()?, size: i64::try_from(l).ok()? })
+            })
+            .collect();
+        let missing: i64 = holes.iter().map(|h| h.size).sum();
+        let mut targets = vec![RepairTarget {
+            file_id: 0,
+            filename: splice.name.clone(),
+            decoded_file_size: size,
+            holes,
+            encoded_size: missing,
+            article_count: 0,
+            recreated: false,
+            failed_size: missing,
+            missed_size: 0,
+            failed_articles: 0,
+            is_par_file: false,
+            patch_eligible: true,
+            positional_rank: -1,
+            positional_window: 0,
+            steps_hash: 0,
+            tried_before: false,
+        }];
+        let member_names = vec![splice.name.clone()];
+        let mut msg = b"Splicing another copy's video into ".to_vec();
+        msg.extend_from_slice(&splice.name);
+        msg.extend_from_slice(b" of ");
+        msg.extend_from_slice(&nzb_name);
+        msg.extend_from_slice(
+            format!(": direct unpack kept its first {} bytes, {missing} are missing", splice.frontier)
+                .as_bytes(),
+        );
+        self.print_message(q, MessageKind::Info, &msg);
+        if donors.is_empty() {
+            let mut msg = b"No other copies found to splice into ".to_vec();
+            msg.extend_from_slice(&nzb_name);
+            self.print_message(q, MessageKind::Info, &msg);
+            return false;
+        }
+        let opts = self.query_host_options();
+        let proven = self.exec_cross_pack_repair(
+            q,
+            &opts,
+            &dest_dir,
+            &mut targets,
+            &donors,
+            &member_names,
+            &mut counters,
+            true,
+        );
+        match proven {
+            Some((true, donor)) => {
+                let mut msg = b"Spliced the video of Backup ".to_vec();
+                msg.extend_from_slice(&donor);
+                msg.extend_from_slice(b" into ");
+                msg.extend_from_slice(&nzb_name);
+                msg.extend_from_slice(
+                    format!(" at {} ({} bytes from the backup)", splice.frontier, counters.recovered_bytes)
+                        .as_bytes(),
+                );
+                self.print_message(q, MessageKind::Info, &msg);
+                true
+            }
+            _ => {
+                let mut msg = b"Could not splice another copy's video into ".to_vec();
+                msg.extend_from_slice(&nzb_name);
+                msg.extend_from_slice(if proven.is_some() {
+                    b": the copy refused it (see the whole-file check above)" as &[u8]
+                } else {
+                    b": no copy completed it with a check"
+                });
+                self.print_message(q, MessageKind::Info, &msg);
+                false
+            }
+        }
     }
 
     fn run_live(&self, q: JobQueue<'_>) {
@@ -3462,6 +3588,7 @@ impl NzbgetRsStreamRepairCtrl {
                     &donors,
                     &member_names,
                     &mut counters,
+                    false,
                 );
             
             }

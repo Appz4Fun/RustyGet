@@ -759,15 +759,16 @@ this work every such A failed over and B was downloaded whole: measured on the f
 
 | scenario | A (primary) | B (alt) | before | after |
 |---|---|---|---|---|
-| `failcont_paesstore` | RAR5 store, `-p` (AES data, plain headers) | RAR 1.5-4 store | 1.500 | OPEN ITEM (phase 2) |
+| `failcont_paesstore` | RAR5 store, `-p` (AES data, plain headers) | RAR 1.5-4 store | 1.500 | OPEN ITEM (phase 2b: the persistent direct unpack does not splice yet; one gate run measured 1.080, not asserted) |
 | `failcont_paesm3` | RAR5 store, `-p` | RAR5 `-m3` | 1.502 | OPEN ITEM (phase 2) |
-| `failcont_hpstore` | RAR5 store, `-hp` | RAR 1.5-4 store | 1.500 | OPEN ITEM (phase 2) |
-| `failcont_aesalt` | RAR5 store, `-hp` | RAR5 store, `-hp`, other password | 1.500 | OPEN ITEM (phase 2) |
-| `failcont_m3store` | RAR5 `-m3` | RAR 1.5-4 store | 1.500 | OPEN ITEM (phase 2) |
-| `failcont_rar4last` | RAR 1.5-4 store, last volume dead | RAR 1.5-4 store | 1.900 | OPEN ITEM (phase 2) |
+| `failcont_hpstore` | RAR5 store, `-hp` | RAR 1.5-4 store | 1.500 | 1.053 (phase 2a, splice) |
+| `failcont_aesalt` | RAR5 store, `-hp` | RAR5 store, `-hp`, other password | 1.500 | 1.033 (phase 2a, splice) |
+| `failcont_m3store` | RAR5 `-m3` | RAR 1.5-4 store | 1.500 | 1.253 (phase 2a, splice; see the decoder flush OPEN ITEM) |
+| `failcont_rar4last` | RAR 1.5-4 store, last volume dead | RAR 1.5-4 store | 1.900 | 1.113 (phase 2a, splice; the container route's borrow of the last volume is fetched first, OPEN ITEM below) |
 
 (`failcont_alt50`, a stored A and a stored B, is 1.053 for reference: B serves only what lies
-past the frontier, plus its headers.)
+past the frontier, plus its headers. The phase 2a "after" ratios: rg-farm job
+`farm-val-22b06729-1795953206jitf`, x86_64.)
 
 **What can avoid fetching anything twice, per combination.** A keeps everything it extracted
 up to its frontier F in every row; the question is only what B must serve.
@@ -826,17 +827,51 @@ file itself, so the splice works there and A's container is never rebuilt:
    reason logged.
 4. The joined file is published as A's directly unpacked member; post-processing uses it as for
    a set with borrowed volumes (A's par2 check is not asked to vouch for dead volumes). The log
-   says "Spliced the video of Backup B into Primary A at <F> (<bytes> from B)".
+   says "Spliced the video of Backup B into Primary A at <F> (<bytes> from the backup)".
 
 The persistent direct unpack (Linux, stored RAR5 plain or `-p`, RAR 1.5-4 stored) has the same
 step in zipfast already: `PartialFile::abandon_tail(supplied checks)` ends the member at its
 committed output and `fill_writer(F)` takes B's bytes into the same file and inode, verified by
 `poll_verify`. Phase 2 uses it there instead of a copy.
 
-Phases: 1 (this) the design, the scenarios and their baseline; 2 the splice on the progressive
-path (every row above; macOS and the non-persistent Linux cases), then on the persistent path
-(`abandon_tail`). OPEN ITEMs: phase 2 is not implemented yet (every row above still fails over and
-downloads B whole, with nothing of A fetched twice); a compressed A's packed bytes past its first hole are
+Phases: 1 the design, the scenarios and their baseline; 2a the splice on the progressive path
+from a stored B (done: `failcont_hpstore`, `failcont_aesalt`, `failcont_m3store`,
+`failcont_rar4last`); 2b the splice on the persistent
+path (`abandon_tail`: `failcont_paesstore`, `failcont_rar4last`); 2c a restartable compressed B
+(`failcont_paesm3`).
+
+How 2a runs: post-processing finds the dead volumes not repaired and, when the download has
+other copies, keeps the extraction thread instead of abandoning it (`direct_unpack_abandon_for_splice`).
+The volumes it waited on answer missing, so the session stops inside the member; the extraction
+copies the member's output to its frontier into the splice file (`splice_member`) and waits
+(`VolumeFeed::splice`). Post-processing takes the job back and runs a stream repair whose only
+target is that bare file (`run_splice`); the cross-pack session fills it through the one payload
+map and, once it is whole, checks it against the CRC32 the donor's member header records
+(`restartlend::member_crc`, keyed under RAR5 AES with the donor's password; `prove_whole`). Only a
+match moves the file into place as the directly unpacked member (a copy whose headers give no
+check, unread or keyed with a password it does not carry, leaves the check to the next copy's
+headers; the matching copy is recorded as an alt, `DupeLiveVideo=same:<id>`); post-processing then sets the par
+result to success ("verified the video spliced from an alt"). Any failure drops the file and
+A fails over as before. The splice belongs to A's own post-processing, before any failover: no
+copy waits on it, and a copy its fleet holds (`fleethold::hold_host` stops the held copy's
+extraction, which `has_active_dupe` does not count) never starts one; held while one waits, its
+extraction ends, the wait ends as cancelled and the splice file is dropped; a repair run already
+filling it stops at its next check (`direct_unpack_splice_dropped`), so a promoted backup is not
+kept waiting (`promotedbackupholes`). A splice file left by a crash keeps its copy from splicing
+again (it is created new); OPEN ITEM. OPEN ITEM: the frontier file is not kept for a held
+copy that is released again later; it extracts from its start then.
+
+OPEN ITEMs: rows not marked done still fail over and download B whole, with nothing of A fetched
+twice; a RAR 1.5-4 A with a dead last volume first borrows that volume for the container route,
+which stops at the volume in front of it (its lost end block is not rebuilt: zipfast, RAR 1.5-4
+header rebuild), so those bytes are fetched before the splice; a compressed A's decoder emits its output every 4 MiB (zipfast rar5 `FLUSH_EVERY`) and
+drops what it decoded since when the data stops, so its frontier lags its packed bytes by up to
+that much (zipfast: emit the output decoded up to the stop, short of any pending filter); the
+splice restores one file: it is refused when the alt's set holds other files too, but a download
+whose lost volumes hold files after the video that the alt does not pack is not told apart (the
+lost headers are the only record of them); the keyed-CRC check (hash key derived from the alt's
+password, CRC32 tweaked) is glue around zipfast's crypto in RustyGet (zipfast: a member-checks
+helper that takes the output's CRC32 and the password); a compressed A's packed bytes past its first hole are
 not used (zipfast `FeedDecoder` can skip a RAR5 hole with held output, `fill_lost`, not wired
 into direct unpack); zipfast: a restart for 7zAES over LZMA2 and for RAR 1.5-4 LZ blocks that
 start new tables.

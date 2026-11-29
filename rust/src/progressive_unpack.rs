@@ -142,6 +142,190 @@ pub trait VolumeFeed: Send + 'static {
     fn urge(&mut self, _path: &Path, _offset: u64) {}
     /// As [`VolumeFeed::urge`], for the whole volume (its headers could not be placed).
     fn urge_whole(&mut self, _path: &Path) {}
+    /// The download died inside member file `name` (`size` bytes) at `frontier`, and its
+    /// volumes cannot be rebuilt as its own container: the extraction wrote what it has into
+    /// the file `name` beside the volumes, `holes` (`offset`, `len`) still missing (from the
+    /// frontier to the end, and any lost before it). Blocks (polling `is_cancelled`) while
+    /// another copy's video fills them (flip-continue). True once the file is whole and proven; a
+    /// feed that cannot splice says false.
+    fn splice(
+        &mut self,
+        _name: &[u8],
+        _size: u64,
+        _frontier: u64,
+        _holes: Vec<(u64, u64)>,
+        _is_cancelled: &mut dyn FnMut() -> bool,
+    ) -> bool {
+        false
+    }
+    /// Whether [`VolumeFeed::splice`] would take a member now: only then is its output copied.
+    fn can_splice(&self) -> bool {
+        false
+    }
+    /// The member [`VolumeFeed::splice`] completed went into place (`placed`), or could not.
+    fn splice_placed(&mut self, _placed: bool) {}
+}
+
+/// Keeps what the extraction wrote of a member the download died in (flip-continue): its
+/// output is copied into a file of the member's size beside the volumes, which the feed has
+/// another copy's video complete (`VolumeFeed::splice`), and the completed file is moved into
+/// place. True when the member is in place; false leaves nothing behind.
+fn splice_member(
+    req: &Request<'_>,
+    feed: &Arc<Mutex<Box<dyn VolumeFeed>>>,
+    artifact: &mut Artifact,
+    member: &Member,
+    is_cancelled: &mut dyn FnMut() -> bool,
+    log_cb: &mut dyn FnMut(i32, &str),
+    published: &mut Outputs,
+) -> bool {
+    use std::io::{Seek, SeekFrom};
+    use std::os::unix::ffi::OsStrExt;
+    // Only a feed that gave its damaged volumes up for a splice takes one: nothing is copied
+    // for any other stop.
+    if !feed.lock().unwrap_or_else(|e| e.into_inner()).can_splice() {
+        return false;
+    }
+    let (Some(size), Some(dir)) = (artifact.size(), req.first_volume.parent()) else {
+        return false;
+    };
+    let frontier = artifact.produced_extent();
+    let Some(base) = member.name.rsplit(|&b| b == b'/' || b == b'\\').next().filter(|b| !b.is_empty())
+    else {
+        return false;
+    };
+    if frontier == 0 || frontier >= size || member.meta.is_dir {
+        return false;
+    }
+    let Ok(rel) = zipfast::path::sanitize(&String::from_utf8_lossy(&member.name), false) else {
+        return false;
+    };
+    log_cb(
+        4,
+        &format!(
+            "Unrar: {} stopped at {frontier} of {size} bytes; offering it to be completed from another copy",
+            String::from_utf8_lossy(&member.name)
+        ),
+    );
+    let path = dir.join(std::ffi::OsStr::from_bytes(base));
+    let Ok(mut out) = std::fs::OpenOptions::new().write(true).create_new(true).open(&path) else {
+        return false;
+    };
+    let mut holes: Vec<(u64, u64)> = Vec::new();
+    let mut buf = vec![0u8; 1 << 20];
+    let mut at = 0u64;
+    let copied = (|| -> Option<()> {
+        out.set_len(size).ok()?;
+        while at < frontier {
+            if is_cancelled() {
+                return None;
+            }
+            let want = (frontier - at).min(buf.len() as u64) as usize;
+            match artifact.read_at(at, &mut buf[..want]).ok()? {
+                ArtifactRead::Filled { count } if count > 0 => {
+                    out.seek(SeekFrom::Start(at)).ok()?;
+                    out.write_all(&buf[..count]).ok()?;
+                    at += count as u64;
+                }
+                ArtifactRead::Hole { len } if len > 0 => {
+                    let len = len.min(frontier - at);
+                    holes.push((at, len));
+                    at += len;
+                }
+                _ => return None,
+            }
+        }
+        out.sync_data().ok()
+    })();
+    drop(out);
+    let _ = artifact.discard();
+    if copied.is_none() {
+        let _ = std::fs::remove_file(&path);
+        return false;
+    }
+    holes.push((frontier, size - frontier));
+    log_cb(
+        2,
+        &format!(
+            "Unrar: keeping the {frontier} bytes of {} extracted before the download died; asking another copy for the rest",
+            String::from_utf8_lossy(&member.name)
+        ),
+    );
+    let filled = feed
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .splice(base, size, frontier, holes, is_cancelled);
+    // Unpacked into the download's own folder, a top-level member's splice file already sits
+    // at its name (created new: nothing was there before it).
+    let in_place = req.dest.join(&rel) == path;
+    if filled && in_place {
+        if let Ok(f) = std::fs::OpenOptions::new().write(true).open(&path) {
+            apply_meta(&f, member.meta);
+        }
+        published.push((member.name.clone(), member.occurrence, path.clone()));
+        feed.lock().unwrap_or_else(|e| e.into_inner()).splice_placed(true);
+        return true;
+    }
+    let placed = filled
+        && match place_file(&path, req.dest, &rel, req.overwrite, member.meta) {
+            Ok(Some(target)) => {
+                published.push((member.name.clone(), member.occurrence, target));
+                true
+            }
+            // skip mode, the name taken: the file there stays
+            Ok(None) => true,
+            Err(f) => {
+                log_cb(1, &format!("Unrar: {f}"));
+                false
+            }
+        };
+    let _ = std::fs::remove_file(&path);
+    feed.lock().unwrap_or_else(|e| e.into_inner()).splice_placed(placed);
+    placed
+}
+
+/// Moves the finished file `src` into place as member `rel` under `dest`, by the overwrite
+/// mode's name rules and with the member's mode, as [`copy_artifact`] does: copied into a unique
+/// sibling first and renamed, so no partial file is ever visible under the member's name.
+fn place_file(
+    src: &Path,
+    dest: &Path,
+    rel: &Path,
+    overwrite: Overwrite,
+    meta: MemberMeta,
+) -> Result<Option<PathBuf>, Failure> {
+    let mut target = dest.join(rel);
+    let taken = |p: &Path| std::fs::symlink_metadata(p).is_ok();
+    match overwrite {
+        Overwrite::Skip if taken(&target) => return Ok(None),
+        Overwrite::Rename if taken(&target) => target = free_name(&target, &taken),
+        _ => {}
+    }
+    let target = target.as_path();
+    let io = |e: std::io::Error| Failure::Other(format!("cannot write {}: {e}", target.display()));
+    if let Some(parent_rel) = rel.parent().filter(|p| !p.as_os_str().is_empty()) {
+        crate::archive_native::create_dir_all_no_follow(dest, parent_rel)
+            .map_err(|e| Failure::Other(format!("cannot create {}: {e}", parent_rel.display())))?;
+    } else {
+        std::fs::create_dir_all(dest).map_err(io)?;
+    }
+    let (tmp, mut out) = create_unique_sibling(target).map_err(io)?;
+    let copied = std::fs::File::open(src)
+        .and_then(|mut f| std::io::copy(&mut f, &mut out))
+        .and_then(|_| out.flush());
+    if let Err(e) = copied {
+        drop(out);
+        let _ = std::fs::remove_file(&tmp);
+        return Err(io(e));
+    }
+    apply_meta(&out, meta);
+    let renamed = std::fs::rename(&tmp, target);
+    drop(out);
+    if let Err(e) = renamed {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(io(e));
+    }
+    Ok(Some(target.to_path_buf()))
 }
 
 /// Volume bytes at the start and end that may hold archive headers, for a volume whose headers
@@ -1095,6 +1279,13 @@ where
                         failure, artifact, ..
                     } => {
                         if let Some(mut a) = artifact {
+                            // As at a session's end: another copy's video may complete it.
+                            if !is_unsupported(&failure)
+                                && splice_member(req, &feed, &mut a, &member, is_cancelled, &mut *log_cb, &mut published)
+                            {
+                                summary.files += 1;
+                                continue;
+                            }
                             let _ = a.discard();
                         }
                         if is_unsupported(&failure) {
@@ -1199,6 +1390,19 @@ where
                 failure, artifact, ..
             } => {
                 if let Some(mut a) = artifact {
+                    // A dead volume ended it inside a member (missing, or read with its holes):
+                    // another copy's video may complete that member from where the extraction
+                    // stopped (flip-continue). Only a feed that gave the volumes up for that
+                    // splices; the whole-file check refuses an output damaged before it.
+                    let member = a.member().and_then(|m| names.remove(&m));
+                    if !is_unsupported(&failure)
+                        && member.as_ref().is_some_and(|m| {
+                            splice_member(req, &feed, &mut a, m, is_cancelled, &mut *log_cb, &mut published)
+                        })
+                    {
+                        summary.files += 1;
+                        break;
+                    }
                     let _ = a.discard();
                 }
                 if is_unsupported(&failure) {

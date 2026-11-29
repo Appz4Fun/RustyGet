@@ -514,6 +514,15 @@ fn backup_can_lend(
 /// borrowed: `borrowed` dead volumes, or bytes put back otherwise (`recovered`: lent by a
 /// duplicate, or a volume end rebuilt from a sibling volume) that par2 cannot tell from damage
 /// or could not check (its own par2 files damaged).
+/// Whether a direct unpack that stopped at volumes the repair could not rebuild may keep its
+/// output and have another copy's video complete it (flip-continue): the download has copies to
+/// borrow from. The splice runs in the download's own post-processing, before any failover; a
+/// copy held by its fleet meanwhile has its extraction stopped, which drops the splice (the
+/// extraction's wait ends as cancelled) and holds nothing up.
+fn splice_possible(opts: &crate::queuesubsys_host::GlobalOptsSnap, nzb: &crate::queuesubsys_host::NzbSnap) -> bool {
+    opts.dupe_article_fallback >= crate::queuesubsys_host::DAF_STREAM && !nzb.dupe_key.is_empty()
+}
+
 fn damage_is_borrowed_volumes(
     files: &[crate::queuesubsys_host::CompletedFileSnap],
     extracted: &[Vec<u8>],
@@ -1990,6 +1999,22 @@ impl NzbgetRsPrePostProcessor {
         let jobs = self.active_jobs.lock().unwrap().clone();
         for job_ptr in jobs {
             let nzb = host.nzb_snap(job_ptr, false);
+            // Direct unpack kept its output of the member the download died in and waits for
+            // another copy's video to complete it (flip-continue): post-processing runs the repair
+            // that fills it.
+            if nzb.post_info_ptr.is_some() && crate::postproc::direct_unpack_splice_pending(nzb.id) {
+                let ps = host.post_snap(nzb.post_info_ptr);
+                if ps.working && !ps.deleted && !ps.has_post_thread {
+                    let mut msg = b"Direct unpack for ".to_vec();
+                    msg.extend_from_slice(&nzb.name);
+                    msg.extend_from_slice(
+                        b" kept what it extracted; post-processing completes it from another copy",
+                    );
+                    host.nzb_print_message(job_ptr, MK_INFO, &msg);
+                    host.post_set_int(nzb.post_info_ptr, POST_INT_WORKING, 0);
+                }
+                continue;
+            }
             if nzb.post_info_ptr.is_none()
                 || !nzb.has_unpack_thread
                 || nzb.has_live_repair_thread
@@ -2525,6 +2550,21 @@ impl NzbgetRsPrePostProcessor {
             }
         }
 
+        if crate::postproc::direct_unpack_splice_pending(nzb.id) {
+            // Direct unpack kept its output of the member the download died in (flip-continue):
+            // the repair stage completes it from another copy's video.
+            self.enter_stage(host, post_ptr, PostStage::StreamRepairing);
+            host.post_controller_start_job(post_ptr, CTRL_STREAM_REPAIR);
+            return;
+        }
+        if nzb.direct_unpack_status == DirectUnpackStatus::Running
+            && crate::postproc::direct_unpack_has_splice(nzb.id)
+            && !crate::postproc::direct_unpack_awaiting_repair(nzb.id)
+        {
+            // The spliced member is going into place: wait for direct unpack to end.
+            host.post_set_int(post_ptr, crate::queuesubsys_host::POST_INT_WORKING, 1);
+            return;
+        }
         if crate::postproc::direct_unpack_awaiting_repair(nzb.id) {
             // Direct unpack paused at a damaged volume and the repair stages are over: let it
             // continue from where it stopped (or give up when the repair failed), then come back.
@@ -2557,9 +2597,43 @@ impl NzbgetRsPrePostProcessor {
             host.post_set_int(post_ptr, crate::queuesubsys_host::POST_INT_WORKING, 1);
             if repaired || stand_ins_only {
                 crate::postproc::direct_unpack_release_all(nzb.id);
+            } else if splice_possible(&opts, &nzb)
+                // a copy its fleet holds is a donor: its extraction is stopped (`hold_host`)
+                && !crate::fleethold::is_held(host, nzb.ptr)
+            {
+                // Its volumes could not be rebuilt as its own container (encrypted, compressed):
+                // the extraction keeps what it wrote and another copy's video completes the
+                // member it stopped in, instead of the backup being downloaded whole.
+                let mut msg = b"Keeping what direct unpack extracted of ".to_vec();
+                msg.extend_from_slice(&nzb.name);
+                msg.extend_from_slice(b" to complete it from another copy's video");
+                host.nzb_print_message(nzb.ptr, MK_INFO, &msg);
+                crate::postproc::direct_unpack_abandon_for_splice(nzb.id);
             } else {
                 crate::postproc::direct_unpack_abandon(nzb.id);
             }
+            return;
+        }
+
+        if nzb.direct_unpack_status == DirectUnpackStatus::Failure {
+            // a member placed by a splice before the extraction failed elsewhere vouches for
+            // nothing: its mark goes
+            let _ = crate::postproc::take_direct_unpack_spliced(nzb.id);
+        }
+        if nzb.direct_unpack_status == DirectUnpackStatus::Success
+            && matches!(nzb.par_status, NzbParStatus::Failure | NzbParStatus::RepairPossible)
+            && crate::postproc::take_direct_unpack_spliced(nzb.id)
+        {
+            // The dead volumes stay damaged, but the member direct unpack stopped in was
+            // completed from an alt's video and matched the CRC32 the alt records.
+            let mut msg = b"Direct unpack of ".to_vec();
+            msg.extend_from_slice(&nzb.name);
+            msg.extend_from_slice(
+                b" verified the video spliced from an alt: par-check result set to success",
+            );
+            host.nzb_print_message(nzb.ptr, MK_INFO, &msg);
+            host.nzb_set_par_status(nzb.ptr, NzbParStatus::Success);
+            host.nzb_set_int(nzb.ptr, NZB_INT_CHANGED, 1);
             return;
         }
 

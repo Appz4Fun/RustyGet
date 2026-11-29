@@ -10411,6 +10411,13 @@ pub struct CrossPackRepairSession {
     /// Whether the donor of the last [`Self::process_donor`] call holds its media payload
     /// compressed, which only decompression can lend from (see [`Self::donor_compressed`]).
     donor_compressed: bool,
+    /// The target is direct unpack's output completed with another copy's video (flip-continue,
+    /// [`Self::set_whole_proof`]): once whole, it must match the CRC32 the donor's member
+    /// records for its output.
+    whole_proof: bool,
+    /// The outcome of that check: `Some(true)` matched, `Some(false)` differed or could not be
+    /// made.
+    whole_proven: Option<bool>,
     /// Set by `exec_lzma2_raw_repair` when the 7z it probed has no raw chunks at all.
     lzma2_compressed_throughout: bool,
     /// The last raw-LZMA2 attempt read a 7z header whose inner file has another size than the
@@ -10667,6 +10674,8 @@ impl CrossPackRepairSession {
             donor_differed: false,
             video_confirmed: false,
             donor_compressed: false,
+            whole_proof: false,
+            whole_proven: None,
             lzma2_compressed_throughout: false,
             lzma2_other_size: false,
             media_repair_set: None,
@@ -10874,6 +10883,18 @@ impl CrossPackRepairSession {
     /// True when the donor of the last [`Self::process_donor`] call ran without decompression
     /// and holds its media payload compressed (a zip or RAR not stored, or a 7z whose LZMA2 data
     /// has no raw chunks): its bytes cannot be lent until it is decompressed.
+    /// Has the target, once whole, checked against the CRC32 of the donor's member (see
+    /// [`Self::whole_proven`]).
+    pub fn set_whole_proof(&mut self, on: bool) {
+        self.whole_proof = on;
+    }
+
+    /// Whether the whole target matched the CRC32 its donor's member records; None while no
+    /// donor completed it.
+    pub fn whole_proven(&self) -> Option<bool> {
+        self.whole_proven
+    }
+
     pub fn donor_compressed(&self) -> bool {
         self.donor_compressed
     }
@@ -11518,6 +11539,46 @@ impl CrossPackRepairSession {
         }
         self.rebuild_container_tails(&env_cell);
         self.finish_dead_fills(&env_cell);
+        if let (true, None, Some(media), Some(target)) =
+            (self.whole_proof, self.whole_proven, donor_media, target_media)
+        {
+            if self.repair_sets[target].inner_holes.is_empty() {
+                let verdict = self.prove_whole(
+                    target,
+                    &donor_members,
+                    &donor_sets[media],
+                    &donor_sources,
+                    donor_password,
+                    &env_cell,
+                );
+                let mut msg = b"Whole-file check of the video completed from ".to_vec();
+                msg.extend_from_slice(donor_info_name);
+                match &verdict {
+                    Ok(Ok(())) => msg.extend_from_slice(b": its CRC32 matches the member of the alt"),
+                    Ok(Err(why)) => {
+                        msg.extend_from_slice(b" failed: ");
+                        msg.extend_from_slice(why.as_bytes());
+                    }
+                    // no verdict from this copy: another one's headers may give it
+                    Err(why) => {
+                        msg.extend_from_slice(b": no check from this copy (");
+                        msg.extend_from_slice(why.as_bytes());
+                        msg.extend_from_slice(b")");
+                    }
+                }
+                env_cell.borrow_mut().emit_message_bytes(
+                    if matches!(verdict, Ok(Ok(()))) {
+                        TargetMessageKind::Info
+                    } else {
+                        TargetMessageKind::Warning
+                    },
+                    &msg,
+                );
+                if let Ok(v) = verdict {
+                    self.whole_proven = Some(v.is_ok());
+                }
+            }
+        }
         let article_use = donor_sources.take_article_use();
         if article_use.total_fetched() > 0 {
             // Worded without "from duplicate <name>": tests count that phrase as a repair.
@@ -11528,6 +11589,100 @@ impl CrossPackRepairSession {
             env_cell
                 .borrow_mut()
                 .emit_message_bytes(TargetMessageKind::Info, &msg);
+        }
+    }
+
+    /// Checks the whole video of repair set `target` against the CRC32 the member of `donor_set`
+    /// records for its output ([`crate::restartlend::member_crc`], from the donor's headers).
+    /// `Err`: this copy gives no verdict (its headers unread, no CRC32, a keyed one without its
+    /// password); `Ok(Err)`: refused (it differs, or the copy's set holds other files, which the
+    /// download's dead volumes may hold too and a splice of one file does not restore).
+    #[allow(clippy::too_many_arguments)]
+    fn prove_whole(
+        &mut self,
+        target: usize,
+        donor_members: &[SetMember],
+        donor_set: &MemberSet,
+        donor_sources: &DonorSetSources<'_, '_>,
+        donor_password: &[u8],
+        env_cell: &std::cell::RefCell<&mut dyn CrossPackDonorEnv>,
+    ) -> Result<Result<(), String>, String> {
+        let target_map = self.repair_sets[target]
+            .map
+            .clone()
+            .ok_or_else(|| "the download's video is not mapped".to_string())?;
+        let size = u64::try_from(target_map.inner_size()).unwrap_or(0);
+        let sizes: Vec<u64> = donor_set
+            .members
+            .iter()
+            .map(|&m| donor_members.get(m as usize).map_or(0, |d| u64::try_from(d.size).unwrap_or(0)))
+            .collect();
+        let first_name = donor_members
+            .get(donor_set.members[0] as usize)
+            .map(|d| d.name.clone())
+            .unwrap_or_default();
+        let password =
+            (!donor_password.is_empty()).then(|| String::from_utf8_lossy(donor_password).into_owned());
+        let mut read = |volume: u32, offset: u64, buf: &mut [u8]| -> bool {
+            let (Some(&member), Ok(offset)) = (donor_set.members.get(volume as usize), i64::try_from(offset))
+            else {
+                return false;
+            };
+            donor_sources
+                .get_source(member)
+                .is_some_and(|s| s.read(offset, buf).is_ok())
+        };
+        let mut prefetch = |ranges: &[(u32, u64, u64)]| {
+            let by_member: Vec<(i32, Vec<(i64, i64)>)> = ranges
+                .iter()
+                .filter_map(|&(v, o, l)| Some((*donor_set.members.get(v as usize)?, vec![(o as i64, l as i64)])))
+                .collect();
+            donor_sources.prefetch_member_ranges(&by_member);
+        };
+        donor_sources.set_fetch_budget(Some(8 + (donor_set.members.len() as i32) * 4));
+        let want = crate::restartlend::member_crc(
+            &mut crate::restartlend::Backup {
+                first_name: &first_name,
+                sizes: &sizes,
+                password: password.as_deref(),
+                read: &mut read,
+                prefetch: &mut prefetch,
+            },
+            size,
+        );
+        donor_sources.set_fetch_budget(None);
+        let want = want?;
+        if want.others > 0 {
+            return Ok(Err(format!(
+                "its set holds {} other file(s); the download's lost volumes may too",
+                want.others
+            )));
+        }
+        let mut adapter = DiskTargetFileSetAdapter {
+            files: &mut self.target_files,
+            members: &self.set_members,
+            env: env_cell,
+        };
+        let mut hasher = crc32fast::Hasher::new();
+        let mut buf = vec![0u8; 1 << 20];
+        let mut at = 0i64;
+        let total = target_map.inner_size();
+        while at < total {
+            let len = (total - at).min(buf.len() as i64);
+            for piece in target_map.map_from_inner(NzbgetRsByteRange { offset: at, size: len }) {
+                let n = usize::try_from(piece.size).map_err(|_| "a piece too large".to_string())?;
+                let dst = &mut buf[..n];
+                adapter
+                    .read_file(piece.member_index, piece.offset, dst)
+                    .map_err(|e| format!("the completed video could not be read: {e}"))?;
+                hasher.update(dst);
+            }
+            at += len;
+        }
+        if want.matches(hasher.finalize()) {
+            Ok(Ok(()))
+        } else {
+            Ok(Err("the completed video does not match the CRC32 of the copy's member".into()))
         }
     }
 

@@ -5654,6 +5654,16 @@ def _failcont(daemon, t, name, backup, die, fleet=False, twin_label='DupeCopyKin
         # past it is spliced into the output; the alt serves at most what lies past the frontier
         # plus its headers and a few articles (a restart: its search region), the primary is
         # never fetched twice and the movie is byte-identical
+        if primary == 'm3':
+            # OPEN ITEM (zipfast): a compressed member's decoder emits its output every 4 MiB
+            # (rar5 FLUSH_EVERY) and drops what it decoded since when the data stops, so the
+            # frontier lags the primary's packed bytes by up to that much
+            b_budget += 4 << 20
+        elif primary == 'rar4':
+            # OPEN ITEM (zipfast: RAR 1.5-4 header rebuild): the dead last volume is first
+            # borrowed for the container route, which cannot finish (the volume in front lost its
+            # end block); those bytes count once more before the splice reads them from memory
+            b_budget += int(donor_total * (1 - die))
         ok = (integ and winner == 'Primary' and a_again == 0 and b_again <= b_again_ok and failed_over == 0
               and used_direct == 1 and backup_unpacks == 0 and b_bytes <= b_budget
               and _grep_log(t, 'Spliced the video of Backup') >= 1)
@@ -6011,7 +6021,12 @@ def _rar5_volumes_args(inner_name, data, volume_size, args, workdir):
 # report its download ratio, see `_failcont`)
 # ('container': the dead volumes are rebuilt and the scenario checks what any continuing one
 # does; 'splice': the alt's video is spliced into the primary's output)
-FLIP_CONTINUE = {}
+FLIP_CONTINUE = {
+    'failcont_hpstore': 'splice',
+    'failcont_m3store': 'splice',
+    'failcont_aesalt': 'splice',
+    'failcont_rar4last': 'splice',
+}
 
 
 def scenario_failcont_paesstore(daemon, t):

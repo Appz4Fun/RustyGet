@@ -907,6 +907,8 @@ pub fn extract(
         if is_cancelled() {
             return Outcome::Declined("Aborted".into());
         }
+        // Asked before the volumes are looked at, as in the passes below.
+        let was_final = vols.feed.set_became_final();
         let ready = (0..req.set.volumes.len())
             .filter(|&i| matches!(vols.view(i), View::Ready { .. }))
             .count();
@@ -920,7 +922,7 @@ pub fn extract(
             match try_map(&mut vols, req.set, req.password) {
                 Ok(found) => break found,
                 Err(NoMap::Declined(why)) => return Outcome::Declined(why),
-                Err(NoMap::Later) if vols.feed.set_became_final() => {
+                Err(NoMap::Later) if was_final => {
                     return Outcome::Declined("its headers are not readable".into());
                 }
                 Err(NoMap::Later) => {
@@ -1155,6 +1157,7 @@ fn feed_members(
         if is_cancelled() {
             return fail(&members, &empties, "Aborted".into());
         }
+        let was_final = vols.feed.set_became_final();
         let mut progressed = false;
         let mut failure: Option<String> = None;
         for m in members.iter_mut().filter(|m| !m.done) {
@@ -1177,7 +1180,7 @@ fn feed_members(
         }
         if progressed {
             waiting.progressed();
-        } else if vols.feed.set_became_final() {
+        } else if was_final {
             // Every volume is on disk and none will change: what is still lost stays lost.
             let names: Vec<&str> = members
                 .iter()
@@ -1339,6 +1342,13 @@ fn join_live(
         if is_cancelled() {
             return fail("Aborted".into());
         }
+        // Whether the set is final is asked before its pieces are looked at, never after a pass
+        // that placed nothing: a repair releasing the last held piece during the pass makes the
+        // set final, and the pass had seen that piece still held (repairbudgetsplit soak
+        // 2026-11-29: the join failed as the cross-packing repair released its damaged pieces).
+        // A set final before the pass stays final, so a pass after it that placed nothing is
+        // the last word.
+        let was_final = vols.feed.set_became_final();
         let mut progressed = false;
         for k in 0..n {
             if placed[k] {
@@ -1397,7 +1407,7 @@ fn join_live(
         }
         if progressed {
             waiting.progressed();
-        } else if vols.feed.set_became_final() {
+        } else if was_final {
             let why = format!("Unrar: ERROR: {name} could not be joined from its pieces");
             log(1, &why);
             return fail(why);

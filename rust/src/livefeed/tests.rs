@@ -418,6 +418,95 @@ fn a_hole_in_a_stored_member_is_read_past_and_filled_after_its_repair() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A repair that releases the last held piece while a pass looks at the pieces makes the set
+/// final after the pass saw the piece held: the join looks again instead of failing
+/// (repairbudgetsplit soak 2026-11-29: "movie.mkv could not be joined from its pieces").
+#[test]
+fn a_piece_released_during_a_pass_is_joined_not_failed() {
+    let dir = scratch("split-release");
+    let movie = payload(1_000_000, 5);
+    let pieces: Vec<(String, Vec<u8>)> = movie
+        .chunks(250_000)
+        .enumerate()
+        .map(|(i, c)| (format!("movie.mkv.{:03}", i + 1), c.to_vec()))
+        .collect();
+    let dl = dir.join("dl");
+    for (n, d) in &pieces {
+        std::fs::write(dl.join(n), d).unwrap();
+    }
+    let set = live_set(
+        b"movie.mkv.001",
+        &pieces
+            .iter()
+            .map(|(n, _)| n.as_bytes().to_vec())
+            .collect::<Vec<_>>(),
+    )
+    .unwrap();
+    let damaged = dl.join("movie.mkv.002");
+    let mut lost = pieces[1].1.clone();
+    lost[50_000..60_000].fill(0);
+    std::fs::write(&damaged, &lost).unwrap();
+    struct ReleasedMidPass {
+        inner: DiskFeed,
+        asked: usize,
+        repaired: Vec<u8>,
+        path: PathBuf,
+    }
+    impl VolumeFeed for ReleasedMidPass {
+        fn volume(&mut self, path: &Path) -> VolumeView {
+            let view = self.inner.volume(path);
+            if path == self.path {
+                self.asked += 1;
+                // The second pass (the first that places nothing) sees the piece held; the
+                // repair finishes right after.
+                if self.asked == 2 {
+                    std::fs::write(&self.path, &self.repaired).unwrap();
+                    self.inner.damaged.clear();
+                }
+            }
+            view
+        }
+        fn download_finished(&self) -> bool {
+            true
+        }
+        fn set_became_final(&self) -> bool {
+            self.inner.set_became_final()
+        }
+    }
+    let mut feed = ReleasedMidPass {
+        inner: DiskFeed {
+            finished: Arc::new(AtomicBool::new(true)),
+            damaged: vec![(damaged.clone(), vec![(50_000, 10_000)])],
+        },
+        asked: 0,
+        repaired: pieces[1].1.clone(),
+        path: damaged,
+    };
+    let dest = dir.join("out");
+    let req = Request {
+        dir: &dl,
+        set: &set,
+        password: "",
+    };
+    let mut lines = Vec::new();
+    let outcome = extract(
+        &req,
+        &mut feed,
+        &mut || Some((dest.clone(), None)),
+        &mut |_, m| lines.push(m.to_string()),
+        &mut || false,
+        &|_| {},
+        &|| {},
+    );
+    assert!(feed.asked >= 3, "the released piece was looked at again: {}", feed.asked);
+    assert!(
+        matches!(outcome, Outcome::Done { files: 1, .. }),
+        "{outcome:?} {lines:?}"
+    );
+    assert_eq!(std::fs::read(dest.join("movie.mkv")).unwrap(), movie);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn a_split_numbered_from_zero_is_left_to_post_processing() {
     let all = names(&["m.mkv.000", "m.mkv.001", "m.mkv.002"]);

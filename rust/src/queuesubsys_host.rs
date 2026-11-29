@@ -1520,6 +1520,16 @@ impl QueueSubsysHost {
         }
     }
 
+    /// The download of `nzb_ptr` ended with its direct rename still running and its
+    /// probes discarded: [`crate::prepost::NzbgetRsPrePostProcessor::download_ended_renaming`].
+    pub fn prepost_download_ended_renaming(&self, dq_ptr: usize, nzb_ptr: NzbRef) {
+        if self.use_active {
+            if let Some(pp) = crate::ffi::active_prepost() {
+                pp.download_ended_renaming(self, dq_ptr, nzb_ptr);
+            }
+        }
+    }
+
     pub fn stream_repair_start_live(&self, nzb_ptr: NzbRef) {
         if nzb_ptr.is_none() {
             return;

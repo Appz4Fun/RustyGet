@@ -5661,7 +5661,23 @@ impl NzbgetRsQueueCoordinator {
                 host.dq_save_changed(dq_ptr);
             }
         } else if next_n_ad == 0 {
-            host.prepost_check_download_completed(dq_ptr, nzb.ptr);
+            let ended = host.nzb_snap(nzb.ptr, false);
+            if ended.direct_rename_status == DirectRenameStatus::Running
+                && !ended.deleting
+                && ended.is_download_completed
+            {
+                // The last article in flight was direct rename's probe of a paused par2
+                // file (its first article), fetched after every other file had completed:
+                // no file completes now, so the end of the download was never noticed while
+                // the rename waited (a first article under 16 KiB of a file of several never
+                // gives the hash it waits for), and the job sat in the queue for good
+                // (farm fleetparskiprestart, soak 20261129T181847Z). As a completed file does
+                // (`delete_file_info`), the probes are discarded and the download completes.
+                self.discard_direct_rename(host, &host.opts(), nzb.ptr);
+                host.prepost_download_ended_renaming(dq_ptr, nzb.ptr);
+            } else {
+                host.prepost_check_download_completed(dq_ptr, nzb.ptr);
+            }
         }
     }
 

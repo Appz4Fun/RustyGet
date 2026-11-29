@@ -1586,6 +1586,50 @@ impl NzbgetRsPrePostProcessor {
         }
     }
 
+    /// The last article in flight of `nzb_ptr` ended without completing its file while
+    /// its direct rename still ran (the queue coordinator discarded the rename's probes):
+    /// the download ended as when its last file completes
+    /// ([`Self::download_queue_update`], `ASPECT_FILE_COMPLETED`), only no file did.
+    pub(crate) fn download_ended_renaming(
+        &self,
+        host: &crate::queuesubsys_host::QueueSubsysHost,
+        dq_ptr: usize,
+        nzb_ptr: NzbRef,
+    ) {
+        use crate::queuesubsys_host::MK_INFO;
+
+        if host.prepost_is_stopped(self.owner) {
+            return;
+        }
+        let nzb = host.nzb_snap(nzb_ptr, false);
+        let downloaded = match classify_file_event(
+            true,
+            false,
+            false,
+            nzb.delete_status,
+            nzb.has_post_info,
+            nzb.is_download_completed,
+            nzb.is_download_completed_strict,
+        ) {
+            1 => true,
+            2 => false,
+            _ => return,
+        };
+        let mut msg = b"Collection ".to_vec();
+        msg.extend_from_slice(&nzb.name);
+        msg.extend_from_slice(if downloaded {
+            b" completely downloaded".as_slice()
+        } else {
+            b" deleted from queue".as_slice()
+        });
+        host.nzb_print_message(nzb_ptr, MK_INFO, &msg);
+        if downloaded {
+            self.nzb_downloaded(host, dq_ptr, nzb_ptr);
+        } else {
+            self.nzb_deleted(host, dq_ptr, nzb_ptr);
+        }
+    }
+
     pub(crate) fn check_download_completed(
         &self,
         host: &crate::queuesubsys_host::QueueSubsysHost,

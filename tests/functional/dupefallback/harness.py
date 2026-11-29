@@ -951,8 +951,14 @@ class FakeNntp:
         # connection drops after every ``drop_every`` bodies (0: never)
         self.require_group = False
         self.drop_every = 0
-        # message-ids whose BODY sends half the article and then stalls (once each)
+        # message-ids whose BODY sends half the article and then stalls (once each);
+        # each stall appends {'mid', 'start', 'closed', 'lines'}: when the half
+        # article was sent, when the client closed the connection (None: not
+        # within 30 s) and the command lines it sent after the stall
         self.stall_ids = set()
+        self.stalls = []
+        # (message-id, time.monotonic()) of every whole article BODY sent
+        self.body_times = []
         self.no_group_replies = 0
         self.stats = 0
         self.bodies = 0
@@ -1010,11 +1016,34 @@ class FakeNntp:
                                 body = outer.bodies_by_id.get(mid) or FakeNntp.article(mid)
                                 self.wfile.write(('222 0 <%s>\r\n' % mid).encode() + body[:len(body) // 2])
                                 self.wfile.flush()
-                                time.sleep(30)
+                                stall = {'mid': mid, 'start': time.monotonic(), 'closed': None, 'lines': []}
+                                with outer.lock:
+                                    outer.stalls.append(stall)
+                                # a stalled server answers nothing (QUIT neither) but sees
+                                # what the client sends and when it closes
+                                pending = b''
+                                deadline = stall['start'] + 30
+                                while time.monotonic() < deadline:
+                                    self.request.settimeout(max(0.01, deadline - time.monotonic()))
+                                    try:
+                                        chunk = self.rfile.read1(4096)
+                                    except socket.timeout:
+                                        break
+                                    except OSError:
+                                        chunk = b''
+                                    if not chunk:
+                                        stall['closed'] = time.monotonic()
+                                        break
+                                    pending += chunk
+                                    while b'\n' in pending:
+                                        line_b, pending = pending.split(b'\n', 1)
+                                        stall['lines'].append(line_b.decode('latin1').strip())
                                 break
                             else:
                                 body = outer.bodies_by_id.get(mid) or FakeNntp.article(mid)
                                 self.wfile.write(('222 0 <%s>\r\n' % mid).encode() + body + b'.\r\n')
+                                with outer.lock:
+                                    outer.body_times.append((mid, time.monotonic()))
                                 bodies_sent += 1
                                 if outer.drop_every and bodies_sent % outer.drop_every == 0:
                                     # a reset (not a clean close): the client's next
@@ -13131,10 +13160,54 @@ def scenario_joingroupnogroups(daemon, t):
     return ('joingroupnogroups', ok, 'status=%s closed_logs=%d' % (status, _grep_log(t, 'Connection closed by remote host')))
 
 
+def scenario_renameprobelast(daemon, t):
+    """DirectRename=yes, ParCheck=auto: direct rename fetches the first article
+    of every file, the paused par2 volume's too. When that probe was the last
+    article in flight (every other file already complete) no file completed
+    after it, and with the rename still waiting (a volume of several articles
+    under 16 KiB gives no hash) the download never ended: the job sat in the
+    queue for good (farm fleetparskiprestart, soak 20261129T181847Z). Here the
+    volume's probe answers 2 s late, after the data and the index are done."""
+    data = _payload(200_000, 11316)
+    index = generators.par2_index([('Probe.part0.bin', data)], pad=0)
+    files = [('Probe.part0.bin', data, 100_000), ('Probe.par2', index, len(index)),
+             ('Probe.vol00+01.par2', index, len(index) // 4 + 1)]
+    listed = []
+    for n, (name, body, part) in enumerate(files):
+        parts = _yenc_parts(body, name, part)
+        ids = ['rp%d-%d@x' % (n, k) for k in range(len(parts))]
+        for mid, art in zip(ids, parts):
+            daemon.fake_nntp.bodies_by_id[mid] = art
+        daemon.fake_nntp.alive |= set(ids)
+        listed.append((name, ids, len(body)))
+    daemon.fake_nntp.delays = {'rp2-0@': 2.0}
+    api = daemon.wait_ready()
+    daemon.append(api, 'RelRP', _fake_nzb_files(listed).decode(), False, 'rp-key', 100)
+    try:
+        status = daemon.wait_history(api, 'RelRP', timeout=40)['Status']
+    except RuntimeError:
+        status = 'STUCK'
+    vol_articles = len(listed[2][1])
+    log = t.read_file('nzbget.log').decode(errors='replace')
+    probed = 'Downloading RelRP/Probe.vol00+01.par2 [1/%d]' % vol_articles in log
+    vol_done = len(re.findall(r'INFO\tSuccessfully downloaded RelRP/Probe\.vol00\+01\.par2', log))
+    ok = status.startswith('SUCCESS') and probed and vol_done == 0 and vol_articles > 1
+    return ('renameprobelast', ok, 'status=%s vol_probed=%s vol_downloads=%d vol_articles=%d' % (
+        status, probed, vol_done, vol_articles))
+
+
 def scenario_stallquit(daemon, t):
     """A server stalls in the middle of an article (ArticleTimeout=5): after
     the timeout the connection was closed with QUIT and waited for its answer
-    (7.6 s in all before, 6.1 s now). It's closed at once now."""
+    (7.6 s in all before, 6.1 s now). It's closed at once now.
+
+    The fake server sees the stalled connection itself: the client sends it
+    nothing (no QUIT), closes it within a second of the timeout and has the
+    article again within 1.5 s of the close. The whole job is timed loosely
+    (under two timeouts): its queueing, post-processing and the 0.5 s history
+    polling vary with the host's load (soak 20261129T213235Z: took=7.0 s on a
+    loaded host with the close on time)."""
+    timeout = 5
     ids = ['sq%d@x' % i for i in range(2)]
     for mid, body in zip(ids, _uu_parts(_payload(45 * 200, 11215), 'sq.bin', 2)):
         daemon.fake_nntp.bodies_by_id[mid] = body
@@ -13145,8 +13218,22 @@ def scenario_stallquit(daemon, t):
     daemon.append(api, 'RelSQ', _fake_nzb_ids(ids, 45 * 200, name='sq.bin').decode(), False, 'sq-key', 100)
     h = daemon.wait_history(api, 'RelSQ', timeout=90)
     took = time.time() - started
-    ok = h['Status'].startswith('SUCCESS') and took < 7
-    return ('stallquit', ok, 'status=%s took=%.1fs (one timeout is 5 s)' % (h['Status'], took))
+    stalls = list(daemon.fake_nntp.stalls)
+    stall = stalls[0] if len(stalls) == 1 else None
+    closed_after = stall['closed'] - stall['start'] if stall and stall['closed'] is not None else None
+    sent = stall['lines'] if stall else None
+    retried = next((at for mid, at in daemon.fake_nntp.body_times
+                    if mid == ids[0] and stall and stall['closed'] is not None and at >= stall['start']), None)
+    retry_after_close = retried - stall['closed'] if retried is not None else None
+    ok = (h['Status'].startswith('SUCCESS') and stall is not None and not sent
+          and closed_after is not None and timeout - 0.5 <= closed_after < timeout + 1
+          and retry_after_close is not None and retry_after_close < 1.5
+          and took < 2 * timeout)
+    detail = ('status=%s stalls=%d closed_after=%s sent_after_stall=%s retry_after_close=%s took=%.1fs '
+              '(one timeout is %d s)') % (
+        h['Status'], len(stalls), '%.2fs' % closed_after if closed_after is not None else 'never', sent,
+        '%.2fs' % retry_after_close if retry_after_close is not None else 'never', took, timeout)
+    return ('stallquit', ok, detail)
 
 
 def scenario_appendslashname(daemon, t):
@@ -18699,6 +18786,7 @@ SCENARIOS = {
     'joingroupreconnect': scenario_joingroupreconnect,
     'joingroupnogroups': scenario_joingroupnogroups,
     'stallquit': scenario_stallquit,
+    'renameprobelast': scenario_renameprobelast,
     'appendslashname': scenario_appendslashname,
     'parrenamebad': scenario_parrenamebad,
     'longnamedir': scenario_longnamedir,
@@ -19236,6 +19324,7 @@ SCENARIO_OPTIONS = {
     'parrenamebad': ['ParRename=yes', 'DirectRename=no', 'ParCheck=auto'],
     'joingroupreconnect': ['Server1.JoinGroup=yes', 'Server1.Connections=1', 'ArticleRetries=0', 'DirectWrite=no'],
     'joingroupnogroups': ['Server1.JoinGroup=yes', 'ArticleRetries=0', 'DirectWrite=no'],
+    'renameprobelast': ['DirectRename=yes', 'ParCheck=auto', 'ParRename=yes', 'DirectWrite=no', 'Server1.Connections=4'],
     'stallquit': ['ArticleTimeout=5', 'ArticleRetries=2', 'ArticleInterval=0', 'DirectWrite=no', 'Server1.Connections=1'],
     'directunpacksimple': ['Unpack=yes', 'DirectUnpack=yes', 'ParCheck=auto', 'ParRepair=yes', 'DupeCheck=no', 'KeepHistory=1'],
     'live7zsplit': ['Unpack=yes', 'DirectUnpack=yes', 'ParCheck=auto', 'ParRepair=yes', 'DupeCheck=no', 'KeepHistory=1', 'UnpackCleanupDisk=yes', 'DownloadRate=8000'],
@@ -19573,7 +19662,7 @@ SCENARIO_FIRST_FAIL_PROXY = {'recheckfailed': ((b'?5=', b'?10=', b'?15='),),
 # scenarios with a FakeNewznab indexer (DupeSearchUrl points to it)
 
 # scenarios with a FakeNntp news server in place of nserv
-SCENARIO_FAKE_NNTP = {'watchsearchedkey', 'fleetprimaryease', 'fleetleadlender', 'dropfleetasync', 'droppasswordlogs', 'dropdune', 'fleetnzbpassword', 'fleettimeoutunverified', 'watchfleet', 'watchforcepick', 'watchdeadpick', 'watchswap', 'watchborrow', 'watchswaptwin', 'uucache', 'stallquit', 'joingroupreconnect', 'joingroupnogroups', 'fleetparallel', 'fleetslowurlfirst', 'fleetwide', 'fleetsamekey', 'fleetscoremax', 'fleetmerged', 'fleetslowurl', 'fleetpaused', 'fleetmostlydead', 'fleetlarge', 'fleetcopy', 'fleetbusy', 'fleetdeadtwins', 'fleetfailover', 'fleetaddbackup', 'fleetresendslow', 'fleetresend', 'fleetallerror', 'fleetotherkey', 'fleetnokey', 'fleetdeadfirst', 'fleettwins', 'fleettimeout', 'fleetone', 'fleetnodupecheck', 'fleetkindorder', 'fleetkindsingle', 'fleetkindlater', 'fleetintake', 'fleetintakelater', 'fleetencryptedlast', 'fleetencryptedheadless', 'fleetlockedlast', 'fleetencryptedpassword', 'fleetkindslowcheck', 'fleettwinvolumes', 'fleetalldead', 'fleetshutdown'}
+SCENARIO_FAKE_NNTP = {'watchsearchedkey', 'fleetprimaryease', 'fleetleadlender', 'dropfleetasync', 'droppasswordlogs', 'dropdune', 'fleetnzbpassword', 'fleettimeoutunverified', 'watchfleet', 'watchforcepick', 'watchdeadpick', 'watchswap', 'watchborrow', 'watchswaptwin', 'uucache', 'stallquit', 'renameprobelast', 'joingroupreconnect', 'joingroupnogroups', 'fleetparallel', 'fleetslowurlfirst', 'fleetwide', 'fleetsamekey', 'fleetscoremax', 'fleetmerged', 'fleetslowurl', 'fleetpaused', 'fleetmostlydead', 'fleetlarge', 'fleetcopy', 'fleetbusy', 'fleetdeadtwins', 'fleetfailover', 'fleetaddbackup', 'fleetresendslow', 'fleetresend', 'fleetallerror', 'fleetotherkey', 'fleetnokey', 'fleetdeadfirst', 'fleettwins', 'fleettimeout', 'fleetone', 'fleetnodupecheck', 'fleetkindorder', 'fleetkindsingle', 'fleetkindlater', 'fleetintake', 'fleetintakelater', 'fleetencryptedlast', 'fleetencryptedheadless', 'fleetlockedlast', 'fleetencryptedpassword', 'fleetkindslowcheck', 'fleettwinvolumes', 'fleetalldead', 'fleetshutdown'}
 
 
 # --------------------------------------------------------------------------- #

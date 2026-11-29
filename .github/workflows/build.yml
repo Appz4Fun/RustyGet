@@ -31,13 +31,17 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - os: ubuntu-24.04
-            runs_on: [self-hosted, Linux, X64, ubuntu-24.04]
-          - os: ubuntu-24.04-arm
-            runs_on: [self-hosted, Linux, ARM64, ubuntu-24.04-arm]
-          - os: macos-15
-            runs_on: [self-hosted, macOS, ARM64, macos-15]
+        # The macOS leg runs on a self-hosted Mac, so a pull request gets it only
+        # when xbmc4lyfe opened it from this repository and is both the actor of
+        # the triggering event (the push, open or reopen) and the one who started
+        # this run (the PR opener alone stays xbmc4lyfe when someone else pushes
+        # to the branch or re-runs the job). Other pull requests still get both
+        # Linux legs, and `build` below passes on those. push (main only),
+        # merge_group and workflow_dispatch need write access.
+        # Defense in depth only: a pull request runs its own copy of this file and
+        # can delete the condition; the org rule that workflows of outside
+        # contributors need approval is the real gate.
+        include: ${{ fromJSON((github.event_name != 'pull_request' || (github.event.pull_request.user.login == 'xbmc4lyfe' && github.event.pull_request.head.repo.full_name == github.repository && github.actor == 'xbmc4lyfe' && github.triggering_actor == 'xbmc4lyfe')) && '[{"os":"ubuntu-24.04","runs_on":["self-hosted","Linux","X64","ubuntu-24.04"]},{"os":"ubuntu-24.04-arm","runs_on":["self-hosted","Linux","ARM64","ubuntu-24.04-arm"]},{"os":"macos-15","runs_on":["self-hosted","macOS","ARM64","macos-15"]}]' || '[{"os":"ubuntu-24.04","runs_on":["self-hosted","Linux","X64","ubuntu-24.04"]},{"os":"ubuntu-24.04-arm","runs_on":["self-hosted","Linux","ARM64","ubuntu-24.04-arm"]}]') }}
     runs-on: ${{ matrix.runs_on }}
     timeout-minutes: 60
     steps:

@@ -58,7 +58,14 @@ jobs:
       CRATES_READ_TOKEN: ${{ secrets.CRATES_READ_TOKEN }}
 
   apple-m:
-    if: contains(format(' {0} ', inputs.tiers || vars.RUSTYGET_ISA_TIERS), ' apple-m ')
+    # A self-hosted Mac: pull requests get it only when xbmc4lyfe opened them from
+    # this repository, triggered the event and started the run (see build.yml).
+    if: >-
+      contains(format(' {0} ', inputs.tiers || vars.RUSTYGET_ISA_TIERS), ' apple-m ') &&
+      (github.event_name != 'pull_request' ||
+       (github.event.pull_request.user.login == 'xbmc4lyfe' &&
+        github.event.pull_request.head.repo.full_name == github.repository &&
+        github.actor == 'xbmc4lyfe' && github.triggering_actor == 'xbmc4lyfe'))
     uses: ./.github/workflows/isa-tier.yml
     with:
       tier: apple-m

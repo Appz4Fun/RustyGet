@@ -1218,6 +1218,13 @@ impl QueueSubsysHost {
         }
     }
 
+    pub fn stat_meter_save_if_changed(&self) {
+        #[cfg(unix)]
+        if self.use_active {
+            crate::statmeter::save_active_statmeter_if_changed();
+        }
+    }
+
     pub fn stat_meter_interval_check(&self) {
         #[cfg(unix)]
         if self.use_active {

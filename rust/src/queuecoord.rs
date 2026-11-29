@@ -2976,6 +2976,10 @@ impl NzbgetRsQueueCoordinator {
         self.save_all_partial_state(host);
         self.save_queue_if_changed(host);
         self.save_all_file_state(host);
+        // The volume stats counted since the last interval check (at most a second's
+        // worth, or all of them for a daemon stopped within its first second of
+        // downloading) would otherwise be lost.
+        host.stat_meter_save_if_changed();
         // Saves run inline again; the queued ones reach the disk before the loop exits.
         drop(async_saves);
 

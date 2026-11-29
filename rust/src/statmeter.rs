@@ -979,6 +979,17 @@ mod runtime {
         }
     }
 
+    /// Saves the volume stats when they changed since the last save. The
+    /// once-a-second interval check saves them while the daemon runs; this
+    /// catches what was counted after the last tick before a stop (a fresh
+    /// daemon stopped within a second of its first download had no stats
+    /// file at all).
+    pub(crate) fn save_active_statmeter_if_changed() {
+        if active_statmeter().is_some_and(|sm| sm.stat_changed.load(Ordering::SeqCst)) {
+            save_active_statmeter();
+        }
+    }
+
     pub(crate) fn save_active_statmeter() {
         let Some(sm) = active_statmeter() else {
             return;
@@ -1696,7 +1707,7 @@ pub(crate) use runtime::{
     active_statmeter, add_speed_reading_active_statmeter, create_daemon_statmeter,
     enter_leave_standby_active_statmeter, init_daemon_statmeter, interval_check_active_statmeter,
     load_active_statmeter, log_active_statmeter_debug_info, nzbget_rs_statmeter_rpc,
-    save_active_statmeter, shutdown_daemon_statmeter,
+    save_active_statmeter, save_active_statmeter_if_changed, shutdown_daemon_statmeter,
 };
 #[cfg(all(unix, test))]
 pub(crate) use runtime::{

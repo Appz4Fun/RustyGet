@@ -169,6 +169,10 @@ pub struct NzbgetRsUrlCoord {
     wait_mu: Mutex<()>,
     wait_cv: Condvar,
     self_weak: Mutex<std::sync::Weak<NzbgetRsUrlCoord>>,
+    // Finished downloads still being handled (`on_webdl_status`): they already left `active`,
+    // but go on using their queue entry (the scan of the downloaded file) without the queue
+    // lock, so `wait_jobs` waits for them too: the queue is freed once it returns.
+    completing: std::sync::atomic::AtomicUsize,
 }
 
 impl Default for NzbgetRsUrlCoord {
@@ -256,6 +260,7 @@ impl NzbgetRsUrlCoord {
             wait_mu: Mutex::new(()),
             wait_cv: Condvar::new(),
             self_weak: Mutex::new(std::sync::Weak::new()),
+            completing: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
@@ -303,7 +308,7 @@ impl NzbgetRsUrlCoord {
             with_dq_guard(|_host, _dq_ptr| {
                 is_empty = self.active.lock().map(|g| g.is_empty()).unwrap_or(true);
             });
-            if is_empty {
+            if is_empty && self.completing.load(Ordering::SeqCst) == 0 {
                 break;
             }
             std::thread::sleep(Duration::from_millis(100));
@@ -500,9 +505,30 @@ impl NzbgetRsUrlCoord {
         let Some(host) = crate::ffi::queue_host() else {
             return;
         };
+        self.webdl_finished(&host, dl, nzb_ptr, status);
+    }
+
+    #[cfg(unix)]
+    fn webdl_finished(
+        &self,
+        host: &QueueSubsysHost,
+        dl: &crate::net::NzbgetRsWebDl,
+        nzb_ptr: NzbRef,
+        status: i32,
+    ) {
         if status != AD_FINISHED && status != AD_FAILED && status != AD_RETRY {
             return;
         }
+        // counted before the download leaves `active` (under the queue lock below), so
+        // `wait_jobs` always sees it in one of the two
+        struct Completing<'a>(&'a std::sync::atomic::AtomicUsize);
+        impl Drop for Completing<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+        self.completing.fetch_add(1, Ordering::SeqCst);
+        let _completing = Completing(&self.completing);
 
         url_emit_log(0, &[b"URL downloaded"]);
 
@@ -967,6 +993,60 @@ pub(crate) fn add_testserver_url_active(server_id: i32, url: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A finished URL download leaves the active list before its file is scanned; the scan
+    /// still uses the queue entry without the queue lock, so stopping (`wait_jobs`) must wait
+    /// for it before the queue (and with it the entry) is freed.
+    #[cfg(unix)]
+    #[test]
+    fn stopping_waits_for_a_finished_download_still_using_its_queue_entry() {
+        use crate::qqueue;
+        use crate::queuesubsys_host::{NK_URL, NZB_INT_KIND};
+        const ROUNDS: usize = 200;
+        let _s = qqueue::tests::serial();
+        qqueue::daemon_queue_init();
+        let host = QueueSubsysHost::active();
+        let uc = Arc::new(NzbgetRsUrlCoord::new());
+        for _ in 0..ROUNDS {
+            let (h, n) = qqueue::new_nzb_handle();
+            let url = NzbRef::from_addr(n);
+            host.nzb_set_int(url, NZB_INT_KIND, NK_URL);
+            host.nzb_set_str(url, crate::queuesubsys_host::NZB_STR_URL, b"http://127.0.0.1:9/a.nzb");
+            host.nzb_set_int(url, NZB_INT_ACTIVE_DOWNLOADS, 1);
+            host.nzb_set_url_status(url, UrlStatus::Running);
+            qqueue::with_current_locked(|dq| host.queue_insert_owned(dq, h, NzbRef::NONE, false));
+            unsafe { qqueue::free_nzb_handle(h) };
+            let dl = Arc::new(crate::net::NzbgetRsWebDl::new_configured(
+                b"http://127.0.0.1:9/a.nzb",
+                b"a",
+                b"/nonexistent-rustyget-test/a.nzb.tmp",
+                false,
+                false,
+                2,
+                None,
+                None,
+            ));
+            uc.active.lock().unwrap().push(ActiveUrlSlot {
+                dl: Arc::clone(&dl),
+                nzb_ptr: url,
+                category: Vec::new(),
+            });
+            let done = {
+                let uc = Arc::clone(&uc);
+                std::thread::spawn(move || {
+                    uc.webdl_finished(&QueueSubsysHost::active(), &dl, url, AD_FINISHED);
+                })
+            };
+            while !uc.active.lock().unwrap().is_empty() {
+                std::thread::yield_now();
+            }
+            uc.wait_jobs();
+            // what the shutdown does once the URL coordinator stopped: frees the queue
+            qqueue::with_current_locked(|dq| qqueue::queue_remove(dq, n));
+            done.join().unwrap();
+        }
+        qqueue::daemon_queue_final();
+    }
 
     fn param(name: &[u8], value: &[u8]) -> Dnzb {
         Dnzb::Param(name.to_vec(), value.to_vec())

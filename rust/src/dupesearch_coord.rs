@@ -1187,9 +1187,16 @@ pub fn fleet_leader_switchable(downloaded: i64, post_processing: bool, left: i64
 /// missing articles costs a borrow for every one of them, so it gives way to a
 /// healthy copy while it still downloads, is not post-processed, and most of
 /// it is still to come (as `queuecoord::WEAK_SWITCH_MAX_DONE_PERMILLE`).
+///
+/// Either way most of it must still be to come: a leader that has downloaded half its
+/// size or more keeps the lead even under the byte limit (soak r0019: a 118 MB 7z
+/// store copy with only a par2 file left was held for a stored RAR; it finished and
+/// succeeded anyway, and the RAR's 20 MB and its extraction were thrown away).
 pub fn weak_leader_switchable(weak: bool, downloaded: i64, total: i64, post_processing: bool, left: i64) -> bool {
-    fleet_leader_switchable(downloaded, post_processing, left)
-        || (weak && !post_processing && left > 0 && total > 0 && downloaded.saturating_mul(2) < total)
+    let most_to_come = total > 0 && downloaded.saturating_mul(2) < total;
+    let size_unknown = total <= 0;
+    (fleet_leader_switchable(downloaded, post_processing, left) && (most_to_come || size_unknown))
+        || (weak && !post_processing && left > 0 && most_to_come)
 }
 
 /// Whether the probe's findings may be written onto a fleet copy already in
@@ -9314,6 +9321,11 @@ mod tests {
         assert!(!weak_leader_switchable(false, 4 * gb, 74 * gb, false, gb), "healthy: the 512 MB limit");
         assert!(!weak_leader_switchable(true, 4 * gb, 74 * gb, true, gb), "never in post-processing");
         assert!(!weak_leader_switchable(true, 4 * gb, 74 * gb, false, 0), "nothing left");
+        let mb = 1024 * 1024;
+        // soak r0019: 117 of 118 MB in, one par2 file left: a healthy leader keeps the lead
+        assert!(!weak_leader_switchable(false, 117 * mb, 118 * mb, false, mb), "most of it came");
+        assert!(weak_leader_switchable(false, 40 * mb, 118 * mb, false, 78 * mb), "under half: it gives way");
+        assert!(weak_leader_switchable(false, 40 * mb, 0, false, mb), "size unknown: the byte limit alone");
     }
 
     /// fleetfailoverorder: the probe measures a percent; read as permille,

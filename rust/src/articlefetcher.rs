@@ -1579,6 +1579,12 @@ impl BatchFetcherPool {
         Self { host, state, batch, fetched_bytes }
     }
 
+    /// The counter of article bytes received: a watchdog sees donor bytes arrive
+    /// through it (its value drops when [`Self::take_fetched_bytes`] takes them).
+    pub fn fetched_counter(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.fetched_bytes)
+    }
+
     /// Article bytes received since the last call, and resets the count.
     pub fn take_fetched_bytes(&self) -> u64 {
         self.fetched_bytes.swap(0, Ordering::Relaxed)

@@ -1130,6 +1130,18 @@ pub fn pick_lead(views: &[LeadView], current: Option<(usize, u8)>) -> Option<usi
     }
 }
 
+/// Whether the first early primary (B1c) waits for the rest of the probe: a copy
+/// nothing can be borrowed into by range (`ease` 2 or more: compressed, encrypted or of an
+/// unknown packing) does not start while a copy whose kind probe found it borrowable
+/// (`pending_ease` 0 or 1) still waits for its health probe. On a fast link the
+/// first copy downloads past [`FLEET_SWITCH_MAX_BYTES`] before the easier one is
+/// measured and keeps the lead; with holes par2 cannot cover it then fails whole and
+/// the fleet downloads another copy (soak r0011: the RAR5 -m3 -hp copy probed first and
+/// led, r0013: the -m3 one; a stored copy took over only after each failed).
+pub fn early_lead_waits(ease: u8, pending_ease: Option<u8>) -> bool {
+    ease >= 2 && pending_ease.is_some_and(|p| p < 2)
+}
+
 /// A leader whose own probe measured at most this share alive (permille) is
 /// weak: it gives way to a healthy copy (see [`pick_lead`]).
 pub const WEAK_LEADER_PERMILLE: i32 = 900;
@@ -8328,13 +8340,29 @@ pub unsafe fn fleet_append(
                     let mut views: Vec<LeadView> = Vec::new();
                     let mut facts: BTreeMap<usize, (i32, crate::donorkind::Packing, DonorHealthResult, bool)> =
                         BTreeMap::new();
+                    // the easiest ease among copies whose kind is known and whose
+                    // health probe is still out ([`early_lead_waits`])
+                    let mut pending_ease: Option<u8> = None;
                     for (k, &i) in usable_ref.iter().enumerate() {
                         let cand = &candidates_ref[i];
                         let id = pre_added[i].load(Ordering::SeqCst);
-                        let (Some(&(h, cut)), Some(((_, packing, _), _))) = (
-                            health.get(&cand.index),
-                            kind_slots[k].lock().unwrap_or_else(|e| e.into_inner()).clone(),
-                        ) else {
+                        let kind = kind_slots[k].lock().unwrap_or_else(|e| e.into_inner()).clone();
+                        let (Some(&(h, cut)), Some(((_, packing, _), _))) = (health.get(&cand.index), kind.clone())
+                        else {
+                            if let (None, Some(((_, packing, _), _))) = (health.get(&cand.index), kind) {
+                                if id > 0 && !failed_leads.contains(&i) {
+                                    let pw = summary_password_known(&cand.summary);
+                                    let head = cand
+                                        .summary
+                                        .heads
+                                        .iter()
+                                        .max_by_key(|h| h.bytes)
+                                        .map(|h| h.name.as_slice())
+                                        .unwrap_or(&[]);
+                                    let ease = crate::donorkind::primary_ease(packing, head, pw);
+                                    pending_ease = Some(pending_ease.map_or(ease, |e| e.min(ease)));
+                                }
+                            }
                             continue;
                         };
                         if id <= 0 || failed_leads.contains(&i) {
@@ -8376,7 +8404,11 @@ pub unsafe fn fleet_append(
                         });
                         facts.insert(i, (id, packing, h, cut));
                     }
-                    if let Some(pick) = pick_lead(&views, leader.map(|(i, e, _)| (i, e))) {
+                    let pick = pick_lead(&views, leader.map(|(i, e, _)| (i, e))).filter(|&pick| {
+                        let ease = views.iter().find(|v| v.idx == pick).map_or(0, |v| v.ease);
+                        !(leader.is_none() && early_lead_waits(ease, pending_ease))
+                    });
+                    if let Some(pick) = pick {
                         let view = views.iter().find(|v| v.idx == pick).copied();
                         if let (Some(view), Some(&(id, packing, h, cut))) = (view, facts.get(&pick)) {
                             // the alive param is a percent, as every other copy's
@@ -9208,6 +9240,19 @@ mod tests {
         let v = |idx, healthy, ease, alive| LeadView { idx, healthy, ease, alive };
         // with the failed leader (0) left out, the next healthy copy leads
         assert_eq!(pick_lead(&[v(2, true, 3, 1000)], None), Some(2));
+    }
+
+    /// Soak r0011 and r0013: a compressed copy probed first does not lead while a
+    /// stored one awaits its health probe; it may lead once none is pending, and a
+    /// stored or bare copy never waits.
+    #[test]
+    fn a_compressed_copy_waits_for_a_stored_one_being_probed() {
+        assert!(early_lead_waits(3, Some(1)), "r0011: -m3 -hp against a stored RAR5");
+        assert!(early_lead_waits(2, Some(0)), "r0013: -m3 against a raw split");
+        assert!(!early_lead_waits(2, None), "nothing easier pending: it leads");
+        assert!(!early_lead_waits(3, Some(2)), "only harder or equal copies pending");
+        assert!(!early_lead_waits(1, Some(0)), "a stored copy leads at once");
+        assert!(!early_lead_waits(0, Some(0)));
     }
 
     /// Soak r0002: the stored copies probed 48 of 50 alive, the RAR5 -m3 -hp

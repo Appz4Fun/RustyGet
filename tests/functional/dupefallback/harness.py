@@ -2866,6 +2866,33 @@ def scenario_streamtooslow(daemon, t):
     return ('streamtooslow', ok, 'status=%s too_slow_logs=%d stalled_logs=%d' % (h['Status'], slow, stalled))
 
 
+def scenario_streamslowparfailed(daemon, t):
+    """Soak r0014: a slow borrow was stopped as "more than 3 times a download" of the
+    bytes still missing, which no server has; par2 had no blocks for them, so every copy
+    of a real release failed whole and the fleet downloaded each of them. Once par2 has
+    failed, stopping the borrow leaves only another whole copy, so the borrow is measured
+    against that and carries on. Here the primary (120 MB, par2 without recovery blocks)
+    misses 6 MB and its only duplicate answers each 250 kB request after 1 s. Its par2
+    cannot cover the damage, so the borrow is measured against the whole copy and
+    repairs the file."""
+    size, seg_primary, seg_donor = 120_000_000, 500_000, 250_000
+    data = _payload(size, 4747)
+    pp = _place_copy(t, 'spfA', data, 'file.mkv')
+    dp = _place_copy(t, 'spfB', data, 'file.mkv')
+    primary = build_nzb_with_par2(t, pp, 'SlowPF.mkv', data, seg_primary, set(range(20, 32)))
+    donor = build_nzb(dp, 'obf-spf.mkv', size, seg_donor, set())
+    api = daemon.wait_ready()
+    daemon.append(api, 'DonSPF', donor, True, 'spf-key', 50)
+    daemon.append(api, 'SlowPF', primary, False, 'spf-key', 100)
+    h = daemon.wait_history(api, 'SlowPF', timeout=600)
+    slow = _grep_log(t, 'more than 3 times a download at')
+    par_failed = _grep_log(t, 'Repair failed for SlowPF')
+    integ = _verify_output(t, data, '.mkv', dirs=(('main', 'dst'), ('main', 'inter')))
+    ok = h['Status'].startswith('SUCCESS') and integ and slow == 0 and daemon.proxy.delayed > 0
+    return ('streamslowparfailed', ok, 'status=%s too_slow_logs=%d par_failed_logs=%d integrity=%s delayed=%d'
+            % (h['Status'], slow, par_failed, integ, daemon.proxy.delayed))
+
+
 def scenario_streammaxrun(daemon, t):
     """Whatever its progress, a stream repair stops once it ran 5 times
     DupeStreamTimeout (Industry S04E02: a repair that never ended). The
@@ -17795,6 +17822,7 @@ SCENARIOS = {
     'streamtwinheads': scenario_streamtwinheads,
     'streamslowprogress': scenario_streamslowprogress,
     'streamtooslow': scenario_streamtooslow,
+    'streamslowparfailed': scenario_streamslowparfailed,
     'streammaxrun': scenario_streammaxrun,
     'streamstarved': scenario_streamstarved,
     'liveoverlap': scenario_liveoverlap,
@@ -18374,6 +18402,7 @@ SCENARIO_OPTIONS = {
     'healthlastarticle': ['DupeArticleFallback=stream', 'ParCheck=auto', 'HealthCheck=park', 'Server1.Connections=1'],
     'streamslowprogress': ['DupeArticleFallback=stream', 'ParCheck=auto', 'DupeStreamTimeout=5'],
     'streamtooslow': ['DupeArticleFallback=stream', 'ParCheck=auto', 'DupeStreamTimeout=5'],
+    'streamslowparfailed': ['DupeArticleFallback=stream', 'ParCheck=auto', 'DupeStreamTimeout=4'],
     'streammaxrun': ['DupeArticleFallback=stream', 'ParCheck=auto', 'DupeStreamTimeout=8'],
     'streamstarved': ['DupeArticleFallback=stream', 'ParCheck=auto', 'DupeStreamTimeout=5', 'Server1.Connections=2'],
     'streamtimeout': ['DupeArticleFallback=stream', 'ParCheck=auto', 'DupeStreamTimeout=5'],
@@ -18870,6 +18899,7 @@ SCENARIO_DELAY_PROXY = {'fleetbigqueue': [(b'-0-', 600.0)], 'dupausedunpack': [(
                         'streamtimeout': [(b'slowB/', 8.0)],
                         'streamslowprogress': [(b'slowA/', 2.0), (b'slowB/', 0.5)],
                         'streamtooslow': [(b'slowB/', 1.0), (b'warm/', 0.2)],
+                        'streamslowparfailed': [(b'spfB/', 1.0), (b'spfA/', 0.1)],
                         'streammaxrun': [(b'capA/', 2.0), (b'capB/', 1.0)]}
 
 # scenarios with a FirstFailNntpProxy in front of Server1: (message-id markers,)

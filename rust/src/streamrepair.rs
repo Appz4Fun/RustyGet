@@ -3715,11 +3715,24 @@ pub fn donor_calc_read_chunk(
 /// Evaluates a single watchdog tick in `StreamRepairController::StartWatchdog`.
 /// Updates `*out_new_progress` and `*out_reset_last_progress`, and returns `Some(reason)`
 /// when the watchdog should stop the stream-repair pass.
+///
+/// `fetching`: donor article bytes arrived since the last tick. A cross-packing pass
+/// credits what it recovered when a donor's wave is read, so a wave still arriving over
+/// a slow link is progress, not a stall (soak r0014: 35.6 MB fetched in 84 s, stopped
+/// at 60 s as "nothing recovered").
+///
+/// `alternative_bytes`: what the download must fetch instead when this pass stops. While
+/// par2 may still repair, that is about the bytes still missing (as many recovery
+/// blocks); once par2 has failed it is the next whole copy, so a slow borrow is still
+/// far cheaper than failing over (soak r0014: every copy's borrow was stopped because
+/// its 14.7 MB would take 61 s, then par2 had no blocks and each copy failed whole).
+/// 0 or less: the missing bytes.
 #[allow(clippy::too_many_arguments)]
 pub fn watchdog_eval_tick(
     progress_bytes: i64,
     prev_progress: i64,
     waiting: bool,
+    fetching: bool,
     materializing: i32,
     since_last_progress_sec: i64,
     since_begun_sec: i64,
@@ -3732,10 +3745,11 @@ pub fn watchdog_eval_tick(
     download_rate: i64,
     start_progress: i64,
     missing_bytes: i64,
+    alternative_bytes: i64,
     out_new_progress: &mut i64,
     out_reset_last_progress: &mut bool,
 ) -> Option<Vec<u8>> {
-    let has_activity = progress_bytes != prev_progress || waiting || materializing > 0;
+    let has_activity = progress_bytes != prev_progress || waiting || fetching || materializing > 0;
     if has_activity {
         *out_new_progress = progress_bytes;
         *out_reset_last_progress = true;
@@ -3770,7 +3784,8 @@ pub fn watchdog_eval_tick(
     {
         let repair_rate = (recovered as f64) / elapsed_sec;
         let repair_sec = (remaining as f64) / repair_rate;
-        let download_sec = (remaining as f64) / (download_rate as f64);
+        let instead = if alternative_bytes > 0 { alternative_bytes } else { remaining };
+        let download_sec = (instead as f64) / (download_rate as f64);
         if repair_sec > (slow_repair_factor as f64) * download_sec
             && repair_sec > (timeout_sec as f64)
         {
@@ -15409,6 +15424,52 @@ mod tests {
         ));
     }
 
+    /// Soak r0014 (a real release in four containers): a borrow over a slow link was
+    /// stopped twice in every copy, once while a donor wave was still arriving and once
+    /// against a download of the missing bytes, which no server has. par2 then had no
+    /// blocks and each copy failed whole, four downloads of 2.2 GB for 15-35 MB of holes.
+    #[test]
+    fn a_slow_borrow_is_measured_against_what_replaces_it() {
+        let mb: i64 = 1024 * 1024;
+        let tick = |prog: i64, fetching: bool, since_last: i64, elapsed: f64, alternative: i64| {
+            let (mut new_prog, mut reset) = (0i64, false);
+            watchdog_eval_tick(
+                prog,
+                if fetching { prog } else { 0 },
+                false,
+                fetching,
+                0,
+                since_last,
+                elapsed as i64,
+                elapsed as i64,
+                elapsed,
+                60,
+                5,
+                120,
+                3,
+                4_890_000,
+                0,
+                22 * mb,
+                alternative,
+                &mut new_prog,
+                &mut reset,
+            )
+        };
+        // a donor wave still arriving is activity: nothing recovered yet is no stall
+        assert_eq!(tick(0, true, 60, 60.0, 0), None);
+        assert_eq!(
+            tick(0, false, 60, 60.0, 0).as_deref(),
+            Some(&b"nothing recovered for 60 seconds"[..])
+        );
+        // 7.2 MB in 30 s, 14.7 MB left: against the missing bytes it stops (61 s against
+        // 3 x 3 s), against the next whole copy (2104 MB, 430 s) it carries on
+        let slow = tick(7 * mb + mb / 5, false, 0, 30.0, 0);
+        assert!(slow.is_some_and(|r| r.starts_with(b"at 0.24 MB/s")));
+        assert_eq!(tick(7 * mb + mb / 5, false, 0, 30.0, 2104 * mb), None);
+        // a borrow slower than three whole copies still stops
+        assert!(tick(mb / 100, false, 0, 30.0, 20 * mb).is_some());
+    }
+
     #[test]
     fn test_consolidated_stream_repair_and_crypto() {
         let mut new_prog = 0i64;
@@ -15416,6 +15477,7 @@ mod tests {
         let reason = watchdog_eval_tick(
             100,
             100,
+            false,
             false,
             0,
             30,
@@ -15429,6 +15491,7 @@ mod tests {
             0,
             0,
             1000,
+            0,
             &mut new_prog,
             &mut reset_last,
         );

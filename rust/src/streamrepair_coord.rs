@@ -524,6 +524,10 @@ struct HostOptions {
     par_check: i32,
     download_rate: i64,
     par_ignore_ext: Vec<u8>,
+    /// What the download fetches instead if this pass stops early
+    /// ([`watchdog_eval_tick`]): the whole copy once par2 has failed or cannot cover
+    /// the damage, else 0 (the bytes still missing, as par2 recovery blocks).
+    alternative_bytes: i64,
 }
 
 impl HostOptions {
@@ -806,7 +810,7 @@ pub struct NzbgetRsStreamRepairCtrl {
     fetch_stats: Mutex<DonorFetchStats>,
     /// Donor bytes this run fetched from the network (every donor, the same-bytes probes
     /// included), not yet added to the download's [`BORROW_FETCHED_PARAM`].
-    borrow_fetched: AtomicU64,
+    borrow_fetched: Arc<AtomicU64>,
     /// Fetch workers a live repair takes once the download has nothing left to fetch (0 until
     /// a live repair runs), and when the queue was last asked (see `widen_when_drained`).
     drained_workers: AtomicI32,
@@ -898,7 +902,7 @@ impl NzbgetRsStreamRepairCtrl {
             finishing_volume: AtomicBool::new(false),
             recreate_owed: Mutex::new(Default::default()),
             fetch_stats: Mutex::new(DonorFetchStats::default()),
-            borrow_fetched: AtomicU64::new(0),
+            borrow_fetched: Arc::new(AtomicU64::new(0)),
             drained_workers: AtomicI32::new(0),
             drain_checked: Mutex::new(None),
             tls_enabled,
@@ -1163,6 +1167,7 @@ impl NzbgetRsStreamRepairCtrl {
             par_ignore_ext: opts
                 .as_deref()
                 .map_or_else(Vec::new, |o| o.str_bytes(OptStr::ParIgnoreExt).to_vec()),
+            alternative_bytes: 0,
         }
     }
 
@@ -1486,6 +1491,28 @@ impl NzbgetRsStreamRepairCtrl {
         })
     }
 
+    /// The download's size once its par2 check has failed, or post-processing found its
+    /// par2 files cannot cover its damage: stopping a slow borrow then leaves failing over
+    /// to another whole copy, not a par2 repair ([`HostOptions`]). 0 otherwise.
+    fn par_failed_copy_size(&self, q: JobQueue<'_>) -> i64 {
+        q.host.with_locked_queue(|_| {
+            let post_ptr = q.post_ptr();
+            if post_ptr.is_none() {
+                return 0;
+            }
+            let ps = q.host.post_snap(post_ptr);
+            if ps.nzb_ptr.is_none() {
+                return 0;
+            }
+            let ns = q.host.nzb_snap(ps.nzb_ptr, false);
+            if ns.par_status == crate::status::NzbParStatus::Failure || ps.par_cannot_cover {
+                ns.size.max(0)
+            } else {
+                0
+            }
+        })
+    }
+
     fn start_watchdog(
         &self,
         q: JobQueue<'_>,
@@ -1523,6 +1550,11 @@ impl NzbgetRsStreamRepairCtrl {
         let materializing = Arc::clone(&self.materializing);
         let waiting_for_connection = Arc::clone(&self.waiting_for_connection);
         let slow_reason = Arc::clone(&self.slow_reason);
+        let single_fetched = Arc::clone(&self.borrow_fetched);
+        let batch_fetched = self.batch_fetcher.fetched_counter();
+        let donor_bytes =
+            move || single_fetched.load(Ordering::SeqCst).wrapping_add(batch_fetched.load(Ordering::Relaxed));
+        let alternative_bytes = opts.alternative_bytes;
         let stop_job = q.stop_handle();
 
         Some(std::thread::spawn(move || {
@@ -1534,6 +1566,7 @@ impl NzbgetRsStreamRepairCtrl {
             let begun = start;
             let mut last_progress = start;
             let mut last_tick = start;
+            let mut last_donor_bytes = donor_bytes();
 
             while !*done_guard {
                 let (g, _) = cvar
@@ -1557,6 +1590,9 @@ impl NzbgetRsStreamRepairCtrl {
                 let since_start_sec = now.saturating_duration_since(start).as_secs() as i64;
                 let elapsed_sec = now.saturating_duration_since(start).as_secs_f64();
                 let cur_progress = progress_bytes.load(Ordering::SeqCst);
+                let cur_donor_bytes = donor_bytes();
+                let fetching = cur_donor_bytes != last_donor_bytes;
+                last_donor_bytes = cur_donor_bytes;
 
                 let mut new_progress = progress;
                 let mut reset_last = false;
@@ -1564,6 +1600,7 @@ impl NzbgetRsStreamRepairCtrl {
                     cur_progress,
                     progress,
                     waiting,
+                    fetching,
                     materializing.load(Ordering::SeqCst),
                     since_last_progress_sec,
                     since_begun_sec,
@@ -1576,6 +1613,7 @@ impl NzbgetRsStreamRepairCtrl {
                     download_rate,
                     start_progress,
                     missing_bytes,
+                    alternative_bytes,
                     &mut new_progress,
                     &mut reset_last,
                 );
@@ -3021,7 +3059,8 @@ impl NzbgetRsStreamRepairCtrl {
         };
         self.restore_lost_heads(q, &dest_dir, &mut targets);
 
-        let opts = self.query_host_options();
+        let mut opts = self.query_host_options();
+        opts.alternative_bytes = self.par_failed_copy_size(q);
 
         // Direct unpack reads RAR volumes only: a damaged file of another kind (a 7z, a
         // standalone file) is still repaired.

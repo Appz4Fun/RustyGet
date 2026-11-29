@@ -430,6 +430,19 @@ fn dupe_gate_forget(id: i32) {
     dupe_gate_set(&DUPE_STOPPED_IN_POST, id, false);
 }
 
+/// Whether a copy counts as extracting its release at the post gate: its direct unpack
+/// runs or has extracted it, or it holds volumes waiting for a repair. A copy held back in
+/// its fleet extracts nothing: its direct unpack was cancelled when it was held, and the
+/// holds a download still finishing (or its live repair) left behind wait for nothing
+/// (soak r0015: the re-RAR primary was held for an easier copy, a twin then downloaded and
+/// repaired, and stayed in "Holding ... before unpacking: c03-rerar is extracting it
+/// already" until the release timed out).
+pub fn gate_extracting(direct_unpack: DirectUnpackStatus, holds_or_awaiting: bool, fleet_held: bool) -> bool {
+    direct_unpack == DirectUnpackStatus::Running
+        || direct_unpack == DirectUnpackStatus::Success
+        || (holds_or_awaiting && !fleet_held)
+}
+
 /// The post gate's verdict for queued download `nzb`, with the name of the copy it waits for.
 #[cfg(unix)]
 fn dupe_post_gate_host(
@@ -447,10 +460,12 @@ fn dupe_post_gate_host(
         return (GateVerdict::Pass, Vec::new());
     }
     let extracting = |n: &crate::queuesubsys_host::NzbSnap| {
-        n.direct_unpack_status == DirectUnpackStatus::Running
-            || n.direct_unpack_status == DirectUnpackStatus::Success
-            || crate::postproc::direct_unpack_has_holds(n.id)
-            || crate::postproc::direct_unpack_awaiting_repair(n.id)
+        gate_extracting(
+            n.direct_unpack_status,
+            crate::postproc::direct_unpack_has_holds(n.id)
+                || crate::postproc::direct_unpack_awaiting_repair(n.id),
+            crate::fleethold::is_held(host, n.ptr),
+        )
     };
     // Past the gate is also what a copy's state on disk says (its unpack or move already
     // started), as the gate's record does not survive a restart.
@@ -3006,6 +3021,19 @@ impl NzbgetRsPrePostProcessor {
 
 #[cfg(test)]
 mod tests {
+    /// Soak r0015: a copy held back in its fleet, its direct unpack cancelled, kept the
+    /// volume holds its last download left; the twin that took over waited at the post
+    /// gate for it forever.
+    #[test]
+    fn a_copy_held_in_its_fleet_extracts_nothing() {
+        use super::gate_extracting as ex;
+        use crate::status::DirectUnpackStatus as Du;
+        assert!(!ex(Du::Failure, true, true), "r0015: cancelled, held, stale holds");
+        assert!(ex(Du::Failure, true, false), "a download waiting for its repair");
+        assert!(ex(Du::Running, false, true) && ex(Du::Success, false, true));
+        assert!(!ex(Du::None, false, false));
+    }
+
     #[test]
     fn only_one_copy_of_a_release_goes_past_its_repair() {
         use super::{dupe_post_gate as gate, GateCopy, GateVerdict::*};

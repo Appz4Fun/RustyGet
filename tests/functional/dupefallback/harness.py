@@ -14083,12 +14083,18 @@ def scenario_liveparzeroreads(daemon, t):
 
 def scenario_liveparflushrace(daemon, t):
     """liveparzeroreads at line speed with the cache flushing the files being downloaded:
-    a 1 MB article cache (it flushes everything, files with downloads running included,
+    a 4 MB article cache (it flushes everything, files with downloads running included,
     whenever it is nearly full), 16 connections, and each flush holding its file's flush lock 150 ms before it
-    writes (RUSTYGET_TEST_FLUSH_HOLD_MS, as a busy disk does). Articles that finish while
+    writes (RUSTYGET_TEST_FLUSH_HOLD_MS, as a busy disk does). The cache has room for the
+    articles that finish during a flush: each of the 16 connections reserves its 50 KB
+    article's bytes when it starts, and the flush starts at 90 % full, so a 1 MB cache
+    (as before) had 0-2 articles of room during a hold and the race happened in 0-28
+    articles a run, none in 11 of 52 runs on x86_64 (the scenario's flake: during_flush=0,
+    every other check clean); 4 MB copies 29-48 every run. Articles that finish while
     their file is flushed are still in the cache: live PAR copies them there (the cache's
     snapshot no longer refuses during a flush), takes the bytes a flush or the file's
-    completion wrote before its capture, and par-rs reads no source byte back
+    completion wrote before its capture (rare at 4 MB; that path is pinned by
+    live_flush_before_capture_lends_for_the_kept_bytes and liveparnocache), and par-rs reads no source byte back
     (source_bytes_read 0, no article read from its file). Before: every article finishing
     during a flush of its file was read back (6790: 437 articles, 335.8 MB of a 3.3 GB
     set), and its later write kept a copy no capture took. The I/O line's "copied from the
@@ -18001,7 +18007,7 @@ SCENARIO_OPTIONS = {
     'liveparzeroreads': ['ParCheck=auto', 'LiveParRepair=yes', 'ArticleCache=256', 'DirectWrite=yes'],
     'liveparrestart': ['ParCheck=auto', 'LiveParRepair=yes', 'ArticleCache=256', 'DirectWrite=yes',
                        'DownloadRate=3000'],
-    'liveparflushrace': ['ParCheck=auto', 'LiveParRepair=yes', 'ArticleCache=1', 'DirectWrite=yes',
+    'liveparflushrace': ['ParCheck=auto', 'LiveParRepair=yes', 'ArticleCache=4', 'DirectWrite=yes',
                          'Server1.Connections=16'],
     'liveparheldvolume': ['ParCheck=auto', 'LiveParRepair=yes', 'ArticleCache=256', 'DirectWrite=yes'],
     'livepardecodeahead': ['ParCheck=auto', 'LiveParRepair=yes', 'ArticleCache=256', 'DirectWrite=yes'],

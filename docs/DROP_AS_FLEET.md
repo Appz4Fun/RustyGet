@@ -736,16 +736,118 @@ completes from the backup and, for another video, that nothing was lent.
 Limits: an alt whose video the intake did not read (labelled `container`)
 must match once, while the download's own bytes still border a hole, before
 it lends the rest of the dead tail;
-a dead last volume of a RAR 1.5-4 set is not rebuilt (its header
-carries the whole file's checksum); an encrypted download's dead volumes
-are not rebuilt from an alt (OPEN ITEM: their headers and data would have to
-be encrypted again under its own key; an AES twin lends one for one, and a
-plain download takes an AES alt); a compressed download's dead tail takes no
-alt's plaintext (OPEN ITEM, see `fill_lost` above); a compressed alt is
+an encrypted download's dead volumes are not rebuilt from an alt, and a
+compressed download's dead tail takes no alt's plaintext (OPEN ITEMs, see
+"Flip-continue" below; an AES twin lends one for one, and a plain download
+takes an AES alt); a compressed alt is
 restarted at the download's first missing byte, so scattered holes before the
 frontier make it read about whole (still never twice, and the download's
 extraction is kept); TwinCheck still reads the download's own par2 index from
 the server once more.
+
+### Flip-continue: a primary whose own container cannot take the alt's bytes (2026-11-29)
+
+The user's rule: when a primary dies part way, the copy that takes over continues it, whatever
+either copy is packed in ("if it was primary on an encrypted nzb it should be able to flip midway
+through to a compressed one"), and nothing is downloaded twice. Failover-continue above keeps the
+primary A and rebuilds its dead volumes around the alt B's video bytes. That needs A's container
+to be rebuildable from plaintext, which it is not when A is encrypted (`-p`, `-hp`) or
+compressed; and a dead last volume of a RAR 1.5-4 A needed the whole file's checksum. Before
+this work every such A failed over and B was downloaded whole: measured on the farm (x86_64,
+15 MB movie, A dying at 50 %, 90 % for the RAR4 case; rg-farm job
+`farm-val-dc85ca72-1795948248mw3p`, each scenario's `ratio=`), downloaded / movie size:
+
+| scenario | A (primary) | B (alt) | before | after |
+|---|---|---|---|---|
+| `failcont_paesstore` | RAR5 store, `-p` (AES data, plain headers) | RAR 1.5-4 store | 1.500 | OPEN ITEM (phase 2) |
+| `failcont_paesm3` | RAR5 store, `-p` | RAR5 `-m3` | 1.502 | OPEN ITEM (phase 2) |
+| `failcont_hpstore` | RAR5 store, `-hp` | RAR 1.5-4 store | 1.500 | OPEN ITEM (phase 2) |
+| `failcont_aesalt` | RAR5 store, `-hp` | RAR5 store, `-hp`, other password | 1.500 | OPEN ITEM (phase 2) |
+| `failcont_m3store` | RAR5 `-m3` | RAR 1.5-4 store | 1.500 | OPEN ITEM (phase 2) |
+| `failcont_rar4last` | RAR 1.5-4 store, last volume dead | RAR 1.5-4 store | 1.900 | OPEN ITEM (phase 2) |
+
+(`failcont_alt50`, a stored A and a stored B, is 1.053 for reference: B serves only what lies
+past the frontier, plus its headers.)
+
+**What can avoid fetching anything twice, per combination.** A keeps everything it extracted
+up to its frontier F in every row; the question is only what B must serve.
+
+| B (alt) | B must serve | refetch avoided |
+|---|---|---|
+| stored, plain or AES with its password (RAR 1.5-4, RAR5, 7z Copy, ZIP store) | its packed bytes for video `F..end`, its headers (and the AES block before F) | yes: about `1 - F` of B |
+| compressed with a restart point (RAR5 methods 1-5 with or without AES; 7z LZMA2) | from F's packed position less zipfast's search region (RAR5, 2 MiB) or the chunk headers before F and the folder from the restart chunk (LZMA2), to the end (`restartlend`) | yes, but a few MB over `1 - F` (RAR5) and every article holding a chunk header before F once (LZMA2) |
+| compressed without a restart point (RAR 1.5-4 LZ/PPMd, ZIP Deflate, 7z BZip2/PPMd, 7zAES over LZMA2 today, a later member of a solid stream) | the whole member: its decoder state at F comes only from decoding its packed bytes before F, which are not output and cannot be computed from A's output | no for B: B is fetched whole (A is still never fetched again). The minimum here; an OPEN ITEM (zipfast) for 7zAES over LZMA2, whose CBC needs only the block before the restart |
+| encrypted without a password | nothing: it cannot lend | the fallback as before |
+
+A copy holding another video (`other`) is no alt and never lends; a `container` copy lends only
+once its video matched the download's (failover-continue above).
+
+Decoding B from its start while skipping the articles whose output A already holds is
+impossible for any compressed B (solid or not): B's packed bytes before F are its decoder's
+input, not output, so A's output never stands in for them; a restart seeded with A's output (the
+rows above) is the only way to skip them. A's own side:
+
+| A (primary) | how B's bytes get in | phase |
+|---|---|---|
+| stored plain (RAR5, RAR 1.5-4), middle volumes | its dead volumes rebuilt around them (failover-continue) | done |
+| RAR 1.5-4 stored, dead last volume | payload splice. Rebuilding the last volume needs RAR 1.5-4 header work (the last part stores the whole file's CRC32, a middle volume that lost its last article needs its end block with its own volume number); zipfast rebuilds RAR5 headers only (`Missing::Header(HeaderGap::NotRar5)`), and archive code is not added to RustyGet (library rule), so the container route is an OPEN ITEM (zipfast). A farm try of the container route borrowed the last volume but stopped at the volume before it, whose lost end block a RAR 1.5-4 set does not rebuild | 2 |
+| RAR5 AES stored, `-p` | payload splice (below). A container rebuild was evaluated (option a: zipfast `ContainerRebuilder` encrypts held output into A's CBC stream): possible for the data, but a dead last volume needs A's keyed whole-file hash and the frame code would copy crypt records; it gives nothing the splice does not | 2 |
+| RAR5 `-hp` | payload splice. A container rebuild is impossible today: every encrypted header has a random IV and would have to be encrypted again (`Missing::Header(HeaderGap::Encrypted)` in zipfast) | 2 |
+| compressed (RAR5, RAR 1.5-4, 7z) | payload splice only: compressed data cannot be computed from plaintext. A's frontier is where its decoder stopped (its first unrepaired hole); packed bytes A downloaded past that hole are lost to it | 2 |
+
+Earlier work: branch `handover-keep-held` (d3e49731, never merged) kept a failed copy's
+persistent partial for its duplicates and counted the backup's articles `ContainerRebuilder`
+could rebuild from it (the "flip": B becomes the download, its articles before F computed
+locally). It is not taken up: it needs B's whole container (a compressed B has no rebuildable
+articles, so it needs the splice anyway), a final AES block's random padding found per article,
+and B extracted from its first byte again. The splice below needs none of that.
+
+**Payload splice (phase 2, option b).** The level everything above already shares is the video
+file itself, so the splice works there and A's container is never rebuilt:
+
+1. A's direct unpack keeps its output when the download ends inside a member: a dead volume ends
+   the zipfast session with `MissingVolume`, and the member's retained artifact
+   (`ArtifactAftermath::RetainProvisional`) holds the output to F (`produced_extent`). Instead of
+   discarding it, the extraction copies it into a splice file of the member's size beside the
+   volumes (local disk only) and holds the job (the queue keeps A, as for a dead volume being
+   borrowed).
+2. That file is the repair target: a bare file whose bytes before F are A's own plaintext and
+   whose hole is `F..end` (plus any hole before F). The cross-pack repair fills it from B through
+   the one payload map, `ContentMapper::build_map_with_tls` (B stored or AES: range reads; B
+   compressed: `restartlend`'s scratch file, mapped as a bare file, restarted at F with A's
+   output as the window). Nothing new maps B.
+3. Proof before anything is published: the repair's same-video check compares B's video with A's
+   own output around F. That output is plaintext, so the check now tells bytes apart also when A
+   is encrypted or compressed (the container-level check cannot); and the joined file's CRC32
+   must equal B's member CRC32 where B's headers carry one (zipfast checks the keyed hash of an
+   AES B through `restartlend`) or A's where A's own headers carry it; a member hashed with
+   BLAKE2sp only is checked by that hash instead. With no whole-file hash from either copy the
+   splice is refused. A mismatch drops the splice file and A fails over as before, with the
+   reason logged.
+4. The joined file is published as A's directly unpacked member; post-processing uses it as for
+   a set with borrowed volumes (A's par2 check is not asked to vouch for dead volumes). The log
+   says "Spliced the video of Backup B into Primary A at <F> (<bytes> from B)".
+
+The persistent direct unpack (Linux, stored RAR5 plain or `-p`, RAR 1.5-4 stored) has the same
+step in zipfast already: `PartialFile::abandon_tail(supplied checks)` ends the member at its
+committed output and `fill_writer(F)` takes B's bytes into the same file and inode, verified by
+`poll_verify`. Phase 2 uses it there instead of a copy.
+
+Phases: 1 (this) the design, the scenarios and their baseline; 2 the splice on the progressive
+path (every row above; macOS and the non-persistent Linux cases), then on the persistent path
+(`abandon_tail`). OPEN ITEMs: phase 2 is not implemented yet (every row above still fails over and
+downloads B whole, with nothing of A fetched twice); a compressed A's packed bytes past its first hole are
+not used (zipfast `FeedDecoder` can skip a RAR5 hole with held output, `fill_lost`, not wired
+into direct unpack); zipfast: a restart for 7zAES over LZMA2 and for RAR 1.5-4 LZ blocks that
+start new tables.
+
+Tests: `failcont_{paesstore,paesm3,hpstore,m3store,rar4last}` and `failcont_aesalt` (each reports `ratio=`, the bytes
+fetched from A and B over the movie's size). A combination not continued yet asserts the
+fallback (the movie byte-identical, nothing of A or B fetched twice, the ratio at most
+`1 + die` and a little for headers); once continued (`FLIP_CONTINUE`
+in the harness) it asserts what every continuing scenario does: A's direct unpack used, no
+failover, B serving at most what lies past the frontier plus its headers and a few articles (a
+restart: its search region).
 
 ## Done when (acceptance tests)
 

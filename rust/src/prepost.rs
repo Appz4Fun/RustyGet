@@ -436,11 +436,15 @@ fn dupe_gate_forget(id: i32) {
 /// holds a download still finishing (or its live repair) left behind wait for nothing
 /// (soak r0015: the re-RAR primary was held for an easier copy, a twin then downloaded and
 /// repaired, and stayed in "Holding ... before unpacking: c03-rerar is extracting it
-/// already" until the release timed out).
+/// already" until the release timed out). Nor does its direct unpack status count: Running
+/// lingers while the cancelled thread winds down (or stays, should one start on a volume
+/// that ends after the hold), and a held copy that extracted all of it goes no further
+/// while held; the copy released in its place would wait for it for good.
 pub fn gate_extracting(direct_unpack: DirectUnpackStatus, holds_or_awaiting: bool, fleet_held: bool) -> bool {
-    direct_unpack == DirectUnpackStatus::Running
-        || direct_unpack == DirectUnpackStatus::Success
-        || (holds_or_awaiting && !fleet_held)
+    !fleet_held
+        && (direct_unpack == DirectUnpackStatus::Running
+            || direct_unpack == DirectUnpackStatus::Success
+            || holds_or_awaiting)
 }
 
 /// The post gate's verdict for queued download `nzb`, with the name of the copy it waits for.
@@ -872,6 +876,13 @@ pub fn calc_post_pause_state(
 /// - `0`: do nothing
 /// - `1`: candidate for starting `DirectUnpack::StartJob`
 /// - `2`: notify running `DirectUnpack::FileDownloaded`
+///
+/// A copy its fleet holds as a donor (`fleet_held`) starts none: it downloads no more volume,
+/// so the extraction would wait for its next one for good, and a held copy's extraction kept
+/// the copy released in its place from extracting. A volume that was still downloading when
+/// the hold came ends after it; when the hold stopped a direct unpack that had not started
+/// extracting yet (waiting for an unpack slot), its status went back to none, and that volume
+/// started a new one.
 #[allow(clippy::too_many_arguments)]
 pub fn classify_file_downloaded_direct_unpack(
     opt_direct_unpack: bool,
@@ -881,12 +892,14 @@ pub fn classify_file_downloaded_direct_unpack(
     direct_unpack_status: DirectUnpackStatus,
     direct_rename_status: DirectRenameStatus,
     has_unpack_thread: bool,
+    fleet_held: bool,
 ) -> i32 {
     if !opt_direct_unpack || opt_raw_article || opt_skip_write || skip_disk_write {
         return 0;
     }
     if direct_unpack_status == DirectUnpackStatus::None
         && direct_rename_status != DirectRenameStatus::Running
+        && !fleet_held
     {
         1
     } else if direct_unpack_status == DirectUnpackStatus::Running && has_unpack_thread {
@@ -2895,6 +2908,7 @@ impl NzbgetRsPrePostProcessor {
             nzb.direct_unpack_status,
             nzb.direct_rename_status,
             nzb.has_unpack_thread,
+            crate::fleethold::is_held(host, nzb_ptr),
         );
         // (direct unpack waits for an unpack slot itself, see `unpackslots`)
         if act != 1 {
@@ -2995,6 +3009,7 @@ impl NzbgetRsPrePostProcessor {
             nzb.direct_unpack_status,
             nzb.direct_rename_status,
             nzb.has_unpack_thread,
+            crate::fleethold::is_held(host, nzb_ptr),
         );
         if act == 1 {
             let file = host.file_snap(file_ptr);
@@ -3030,8 +3045,26 @@ mod tests {
         use crate::status::DirectUnpackStatus as Du;
         assert!(!ex(Du::Failure, true, true), "r0015: cancelled, held, stale holds");
         assert!(ex(Du::Failure, true, false), "a download waiting for its repair");
-        assert!(ex(Du::Running, false, true) && ex(Du::Success, false, true));
+        assert!(!ex(Du::Running, false, true) && !ex(Du::Success, false, true), "held: winding down or idle");
+        assert!(ex(Du::Running, false, false) && ex(Du::Success, false, false));
         assert!(!ex(Du::None, false, false));
+    }
+
+    /// The hold stopped a direct unpack still waiting for an unpack slot: nothing extracted, so
+    /// its status went back to none (`postproc`: not processed). A volume of the held copy that
+    /// was downloading when the hold came then ends: it starts no new direct unpack, which would
+    /// wait for the copy's next volume for good and hold the released copy at the post gate.
+    #[test]
+    fn a_held_copy_starts_no_direct_unpack() {
+        use super::classify_file_downloaded_direct_unpack as act;
+        use crate::status::{DirectRenameStatus as Dr, DirectUnpackStatus as Du};
+        let after_stop = |held| act(true, false, false, false, Du::None, Dr::Success, false, held);
+        assert_eq!(after_stop(false), 1, "not held: the volume starts the direct unpack");
+        assert_eq!(after_stop(true), 0, "held: no direct unpack starts");
+        // the same for a volume whose headers were written (live_head_written)
+        assert_eq!(act(true, false, false, false, Du::None, Dr::None, false, true), 0);
+        // a direct unpack still running (its thread winding down) is told of the volume as before
+        assert_eq!(act(true, false, false, false, Du::Running, Dr::Success, true, true), 2);
     }
 
     #[test]

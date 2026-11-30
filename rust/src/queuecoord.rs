@@ -1019,8 +1019,9 @@ fn unverified_keep_open(
 }
 
 /// The backup download `nzb_id` is kept on while its video is not verified (an open
-/// [`unverified_keep_open`] wait), if any. The live repair asks it first after the twins: the
-/// wait ends when it lends nothing, so it must be asked (soak r0042, r0045 and r0048: the
+/// [`unverified_keep_open`] wait), if any. The live repair asks it right after the twins and the
+/// copies labelled the same video (`streamrepair_coord::donor_rank`): the wait ends when it
+/// lends nothing, so it must be asked (soak r0042, r0045 and r0048: the
 /// repair spent the whole wait on other copies, never reached the backup and the primary
 /// failed over, its extraction and downloaded bytes thrown away).
 pub(crate) fn unverified_keep_backup(nzb_id: i32) -> Option<i32> {
@@ -5847,8 +5848,19 @@ impl NzbgetRsQueueCoordinator {
                 msg.extend_from_slice(b" from duplicates");
                 host.nzb_print_message(nzb.ptr, crate::queuesubsys_host::MK_DETAIL, &msg);
             }
+            // a copy its fleet holds as a donor is not repaired: nothing is borrowed into a copy
+            // nobody extracts (soak r0048, r0066: a held copy's last file completed and its
+            // stream repair started)
+            let held = is_incomplete && !is_side && crate::fleethold::is_held(host, nzb.ptr);
+            if held {
+                let mut msg = b"Not repairing ".to_vec();
+                msg.extend_from_slice(&filename);
+                msg.extend_from_slice(b" from duplicates: its fleet holds this copy as a donor");
+                host.nzb_print_message(nzb.ptr, crate::queuesubsys_host::MK_DETAIL, &msg);
+            }
             if is_incomplete
                 && !is_side
+                && !held
                 && crate::dupefallback::build_repair_job_host(
                     host, &opts, &fresh_nzb, &file, &articles, &filename,
                 )

@@ -532,6 +532,8 @@ pub struct FetchedArticle {
     pub not_found_430: bool,
     /// the connection was open but the server stopped answering (a read timed out)
     pub timed_out: bool,
+    /// the yEnc file name (`=ybegin name=`) of an article read through the shared pool
+    pub filename: Vec<u8>,
 }
 
 static UNREACHABLE_SERVERS: OnceLock<Mutex<BTreeSet<i32>>> = OnceLock::new();
@@ -1188,6 +1190,7 @@ impl ArticleFetcher {
                     result.offset = i64::try_from(d.offset).unwrap_or(0);
                     result.file_size = i64::try_from(d.file_size).unwrap_or(0);
                     result.data = d.data.clone();
+                    result.filename = d.filename.as_bytes().to_vec();
                     result.success = true;
                     if let Some(srv) = shared.server(d.server) {
                         set_server_unreachable(srv.id, false);
@@ -1572,6 +1575,7 @@ impl BatchFetcherPool {
                     success: fetched.success,
                     retry: fetched.retry,
                     transient: fetched.transient,
+                    filename: fetched.filename,
                 })
             },
             Some(stop_hook),

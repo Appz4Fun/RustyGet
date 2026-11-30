@@ -4343,6 +4343,8 @@ impl NzbgetRsArticleDownloader {
             .then(|| std::time::UNIX_EPOCH + std::time::Duration::from_secs(job.file_time as u64));
         // servers whose copy was rejected: the next request skips them
         let mut rejected: Vec<usize> = Vec::new();
+        // the copy in the donor article store was rejected (or there is none to take)
+        let mut store_tried = raw_article || only_server.is_some() || job.dupe_fallback_round > 0;
         // backbones whose 430 was logged
         let mut noted_backbones: Vec<i32> = Vec::new();
         // temporary errors so far: ArticleRetries requests in all, the waits
@@ -4432,7 +4434,18 @@ impl NzbgetRsArticleDownloader {
                 })),
                 ..Default::default()
             };
-            let got = shared.pool.fetch_shared(&id, &fetch_opts);
+            // an article this copy lent while it was a donor is not fetched again (soak r0045)
+            let stored = if store_tried || shared.pool.cached(&id).is_some() {
+                None
+            } else {
+                stored_body(cstr::until_nul(&message_id))
+            };
+            store_tried = true;
+            let from_store = stored.is_some();
+            let got = match stored {
+                Some(d) => Ok(std::sync::Arc::new(d)),
+                None => shared.pool.fetch_shared(&id, &fetch_opts),
+            };
             let recs = attempts.take();
             self.log_attempts(w, host, shared, &recs, &mut noted_backbones);
             let d = match got {
@@ -4533,7 +4546,16 @@ impl NzbgetRsArticleDownloader {
             };
             let conn_name = shared.conn_name(d.server);
             self.set_conn_name(conn_name.clone());
-            if recs.is_empty() {
+            if from_store {
+                host.log(
+                    MK_DETAIL,
+                    &join_c_slices(&[
+                        b"Downloading ",
+                        &self.info_name,
+                        b" from the donor article store (fetched before, when this copy lent it)",
+                    ]),
+                );
+            } else if recs.is_empty() {
                 // a body another request fetched (shared, or kept from just now)
                 host.log(
                     MK_DETAIL,
@@ -4570,6 +4592,10 @@ impl NzbgetRsArticleDownloader {
             }
             if status == AD_FATAL_ERROR {
                 return status;
+            }
+            if from_store {
+                // the stored copy failed here: the servers are asked as usual
+                continue;
             }
             if w.content_rejected {
                 if job.dupe_fallback_round > 0 || only_server.is_some() {
@@ -6052,5 +6078,72 @@ mod tests {
         ] {
             assert_eq!(output_follow(out, old, &f), None);
         }
+    }
+}
+
+/// The body of `msg_id` as the donor article store holds it (a donor copy's article fetched
+/// to map, sample or borrow from it), shaped as nntp-rs decodes it; `None` unless it is held
+/// with its yEnc file name. A fleet copy released as the primary after it lent articles takes
+/// them from here instead of fetching them again (soak r0045). The store keeps only articles
+/// that passed their CRC check, so the CRC is that of the bytes; `server` names no server, so
+/// no server's statistics count it.
+#[cfg(unix)]
+fn stored_body(msg_id: &[u8]) -> Option<nntp_rs::Decoded> {
+    if !crate::donorstore::contains(msg_id) {
+        return None;
+    }
+    let a = crate::donorstore::get(crate::donorstore::NO_OWNER, msg_id)?;
+    let offset = u64::try_from(a.offset).ok()?;
+    let file_size = u64::try_from(a.file_size).ok()?;
+    let len = a.data.len() as u64;
+    if a.filename.is_empty() || len == 0 || offset.checked_add(len)? > file_size {
+        return None;
+    }
+    let crc = crc32fast::hash(&a.data);
+    Some(nntp_rs::Decoded {
+        data: a.data,
+        offset,
+        file_size,
+        filename: String::from_utf8_lossy(&a.filename).into_owned(),
+        wire_bytes: 0,
+        server: usize::MAX,
+        part_begin: offset + 1,
+        part_end: offset + len,
+        declared_size: len,
+        expected_crc: crc,
+        calculated_crc: crc,
+        format: nntp_rs::Format::Yenc,
+    })
+}
+
+#[cfg(all(test, unix))]
+mod stored_body_tests {
+    use super::stored_body;
+
+    #[test]
+    fn a_lent_article_is_served_with_its_name_and_range() {
+        let id = format!("<stored-body-{}@x>", std::process::id()).into_bytes();
+        assert!(stored_body(&id).is_none());
+        // without its yEnc name it does not serve a download
+        crate::donorstore::put(7101, &id, 100, 1000, b"lent bytes");
+        assert!(stored_body(&id).is_none());
+        crate::donorstore::put_named(7101, &id, 100, 1000, b"lent bytes", b"Show.part02.rar");
+        let d = stored_body(&id).expect("served");
+        assert_eq!(d.data, b"lent bytes");
+        assert_eq!((d.offset, d.file_size, d.part_begin, d.part_end), (100, 1000, 101, 110));
+        assert_eq!(d.filename, "Show.part02.rar");
+        assert_eq!(d.calculated_crc, crc32fast::hash(b"lent bytes"));
+        assert_eq!(d.expected_crc, d.calculated_crc);
+        assert_eq!(d.format, nntp_rs::Format::Yenc);
+        crate::donorstore::forget(7101);
+        assert!(stored_body(&id).is_none());
+    }
+
+    #[test]
+    fn a_stored_article_past_its_file_is_not_served() {
+        let id = format!("<stored-body-past-{}@x>", std::process::id()).into_bytes();
+        crate::donorstore::put_named(7102, &id, 995, 1000, b"lent bytes", b"Show.part02.rar");
+        assert!(stored_body(&id).is_none());
+        crate::donorstore::forget(7102);
     }
 }

@@ -1996,7 +1996,7 @@ fn run_twin_job(token: usize, qdir: &[u8]) {
                 let got = fetcher.fetch(id, &groups);
                 if got.success {
                     // kept for the payload map and the borrow that may follow
-                    crate::donorstore::put(spec.primary_id, id, got.offset, got.file_size, &got.data);
+                    crate::donorstore::put_named(spec.primary_id, id, got.offset, got.file_size, &got.data, &got.filename);
                 }
                 Some(got)
             };

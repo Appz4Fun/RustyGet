@@ -1686,6 +1686,13 @@ impl NzbgetRsPrePostProcessor {
         let nzb = host.nzb_snap(nzb_ptr, false);
         const PC_ALWAYS: i32 = 1;
 
+        // a copy its fleet holds as a donor goes to history as one, never post-processed
+        #[cfg(unix)]
+        let retired = crate::fleethold::retire_held_download_host(host, dq_ptr, &nzb);
+        #[cfg(not(unix))]
+        let retired = false;
+        let nzb = if retired { host.nzb_snap(nzb_ptr, false) } else { nzb };
+
         let (route, _, set_par_skipped) = classify_nzb_downloaded_entry(
             nzb.skip_script_processing,
             nzb.skip_disk_write,
@@ -1713,7 +1720,7 @@ impl NzbgetRsPrePostProcessor {
             return;
         }
 
-        if route == 2 {
+        if route == 2 && !retired {
             let mut msg = b"Queueing ".to_vec();
             msg.extend_from_slice(&nzb.name);
             msg.extend_from_slice(b" for post-processing");

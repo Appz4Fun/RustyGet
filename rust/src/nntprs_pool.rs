@@ -738,6 +738,17 @@ pub fn shared() -> Option<std::sync::Arc<Shared>> {
 /// concurrent ones: decoded bytes.
 pub const BODY_CACHE_BYTES: usize = 64 << 20;
 
+/// [`BODY_CACHE_BYTES`], or the test hook's size (`RUSTYGET_TEST_BODY_CACHE_BYTES`): a
+/// functional scenario shrinks the cache to stand for a long download that pushed earlier
+/// bodies out (soak r0045 fetched a copy's lent articles again minutes later).
+#[cfg(unix)]
+fn body_cache_bytes() -> usize {
+    std::env::var("RUSTYGET_TEST_BODY_CACHE_BYTES")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(BODY_CACHE_BYTES)
+}
+
 /// A pool event, handed from nntp-rs's I/O tasks (which must not block) to
 /// [`EventLog`]'s thread.
 #[cfg(unix)]
@@ -844,7 +855,7 @@ pub fn pool_config(
     nntp_rs::PoolConfig {
         servers: configs,
         limits: nntp_rs::Limits {
-            body_cache_bytes: BODY_CACHE_BYTES,
+            body_cache_bytes: body_cache_bytes(),
             // no deadline for a whole fetch (a slot wait plus a paced body can be
             // long under a speed limit): each read waits at most ArticleTimeout,
             // and the hanging-download check catches a stalled one, as before

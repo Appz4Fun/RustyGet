@@ -19,6 +19,11 @@
 //! [`STORE_MAX_BYTES`] and [`STORE_MAX_ARTICLES`] (oldest out first).
 //!
 //! Only articles that came back whole are kept; a failed or missing article is never stored.
+//!
+//! A copy's own download takes its articles from here too (`articledl::stored_body`): a
+//! fleet copy held as a donor and released later as the primary does not fetch again what
+//! it lent (soak r0045: 55 articles, 25.7 MB, fetched twice). That needs the article's yEnc
+//! file name, so only entries [`put_named`] stored with one serve a download.
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::io::{Read, Write};
@@ -44,6 +49,8 @@ pub struct StoredArticle {
     pub offset: i64,
     pub file_size: i64,
     pub data: Vec<u8>,
+    /// The article's yEnc file name (`=ybegin name=`); empty when the caller did not give it.
+    pub filename: Vec<u8>,
 }
 
 struct Entry {
@@ -51,7 +58,12 @@ struct Entry {
     len: u64,
     offset: i64,
     file_size: i64,
+    filename: Vec<u8>,
     owners: BTreeSet<i32>,
+    /// The donor copies the article was fetched from ([`also_owned_by`]): kept for each while
+    /// it is queued, also when it starts over ([`forget_repairs`]), so it serves that copy's
+    /// own download.
+    lenders: BTreeSet<i32>,
 }
 
 #[derive(Default)]
@@ -219,14 +231,14 @@ fn read_bounded(path: &Path, msg_id: &[u8], len: u64) -> Option<Vec<u8>> {
 /// its file can no longer be read whole (the entry is dropped then).
 pub fn get(owner: i32, msg_id: &[u8]) -> Option<StoredArticle> {
     let msg_id = key(msg_id);
-    let (file, len, offset, file_size) = {
+    let (file, len, offset, file_size, filename) = {
         let mut g = lock();
         let s = g.as_mut()?;
         let e = s.entries.get_mut(msg_id)?;
         if owner != NO_OWNER {
             e.owners.insert(owner);
         }
-        (e.file.clone(), e.len, e.offset, e.file_size)
+        (e.file.clone(), e.len, e.offset, e.file_size, e.filename.clone())
     };
     match read_bounded(&file, msg_id, len) {
         Some(data) => {
@@ -237,6 +249,7 @@ pub fn get(owner: i32, msg_id: &[u8]) -> Option<StoredArticle> {
                 offset,
                 file_size,
                 data,
+                filename,
             })
         }
         None => {
@@ -260,9 +273,17 @@ pub fn contains(msg_id: &[u8]) -> bool {
         .is_some_and(|s| s.entries.contains_key(msg_id))
 }
 
-/// Keeps an article fetched whole for `owner`. One already held only gains the owner.
+/// Keeps an article fetched whole for `owner`, without its yEnc file name. One already held
+/// only gains the owner.
 pub fn put(owner: i32, msg_id: &[u8], offset: i64, file_size: i64, data: &[u8]) {
+    put_named(owner, msg_id, offset, file_size, data, b"");
+}
+
+/// Keeps an article fetched whole for `owner` with its yEnc file name (`filename`, empty when
+/// unknown). One already held only gains the owner, and the name when it had none.
+pub fn put_named(owner: i32, msg_id: &[u8], offset: i64, file_size: i64, data: &[u8], filename: &[u8]) {
     let msg_id = key(msg_id);
+    let filename = if filename.len() > 1024 { &filename[..0] } else { filename };
     if msg_id.is_empty() || msg_id.len() > 1024 || data.is_empty() || data.len() > STORE_MAX_ARTICLE {
         return;
     }
@@ -273,6 +294,9 @@ pub fn put(owner: i32, msg_id: &[u8], offset: i64, file_size: i64, data: &[u8]) 
         if let Some(e) = s.entries.get_mut(msg_id) {
             if owner != NO_OWNER {
                 e.owners.insert(owner);
+            }
+            if e.filename.is_empty() {
+                e.filename = filename.to_vec();
             }
             return;
         }
@@ -308,6 +332,9 @@ pub fn put(owner: i32, msg_id: &[u8], offset: i64, file_size: i64, data: &[u8]) 
         if owner != NO_OWNER {
             e.owners.insert(owner);
         }
+        if e.filename.is_empty() {
+            e.filename = filename.to_vec();
+        }
         let _ = std::fs::remove_file(&file);
         return;
     }
@@ -329,7 +356,9 @@ pub fn put(owner: i32, msg_id: &[u8], offset: i64, file_size: i64, data: &[u8]) 
             len,
             offset,
             file_size,
+            filename: filename.to_vec(),
             owners,
+            lenders: BTreeSet::new(),
         },
     );
     s.order.push_back(msg_id.to_vec());
@@ -337,9 +366,33 @@ pub fn put(owner: i32, msg_id: &[u8], offset: i64, file_size: i64, data: &[u8]) 
     s.puts += 1;
 }
 
+/// Adds `owner` to the entry stored under `msg_id`, if one is held (0 and [`NO_OWNER`] add
+/// nothing): the donor copy an article was fetched from owns it too, so the article stays
+/// while that copy is queued and serves its own download.
+pub fn also_owned_by(owner: i32, msg_id: &[u8]) {
+    if owner == 0 || owner == NO_OWNER {
+        return;
+    }
+    let msg_id = key(msg_id);
+    if let Some(e) = lock().as_mut().and_then(|s| s.entries.get_mut(msg_id)) {
+        e.lenders.insert(owner);
+    }
+}
+
 /// Drops `owner` from every entry; entries no other download owns go (the download left the
 /// queue or starts over). Entries of [`NO_OWNER`] stay until the caps push them out.
 pub fn forget(owner: i32) {
+    forget_as(owner, true);
+}
+
+/// Drops `owner` as a download repaired from the entries (it starts over: it was returned to
+/// the queue from history), keeping those it lent as a donor copy: its own download may take
+/// them (soak r0045).
+pub fn forget_repairs(owner: i32) {
+    forget_as(owner, false);
+}
+
+fn forget_as(owner: i32, as_lender: bool) {
     if owner == NO_OWNER {
         return;
     }
@@ -349,7 +402,11 @@ pub fn forget(owner: i32) {
     };
     let mut gone = Vec::new();
     for (id, e) in &mut s.entries {
-        if e.owners.remove(&owner) && e.owners.is_empty() {
+        let mut changed = e.owners.remove(&owner);
+        if as_lender {
+            changed |= e.lenders.remove(&owner);
+        }
+        if changed && e.owners.is_empty() && e.lenders.is_empty() {
             gone.push(id.clone());
         }
     }
@@ -382,10 +439,21 @@ mod tests {
         assert_eq!(got.offset, 716_800);
         assert_eq!(got.file_size, 51_200_000);
         assert_eq!(got.data, b"header bytes");
+        assert!(got.filename.is_empty());
+        // the donor copy it came from owns it too
+        also_owned_by(7004, &id);
+        // a later put with the name fills it in
+        put_named(7001, &id, 716_800, 51_200_000, b"header bytes", b"Show.part01.rar");
+        assert_eq!(get(7003, &id).expect("stored").filename, b"Show.part01.rar");
         // still owned by 7003 after 7001 forgets it
         forget(7001);
         assert!(contains(&id));
         forget(7003);
+        assert!(contains(&id), "still owned by the donor copy");
+        // the donor copy starting over keeps what it lent; leaving the queue drops it
+        forget_repairs(7004);
+        assert!(contains(&id), "lent articles stay when the donor starts over");
+        forget(7004);
         assert!(!contains(&id));
         assert!(contains(&id2));
         forget(7002);

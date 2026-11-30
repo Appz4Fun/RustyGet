@@ -1253,16 +1253,23 @@ pub fn fleet_leader_switchable(downloaded: i64, post_processing: bool, left: i64
 /// healthy copy while it still downloads, is not post-processed, and most of
 /// it is still to come (as `queuecoord::WEAK_SWITCH_MAX_DONE_PERMILLE`).
 ///
-/// Either way most of it must still be to come: a leader that has downloaded half its
-/// size or more keeps the lead even under the byte limit (soak r0019: a 118 MB 7z
-/// store copy with only a par2 file left was held for a stored RAR; it finished and
-/// succeeded anyway, and the RAR's 20 MB and its extraction were thrown away).
+/// A weak leader gives way while less than half of it came. A healthy one gives way
+/// (only for a copy easier to borrow into) while it has downloaded less than
+/// [`EASIER_SWITCH_MAX_PERMILLE`] of its size: what it downloaded is thrown away for
+/// certain, the ease only might be needed (soak r0019: a 118 MB 7z store copy with only a
+/// par2 file left was held for a stored RAR; soak r0066: a nested 7z copy held for a twin
+/// after 44 % of its 101 MB, the twin downloaded whole).
 pub fn weak_leader_switchable(weak: bool, downloaded: i64, total: i64, post_processing: bool, left: i64) -> bool {
     let most_to_come = total > 0 && downloaded.saturating_mul(2) < total;
+    let barely_started = total > 0 && downloaded.saturating_mul(1000) < total.saturating_mul(EASIER_SWITCH_MAX_PERMILLE);
     let size_unknown = total <= 0;
-    (fleet_leader_switchable(downloaded, post_processing, left) && (most_to_come || size_unknown))
+    (fleet_leader_switchable(downloaded, post_processing, left) && (barely_started || size_unknown))
         || (weak && !post_processing && left > 0 && most_to_come)
 }
+
+/// Most of its size (permille) a healthy early primary may have downloaded and still give
+/// way to a copy easier to borrow into ([`weak_leader_switchable`]).
+pub const EASIER_SWITCH_MAX_PERMILLE: i64 = 50;
 
 /// Whether the probe's findings may be written onto a fleet copy already in
 /// history: filed as DELETED/DUPE by its primary's success, or a copy that
@@ -2289,7 +2296,14 @@ fn fetch_any_article_via_host(
             let g_vecs: Vec<Vec<u8>> = grp_slice.iter().map(|g| g.as_bytes().to_vec()).collect();
             let art = fetcher.fetch(bracketed_id, &g_vecs);
             if art.success {
-                crate::donorstore::put(crate::donorstore::NO_OWNER, bracketed_id, art.offset, art.file_size, &art.data);
+                crate::donorstore::put_named(
+                    crate::donorstore::NO_OWNER,
+                    bracketed_id,
+                    art.offset,
+                    art.file_size,
+                    &art.data,
+                    &art.filename,
+                );
             }
             Ok(FetchedArticleResult {
                 success: art.success,
@@ -9627,7 +9641,10 @@ mod tests {
         let mb = 1024 * 1024;
         // soak r0019: 117 of 118 MB in, one par2 file left: a healthy leader keeps the lead
         assert!(!weak_leader_switchable(false, 117 * mb, 118 * mb, false, mb), "most of it came");
-        assert!(weak_leader_switchable(false, 40 * mb, 118 * mb, false, 78 * mb), "under half: it gives way");
+        // soak r0066: 44 of 101 MB in, a twin easier to borrow into found: it keeps the lead
+        assert!(!weak_leader_switchable(false, 44 * mb, 101 * mb, false, 57 * mb), "under half, a healthy leader stays");
+        assert!(weak_leader_switchable(false, 5 * mb, 118 * mb, false, 113 * mb), "barely started: it gives way");
+        assert!(!weak_leader_switchable(false, 6 * mb, 118 * mb, false, 112 * mb), "past 5 %: it stays");
         assert!(weak_leader_switchable(false, 40 * mb, 0, false, mb), "size unknown: the byte limit alone");
     }
 

@@ -222,7 +222,10 @@ fn splice_member(
     else {
         return false;
     };
-    if frontier == 0 || frontier >= size || member.meta.is_dir {
+    // An extraction that read on past its lost data to the member's end (holes inside,
+    // `frontier == size`) is spliced too: only its holes are asked for (soak r0063: 104.5 of
+    // 105.5 MB extracted, two holes of 0.5 MB, and the release was downloaded whole instead).
+    if frontier == 0 || frontier > size || member.meta.is_dir {
         return false;
     }
     let Ok(rel) = zipfast::path::sanitize(&String::from_utf8_lossy(&member.name), false) else {
@@ -279,12 +282,22 @@ fn splice_member(
         let _ = std::fs::remove_file(&path);
         return false;
     }
-    holes.push((frontier, size - frontier));
+    if frontier < size {
+        holes.push((frontier, size - frontier));
+    }
+    if holes.is_empty() {
+        // whole: nothing for another copy to complete
+        let _ = std::fs::remove_file(&path);
+        return false;
+    }
     log_cb(
         2,
         &format!(
-            "Unrar: keeping the {frontier} bytes of {} extracted before the download died; asking another copy for the rest",
-            String::from_utf8_lossy(&member.name)
+            "Unrar: keeping the {} bytes of {} extracted before the download died; asking another copy for the {} bytes missing{}",
+            size - holes.iter().map(|h| h.1).sum::<u64>(),
+            String::from_utf8_lossy(&member.name),
+            holes.iter().map(|h| h.1).sum::<u64>(),
+            if frontier == size { " (it was read to its end around its holes)" } else { "" }
         ),
     );
     let filled = feed
@@ -1469,6 +1482,7 @@ where
         })
         .collect();
     let mut patch = false;
+    let mut splice_partials = false;
     if !damaged.is_empty() && first_failure.is_none() {
         log_cb(
             0,
@@ -1483,7 +1497,14 @@ where
             .unwrap_or_else(|e| e.into_inner())
             .wait_repaired(is_cancelled);
         drive.set_waiting(false);
-        if !patch {
+        // given up so another copy's video completes the damaged members (flip-continue):
+        // each is spliced below, holes and all (soak r0063)
+        // (one splice per download: with more than one damaged member the job fails as damaged)
+        splice_partials = !patch
+            && damaged.len() == 1
+            && !is_cancelled()
+            && feed.lock().unwrap_or_else(|e| e.into_inner()).can_splice();
+        if !patch && !splice_partials {
             first_failure = Some(if is_cancelled() {
                 Failure::Canceled
             } else {
@@ -1529,6 +1550,20 @@ where
     }
     for (member, mut a, is_partial) in deferred {
         let name = member.name.clone();
+        if is_partial && splice_partials && !superseded(&placed, &member, req) {
+            if splice_member(req, &feed, &mut a, &member, is_cancelled, &mut *log_cb, &mut published) {
+                summary.files += 1;
+                note_placed(&mut placed, &member);
+            } else {
+                let _ = a.discard();
+                first_failure.get_or_insert(if is_cancelled() {
+                    Failure::Canceled
+                } else {
+                    Failure::Damaged("the damaged volumes were not repaired".into())
+                });
+            }
+            continue;
+        }
         if (is_partial && !patch) || superseded(&placed, &member, req) {
             let _ = a.discard();
             continue;

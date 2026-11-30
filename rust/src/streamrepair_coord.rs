@@ -457,9 +457,10 @@ fn donor_tier(twin: bool, same_video: bool, kind: crate::donorkind::DonorKind) -
 /// checked; the backup the download is kept on while its video is not verified (`kept`,
 /// `queuecoord::unverified_keep_backup`) right behind the twins and the copies labelled the
 /// same video (proven alts lend first), ahead of every other copy. The keep ends when nothing
-/// is borrowed within its wait, so the pass must ask it before the copies that come after it (soak r0042, r0045 and r0048: a
-/// pass spent the wait reading every volume header of copies whose identity it could not
-/// confirm, never reached the backup, and the primary failed over to fetch the movie again).
+/// is borrowed within its wait, so the pass must ask it before the copies that come after it
+/// (soak r0042, r0045 and r0048: a pass spent the wait reading every volume header of copies
+/// whose identity it could not confirm, never reached the backup, and the primary failed over
+/// to fetch the movie again).
 fn donor_rank(mismatch_seen: bool, order: u8, kept: bool) -> (bool, u8, bool) {
     (mismatch_seen, if kept { order.min(1) } else { order }, kept)
 }
@@ -708,9 +709,9 @@ fn held_article(owner: i32, msg_id: &[u8]) -> Option<(FetchedDonorArticle, bool)
 /// Keeps a single fetch (archive headers and footers while the payload map is built, a
 /// member's size) in memory and in the donor article store for `owner`: every later run of
 /// the download maps its donor again and asks for the same articles.
-fn keep_single(owner: i32, msg_id: &[u8], article: FetchedDonorArticle) {
+fn keep_single(owner: i32, msg_id: &[u8], article: FetchedDonorArticle, filename: &[u8]) {
     if article.success {
-        crate::donorstore::put(owner, msg_id, article.offset, article.file_size, &article.data);
+        crate::donorstore::put_named(owner, msg_id, article.offset, article.file_size, &article.data, filename);
     }
     keep_in(&RECENT_SINGLES, msg_id, article);
 }
@@ -920,6 +921,10 @@ pub struct NzbgetRsStreamRepairCtrl {
     patched_uncredited: AtomicI64,
     checking_donor: Arc<AtomicI32>,
     materializing: Arc<AtomicI32>,
+    /// The donor download the cross-packing pass reads now (0: none): articles fetched from
+    /// it are kept in the donor article store for it too, so it does not fetch them again
+    /// once it downloads itself (soak r0045: a twin released after it lent refetched 27 MB).
+    lending: AtomicI32,
     waiting_for_connection: Arc<AtomicI32>,
     slow_reason: Arc<Mutex<Vec<u8>>>,
     watchdog_pair: Arc<(Mutex<bool>, Condvar)>,
@@ -952,7 +957,8 @@ impl NzbgetRsStreamRepairCtrl {
             Some(PrefetchSlot::Fetching(id, edge)) => (Some(id), edge),
             None => (None, false),
         };
-        let fetched = self.batch_fetcher.next()?;
+        let mut fetched = self.batch_fetcher.next()?;
+        let filename = std::mem::take(&mut fetched.filename);
         self.fetch_stats.lock().unwrap_or_else(|e| e.into_inner()).bytes += fetched.data.len() as u64;
         let missing = !fetched.success
             && !fetched.transient
@@ -970,7 +976,15 @@ impl NzbgetRsStreamRepairCtrl {
         if let (true, Some(id)) = (article.success, message_id) {
             if edge {
                 // a volume's first or last article: the next run's payload map reads it
-                crate::donorstore::put(self.nzb_id, &id, article.offset, article.file_size, &article.data);
+                crate::donorstore::put_named(
+                    self.nzb_id,
+                    &id,
+                    article.offset,
+                    article.file_size,
+                    &article.data,
+                    &filename,
+                );
+                crate::donorstore::also_owned_by(self.lending.load(Ordering::SeqCst), &id);
             }
             keep_batched(&id, article.clone());
         }
@@ -1010,6 +1024,7 @@ impl NzbgetRsStreamRepairCtrl {
             patched_uncredited: AtomicI64::new(0),
             checking_donor: Arc::new(AtomicI32::new(0)),
             materializing: Arc::new(AtomicI32::new(0)),
+            lending: AtomicI32::new(0),
             waiting_for_connection: Arc::new(AtomicI32::new(0)),
             slow_reason: Arc::new(Mutex::new(Vec::new())),
             watchdog_pair: Arc::new((Mutex::new(false), Condvar::new())),
@@ -2545,7 +2560,9 @@ impl NzbgetRsStreamRepairCtrl {
                                 data: fetched.data.clone(),
                                 missing: false,
                             },
+                            &fetched.filename,
                         );
+                        crate::donorstore::also_owned_by(self.ctrl.lending.load(Ordering::SeqCst), msg_id);
                     }
                     {
                         let mut st = self.ctrl.fetch_stats.lock().unwrap_or_else(|e| e.into_inner());
@@ -2721,6 +2738,7 @@ impl NzbgetRsStreamRepairCtrl {
                 }
             }
 
+            self.lending.store(donor.id, Ordering::SeqCst);
             let mut env = NativeCrossPackEnv {
                 ctrl: self,
                 q,
@@ -2780,6 +2798,8 @@ impl NzbgetRsStreamRepairCtrl {
                 allow_decompress,
                 &mut env,
             );
+            // later fetches of this run (another donor, a one-for-one pass) lend for no copy
+            self.lending.store(0, Ordering::SeqCst);
             self.finishing_volume.store(false, Ordering::SeqCst);
             {
                 let st = self.fetch_stats.lock().unwrap_or_else(|e| e.into_inner());
@@ -3400,8 +3420,7 @@ impl NzbgetRsStreamRepairCtrl {
         msg.extend_from_slice(b" of ");
         msg.extend_from_slice(&nzb_name);
         msg.extend_from_slice(
-            format!(": direct unpack kept its first {} bytes, {missing} are missing", splice.frontier)
-                .as_bytes(),
+            format!(": direct unpack kept {} bytes, {missing} are missing", size - missing).as_bytes(),
         );
         self.print_message(q, MessageKind::Info, &msg);
         if donors.is_empty() {
@@ -4105,7 +4124,7 @@ mod tests {
         assert!(matches!(plan.back(), Some(PrefetchSlot::Held(a, false)) if a.data == vec![7, 8, 9]));
         // A batch of many articles never pushes the headers' singles out.
         let header = b"<plan-header@x>".to_vec();
-        keep_single(-1, &header, FetchedDonorArticle { success: true, offset: 0, file_size: 1, data: vec![1], missing: false });
+        keep_single(-1, &header, FetchedDonorArticle { success: true, offset: 0, file_size: 1, data: vec![1], missing: false }, b"");
         for i in 0..RECENT_SINGLES_MAX * 2 {
             keep_batched(
                 format!("<plan-filler-{i}@x>").as_bytes(),

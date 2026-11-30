@@ -1284,6 +1284,46 @@ mod host {
         }
     }
 
+    /// A copy its fleet holds whose download ended (every file done: its last articles were in
+    /// flight when it was held, the rest had failed) goes to history as a donor, its nzb and
+    /// files kept, instead of into post-processing. Returns whether it did. Soak r0048: the
+    /// primary, failed over and held as a donor, ended a moment later; its post-processing
+    /// borrowed from the other copies to repair a copy nobody would extract (18.8 MB, some of
+    /// it after the copy released in its place had extracted the movie). A held copy borrows
+    /// and fetches nothing; from history it still lends.
+    pub(crate) fn retire_held_download_host(host: &QueueSubsysHost, dq_ptr: usize, nzb: &NzbSnap) -> bool {
+        if !holds_in_queue(host, nzb)
+            || !is_held(host, nzb.ptr)
+            || is_probing(host, nzb.ptr)
+            || nzb.deleting
+            || nzb.delete_status != DeleteStatus::None
+            // a copy that lost nothing is post-processed as before: it may yet be the one that
+            // succeeds
+            || (nzb.failed_size <= 0 && nzb.current_failed_size <= 0)
+            // and only while another copy of the fleet downloads in its place
+            || !queued_members(host, dq_ptr, &nzb.dupe_key)
+                .iter()
+                .any(|q| q.ptr != nzb.ptr && !q.deleting && !is_held(host, q.ptr))
+        {
+            return false;
+        }
+        let mut msg = b"Moving ".to_vec();
+        msg.extend_from_slice(&nzb.name);
+        msg.extend_from_slice(
+            b" to history as a donor: its fleet holds it and its download ended, so it is not post-processed (nothing is repaired or borrowed for it)",
+        );
+        host.nzb_print_message(nzb.ptr, crate::queuesubsys_host::MK_INFO, &crate::releasename::log_name(&msg));
+        // its extraction and live repair stop now if the hold has not stopped them yet (the
+        // hold's stop is asynchronous: the extraction went on to a dead volume and borrowed)
+        stop_held_extraction(host, dq_ptr, nzb.ptr);
+        leave_fleet_host(host, nzb.ptr);
+        // marked as `end_fleet_locked` marks a donor; the download's end then completes it
+        // without post-processing (`PrePostProcessor::nzb_downloaded`), its files and nzb kept
+        host.nzb_set_delete_status(nzb.ptr, DeleteStatus::Dupe);
+        host.nzb_set_param(nzb.ptr, KEEP_FILES_PARAM, Some(b"yes"));
+        true
+    }
+
     /// The primary of a fleet succeeded: every other queued copy goes to
     /// history as DELETED/DUPE (its nzb kept), whatever the HealthCheck mode.
     pub(crate) fn fleet_succeeded_host(host: &QueueSubsysHost, dq_ptr: usize, nzb: &NzbSnap) {

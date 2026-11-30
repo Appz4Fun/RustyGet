@@ -222,6 +222,14 @@ where
     }
 }
 
+/// The fallback when the damaged volumes were given up so another copy's video completes the
+/// member they lie in (flip-continue): the progressive path splices (`splice_member`); the
+/// persistent path does not (soak r0063: 104.5 of 105.5 MB extracted, the job failed as
+/// damaged and the release was downloaded whole). The progressive run extracts again from the
+/// volumes on disk, reading the damaged ones with the holes this run was handed
+/// (`RememberedHoles`), so only those holes are asked for.
+const SPLICE_FALLBACK: &str = "the damaged volumes were given up for a splice from another copy";
+
 /// Why the persistent path stopped: give the set to the progressive path, or fail the job.
 enum Step {
     Fallback(String),
@@ -514,6 +522,18 @@ impl VolumeFeed for RememberedHoles {
         match self.inner.volume(path) {
             VolumeView::Ready { holes }
                 if holes.is_empty() && !self.repaired && !self.inner.released_repaired(path) =>
+            {
+                VolumeView::Ready {
+                    holes: self.holes.get(path).cloned().unwrap_or_default(),
+                }
+            }
+            // given up for a splice (flip-continue), a held volume is answered missing; one the
+            // persistent run read past is read with the same holes again, so the splice asks
+            // another copy for those holes only, not for the member's rest (soak r0063)
+            VolumeView::Missing
+                if self.inner.can_splice()
+                    && path.is_file()
+                    && self.holes.get(path).is_some_and(|h| !h.is_empty()) =>
             {
                 VolumeView::Ready {
                     holes: self.holes.get(path).cloned().unwrap_or_default(),
@@ -1761,6 +1781,9 @@ impl<'a> Run<'a> {
             cb(false);
         }
         if !repaired {
+            if !is_cancelled() && self.feed.lock().unwrap_or_else(|e| e.into_inner()).can_splice() {
+                return Err(Step::Fallback(SPLICE_FALLBACK.into()));
+            }
             // Repair given up: the intact members are placed and the damage reported, as the
             // progressive path does (a fallback would not see the holes any more: the feed
             // forgets them when it gives up).
@@ -1998,6 +2021,9 @@ impl<'a> Run<'a> {
         if !repaired {
             if is_cancelled() {
                 return Err(Step::Fail(Failure::Canceled));
+            }
+            if self.feed.lock().unwrap_or_else(|e| e.into_inner()).can_splice() {
+                return Err(Step::Fallback(SPLICE_FALLBACK.into()));
             }
             self.publish_intact(is_cancelled).map_err(Step::Fallback)?;
             return Err(Step::Fail(Failure::Damaged(

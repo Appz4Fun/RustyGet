@@ -2037,7 +2037,8 @@ mod native {
             self.nzb_set_int(nzb_ptr, NZB_INT_REPROCESS, c_int::from(reprocess));
             self.nzb_set_str(nzb_ptr, NZB_STR_FINAL_DIR, b"");
             crate::postproc::forget_dead_volume_verdicts(nzb.id);
-            crate::donorstore::forget(nzb.id);
+            // what it lent as a donor stays for its own download (soak r0045)
+            crate::donorstore::forget_repairs(nzb.id);
             crate::postproc::forget_put_back(nzb.id);
             self.history_return_to_queue(dq, hist, hidx as usize);
         }

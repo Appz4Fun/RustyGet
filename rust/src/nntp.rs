@@ -957,6 +957,8 @@ pub struct BatchFetchedArticle {
     pub success: bool,
     pub retry: bool,
     pub transient: bool,
+    /// the yEnc file name, when the fetch read it
+    pub filename: Vec<u8>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1776,6 +1778,7 @@ mod article_fetcher_tests {
             success: true,
             retry: false,
             transient: false,
+            filename: Vec::new(),
         }
     }
 

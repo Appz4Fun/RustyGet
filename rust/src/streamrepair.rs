@@ -13463,21 +13463,13 @@ impl CrossPackRepairSession {
                         let raw_filled = donor_set.format == MemberFormat::SevenZip
                             && set_maps[set_index].is_none()
                             && lzma2_refused.is_none()
-                            && self
-                                .prepare_splice_tail_if_needed(
-                                    repair_set_idx,
-                                    &donor_members,
-                                    donor_set,
-                                    &donor_sources,
-                                    donor_password,
-                                )
-                                .is_ok()
                             && self.exec_lzma2_raw_repair(
                                 repair_set_idx,
                                 &donor_members,
                                 donor_set,
                                 &donor_sources,
                                 donor_info_name,
+                                donor_password,
                                 &env_cell,
                             );
                         if let (Some(key), None) = (memo_key.as_ref(), lzma2_refused) {
@@ -13492,9 +13484,6 @@ impl CrossPackRepairSession {
                             && donor_media == Some(set_index)
                             && target_media == Some(repair_set_idx);
                         if raw_filled && self.repair_sets[repair_set_idx].inner_holes.is_empty() {
-                            if let Some(sink) = &self.target_files.splice_sink {
-                                let _ = sink.lock().unwrap_or_else(|e| e.into_inner()).flush();
-                            }
                             // Everything is filled. Holes the raw chunks did not reach (stretches
                             // the coder compressed) are left to the decompression step below.
                             continue;
@@ -13636,18 +13625,7 @@ impl CrossPackRepairSession {
                                 .borrow_mut()
                                 .emit_message_bytes(TargetMessageKind::Info, &msg);
                         }
-                        if can_decompress
-                            && !(!decompress_live
-                                && self
-                                    .prepare_splice_tail_if_needed(
-                                        repair_set_idx,
-                                        &donor_members,
-                                        donor_set,
-                                        &donor_sources,
-                                        donor_password,
-                                    )
-                                    .is_err())
-                        {
+                        if can_decompress {
                             let first_donor_name = &donor_members[donor_set.members[0] as usize].name;
                             let mut key = Vec::with_capacity(
                                 donor_queued_filename.len() + 1 + first_donor_name.len(),
@@ -13666,6 +13644,7 @@ impl CrossPackRepairSession {
                                     repair_set_idx,
                                     &donor_members,
                                     donor_set,
+                                    &donor_sources,
                                     donor_article_sizes,
                                     donor_info_name,
                                     donor_password,
@@ -13783,8 +13762,9 @@ impl CrossPackRepairSession {
                     .map
                     .as_ref()
                     .is_some_and(ContentMap::encrypted);
+                let saved_inner_holes = self.repair_sets[repair_set_idx].inner_holes.clone();
                 let groups = if self.dead_fills.is_empty() || encrypted {
-                    vec![self.repair_sets[repair_set_idx].inner_holes.clone()]
+                    vec![saved_inner_holes.clone()]
                 } else {
                     self.repair_sets[repair_set_idx].holes_by_first_member()
                 };
@@ -13834,19 +13814,14 @@ impl CrossPackRepairSession {
                     }
                 }
                 self.repair_sets[repair_set_idx].inner_holes = left_over;
-                if written > 0 {
-                    if let Some(sink) = &self.target_files.splice_sink {
-                        if let Err(err) = sink.lock().unwrap_or_else(|e| e.into_inner()).flush() {
-                            credit_recovery = false;
-                            let err_msg = write_error_message_bytes(&err);
-                            let mut msg =
-                                b"Could not flush spliced video during stream repair: ".to_vec();
-                            msg.extend_from_slice(&err_msg);
-                            env_cell
-                                .borrow_mut()
-                                .emit_message_bytes(TargetMessageKind::Error, &msg);
-                        }
-                    }
+                if !self.flush_splice_sink_or_restore(
+                    repair_set_idx,
+                    saved_inner_holes,
+                    holes_before.clone(),
+                    &env_cell,
+                ) {
+                    credit_recovery = false;
+                    written = 0;
                 }
                 if !(credit_recovery && written > 0) {
                     env_cell.borrow_mut().drop_uncredited();
@@ -13999,6 +13974,31 @@ impl CrossPackRepairSession {
         want
     }
 
+    fn flush_splice_sink_or_restore(
+        &mut self,
+        repair_set_idx: usize,
+        saved_inner_holes: Vec<NzbgetRsByteRange>,
+        saved_target_holes: Vec<Vec<NzbgetRsByteRange>>,
+        env_cell: &std::cell::RefCell<&mut dyn CrossPackDonorEnv>,
+    ) -> bool {
+        let Some(sink) = &self.target_files.splice_sink else {
+            return true;
+        };
+        if let Err(err) = sink.lock().unwrap_or_else(|e| e.into_inner()).flush() {
+            self.repair_sets[repair_set_idx].inner_holes = saved_inner_holes;
+            self.target_holes = saved_target_holes;
+            env_cell.borrow_mut().sync_target_holes(&self.target_holes);
+            let err_msg = write_error_message_bytes(&err);
+            let mut msg = b"Could not flush spliced video during stream repair: ".to_vec();
+            msg.extend_from_slice(&err_msg);
+            env_cell
+                .borrow_mut()
+                .emit_message_bytes(TargetMessageKind::Error, &msg);
+            return false;
+        }
+        true
+    }
+
     fn prepare_splice_tail_if_needed(
         &self,
         target: usize,
@@ -14073,6 +14073,9 @@ impl CrossPackRepairSession {
                 match verdict {
                     Err(why) => return Ok(Err(why)),
                     Ok((plain_crc, plain_b2)) => {
+                        if plain_crc.is_none() && plain_b2.is_none() {
+                            return Ok(Ok(()));
+                        }
                         if want.recorded_blake2sp().is_none() {
                             return Ok(match plain_crc {
                                 Some(crc) => {
@@ -15259,6 +15262,7 @@ impl CrossPackRepairSession {
         donor_set: &MemberSet,
         donor_sources: &DonorSetSources<'_, '_>,
         donor_info_name: &[u8],
+        donor_password: &[u8],
         env_cell: &std::cell::RefCell<&mut dyn CrossPackDonorEnv>,
     ) -> bool {
         let Some(target_map) = self.repair_sets[repair_set_idx].map.clone() else {
@@ -15461,10 +15465,22 @@ impl CrossPackRepairSession {
             skip(env_cell, b"content identity not confirmed");
             return false;
         }
+        if let Err(why) = self.prepare_splice_tail_if_needed(
+            repair_set_idx,
+            donor_members,
+            donor_set,
+            donor_sources,
+            donor_password,
+        ) {
+            skip(env_cell, why.as_bytes());
+            return false;
+        }
         donor_sources.take_served_parts();
 
         let donor_info_str = std::str::from_utf8(donor_info_name).unwrap_or("duplicate");
-        let (written, holes_filled, credit_recovery) = {
+        let saved_inner_holes = self.repair_sets[repair_set_idx].inner_holes.clone();
+        let saved_target_holes = self.target_holes.clone();
+        let (mut written, holes_filled, mut credit_recovery) = {
             let mut target_adapter = DiskTargetFileSetAdapter {
                 files: &mut self.target_files,
                 members: &self.set_members,
@@ -15479,6 +15495,16 @@ impl CrossPackRepairSession {
                 &donor_info_str,
             )
         };
+        if !self.flush_splice_sink_or_restore(
+            repair_set_idx,
+            saved_inner_holes,
+            saved_target_holes,
+            env_cell,
+        ) {
+            written = 0;
+            credit_recovery = false;
+            env_cell.borrow_mut().drop_uncredited();
+        }
         env_cell.borrow_mut().sync_target_holes(&self.target_holes);
         if credit_recovery && written > 0 {
             let recovered_parts = donor_sources.take_served_parts();
@@ -15509,6 +15535,7 @@ impl CrossPackRepairSession {
         repair_set_idx: usize,
         donor_members: &[SetMember],
         donor_set: &MemberSet,
+        donor_sources: &DonorSetSources<'_, '_>,
         donor_article_sizes: &[Vec<i32>],
         donor_info_name: &[u8],
         donor_password: &[u8],
@@ -15804,7 +15831,28 @@ impl CrossPackRepairSession {
             return (false, whole.map(std::sync::Arc::new));
         }
 
+        if let Err(why) = self.prepare_splice_tail_if_needed(
+            repair_set_idx,
+            donor_members,
+            donor_set,
+            donor_sources,
+            donor_password,
+        ) {
+            let mut msg = b"Skipping decompression of ".to_vec();
+            msg.extend_from_slice(set_name);
+            msg.extend_from_slice(b" of duplicate ");
+            msg.extend_from_slice(donor_info_name);
+            msg.extend_from_slice(b": ");
+            msg.extend_from_slice(why.as_bytes());
+            env_cell
+                .borrow_mut()
+                .emit_message_bytes(TargetMessageKind::Info, &msg);
+            return (false, None);
+        }
+
         let donor_info_str = String::from_utf8_lossy(donor_info_name);
+        let saved_inner_holes = self.repair_sets[repair_set_idx].inner_holes.clone();
+        let saved_target_holes = self.target_holes.clone();
         let (mut written, holes_filled, mut credit_recovery) = {
             let mut target_adapter = DiskTargetFileSetAdapter {
                 files: &mut self.target_files,
@@ -15820,19 +15868,15 @@ impl CrossPackRepairSession {
                 &donor_info_str,
             )
         };
-        if written > 0 {
-            if let Some(sink) = &self.target_files.splice_sink {
-                if let Err(err) = sink.lock().unwrap_or_else(|e| e.into_inner()).flush() {
-                    credit_recovery = false;
-                    written = 0;
-                    let err_msg = write_error_message_bytes(&err);
-                    let mut msg = b"Could not flush spliced video during stream repair: ".to_vec();
-                    msg.extend_from_slice(&err_msg);
-                    env_cell
-                        .borrow_mut()
-                        .emit_message_bytes(TargetMessageKind::Error, &msg);
-                }
-            }
+        if !self.flush_splice_sink_or_restore(
+            repair_set_idx,
+            saved_inner_holes,
+            saved_target_holes,
+            env_cell,
+        ) {
+            credit_recovery = false;
+            written = 0;
+            env_cell.borrow_mut().drop_uncredited();
         }
         env_cell.borrow_mut().sync_target_holes(&self.target_holes);
         if credit_recovery && written > 0 {
@@ -26843,5 +26887,375 @@ mod compose_over_gaps_tests {
         let a = ContentMapper::compose_nested_over_gaps(&whole, &inner).unwrap();
         let b = ContentMapper::compose_nested(std::slice::from_ref(&whole), &inner).unwrap();
         assert_eq!(a.runs(), b.runs());
+    }
+}
+
+#[cfg(test)]
+mod splice_sink_safety_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    fn put_vint(out: &mut Vec<u8>, mut value: u64) {
+        loop {
+            let seven = (value & 0x7f) as u8;
+            value >>= 7;
+            out.push(seven | if value != 0 { 0x80 } else { 0 });
+            if value == 0 {
+                break;
+            }
+        }
+    }
+
+    fn seal_rar5(v: &mut [u8]) {
+        fn vint(v: &[u8], at: &mut usize) -> Option<u64> {
+            let mut value = 0u64;
+            for shift in (0..64).step_by(7) {
+                let byte = *v.get(*at)?;
+                *at += 1;
+                value |= u64::from(byte & 0x7f) << shift;
+                if byte & 0x80 == 0 {
+                    return Some(value);
+                }
+            }
+            None
+        }
+        let mut pos = 8;
+        while pos + 4 < v.len() {
+            let crc_pos = pos;
+            let mut at = pos + 4;
+            let Some(hsize) = vint(v, &mut at) else { break };
+            let end = at + hsize as usize;
+            if end > v.len() {
+                break;
+            }
+            let crc = crc32fast::hash(&v[pos + 4..end]);
+            v[crc_pos..crc_pos + 4].copy_from_slice(&crc.to_le_bytes());
+            let mut body = at;
+            let _htype = vint(v, &mut body);
+            let hflags = vint(v, &mut body).unwrap_or(0);
+            if hflags & 0x01 != 0 {
+                let _extra = vint(v, &mut body);
+            }
+            let data = if hflags & 0x02 != 0 {
+                vint(v, &mut body).unwrap_or(0)
+            } else {
+                0
+            };
+            pos = end + data as usize;
+        }
+    }
+
+    fn rar5_crc_and_blake2sp_volume(inner_name: &str, data: &[u8], b2: &[u8; 32]) -> Vec<u8> {
+        let mut out = vec![0x52, 0x61, 0x72, 0x21, 0x1a, 0x07, 0x01, 0x00];
+        let mut main_header = Vec::new();
+        put_vint(&mut main_header, 1);
+        put_vint(&mut main_header, 0);
+        put_vint(&mut main_header, 0);
+        out.extend_from_slice(&[0; 4]);
+        put_vint(&mut out, main_header.len() as u64);
+        out.extend_from_slice(&main_header);
+
+        let mut extra = Vec::new();
+        let mut rec = Vec::new();
+        put_vint(&mut rec, 0x02); // FHEXTRA_HASH
+        put_vint(&mut rec, 0x00); // HASH_BLAKE2SP
+        rec.extend_from_slice(b2);
+        put_vint(&mut extra, rec.len() as u64);
+        extra.extend_from_slice(&rec);
+
+        let mut file_header = Vec::new();
+        put_vint(&mut file_header, 2);
+        put_vint(&mut file_header, 0x01 | 0x02); // HFL_EXTRA | HFL_DATA
+        put_vint(&mut file_header, extra.len() as u64);
+        put_vint(&mut file_header, data.len() as u64);
+        put_vint(&mut file_header, 0x04); // FHFL_CRC32
+        put_vint(&mut file_header, data.len() as u64);
+        put_vint(&mut file_header, 0);
+        file_header.extend_from_slice(&crc32fast::hash(data).to_le_bytes());
+        put_vint(&mut file_header, 0);
+        put_vint(&mut file_header, 0);
+        put_vint(&mut file_header, inner_name.len() as u64);
+        file_header.extend_from_slice(inner_name.as_bytes());
+        file_header.extend_from_slice(&extra);
+        out.extend_from_slice(&[0; 4]);
+        put_vint(&mut out, file_header.len() as u64);
+        out.extend_from_slice(&file_header);
+        out.extend_from_slice(data);
+
+        let mut end_header = Vec::new();
+        put_vint(&mut end_header, 5);
+        put_vint(&mut end_header, 0);
+        put_vint(&mut end_header, 0);
+        out.extend_from_slice(&[0; 4]);
+        put_vint(&mut out, end_header.len() as u64);
+        out.extend_from_slice(&end_header);
+        seal_rar5(&mut out);
+        out
+    }
+
+    struct MockSink {
+        data: Vec<u8>,
+        read_calls: Arc<AtomicUsize>,
+        prepare_calls: Arc<AtomicUsize>,
+        needs_abandon: Arc<AtomicBool>,
+        flush_fails: bool,
+        verified_keyed: bool,
+    }
+
+    impl crate::spliceio::SpliceSink for MockSink {
+        fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+            self.read_calls.fetch_add(1, Ordering::SeqCst);
+            let start = offset as usize;
+            let end = start + buf.len();
+            buf.copy_from_slice(&self.data[start..end]);
+            Ok(())
+        }
+        fn write_at(&mut self, offset: u64, data: &[u8]) -> std::io::Result<()> {
+            let start = offset as usize;
+            self.data[start..start + data.len()].copy_from_slice(data);
+            Ok(())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            if self.flush_fails {
+                Err(std::io::Error::other("simulated flush failure"))
+            } else {
+                Ok(())
+            }
+        }
+        fn needs_tail_abandon(&self) -> bool {
+            self.needs_abandon.load(Ordering::SeqCst)
+        }
+        fn prepare_tail(
+            &mut self,
+            _keyed: bool,
+            _plain_crc: Option<u32>,
+            _plain_blake2sp: Option<[u8; 32]>,
+        ) -> Result<(), String> {
+            self.prepare_calls.fetch_add(1, Ordering::SeqCst);
+            self.needs_abandon.store(false, Ordering::SeqCst);
+            Ok(())
+        }
+        fn verified_crc(&mut self) -> Option<Result<(Option<u32>, Option<[u8; 32]>), String>> {
+            self.verified_keyed.then_some(Ok((None, None)))
+        }
+    }
+
+    struct MockEnv {
+        donor_bytes: Vec<u8>,
+        synced_holes: Vec<Vec<NzbgetRsByteRange>>,
+        messages: Vec<String>,
+        dropped_uncredited: usize,
+    }
+    impl CrossPackDonorEnv for MockEnv {
+        fn is_stopped(&mut self) -> bool {
+            false
+        }
+        fn has_batch_fetcher(&self) -> bool {
+            false
+        }
+        fn fetch_donor_part(&mut self, member: i32, part: i32) -> Option<FetchedDonorArticle> {
+            (member == 0 && part == 0).then(|| FetchedDonorArticle {
+                success: true,
+                offset: 0,
+                file_size: self.donor_bytes.len() as i64,
+                data: self.donor_bytes.clone(),
+                missing: false,
+            })
+        }
+        fn begin_donor_prefetch(&mut self, _: i32, _: &[i32]) {}
+        fn next_donor_prefetch(&mut self) -> Option<FetchedDonorArticle> {
+            None
+        }
+        fn cancel_donor_prefetch(&mut self) {}
+        fn begin_materialize_member(&mut self, _: i32) {}
+        fn next_materialize_article(&mut self) -> Option<FetchedDonorArticle> {
+            None
+        }
+        fn cancel_materialize_member(&mut self) {}
+        fn set_progress(&mut self, _: &[u8], _: i32) {}
+        fn set_materializing(&mut self, _: i32) {}
+        fn add_recovered(&mut self, _: i64, _: i32) {}
+        fn sync_target_holes(&mut self, holes: &[Vec<NzbgetRsByteRange>]) {
+            self.synced_holes = holes.to_vec();
+        }
+        fn drop_uncredited(&mut self) {
+            self.dropped_uncredited += 1;
+        }
+        fn emit_message_bytes(&mut self, _: TargetMessageKind, text: &[u8]) {
+            self.messages.push(String::from_utf8_lossy(text).into_owned());
+        }
+        fn emit_extractor_log(&mut self, _: i32, _: &str) {}
+    }
+
+    fn make_splice_session(
+        tag: &str,
+        sink: MockSink,
+        inner_size: i64,
+        hole: NzbgetRsByteRange,
+    ) -> (CrossPackRepairSession, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("rg-splice-safety-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let dest = crate::fsops::path_to_bytes(&dir);
+        let targets = vec![CrossPackTargetInput {
+            filename: b"movie.rgsplice.mkv".to_vec(),
+            decoded_file_size: inner_size,
+            encoded_size: inner_size,
+            patch_eligible: true,
+            holes: vec![hole],
+            all_articles_failed: false,
+        }];
+        let mut msgs = Vec::new();
+        let mut emit = |_: TargetMessageKind, t: &[u8]| {
+            msgs.push(String::from_utf8_lossy(t).into_owned());
+        };
+        let sink_arc: Arc<Mutex<Box<dyn crate::spliceio::SpliceSink>>> =
+            Arc::new(Mutex::new(Box::new(sink)));
+        let mut session = CrossPackRepairSession::new_with_queued_and_splice(
+            &dest,
+            &[b"movie.rgsplice.mkv"],
+            &targets,
+            None,
+            true,
+            None,
+            &mut emit,
+            None,
+            DeadVolumeContext::default(),
+            &[],
+            Some(sink_arc.clone()),
+        )
+        .expect("splice session builds");
+        session.set_splice_io(None, Some(sink_arc));
+        (session, dir)
+    }
+
+    #[test]
+    fn prove_whole_accepts_keyed_partial_verdict_without_readback() {
+        let payload = vec![0xabu8; 4096];
+        let b2 = [0x42u8; 32];
+        let donor_vol = rar5_crc_and_blake2sp_volume("movie.mkv", &payload, &b2);
+        let read_calls = Arc::new(AtomicUsize::new(0));
+        let sink = MockSink {
+            data: payload.clone(),
+            read_calls: read_calls.clone(),
+            prepare_calls: Arc::new(AtomicUsize::new(0)),
+            needs_abandon: Arc::new(AtomicBool::new(false)),
+            flush_fails: false,
+            verified_keyed: true,
+        };
+        let (mut session, dir) = make_splice_session(
+            "prove",
+            sink,
+            payload.len() as i64,
+            NzbgetRsByteRange { offset: 2048, size: 2048 },
+        );
+        let mut env = MockEnv {
+            donor_bytes: donor_vol.clone(),
+            synced_holes: Vec::new(),
+            messages: Vec::new(),
+            dropped_uncredited: 0,
+        };
+        let env_cell: std::cell::RefCell<&mut dyn CrossPackDonorEnv> = std::cell::RefCell::new(&mut env);
+        let donor_members = vec![SetMember::new(b"donor.part1.rar", donor_vol.len() as i64)];
+        let donor_sets = ContentMapper::group_sets(&donor_members);
+        let donor_sources = DonorSetSources::new(&env_cell, vec![vec![donor_vol.len() as i32]]);
+
+        let res = session.prove_whole(0, &donor_members, &donor_sets[0], &donor_sources, b"", &env_cell);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(matches!(res, Ok(Ok(()))), "expected keyed Verdict::Ok to pass prove_whole, got {res:?}");
+        assert_eq!(read_calls.load(Ordering::SeqCst), 0, "must not re-read target for CRC32");
+    }
+
+    #[test]
+    fn flush_splice_sink_or_restore_reverts_holes_on_flush_error() {
+        let hole = NzbgetRsByteRange { offset: 1024, size: 1024 };
+        let sink = MockSink {
+            data: vec![0u8; 4096],
+            read_calls: Arc::new(AtomicUsize::new(0)),
+            prepare_calls: Arc::new(AtomicUsize::new(0)),
+            needs_abandon: Arc::new(AtomicBool::new(false)),
+            flush_fails: true,
+            verified_keyed: false,
+        };
+        let (mut session, dir) = make_splice_session("flush", sink, 4096, hole);
+        let saved_inner = session.repair_sets[0].inner_holes.clone();
+        let saved_target = session.target_holes.clone();
+        assert!(!saved_inner.is_empty());
+
+        session.repair_sets[0].inner_holes.clear();
+        session.target_holes[0].clear();
+
+        let mut env = MockEnv {
+            donor_bytes: Vec::new(),
+            synced_holes: Vec::new(),
+            messages: Vec::new(),
+            dropped_uncredited: 0,
+        };
+        let env_cell: std::cell::RefCell<&mut dyn CrossPackDonorEnv> = std::cell::RefCell::new(&mut env);
+        let ok = session.flush_splice_sink_or_restore(0, saved_inner.clone(), saved_target.clone(), &env_cell);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(!ok);
+        assert_eq!(session.repair_sets[0].inner_holes, saved_inner);
+        assert_eq!(session.target_holes, saved_target);
+        assert_eq!(env.synced_holes, saved_target);
+    }
+
+    #[test]
+    fn prepare_splice_tail_not_called_when_lzma2_or_decompress_donor_fails() {
+        let prepare_calls = Arc::new(AtomicUsize::new(0));
+        let needs_abandon = Arc::new(AtomicBool::new(true));
+        let sink = MockSink {
+            data: vec![0u8; 4096],
+            read_calls: Arc::new(AtomicUsize::new(0)),
+            prepare_calls: prepare_calls.clone(),
+            needs_abandon: needs_abandon.clone(),
+            flush_fails: false,
+            verified_keyed: false,
+        };
+        let (mut session, dir) = make_splice_session(
+            "prepare",
+            sink,
+            4096,
+            NzbgetRsByteRange { offset: 2048, size: 2048 },
+        );
+        // Bogus non-extractable / invalid 7z donor fails both LZMA2 raw probe and decompress open.
+        let bad_donor = vec![0u8; 512];
+        let mut env = MockEnv {
+            donor_bytes: bad_donor.clone(),
+            synced_holes: Vec::new(),
+            messages: Vec::new(),
+            dropped_uncredited: 0,
+        };
+        let env_cell: std::cell::RefCell<&mut dyn CrossPackDonorEnv> = std::cell::RefCell::new(&mut env);
+        let donor_members = vec![SetMember::new(b"bad.7z.001", bad_donor.len() as i64)];
+        let donor_sets = ContentMapper::group_sets(&donor_members);
+        let donor_article_sizes = vec![vec![bad_donor.len() as i32]];
+        let donor_sources = DonorSetSources::new(&env_cell, donor_article_sizes.clone());
+
+        assert!(!session.exec_lzma2_raw_repair(
+            0,
+            &donor_members,
+            &donor_sets[0],
+            &donor_sources,
+            b"bad-donor",
+            b"",
+            &env_cell,
+        ));
+        let (none_sized, whole) = session.exec_decompress_repair(
+            0,
+            &donor_members,
+            &donor_sets[0],
+            &donor_sources,
+            &donor_article_sizes,
+            b"bad-donor",
+            b"",
+            false,
+            &env_cell,
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(!none_sized && whole.is_none());
+        assert_eq!(prepare_calls.load(Ordering::SeqCst), 0);
+        assert!(needs_abandon.load(Ordering::SeqCst));
     }
 }

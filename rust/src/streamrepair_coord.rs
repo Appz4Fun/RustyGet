@@ -1109,6 +1109,8 @@ pub struct NzbgetRsStreamRepairCtrl {
     /// from `batch_fetcher`, in order, and are kept there too (see [`PrefetchSlot`]).
     prefetch_plan: Mutex<std::collections::VecDeque<PrefetchSlot>>,
     timed_out: Arc<AtomicBool>,
+    external_stop: AtomicBool,
+    stop_lock: Mutex<()>,
     progress_bytes: Arc<AtomicI64>,
     /// Bytes a cross-packing pass wrote into the download that its credit
     /// ([`CrossPackDonorEnv::add_recovered`], given when the donor's pass
@@ -1232,6 +1234,8 @@ impl NzbgetRsStreamRepairCtrl {
             batch_fetcher: BatchFetcherPool::new(nntp_host),
             prefetch_plan: Mutex::new(std::collections::VecDeque::new()),
             timed_out: Arc::new(AtomicBool::new(false)),
+            external_stop: AtomicBool::new(false),
+            stop_lock: Mutex::new(()),
             progress_bytes: Arc::new(AtomicI64::new(0)),
             patched_uncredited: AtomicI64::new(0),
             checking_donor: Arc::new(AtomicI32::new(0)),
@@ -1247,6 +1251,14 @@ impl NzbgetRsStreamRepairCtrl {
     }
 
     pub fn stop(&self) {
+        let _guard = self.stop_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.external_stop.store(true, Ordering::SeqCst);
+        self.batch_fetcher.stop();
+        self.fetcher.stop();
+    }
+
+    pub(crate) fn stop_for_timeout(&self) {
+        let _guard = self.stop_lock.lock().unwrap_or_else(|e| e.into_inner());
         self.batch_fetcher.stop();
         self.fetcher.stop();
     }
@@ -1256,7 +1268,8 @@ impl NzbgetRsStreamRepairCtrl {
     }
 
     fn interrupted(&self, q: JobQueue<'_>) -> bool {
-        self.host_is_stopped(q) && !self.timed_out.load(Ordering::SeqCst)
+        self.external_stop.load(Ordering::SeqCst)
+            || (self.host_is_stopped(q) && !self.timed_out.load(Ordering::SeqCst))
     }
 
     /// Adds a message to the job's download: the queued one with this job's id in live
@@ -2025,7 +2038,7 @@ impl NzbgetRsStreamRepairCtrl {
                 drop(done_guard);
                 // SAFETY: stop_watchdog joins this thread before the run (and so the
                 // job) can end.
-                unsafe { stop_job.stop() };
+                unsafe { stop_job.stop_timeout() };
             }
         }))
     }
@@ -4187,7 +4200,37 @@ impl NzbgetRsStreamRepairCtrl {
             self.prefetch_plan.lock().unwrap_or_else(|e| e.into_inner()).clear();
             self.fetcher.reset();
             self.batch_fetcher.reset();
-            q.host.thread_resume(q.thread_ptr());
+            let resumed = {
+                let _stop_guard = self.stop_lock.lock().unwrap_or_else(|e| e.into_inner());
+                if self.external_stop.load(Ordering::SeqCst) {
+                    self.batch_fetcher.stop();
+                    self.fetcher.stop();
+                    false
+                } else {
+                    true
+                }
+            };
+            if !resumed {
+                return;
+            }
+            let resumed = q.host.with_locked_queue(|dq_ptr| {
+                let n = q.host.queue_find_by_id(dq_ptr, id);
+                if n.is_none() || q.host.nzb_snap(n, false).live_repair_thread_ptr != q.thread_ptr()
+                {
+                    return false;
+                }
+                let _stop_guard = self.stop_lock.lock().unwrap_or_else(|e| e.into_inner());
+                if self.external_stop.load(Ordering::SeqCst) {
+                    self.batch_fetcher.stop();
+                    self.fetcher.stop();
+                    return false;
+                }
+                q.host.thread_resume(q.thread_ptr());
+                true
+            });
+            if !resumed {
+                return;
+            }
         }
         if !cannot_rebuild {
             let hole_wait = std::time::Instant::now();

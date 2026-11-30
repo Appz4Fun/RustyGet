@@ -760,7 +760,7 @@ impl VolumeSource for Provider {
 
 /// One persistent extraction.
 enum SpliceInPlace {
-    Spliced,
+    Spliced { already_finished: bool },
     NotSpliced,
     Fallback,
 }
@@ -812,6 +812,8 @@ struct Run<'a> {
     reverified: bool,
     /// True once a held or mid-member partial file was spliced in place via another copy's video.
     spliced: bool,
+    /// Cancellation control shared with `PartialOptions` / `PartialFile`.
+    control: SessionControl,
 }
 
 /// The holes of a running session whose volumes have not been repaired yet. Each one is read
@@ -1352,6 +1354,7 @@ impl<'a> Run<'a> {
             saved: Arc::new(Mutex::new(std::collections::HashSet::new())),
             reverified: false,
             spliced: false,
+            control: SessionControl::default(),
         }
     }
 
@@ -1464,7 +1467,7 @@ impl<'a> Run<'a> {
             state_dir,
             limits,
             anchors,
-            control: SessionControl::default(),
+            control: self.control.clone(),
         };
         let mut session = ProgressiveSession::new_partial(Box::new(provider), opts, popts)
             .map_err(|e| Step::Fallback(format!("session: {:?}", e.kind)))?;
@@ -1677,8 +1680,10 @@ impl<'a> Run<'a> {
                 && self.feed.lock().unwrap_or_else(|e| e.into_inner()).can_splice()
             {
                 match self.splice_in_place(log_cb, is_cancelled)? {
-                    SpliceInPlace::Spliced => {
-                        summary.files += 1;
+                    SpliceInPlace::Spliced { already_finished } => {
+                        if !already_finished {
+                            summary.files += 1;
+                        }
                         self.verify(log_cb, is_cancelled)?;
                         return Ok(summary);
                     }
@@ -1687,6 +1692,10 @@ impl<'a> Run<'a> {
                     }
                     SpliceInPlace::NotSpliced => {
                         self.feed.lock().unwrap_or_else(|e| e.into_inner()).splice_placed(false);
+                        if is_cancelled() {
+                            self.control.cancel();
+                            return Err(Step::Fail(Failure::Canceled));
+                        }
                         let f = super::Failure::from_progressive(&failure);
                         log_cb(1, &super::unrar_error_line(&f, b""));
                         self.publish_intact(is_cancelled).map_err(Step::Fallback)?;
@@ -1850,10 +1859,14 @@ impl<'a> Run<'a> {
         if !repaired {
             if !is_cancelled() && self.feed.lock().unwrap_or_else(|e| e.into_inner()).can_splice() {
                 match self.splice_in_place(log_cb, is_cancelled)? {
-                    SpliceInPlace::Spliced => return Ok(()),
+                    SpliceInPlace::Spliced { .. } => return Ok(()),
                     SpliceInPlace::Fallback => return Err(Step::Fallback(SPLICE_FALLBACK.into())),
                     SpliceInPlace::NotSpliced => {
                         self.feed.lock().unwrap_or_else(|e| e.into_inner()).splice_placed(false);
+                        if is_cancelled() {
+                            self.control.cancel();
+                            return Err(Step::Fail(Failure::Canceled));
+                        }
                         return Err(Step::GaveUp);
                     }
                 }
@@ -2098,10 +2111,14 @@ impl<'a> Run<'a> {
             }
             if self.feed.lock().unwrap_or_else(|e| e.into_inner()).can_splice() {
                 match self.splice_in_place(log_cb, is_cancelled)? {
-                    SpliceInPlace::Spliced => return self.verify(log_cb, is_cancelled),
+                    SpliceInPlace::Spliced { .. } => return self.verify(log_cb, is_cancelled),
                     SpliceInPlace::Fallback => return Err(Step::Fallback(SPLICE_FALLBACK.into())),
                     SpliceInPlace::NotSpliced => {
                         self.feed.lock().unwrap_or_else(|e| e.into_inner()).splice_placed(false);
+                        if is_cancelled() {
+                            self.control.cancel();
+                            return Err(Step::Fail(Failure::Canceled));
+                        }
                     }
                 }
             }
@@ -2225,6 +2242,15 @@ impl<'a> Run<'a> {
             !held.finished,
             keyed_failed.clone(),
         );
+        let control = self.control.clone();
+        let mut splice_cancelled = || {
+            if is_cancelled() {
+                control.cancel();
+                true
+            } else {
+                false
+            }
+        };
         let filled = self
             .feed
             .lock()
@@ -2236,7 +2262,7 @@ impl<'a> Run<'a> {
                 missing,
                 None,
                 Some(Arc::new(Mutex::new(Box::new(sink)))),
-                is_cancelled,
+                &mut splice_cancelled,
             );
         let Some(file) = partial_slot.lock().unwrap_or_else(|e| e.into_inner()).take() else {
             return Ok(SpliceInPlace::Fallback);
@@ -2253,7 +2279,9 @@ impl<'a> Run<'a> {
                 save_pending_repair(&self.plan.root.join(PENDING_REPAIR), &damaged);
             }
             self.spliced = true;
-            return Ok(SpliceInPlace::Spliced);
+            return Ok(SpliceInPlace::Spliced {
+                already_finished: held.finished,
+            });
         }
         if keyed_failed.load(Ordering::Acquire) {
             return Ok(SpliceInPlace::Fallback);

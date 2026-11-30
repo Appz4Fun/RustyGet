@@ -167,6 +167,9 @@ impl SpliceLedger {
 
     /// Serves a read strictly inside the in-RAM tail window without touching disk.
     pub(crate) fn read_tail(&self, offset: u64, buf: &mut [u8]) -> bool {
+        if self.invalidated {
+            return false;
+        }
         if buf.is_empty() {
             return true;
         }
@@ -360,6 +363,7 @@ pub(crate) struct PartialFileSink {
     tail_abandon_failed_keyed: Arc<std::sync::atomic::AtomicBool>,
     buf_offset: u64,
     buf: Vec<u8>,
+    pending_flush_err: Option<String>,
 }
 
 impl PartialFileSink {
@@ -382,6 +386,7 @@ impl PartialFileSink {
             tail_abandon_failed_keyed,
             buf_offset: 0,
             buf: Vec::new(),
+            pending_flush_err: None,
         }
     }
 
@@ -393,12 +398,22 @@ impl PartialFileSink {
         let offset = self.buf_offset;
         self.buf_offset = 0;
         let mut guard = self.partial.lock().unwrap_or_else(|e| e.into_inner());
-        let file = guard
-            .as_mut()
-            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::BrokenPipe, "partial handle missing"))?;
+        let Some(file) = guard.as_mut() else {
+            let msg = "partial handle missing".to_string();
+            if self.pending_flush_err.is_none() {
+                self.pending_flush_err = Some(msg.clone());
+            }
+            return Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, msg));
+        };
         file.fill_from(offset, data.len() as u64, &mut std::io::Cursor::new(&data))
             .map(|_| ())
-            .map_err(|e| std::io::Error::other(e.to_string()))
+            .map_err(|e| {
+                let msg = e.to_string();
+                if self.pending_flush_err.is_none() {
+                    self.pending_flush_err = Some(msg.clone());
+                }
+                std::io::Error::other(msg)
+            })
     }
 }
 
@@ -460,7 +475,13 @@ impl SpliceSink for PartialFileSink {
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
-        self.flush_buf()
+        let res = self.flush_buf();
+        let prev = self.pending_flush_err.take();
+        match (res, prev) {
+            (Err(e), _) => Err(e),
+            (Ok(()), Some(msg)) => Err(std::io::Error::other(msg)),
+            (Ok(()), None) => Ok(()),
+        }
     }
 
     fn needs_tail_abandon(&self) -> bool {
@@ -506,7 +527,7 @@ impl SpliceSink for PartialFileSink {
         if self.needs_tail_abandon {
             return None;
         }
-        if let Err(e) = self.flush_buf() {
+        if let Err(e) = self.flush() {
             return Some(Err(format!("flushing spliced bytes failed: {e}")));
         }
         let mut guard = self.partial.lock().unwrap_or_else(|e| e.into_inner());
@@ -595,6 +616,38 @@ mod tests {
         // Overlapping donor write invalidates the ledger safely rather than combining twice.
         l2.record_write(0, &payload[..16]);
         assert!(l2.whole_crc().is_none());
+        assert!(!l2.read_tail((hole_start - 1024) as u64, &mut probe[..1024]));
+    }
+
+    #[test]
+    fn partial_file_sink_flush_retains_prior_write_at_flush_error() {
+        let partial = Arc::new(Mutex::new(None));
+        let path = std::env::temp_dir().join(format!("rg-partial-sink-test-{}", std::process::id()));
+        let reader = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&path)
+            .unwrap();
+        let _ = std::fs::remove_file(&path);
+        let mut sink = PartialFileSink::new(
+            partial,
+            reader,
+            1024,
+            None,
+            None,
+            false,
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        );
+        // Buffered in RAM without contacting PartialFile.
+        sink.write_at(0, b"hello").unwrap();
+        // Non-contiguous write triggers flush_buf(), which fails because partial handle is None.
+        assert!(sink.write_at(100, b"world").is_err());
+        // Follow-up flush must still report the prior flush failure instead of Ok(()).
+        assert!(sink.flush().is_err());
+        // Once consumed, a subsequent flush on clean state succeeds.
+        assert!(sink.flush().is_ok());
     }
 
     #[test]

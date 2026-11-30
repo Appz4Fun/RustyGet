@@ -1053,10 +1053,10 @@ impl ArticleFetcher {
     }
 
     pub fn stop(&self) {
+        let guard = self.cancel.lock().unwrap_or_else(|e| e.into_inner());
         self.stopped.store(true, Ordering::SeqCst);
-        if let Ok(c) = self.cancel.lock() {
-            c.cancel();
-        }
+        guard.cancel();
+        drop(guard);
         if let Ok(guard) = self.conn_ptr.lock() {
             let conn = *guard;
             if !conn.is_none() {
@@ -1066,7 +1066,8 @@ impl ArticleFetcher {
     }
 
     pub fn reset(&self) {
-        *self.cancel.lock().unwrap_or_else(|e| e.into_inner()) = nntp_rs::CancelHandle::new();
+        let mut guard = self.cancel.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = nntp_rs::CancelHandle::new();
         self.stopped.store(false, Ordering::SeqCst);
     }
 

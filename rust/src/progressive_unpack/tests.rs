@@ -7233,6 +7233,8 @@ struct CorruptPart {
     volumes: u64,
     /// Live PAR names the slice only after the part failed its own check (prybar N3).
     late_after_check: bool,
+    /// When set, enables `can_splice()` and trips this cancellation flag from `splice_with`.
+    cancel_on_splice: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
 
 impl VolumeFeed for CorruptPart {
@@ -7274,6 +7276,24 @@ impl VolumeFeed for CorruptPart {
     }
     fn repaired(&self, path: &Path) -> bool {
         self.repaired || !self.declared.lock().unwrap().iter().any(|(p, _)| p == path)
+    }
+    fn can_splice(&self) -> bool {
+        self.cancel_on_splice.is_some()
+    }
+    fn splice_with(
+        &mut self,
+        _name: &[u8],
+        _size: u64,
+        _frontier: u64,
+        _holes: Vec<(u64, u64)>,
+        _ledger: Option<Arc<Mutex<crate::spliceio::SpliceLedger>>>,
+        _sink: Option<Arc<Mutex<Box<dyn crate::spliceio::SpliceSink>>>>,
+        _is_cancelled: &mut dyn FnMut() -> bool,
+    ) -> bool {
+        if let Some(flag) = &self.cancel_on_splice {
+            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        false
     }
 }
 
@@ -7322,6 +7342,7 @@ fn corrupt_part_run_with(
         repaired: false,
         volumes: vols.len() as u64,
         late_after_check,
+        cancel_on_splice: None,
     };
     let mut log = Vec::new();
     let out = t.out();
@@ -7636,4 +7657,53 @@ fn place_file_renames_in_place_without_copying_on_same_fs() {
     assert!(!src.exists());
     assert_eq!(std::fs::metadata(&placed).unwrap().ino(), before_ino);
     assert_eq!(std::fs::read(&placed).unwrap(), b"zero-copy-payload");
+}
+
+#[test]
+fn cancel_during_splice_preserves_state_and_returns_canceled() {
+    let t = TestDir::new("persist_cancel_splice");
+    let data = pattern(600_000);
+    let chunk = 100_000;
+    let vols = rar5_volumes("movie.mkv", &data, chunk);
+    let first = write_set(&t.dl(), &vols);
+    let v3 = t.dl().join(volume_name(2, vols.len()));
+    let p3 = payload_offset(&vols[2], chunk) as u64;
+    let mut bad = vols[2].clone();
+    bad[(p3 + 40_000) as usize] ^= 0x5a;
+    std::fs::write(&v3, &bad).unwrap();
+    let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let feed = CorruptPart {
+        original: vols[2].clone(),
+        corrupt: v3,
+        holdable: false,
+        declared: Arc::new(Mutex::new(Vec::new())),
+        late: Vec::new(),
+        repaired: false,
+        volumes: vols.len() as u64,
+        late_after_check: false,
+        cancel_on_splice: Some(cancelled.clone()),
+    };
+    let mut log = Vec::new();
+    let out = t.out();
+    let req = Request {
+        first_volume: &first,
+        dest: &out,
+        password: "",
+        overwrite: Overwrite::Always,
+        on_wait: None,
+        on_boundary: None,
+    };
+    let r = extract(
+        &req,
+        Box::new(feed),
+        &mut |_, m: &str| log.push(m.to_string()),
+        &mut || cancelled.load(std::sync::atomic::Ordering::SeqCst),
+    );
+    match r {
+        Err(Error::Failed(Failure::Canceled)) => {}
+        Ok(_) => panic!("expected Canceled after cancel during splice, got ok\n{log:#?}"),
+        Err(Error::Failed(f)) => panic!("expected Canceled after cancel during splice, got {f:?}\n{log:#?}"),
+        Err(Error::Unsupported(_)) => panic!("expected Canceled after cancel during splice, got Unsupported\n{log:#?}"),
+    }
+    assert!(t.out().join(persistent::STATE_DIR).exists());
 }

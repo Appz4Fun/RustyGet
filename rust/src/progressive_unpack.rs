@@ -382,7 +382,11 @@ fn place_file(
     }
     #[cfg(unix)]
     {
-        if let Ok(f) = std::fs::OpenOptions::new().read(true).write(true).open(src) {
+        if let Ok(f) = std::fs::OpenOptions::new()
+            .write(true)
+            .open(src)
+            .or_else(|_| std::fs::File::open(src))
+        {
             apply_meta(&f, meta);
             drop(f);
         }

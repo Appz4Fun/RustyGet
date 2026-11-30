@@ -1630,16 +1630,16 @@ pub(crate) struct JobStopHandle(usize);
 
 #[cfg(unix)]
 impl JobStopHandle {
-    /// Stops the job, as the job's own stop path does.
+    /// Stops a stream-repair job for an inactivity timeout without setting external stop.
     ///
     /// # Safety
     /// The job must still be alive.
-    pub(crate) unsafe fn stop(&self) {
+    pub(crate) unsafe fn stop_timeout(&self) {
         let Some(host) = crate::ffi::queue_host() else {
             return;
         };
         let job = unsafe { &*(self.0 as *const NzbgetRsPostJob) };
-        job.stop_from_rust(&host);
+        job.stop_for_timeout(&host);
     }
 }
 
@@ -7260,6 +7260,15 @@ impl NzbgetRsPostJob {
                 PostJobInner::Unpack(ctrl) => ctrl.stop(),
                 _ => {}
             }
+        }
+    }
+
+    fn stop_for_timeout(&self, host: &crate::queuesubsys_host::QueueSubsysHost) {
+        if let PostJobInner::StreamRepair(ctrl) = &self.inner {
+            ctrl.stop_for_timeout();
+            host.thread_stop(self.thread_ptr);
+        } else {
+            self.stop_from_rust(host);
         }
     }
 

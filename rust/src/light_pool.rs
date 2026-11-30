@@ -324,8 +324,14 @@ pub fn parallel_jobs(max: usize, light: i32) -> usize {
 /// job that reads several articles at once (a fleet copy's probe) never
 /// runs more reads than its limit allows in all: a read past the
 /// limit waits for one to end (woken when it does, never polling for a
-/// connection). Waiters are served in the order they came, so no copy's
-/// reads keep losing the race until its deadline.
+/// connection). Waiters are served in the order of their rank: a read's own
+/// arrival, or the rank a job drew once for all of its reads
+/// ([`ReadSlots::rank`]), so one fleet copy's reads go together instead of
+/// interleaving with every other copy's (four copies' twelve reads in five
+/// slots used to leave each copy a read in the last wave, every copy slower
+/// than its reads one after another), and no copy's reads keep losing the
+/// race until its deadline (ranks only grow: a later job never passes an
+/// earlier one).
 pub struct ReadSlots {
     state: std::sync::Mutex<SlotState>,
     freed: std::sync::Condvar,
@@ -334,7 +340,8 @@ pub struct ReadSlots {
 struct SlotState {
     used: usize,
     next_ticket: u64,
-    waiting: std::collections::VecDeque<u64>,
+    /// (rank, ticket) of each read waiting for a slot.
+    waiting: Vec<(u64, u64)>,
 }
 
 /// A slot taken from [`ReadSlots`]; given back when dropped.
@@ -346,10 +353,19 @@ impl ReadSlots {
             state: std::sync::Mutex::new(SlotState {
                 used: 0,
                 next_ticket: 0,
-                waiting: std::collections::VecDeque::new(),
+                waiting: Vec::new(),
             }),
             freed: std::sync::Condvar::new(),
         }
+    }
+
+    /// A rank for a job's reads ([`ReadSlots::take_ranked`]): drawn once when
+    /// the job starts, it places all of them where the job came.
+    pub fn rank(&self) -> u64 {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let ticket = st.next_ticket;
+        st.next_ticket += 1;
+        ticket
     }
 
     /// Takes a slot once fewer than `limit()` are taken and every read that
@@ -360,20 +376,33 @@ impl ReadSlots {
         limit: impl Fn() -> usize,
         give_up: impl Fn() -> bool,
     ) -> Option<ReadSlot<'_>> {
+        self.take_ranked(None, limit, give_up)
+    }
+
+    /// [`ReadSlots::take`] for a read of a job that drew `rank`
+    /// ([`ReadSlots::rank`]): it is served before every read that came after
+    /// the job started (None: ranked by its own arrival).
+    pub fn take_ranked(
+        &self,
+        rank: Option<u64>,
+        limit: impl Fn() -> usize,
+        give_up: impl Fn() -> bool,
+    ) -> Option<ReadSlot<'_>> {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let ticket = st.next_ticket;
         st.next_ticket += 1;
-        st.waiting.push_back(ticket);
+        let me = (rank.unwrap_or(ticket).min(ticket), ticket);
+        st.waiting.push(me);
         loop {
             if give_up() {
-                st.waiting.retain(|&t| t != ticket);
+                st.waiting.retain(|&w| w != me);
                 drop(st);
                 // the next in line may be first now
                 self.freed.notify_all();
                 return None;
             }
-            if st.waiting.front() == Some(&ticket) && st.used < limit().max(1) {
-                st.waiting.pop_front();
+            if st.waiting.iter().min() == Some(&me) && st.used < limit().max(1) {
+                st.waiting.retain(|&w| w != me);
                 st.used += 1;
                 drop(st);
                 // the next in line may fit too
@@ -526,6 +555,38 @@ mod tests {
             b.join().unwrap();
         });
         assert_eq!(*order.lock().unwrap(), vec!['a', 'b']);
+    }
+
+    /// fleetprobespeed: the reads of a job that started first are served before
+    /// reads that came after it started, even when they asked later, so one
+    /// copy's reads go together; reads without a rank keep their arrival order.
+    #[test]
+    fn read_slots_serve_a_ranked_job_together() {
+        let one = ReadSlots::new();
+        let held = one.take(|| 1, || false).expect("first");
+        let early = one.rank();
+        let order = std::sync::Mutex::new(Vec::new());
+        std::thread::scope(|s| {
+            let (one, order) = (&one, &order);
+            let mut joins = Vec::new();
+            // another job's read asks first, then the early job's read
+            for (label, rank) in [('x', None), ('e', Some(early))] {
+                let want = one.waiting() + 1;
+                joins.push(s.spawn(move || {
+                    let _x = one.take_ranked(rank, || 1, || false).expect("slot");
+                    order.lock().unwrap().push(label);
+                }));
+                while one.waiting() < want {
+                    std::thread::yield_now();
+                }
+            }
+            drop(held);
+            for j in joins {
+                j.join().unwrap();
+            }
+        });
+        assert_eq!(*order.lock().unwrap(), vec!['e', 'x']);
+        assert_eq!(one.used(), 0);
     }
 
     #[test]

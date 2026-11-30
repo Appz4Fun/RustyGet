@@ -2370,6 +2370,19 @@ fn fetch_any_article_via_host(
     groups: &[String],
     deadline: i64,
 ) -> FetchedArticleResult {
+    fetch_any_article_ranked(host_ctx, host_cb, message_id, groups, deadline, None)
+}
+
+/// [`fetch_any_article_via_host`] for a read of a job that drew `rank` for all
+/// of its reads (`light_pool::ReadSlots::take_ranked`; None: its own arrival).
+fn fetch_any_article_ranked(
+    host_ctx: *mut c_void,
+    host_cb: DupeHostFn,
+    message_id: &[u8],
+    groups: &[String],
+    deadline: i64,
+    #[cfg_attr(not(unix), allow(unused_variables))] rank: Option<u64>,
+) -> FetchedArticleResult {
     // an article this process fetched already (a header or tail an earlier map, check or
     // repair run read) is not fetched again
     if let Some(held) = crate::donorstore::get(crate::donorstore::NO_OWNER, message_id) {
@@ -2389,7 +2402,8 @@ fn fetch_any_article_via_host(
     // once (each copy's probe reads several): a read
     // past that waits for one to end instead of polling for a connection
     #[cfg(unix)]
-    let Some(_slot) = crate::light_pool::PROBE_READS.take(
+    let Some(_slot) = crate::light_pool::PROBE_READS.take_ranked(
+        rank,
         || crate::fleetprobe::probe_reads_now(FLEET_KIND_PROBE_PARALLEL),
         || host_now(ctx_addr as *mut c_void, host_cb) >= deadline || http_stopped() || donor_stopping(),
     ) else {
@@ -2662,9 +2676,21 @@ fn volume_order(name: &[u8]) -> u32 {
 /// a `CopyReads` lives for one probe of one copy, within one deadline, so a
 /// read cut by that deadline is never reused by a later check as "missing"
 /// (F6: timeouts are never evidence).
-#[derive(Default)]
 struct CopyReads {
     arts: Mutex<std::collections::HashMap<Vec<u8>, Arc<OnceLock<FetchedArticleResult>>>>,
+    /// The copy's place among the probe reads (`light_pool::ReadSlots::rank`),
+    /// drawn when its probe starts: its reads (par2 list, head, archive key)
+    /// take their slots together, before any copy probed after it.
+    rank: u64,
+}
+
+impl Default for CopyReads {
+    fn default() -> Self {
+        Self {
+            arts: Mutex::default(),
+            rank: crate::light_pool::PROBE_READS.rank(),
+        }
+    }
 }
 
 impl CopyReads {
@@ -2693,7 +2719,9 @@ fn fetch_any_cached(
     groups: &[String],
     deadline: i64,
 ) -> FetchedArticleResult {
-    reads.get(message_id, || fetch_any_article_via_host(ctx, host_cb, message_id, groups, deadline))
+    reads.get(message_id, || {
+        fetch_any_article_ranked(ctx, host_cb, message_id, groups, deadline, Some(reads.rank))
+    })
 }
 
 /// [`fetch_article_via_host`] (a file's first article only) through a copy's [`CopyReads`].

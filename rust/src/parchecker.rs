@@ -350,14 +350,43 @@ fn take_live_article(entry: &Arc<ActiveStreamingSession>) -> Option<LiveArticleL
 
 impl LiveArticleLease {
     fn fold(&self) -> Result<ArticleOutcome, RepairError> {
-        let result = self.fold_inner();
+        self.mark_folded(self.fold_inner())
+    }
+
+    /// [`Self::fold`] of bytes in their file as well, as committed (see [`Self::fold_inner`]).
+    fn fold_as_committed(&self) -> Result<ArticleOutcome, RepairError> {
+        self.mark_folded(self.fold_committed())
+    }
+
+    fn mark_folded(&self, result: Result<ArticleOutcome, RepairError>) -> Result<ArticleOutcome, RepairError> {
         if result.is_ok() {
             self.folded.store(true, Ordering::Relaxed);
         }
         result
     }
 
+    /// Bytes that are in their file as well (kept from before the session, stashed at their
+    /// cache write, or handed over by it) fold as RAM-only first:
+    /// par-rs stages a committed payload only while its partial-slice staging cap has room
+    /// and otherwise drops it silently, to read the slice's gaps back from the file at its
+    /// completion. Folded RAM-only, a full cap refuses the article instead, so the drain
+    /// lends free ParBuffer and folds it again ([`drain_live_article`]); only a shortfall
+    /// no loan covers folds it as committed ([`Self::fold_committed`]).
     fn fold_inner(&self) -> Result<ArticleOutcome, RepairError> {
+        let article = self.article.as_ref().unwrap();
+        match &article.bytes {
+            Some(data) if article.committed => self.entry.session.on_article_finished_memory_only(
+                &article.file_id,
+                article.offset,
+                data,
+                article.crc32,
+            ),
+            _ => self.fold_committed(),
+        }
+    }
+
+    /// [`Self::fold_inner`], with bytes that are in their file as well taken as committed.
+    fn fold_committed(&self) -> Result<ArticleOutcome, RepairError> {
         let article = self.article.as_ref().unwrap();
         match &article.bytes {
             // In the file as well: par-rs takes the bytes, and may read a slice's gaps there.
@@ -1505,38 +1534,34 @@ impl ActiveStreamingSession {
     /// stashed at their write before a capture that has not come. A file that completed
     /// while the session started has no capture left to take them (it left the queue), so
     /// without this its completion replay read those bytes back from disk.
-    fn queue_kept_bytes(&self, nzb_id: i32, id: FileId, queue_id: Option<i32>) {
+    ///
+    /// `stashed` is what [`Self::file_completed`] took out of the stash for the file (no
+    /// longer charged: charged again here, like the pre-session copies).
+    fn queue_kept_bytes(
+        &self,
+        nzb_id: i32,
+        id: FileId,
+        queue_id: Option<i32>,
+        stashed: Vec<(u64, Vec<u8>)>,
+    ) {
         let length = self.file_lengths.get(&id).copied().unwrap_or(0);
         let presession = queue_id.map_or_else(Vec::new, |queue_id| presession_take_file(nzb_id, queue_id));
         let mut queue = self.articles.lock().unwrap_or_else(|e| e.into_inner());
-        let stashed: Vec<(FileId, u64)> = queue
-            .stash
-            .keys()
-            .filter(|(file, _)| *file == id)
-            .copied()
-            .collect();
         let committed = self.has_written_file(&id);
-        let mut items: Vec<(u64, Vec<u8>, bool)> = Vec::new();
-        for key in stashed {
-            if let Some(bytes) = queue.stash.remove(&key) {
-                items.push((key.1, bytes, true)); // stays charged: it moves into the queue
-            }
-        }
+        let mut items: Vec<(u64, Vec<u8>, bool)> =
+            stashed.into_iter().map(|(offset, bytes)| (offset, bytes, true)).collect();
         items.extend(presession.into_iter().map(|(offset, bytes)| (offset, bytes, false)));
         items.sort_by_key(|item| item.0);
-        for (offset, bytes, charged) in items {
+        for (offset, bytes, from_stash) in items {
             let size = bytes.len() as u64;
             if size == 0 || offset.checked_add(size).is_none_or(|end| end > length) || queue.pending.len() >= 4096 {
-                if charged {
-                    queue.bytes -= size;
-                }
                 continue;
             }
-            if !charged {
-                queue.bytes = queue.bytes.saturating_add(size);
-                self.metrics.presession_articles.fetch_add(1, Ordering::Relaxed);
-            } else {
+            queue.bytes = queue.bytes.saturating_add(size);
+            if from_stash {
                 self.metrics.stashed_articles.fetch_add(1, Ordering::Relaxed);
+            } else {
+                self.metrics.presession_articles.fetch_add(1, Ordering::Relaxed);
             }
             let crc32 = crc32fast::hash(&bytes);
             Self::note_taken(&mut queue, id, offset, size, crc32);
@@ -1570,8 +1595,11 @@ impl ActiveStreamingSession {
     }
 
     /// File `id` completed: its completion replay covers what waits, and par-rs reads it at
-    /// `path` from now on.
-    fn file_completed(&self, id: FileId, path: &Path) {
+    /// `path` from now on. Returns the file's stashed bytes (offset, bytes), uncharged, for
+    /// [`Self::queue_kept_bytes`]: no capture of the file is left to take them (dropped, they
+    /// are freed with nothing left charged).
+    #[must_use]
+    fn file_completed(&self, id: FileId, path: &Path) -> Vec<(u64, Vec<u8>)> {
         self.staged_due.store(true, Ordering::Release);
         let mut sources = self.committed.lock().unwrap_or_else(|e| e.into_inner());
         sources.awaiting.remove(&id);
@@ -1580,15 +1608,13 @@ impl ActiveStreamingSession {
         let mut queue = self.articles.lock().unwrap_or_else(|e| e.into_inner());
         queue.captured.retain(|(file, _)| *file != id);
         queue.taken.retain(|(file, _), _| *file != id);
-        let mut freed = 0;
-        queue.stash.retain(|(file, _), bytes| {
-            let keep = *file != id;
-            if !keep {
-                freed += bytes.len() as u64;
-            }
-            keep
-        });
-        queue.bytes -= freed;
+        let keys: Vec<(FileId, u64)> = queue.stash.keys().filter(|(file, _)| *file == id).copied().collect();
+        let stashed: Vec<(u64, Vec<u8>)> = keys
+            .into_iter()
+            .filter_map(|key| queue.stash.remove(&key).map(|bytes| (key.1, bytes)))
+            .collect();
+        queue.bytes -= stashed.iter().map(|(_, bytes)| bytes.len() as u64).sum::<u64>();
+        stashed
     }
 
     /// Articles still waiting for the cache, for the log.
@@ -2987,6 +3013,22 @@ fn drain_live_article(
             break;
         }
         result = entry.timed(nzb_id, || article.fold());
+    }
+    // Bytes in their file as well that no loan made room for: par-rs takes them as
+    // committed (it reads the slice's gaps back from the file at its completion).
+    if matches!(&result, Err(RepairError::StreamingMemoryLimit { .. }))
+        && article
+            .article
+            .as_ref()
+            .is_some_and(|a| a.committed && a.bytes.is_some())
+    {
+        if entry.metrics.staging_fallbacks.fetch_add(1, Ordering::Relaxed) == 0 {
+            let message = format!(
+                "Live PAR (job {nzb_id}): partial-slice staging is full and no ParBuffer is left to lend: par-rs reads the slices of bytes kept in RAM back from their file"
+            );
+            crate::log::log_active_bytes(crate::queuesubsys_host::MK_DETAIL, message.as_bytes());
+        }
+        result = entry.timed(nzb_id, || article.fold_as_committed());
     }
     // Only while its cache write is still to come (it hands the bytes over again);
     // after it, the refusal is reported and the completion replay covers it.
@@ -4493,7 +4535,7 @@ pub(crate) fn streaming_session_process_completed_file_with_start(
         };
         let queue_id = file.queued_id.and_then(|id| i32::try_from(id).ok());
         let id = live_source_id(&entry, queue_id, &file.name, &file.hash16k)?;
-        entry.file_completed(id, &file.path);
+        let stashed = entry.file_completed(id, &file.path);
         let length = entry.file_lengths[&id];
         if length > i64::MAX as u64 {
             return Err(live_error(
@@ -4554,7 +4596,7 @@ pub(crate) fn streaming_session_process_completed_file_with_start(
         // Bytes of it still kept in RAM (written before the session started, or before
         // their capture) are queued first: the drain below folds them, and the replay
         // skips the slices they complete instead of reading them back.
-        entry.queue_kept_bytes(nzb_id, id, queue_id);
+        entry.queue_kept_bytes(nzb_id, id, queue_id, stashed);
         // Replay one slice at a time and prioritize incoming snapshots between
         // slices, so a late index's prefix cannot monopolize the operation gate.
         let mut replayed = 0u64;
@@ -8280,13 +8322,142 @@ mod tests {
             .collect();
         presession_keep(nzb_id, queue_id, &items);
         let id = entry.session.file_id_by_name(b"part01.rar").unwrap();
-        entry.queue_kept_bytes(nzb_id, id, Some(queue_id));
+        entry.queue_kept_bytes(nzb_id, id, Some(queue_id), Vec::new());
         assert_eq!(entry.pending_articles(), 16);
         assert_eq!(streaming_session_drain_articles(nzb_id).unwrap().unwrap(), 16);
         assert_eq!(entry.session.status().verified, 8);
         assert_eq!(entry.metrics.presession_articles.load(Ordering::Relaxed), 16);
         assert_eq!(entry.catchup_source_bytes.load(Ordering::Relaxed), 0);
         assert_eq!(entry.session.io_stats().source_bytes_read, 0);
+        streaming_session_forget(nzb_id);
+        drop(entry);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A live session over one 8-slice file (4096-byte slices) written whole at its target,
+    /// with a partial-slice staging cap of `staging` bytes. Returns the work dir, the file's
+    /// bytes, its par2 id and its target path.
+    fn kept_bytes_session(nzb_id: i32, tag: &str, staging: u64) -> (PathBuf, Vec<u8>, FileId, PathBuf) {
+        use par_rs::create::{build_set, SetOptions, VolumeScheme};
+
+        let dir = std::env::temp_dir().join(format!(
+            "rustyget-parchecker-{tag}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let f0 = make_deterministic_bytes(8 * 4096, nzb_id as u64);
+        let built = build_set(
+            tag,
+            &[("part01.rar", &f0)],
+            &SetOptions {
+                slice_size: 4096,
+                recovery_blocks: 2,
+                first_exponent: 0,
+                volumes: VolumeScheme::Single,
+                creator: "rustyget-test".to_string(),
+                unicode_names: false,
+                kernel: Kernel::detect(),
+            },
+        )
+        .unwrap();
+        let index_path = dir.join(format!("{tag}.par2"));
+        std::fs::write(&index_path, &built.index).unwrap();
+        let target = dir.join("part01.rar");
+        std::fs::write(&target, &f0).unwrap();
+        let pool = Arc::new(crate::parlive::BudgetPool::with_size(500 << 20));
+        streaming_session_start_in_pool(
+            &pool,
+            nzb_id,
+            &index_path,
+            &dir,
+            SessionOptions {
+                preallocated_syndrome_slots: 2,
+                max_syndrome_slots: 2,
+                max_syndrome_bytes: 2 * 4096,
+                max_working_bytes: 4 << 20,
+                max_staging_bytes: staging,
+                solve_mem_limit_bytes: 16 << 20,
+                ..SessionOptions::default()
+            },
+        )
+        .unwrap();
+        let id = active_streaming_session(nzb_id)
+            .unwrap()
+            .session
+            .file_id_by_name(b"part01.rar")
+            .unwrap();
+        (dir, f0, id, target)
+    }
+
+    /// The 3072-byte articles of the file of [`kept_bytes_session`]: odd ones kept before
+    /// the session (queue file `queue_id`), even ones written while it ran, before a capture
+    /// that never came (the file left the queue). Returns how many of each.
+    fn keep_and_stash_articles(nzb_id: i32, queue_id: i32, f0: &[u8]) -> (usize, usize) {
+        let article = |i: u64| (i * 3072, &f0[(i * 3072) as usize..((i + 1) * 3072).min(8 * 4096) as usize]);
+        let kept: Vec<(u64, &[u8])> = (0..11u64).filter(|i| i % 2 == 1).map(article).collect();
+        presession_keep(nzb_id, queue_id, &kept);
+        let written: Vec<(u64, &[u8])> = (0..11u64).filter(|i| i % 2 == 0).map(article).collect();
+        streaming_session_articles_completed(nzb_id, (Some(queue_id), b"part01.rar", b""), false, &written);
+        (kept.len(), written.len())
+    }
+
+    /// A file that completed before its session started (or while it started) has its
+    /// bytes kept in RAM: the pre-session copies and the stash of writes no capture took.
+    /// Queued at its completion, they fold from RAM even when they overrun the partial-slice
+    /// staging cap: par-rs dropped committed payloads past the cap silently and read the
+    /// slices back from the file (liveparbacktoback: 9.9-15.2 MB of two 12 MB files kept
+    /// before the session, folded on 8 drain threads). The stash is handed over, not
+    /// dropped by the completion.
+    #[test]
+    fn completed_file_kept_bytes_past_the_staging_cap_fold_without_a_read_back() {
+        let nzb_id = 0x6a0f_0742;
+        // Less than one article's piece of a slice: nothing partial fits until a loan grows it.
+        let (dir, f0, id, target) = kept_bytes_session(nzb_id, "keptcap", 1024);
+        let entry = active_streaming_session(nzb_id).unwrap();
+        let queue_id = 9;
+        let (kept, written) = keep_and_stash_articles(nzb_id, queue_id, &f0);
+        assert_eq!(entry.pending_articles(), 0);
+
+        let stashed = entry.file_completed(id, &target);
+        assert_eq!(stashed.len(), written);
+        entry.queue_kept_bytes(nzb_id, id, Some(queue_id), stashed);
+        assert_eq!(entry.pending_articles(), 11);
+        assert_eq!(streaming_session_drain_articles(nzb_id).unwrap().unwrap(), 11);
+        assert_eq!(entry.session.status().verified, 8);
+        assert_eq!(entry.metrics.presession_articles.load(Ordering::Relaxed), kept as u64);
+        assert_eq!(entry.metrics.stashed_articles.load(Ordering::Relaxed), written as u64);
+        assert_eq!(entry.metrics.staging_fallbacks.load(Ordering::Relaxed), 0);
+        assert!(entry.session.max_staging_bytes() > 1024, "a loan grew staging");
+        assert_eq!(entry.session.io_stats().source_bytes_read, 0);
+        assert_eq!(entry.catchup_source_bytes.load(Ordering::Relaxed), 0);
+        assert_eq!(entry.articles.lock().unwrap_or_else(|e| e.into_inner()).bytes, 0);
+        streaming_session_forget(nzb_id);
+        drop(entry);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The same kept bytes with partial-slice staging turned off (no loan grows a cap of 0):
+    /// each refused RAM-only fold folds as committed, as before, and par-rs reads the gaps
+    /// back from the file. Every slice still verifies, the fallback is counted, and nothing
+    /// stays charged to the queue.
+    #[test]
+    fn kept_bytes_staging_cannot_take_fold_as_committed() {
+        let nzb_id = 0x6a0f_0743;
+        let (dir, f0, id, target) = kept_bytes_session(nzb_id, "keptoff", 0);
+        let entry = active_streaming_session(nzb_id).unwrap();
+        let queue_id = 9;
+        let (kept, written) = keep_and_stash_articles(nzb_id, queue_id, &f0);
+        let stashed = entry.file_completed(id, &target);
+        assert_eq!(stashed.len(), written);
+        entry.queue_kept_bytes(nzb_id, id, Some(queue_id), stashed);
+        assert_eq!(entry.pending_articles(), kept + written);
+        assert_eq!(streaming_session_drain_articles(nzb_id).unwrap().unwrap(), kept + written);
+        assert_eq!(entry.session.status().verified, 8);
+        assert!(entry.metrics.staging_fallbacks.load(Ordering::Relaxed) > 0);
+        assert_eq!(entry.session.max_staging_bytes(), 0);
+        assert!(entry.session.io_stats().source_bytes_read > 0);
+        assert_eq!(entry.articles.lock().unwrap_or_else(|e| e.into_inner()).bytes, 0);
         streaming_session_forget(nzb_id);
         drop(entry);
         let _ = std::fs::remove_dir_all(&dir);

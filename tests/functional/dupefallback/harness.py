@@ -16947,13 +16947,14 @@ def scenario_liveparbacktoback(daemon, t):
     are told at most once ("queued a session start from"). Then the rate goes back up and A
     resumes, first in the queue; as A goes to history its reservation released wakes B's
     start at once (not a fixed number of tries). B's damage is repaired live; nothing is read
-    back for A. B reads back the articles of its file in progress that the article cache
-    flushed while its session's start walked them (an open item, not fixed; the walk's own
-    comment names the race): 1.9, 2.4 and 4.4 MB par-rs reads (farm-val-ce40c71b,
-    farm-val-6ab4fd45 x86 under load, the pre-session store not overflowed; with B paused
-    while it waited, 0-0.4 MB), so at most 8 MB here, a fraction of the ~30 MB B wrote
-    before its session;
-    no replay, back-fill or target re-read for either, and neither has a par-check or repair
+    back for either: the files B completed before its session (kept in the pre-session
+    store) fold from RAM at their completion. Main read 0.7-5 MB back for B, and 9.9-15.2 MB
+    in about 1 run of 7 (the 8 MB this scenario allowed then): those kept bytes went to
+    par-rs as committed payloads, which it drops past its 4 MiB staging cap and reads back
+    from the file. Only if staging is full with no ParBuffer left to lend (logged once) does
+    par-rs read those slices back, as main did (at most the 24 MB of the two files); 26 of
+    26 runs on x86_64 and arm64 (13 at once per arch) read nothing (farm-val-836edb97). No
+    replay, back-fill or target re-read for either, and neither has a par-check or repair
     in post-processing."""
     ma, pa = _livepar_release(t, 'bba', 12620, {}, 8, size=12_000_000, block=1048576, volumes=2,
                               seg=500_000)
@@ -17001,18 +17002,19 @@ def scenario_liveparbacktoback(daemon, t):
     started_b = _grep_log(t, 'Live par2 for JobB')
     unskipped_a, verifying, repairing_a, _ = _no_post_par(t, 'JobA')
     unskipped_b, _, repairing_b, live_b = _no_post_par(t, 'JobB')
+    no_loan = _grep_log(t, 'partial-slice staging is full and no ParBuffer is left to lend')
     ok = (ha['Status'].startswith('SUCCESS') and hb['Status'].startswith('SUCCESS') and intact_a and intact_b
           and started_a >= 1 and refused_seen >= 1 and refused == 1 and b_no_session_while_refused
           and b_left_mb > 0 and told_while_waiting <= 1 and told <= 2
-          and started_b >= 1 and a is not None and b is not None and sum(a) == 0.0 and sum(b) <= 8.0
+          and started_b >= 1 and a is not None and b is not None and sum(a) == 0.0 and (sum(b) == 0.0 or (no_loan >= 1 and sum(b) <= 24.0))
           and repairing_a == 0 and repairing_b == 0 and verifying == 0
           and unskipped_a == 0 and unskipped_b == 0 and live_b >= 1)
     return ('liveparbacktoback', ok, 'A=%s B=%s intact=%s/%s ids=%s io_by_job=%s started=%d/%d refusals=%d '
             'b_no_session_while_refused=%s b_left_mb=%s told=%d/%d pp_repair=%d/%d pp_verify=%d '
-            'unskipped=%d/%d live_b=%d'
+            'unskipped=%d/%d live_b=%d no_loan=%d'
             % (ha['Status'], hb['Status'], intact_a, intact_b, ids, io, started_a, started_b, refused,
                b_no_session_while_refused, b_left_mb, told_while_waiting, told, repairing_a, repairing_b,
-               verifying, unskipped_a, unskipped_b, live_b))
+               verifying, unskipped_a, unskipped_b, live_b, no_loan))
 
 
 def scenario_liveparrestartseed(daemon, t):

@@ -24,6 +24,9 @@ pub(super) struct LiveMetricCounters {
     /// Cache misses taken from bytes kept when the article was written before the live
     /// session started (`presession`), not read back.
     pub presession_articles: AtomicU64,
+    /// Articles in their file as well whose RAM-only fold staging refused with no loan to
+    /// cover it, folded as committed: par-rs reads their slices' gaps back from the file.
+    pub staging_fallbacks: AtomicU64,
     /// Repeated captures of an article already queued with its bytes from RAM (same size
     /// and CRC32): skipped, not read back from its file.
     pub repeated_captures: AtomicU64,

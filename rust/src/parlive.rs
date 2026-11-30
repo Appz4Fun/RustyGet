@@ -98,7 +98,7 @@ pub(crate) struct SessionBudgetLease {
     bytes: u64,
     /// The lease of an installed session ([`SessionBudgetLease::mark_installed`]): only its
     /// releases count in [`POOL_RELEASES`].
-    installed: bool,
+    installed: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl BudgetPool {
@@ -134,7 +134,7 @@ impl BudgetPool {
         Some(SessionBudgetLease {
             pool: Arc::clone(self),
             bytes,
-            installed: false,
+            installed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         })
     }
 }
@@ -152,8 +152,16 @@ pub(crate) fn pool_releases() -> u64 {
     POOL_RELEASES.load(std::sync::atomic::Ordering::Acquire)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The releases noted by this thread (the global count moves with parallel tests).
+    static THREAD_RELEASES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 fn note_release(bytes: u64) {
     if bytes > RELEASE_WAKE_BYTES {
+        #[cfg(test)]
+        THREAD_RELEASES.with(|c| c.set(c.get() + 1));
         POOL_RELEASES.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
     }
 }
@@ -163,7 +171,7 @@ impl Drop for SessionBudgetLease {
         let mut used = self.pool.reserved.lock().unwrap_or_else(|e| e.into_inner());
         *used -= self.bytes;
         drop(used);
-        if self.installed {
+        if self.is_installed() {
             note_release(self.bytes);
         }
     }
@@ -206,14 +214,25 @@ impl SessionBudgetLease {
         *used -= bytes;
         self.bytes -= bytes;
         drop(used);
-        if self.installed {
+        if self.is_installed() {
             note_release(bytes);
         }
     }
 
     /// Marks this lease as an installed session's: its releases now wake refused starts.
-    pub fn mark_installed(&mut self) {
-        self.installed = true;
+    #[cfg(test)]
+    pub fn mark_installed(&self) {
+        self.installed.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn is_installed(&self) -> bool {
+        self.installed.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// The installed flag, shared with the lease: marking it needs no lock of the lease's
+    /// owner (a session's budget mutex), so an install under the queue lock never waits on it.
+    pub fn installed_flag(&self) -> Arc<std::sync::atomic::AtomicBool> {
+        Arc::clone(&self.installed)
     }
 
     pub fn resize(&mut self, bytes: u64, limit: u64) -> bool {
@@ -408,10 +427,26 @@ mod tests {
     const MIB: u64 = 1024 * 1024;
 
     #[test]
+    fn uninstalled_lease_releases_do_not_count() {
+        let pool = Arc::new(BudgetPool::with_size(64 * MIB));
+        let before = THREAD_RELEASES.with(|c| c.get());
+        let mut failed = pool.acquire(30 * MIB, 64 * MIB).unwrap();
+        failed.shrink_by(10 * MIB);
+        drop(failed);
+        assert_eq!(THREAD_RELEASES.with(|c| c.get()), before, "a failed start's release wakes nothing");
+        // control: the same releases of an installed lease are counted
+        let mut ok = pool.acquire(30 * MIB, 64 * MIB).unwrap();
+        ok.mark_installed();
+        ok.shrink_by(10 * MIB);
+        drop(ok);
+        assert_eq!(THREAD_RELEASES.with(|c| c.get()), before + 2);
+    }
+
+    #[test]
     fn large_releases_count_for_the_rearm_wake() {
         let pool = Arc::new(BudgetPool::with_size(64 * MIB));
         let before = pool_releases();
-        let mut big = pool.acquire(9 * MIB, 64 * MIB).unwrap();
+        let big = pool.acquire(9 * MIB, 64 * MIB).unwrap();
         big.mark_installed();
         drop(big);
         assert!(pool_releases() > before, "a session's reservation given back wakes the re-arm");

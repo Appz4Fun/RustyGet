@@ -44,6 +44,8 @@ pub struct ParDamageState {
     /// Data files (base names) that completed in this process before the seed: one whose stream
     /// repair job kept no size is left to that job by [`seed_after_restart`].
     pub completed_here: std::collections::HashSet<Vec<u8>>,
+    /// [`drop_completed_here`] ran: nothing more is kept in `completed_here`.
+    pub completed_here_dropped: bool,
 }
 
 impl ParDamageState {
@@ -61,6 +63,7 @@ impl ParDamageState {
             unknown_damage: Vec::new(),
             seeded: false,
             completed_here: std::collections::HashSet::new(),
+            completed_here_dropped: false,
         }
     }
 }
@@ -139,7 +142,7 @@ pub fn file_completed(
     state.done_bytes = state.done_bytes.wrapping_add(file_size);
     let name = base_file_name(filename).to_vec();
     // Only [`seed_after_restart`] reads it, once: not kept up after the seed.
-    if !state.seeded && state.completed_here.len() < 65536 {
+    if !state.seeded && !state.completed_here_dropped && state.completed_here.len() < 65536 {
         state.completed_here.insert(name.clone());
     }
     if failed_plus_missed == 0 {
@@ -329,6 +332,18 @@ pub fn seed_after_restart(
         if !state.unknown_damage.contains(&name) && !state.files.iter().any(|f| f.name == name) {
             state.unknown_damage.push(name);
         }
+    }
+}
+
+/// Frees the names of the files that completed in this process (`completed_here`) of `nzb_id`
+/// and keeps no more: only [`seed_after_restart`] reads them, and the re-arm runs it only for a
+/// job without a live session that is not refused for good, so a job whose session was
+/// installed or whose start was refused for good has no use for them (they would stay until the
+/// job leaves the queue).
+pub fn drop_completed_here(nzb_id: i32) {
+    if let Some(state) = STATES.lock().unwrap_or_else(|e| e.into_inner()).get_mut(&nzb_id) {
+        state.completed_here = std::collections::HashSet::new();
+        state.completed_here_dropped = true;
     }
 }
 

@@ -2636,9 +2636,10 @@ fn classify_live_start_refusal(
         | "live control queue"
         | "live job control context" => Some(LiveRefusal::Busy { releases }),
         // Any other memory refusal (e.g. "live control context", one control request over
-        // 1 MiB for a job of thousands of files) recurs on every attempt (the job's file
-        // count is fixed): not recorded, so the capped re-arm policy applies and it ends
-        // with the capped attempts.
+        // 1 MiB for a job of thousands of files) is not recorded: the capped re-arm policy
+        // applies to it. It usually recurs on every attempt (the job's file count is fixed) and
+        // ends with the capped attempts; one a Busy refusal alternates with keeps its spent
+        // attempts (see `record_live_start_failure`).
         _ => None,
     }
 }
@@ -2661,6 +2662,7 @@ fn note_live_start_refusal(nzb_id: i32, refusal: LiveRefusal) -> bool {
             // No session will take what was kept for one (and nothing more is kept for it,
             // marked above first): release it now.
             crate::parchecker::presession_forget(nzb_id);
+            crate::pardamage::drop_completed_here(nzb_id);
         }
     }
     before.is_none_or(|b| b.kind() != refusal.kind())
@@ -2672,8 +2674,8 @@ fn note_live_start_refusal(nzb_id: i32, refusal: LiveRefusal) -> bool {
 /// [`crate::parlive::pool_releases`]):
 /// - a refusal [`classify_live_start_refusal`] names is recorded;
 /// - another memory refusal (one that recurs on every attempt, "live control context") forgets
-///   a recorded busy refusal and starts the job's re-arm attempts afresh, so the capped policy
-///   applies from its first attempt (not from the attempts spent waiting);
+///   a recorded busy refusal, so the capped policy applies; the attempts already counted stay
+///   (attempts that waited on the pool never counted, so the budget survives bouncing);
 /// - any other failure (cancelled as the job's files changed, a start fence, I/O) keeps it: the
 ///   job still waits on the pool.
 ///
@@ -2688,18 +2690,14 @@ fn record_live_start_failure(
         return note_live_start_refusal(nzb_id, refusal);
     }
     if matches!(error, crate::parchecker::RepairError::StreamingMemoryLimit { .. }) {
-        let removed = {
-            let mut refusals = LIVE_START_REFUSALS.lock().unwrap_or_else(|e| e.into_inner());
-            matches!(refusals.get(&nzb_id), Some(LiveRefusal::Busy { .. }))
-                && refusals.remove(&nzb_id).is_some()
-        };
-        if removed {
-            // (LIVE_START_REFUSALS is not held here: the re-arm takes it under LIVE_REARMED.)
-            if let Some(entry) = LIVE_REARMED.lock().unwrap_or_else(|e| e.into_inner()).get_mut(&nzb_id) {
-                if entry.1 != u32::MAX {
-                    entry.1 = 0;
-                }
-            }
+        // Another memory refusal (one that recurs on every attempt, "live control context")
+        // forgets a recorded busy refusal, so the capped policy applies. The job's attempts
+        // are not reset: attempts made while a busy refusal was recorded are never counted
+        // (the re-arm), so a job bouncing between the two kinds of refusal spends the capped
+        // budget on the attempts that were not waiting for the pool and still ends.
+        let mut refusals = LIVE_START_REFUSALS.lock().unwrap_or_else(|e| e.into_inner());
+        if matches!(refusals.get(&nzb_id), Some(LiveRefusal::Busy { .. })) {
+            refusals.remove(&nzb_id);
         }
     }
     true
@@ -4801,7 +4799,11 @@ impl NzbgetRsQueueCoordinator {
                 }
                 refusals.get(&nzb.id).map_or(0, |r| r.kind())
             };
-            let attempts = rearmed.get(&nzb.id).map_or(0, |&(_, n)| n) + 1;
+            // An attempt made while a busy refusal is recorded waits for the pool and is not
+            // counted: the capped budget is only spent by attempts that were not waiting, so
+            // it survives a job bouncing between a busy and another memory refusal.
+            let waiting = kind == (LiveRefusal::Busy { releases: 0 }).kind();
+            let attempts = rearmed.get(&nzb.id).map_or(0, |&(_, n)| n) + u32::from(!waiting);
             rearmed.insert(nzb.id, (now, if volume { u32::MAX } else { attempts }));
             if let Some(message) = queue_live_start(&nzb, &file) {
                 // Told on the first re-armed start and when the refusal it waits on changes
@@ -10225,7 +10227,7 @@ mod tests {
     }
 
     #[test]
-    fn busy_refusal_does_not_wake_itself() {
+    fn busy_refusal_survives_cancel_and_keeps_attempts_across_bounce() {
         use super::{live_rearm_policy, live_start_refusal, record_live_start_failure, LiveRefusal};
         use crate::parchecker::RepairError;
         let limit = |context| RepairError::StreamingMemoryLimit {
@@ -10245,16 +10247,12 @@ mod tests {
         assert!(record_live_start_failure(id, &RepairError::Cancelled, 11, 500));
         assert_eq!(live_start_refusal(id), Some(LiveRefusal::Busy { releases: 10 }));
         assert_eq!(live_rearm_policy(live_start_refusal(id), false, 11, 12).1, u32::MAX - 1);
-        // a refusal after its lease grew ("live control context"): the busy record goes, and
-        // the attempts start afresh, so the capped policy runs from its first attempt
+        // a refusal after its lease grew ("live control context"): the busy record goes, the
+        // attempts already counted stay (the budget survives the bounce)
         assert!(record_live_start_failure(id, &limit("live control context"), 11, 500));
         assert_eq!(live_start_refusal(id), None);
         let attempts = super::LIVE_REARMED.lock().unwrap().get(&id).map(|e| e.1);
-        assert_eq!(attempts, Some(0));
-        assert_eq!(
-            live_rearm_policy(None, false, 11, 0),
-            (super::LIVE_REARM_CHECK_MS, super::LIVE_REARM_FAST_ATTEMPTS + super::LIVE_REARM_ATTEMPTS)
-        );
+        assert_eq!(attempts, Some(12));
         // refused busy again: the same kind is told once
         assert!(record_live_start_failure(id, &limit("shared live PAR reservation"), 12, 500));
         assert!(!record_live_start_failure(id, &limit("shared live PAR reservation"), 13, 500));

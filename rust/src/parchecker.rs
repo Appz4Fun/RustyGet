@@ -280,6 +280,9 @@ struct ActiveStreamingSession {
     // Drop last, after the session, queue and all owned metadata. Grows with
     // the syndrome slots as damage appears (see `grow_for_damage`).
     budget: Mutex<SessionBudgetLease>,
+    /// The budget lease's installed flag ([`SessionBudgetLease::installed_flag`]): set without
+    /// the budget's lock, which a resize may hold while the queue lock is taken.
+    budget_installed: Arc<AtomicBool>,
 }
 
 /// Live repair's None path: an article whose bytes RAM cannot supply is handed to par-rs
@@ -878,6 +881,7 @@ fn build_streaming_session_with(
         session,
         generation: SessionGeneration(generation),
         writers,
+        budget_installed: budget.installed_flag(),
         budget: Mutex::new(budget),
         operation: Mutex::new(()),
         articles: Mutex::new(DeferredArticles::default()),
@@ -1000,7 +1004,8 @@ fn install_streaming_session(
         old.writers.cancel_generation(old.generation);
     }
     // Installed: its reservation given back wakes starts refused for now (`parlive::pool_releases`).
-    entry.budget.lock().unwrap_or_else(|e| e.into_inner()).mark_installed();
+    entry.budget_installed.store(true, Ordering::SeqCst);
+    crate::pardamage::drop_completed_here(nzb_id);
     entry.observe_count_readiness();
     entry.emit_live_metrics(nzb_id, "started");
     Ok(())
@@ -5001,7 +5006,8 @@ impl PreparedLiveSession {
         };
         // Installed: its reservation given back wakes starts refused for now
         // (`parlive::pool_releases`).
-        self.entry.budget.lock().unwrap_or_else(|e| e.into_inner()).mark_installed();
+        self.entry.budget_installed.store(true, Ordering::SeqCst);
+        crate::pardamage::drop_completed_here(nzb_id);
         Ok(InstalledLiveSession {
             entry: Arc::clone(&self.entry),
             old,

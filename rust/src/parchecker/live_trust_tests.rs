@@ -1055,3 +1055,130 @@ fn verified_cover_needs_the_file_live_par_verified() {
     let covered = streaming_session_verified_cover(f.nzb_id, &f.dir, &owner).unwrap();
     assert_eq!(covered.queue_ids, vec![41]);
 }
+
+/// A queue file under an obfuscated name whose first article was lost: no 16k hash bound it,
+/// so its completion was refused and live PAR read nothing of it. A borrowed write that puts
+/// the first article back binds it by its 16k hash on disk: its arrived bytes and the write
+/// are read back and verified, and live PAR keeps running (prodstream: the write stopped it,
+/// and the whole set was checked again after the download).
+#[test]
+fn a_borrowed_first_article_binds_an_unmatched_file_by_its_hash() {
+    let f = fixture(0x7a75_0101, 6, 2, 2);
+    let path = f.dir.join("v0");
+    let mut disk = f.data.clone();
+    disk[..SLICE].fill(0);
+    std::fs::write(&path, &disk).unwrap();
+    let entry = active_streaming_session(f.nzb_id).unwrap();
+    entry
+        .unbound_completed
+        .lock()
+        .unwrap()
+        .push(UnboundCompletion {
+            path: path.clone(),
+            name: b"v0".to_vec(),
+            queue_id: Some(7),
+            successful: false,
+            accepted: vec![ByteRange::new(SLICE as i64, (f.data.len() - SLICE) as i64)],
+        });
+    // A write elsewhere while the first article is still missing binds nothing.
+    assert_eq!(
+        streaming_session_on_range_replaced_at(f.nzb_id, &path, (2 * SLICE) as u64, 10),
+        Some(false)
+    );
+    assert_eq!(entry.unbound_completed.lock().unwrap().len(), 1);
+    std::fs::write(&path, &f.data).unwrap();
+    assert_eq!(
+        streaming_session_on_range_replaced_at(f.nzb_id, &path, 0, SLICE as u64),
+        Some(true)
+    );
+    let status = entry.session.status();
+    assert_eq!(status.verified, status.total, "every slice verified from v0");
+    assert_eq!(
+        entry.queue_bindings.lock().unwrap().get(&7),
+        Some(&file_id(f.nzb_id))
+    );
+    assert!(entry.unbound_completed.lock().unwrap().is_empty());
+    // A later write into it is found by its path.
+    assert_eq!(
+        streaming_session_on_range_replaced_at(f.nzb_id, &path, SLICE as u64, 10),
+        Some(true)
+    );
+}
+
+/// The same file, its lost first article put back but another hole still open: the hole is
+/// reported lost (damaged), never taken as data, and a borrowed write that fills it later
+/// verifies it.
+#[test]
+fn an_adopted_file_keeps_its_open_holes_damaged_until_they_are_written() {
+    let f = fixture(0x7a75_0102, 6, 2, 2);
+    let path = f.dir.join("v0");
+    let mut disk = f.data.clone();
+    // Past the first 16 KiB, which the 16k hash covers.
+    disk[5 * SLICE..6 * SLICE].fill(0);
+    std::fs::write(&path, &disk).unwrap();
+    let entry = active_streaming_session(f.nzb_id).unwrap();
+    entry
+        .unbound_completed
+        .lock()
+        .unwrap()
+        .push(UnboundCompletion {
+            path: path.clone(),
+            name: b"v0".to_vec(),
+            queue_id: Some(8),
+            successful: false,
+            accepted: vec![
+                ByteRange::new(SLICE as i64, (4 * SLICE) as i64),
+                ByteRange::new((6 * SLICE) as i64, (f.data.len() - 6 * SLICE) as i64),
+            ],
+        });
+    assert_eq!(
+        streaming_session_on_range_replaced_at(f.nzb_id, &path, 0, SLICE as u64),
+        Some(true)
+    );
+    let status = entry.session.status();
+    assert_eq!(status.damaged, 1, "the open hole is lost, not data");
+    assert_eq!(status.verified + 1, status.total);
+    std::fs::write(&path, &f.data).unwrap();
+    assert_eq!(
+        streaming_session_on_range_replaced_at(f.nzb_id, &path, (5 * SLICE) as u64, SLICE as u64),
+        Some(true)
+    );
+    let status = entry.session.status();
+    assert_eq!(status.verified, status.total);
+}
+
+/// The borrowed write can arrive while the file's completion still waits to be handed to live
+/// PAR (a loaded host): the queued completion is taken and the file bound the same way.
+#[test]
+fn a_borrowed_first_article_binds_a_file_whose_completion_still_waits() {
+    let f = fixture(0x7a75_0103, 6, 2, 2);
+    let path = f.dir.join("v0");
+    std::fs::write(&path, &f.data).unwrap();
+    let accepted = vec![ByteRange::new(SLICE as i64, (f.data.len() - SLICE) as i64)];
+    streaming_session_queue_completed_file(f.nzb_id, 4096, || {
+        Ok(LiveCompletedFile {
+            nzb_id: f.nzb_id,
+            base_dir: f.dir.clone(),
+            path: path.clone(),
+            name: b"v0".to_vec(),
+            hash16k: Vec::new(),
+            par_file: false,
+            successful: false,
+            accepted,
+            queued_id: Some(9),
+        })
+    })
+    .unwrap();
+    assert_eq!(
+        streaming_session_on_range_replaced_at(f.nzb_id, &path, 0, SLICE as u64),
+        Some(true)
+    );
+    let entry = active_streaming_session(f.nzb_id).unwrap();
+    let status = entry.session.status();
+    assert_eq!(status.verified, status.total);
+    assert!(!COMPLETED_LIVE_FILES
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|item| item.file.nzb_id == f.nzb_id));
+}

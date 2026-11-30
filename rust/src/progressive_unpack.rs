@@ -194,6 +194,20 @@ fn splice_file_name(base: &[u8]) -> Vec<u8> {
     }
 }
 
+/// True for a file [`splice_member`] made: named by [`splice_file_name`], RustyGet's own output
+/// beside the volumes and no file of the download's par2 set.
+pub(crate) fn is_splice_output(path: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let Some(name) = path.file_name().map(|n| n.as_bytes()) else {
+        return false;
+    };
+    let stem = match name.iter().rposition(|&b| b == b'.').filter(|&i| i > 0) {
+        Some(dot) if name[..dot].ends_with(SPLICE_MARK) => &name[..dot],
+        _ => name,
+    };
+    stem.len() > SPLICE_MARK.len() && stem.ends_with(SPLICE_MARK)
+}
+
 /// Keeps what the extraction wrote of a member the download died in (flip-continue): its
 /// output is copied into a file of the member's size beside the volumes, which the feed has
 /// another copy's video complete (`VolumeFeed::splice`), and the completed file is moved into

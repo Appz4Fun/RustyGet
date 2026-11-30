@@ -7546,3 +7546,21 @@ fn a_splice_file_keeps_the_members_extension_under_its_own_name() {
     assert_eq!(splice_file_name(b".hidden"), b".hidden.rgsplice");
     assert_eq!(splice_file_name(b"a.b.mkv"), b"a.b.rgsplice.mkv");
 }
+
+/// Soak r0103: a splice's output is told from the download's own files (live PAR ignores
+/// writes into it).
+#[test]
+fn a_splice_output_is_told_from_the_downloads_files() {
+    use super::{is_splice_output, splice_file_name};
+    use std::os::unix::ffi::OsStrExt;
+    for base in [&b"movie.mkv"[..], b"movie", b".hidden", b"a.b.mkv"] {
+        let name = splice_file_name(base);
+        let path = std::path::Path::new("/dl").join(std::ffi::OsStr::from_bytes(&name));
+        assert!(is_splice_output(&path), "{}", path.display());
+        let own = std::path::Path::new("/dl").join(std::ffi::OsStr::from_bytes(base));
+        assert!(!is_splice_output(&own), "{}", own.display());
+    }
+    for other in ["/dl/Show.part01.rar", "/dl/rgsplice.mkv", "/dl/.rgsplice", "/dl/movie.rgsplice.mkv.par2"] {
+        assert!(!is_splice_output(std::path::Path::new(other)), "{other}");
+    }
+}

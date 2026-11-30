@@ -6081,7 +6081,7 @@ def _failcont(daemon, t, name, backup, die, fleet=False, twin_label='DupeCopyKin
         # plus its headers and a few articles (a restart: its search region), the primary is
         # never fetched twice and the movie is byte-identical
         a_check_again = a_again
-        if '-x' in SCENARIO_NSERV_ARGS.get(name, ()):
+        if '-x' in SCENARIO_NSERV_ARGS.get(name, ()) and name != 'failcont_splicedeadslow':
             # late 430s (-x) trigger #732 straggler retries on dead (!2) articles, which serve
             # no byte; every article the primary serves must still be fetched only once
             a_seen, a_check_again = set(), 0
@@ -6092,6 +6092,10 @@ def _failcont(daemon, t, name, backup, die, fleet=False, twin_label='DupeCopyKin
         ok = (integ and winner == 'Primary' and a_check_again == 0 and b_again <= b_again_ok and failed_over == 0
               and used_direct == 1 and backup_unpacks == 0 and b_bytes + c_bytes <= b_budget
               and _grep_log(t, 'Spliced the video of Backup') >= 1)
+        if name == 'failcont_splicedeadslow':
+            a_missing_asked = sum(1 for mid in ids if mid.startswith(tag + 'A/') and mid.endswith('!2'))
+            name = '%s (missing_asked=%d a_again=%d)' % (name, a_missing_asked, a_again)
+            ok = ok and a_missing_asked <= 60
         if splice_past:
             # the member was read to its end around its holes: only the holes were asked for
             ok = ok and _grep_log(t, 'it was read to its end around its holes') >= 1
@@ -6628,6 +6632,7 @@ FLIP_CONTINUE = {
     'failcont_m3store': 'splice',
     'failcont_splicelivepar': 'splice',
     'failcont_splicelivepar_slow': 'splice',
+    'failcont_splicedeadslow': 'splice',
     'failcont_splicetwin': 'splice',
     'failcont_aesalt': 'splice',
     'failcont_rar4last': 'splice',
@@ -6678,6 +6683,14 @@ def scenario_failcont_splicelivepar_slow(daemon, t):
     """#810 item 2: failcont_splicelivepar with slow dead articles (-x 3000) so health keeps
     dropping while the splice runs: primary must finish without health/failover aborts."""
     return _failcont(daemon, t, 'failcont_splicelivepar_slow', 'alt', 0.50, primary='m3', livepar_quiet=True)
+
+
+def scenario_failcont_splicedeadslow(daemon, t):
+    """#811: fleet compressed primary dies at 50% with slow 430s (-x 3000) while a stored alt
+    lends: primary must never end FAILURE/HEALTH or fail over, remaining doomed parts stop once
+    the splice starts, missing articles are never asked again, and pp_work=0."""
+    return _failcont(daemon, t, 'failcont_splicedeadslow', 'alt', 0.50, primary='m3',
+                     fleet=True, livepar_quiet=True)
 
 
 def scenario_failcont_splicetwin(daemon, t):
@@ -21701,6 +21714,7 @@ SCENARIOS = {
     'failcont_m3store': scenario_failcont_m3store,
     'failcont_splicelivepar': scenario_failcont_splicelivepar,
     'failcont_splicelivepar_slow': scenario_failcont_splicelivepar_slow,
+    'failcont_splicedeadslow': scenario_failcont_splicedeadslow,
     'failcont_splicetwin': scenario_failcont_splicetwin,
     'failcont_keepverified': scenario_failcont_keepverified,
     'failcont_keepheads': scenario_failcont_keepheads,
@@ -22361,6 +22375,7 @@ SCENARIO_OPTIONS = {
     'failcont_m3store': PROD_OPTIONS + ['DownloadRate=4000'],
     'failcont_splicelivepar': PROD_OPTIONS + ['DownloadRate=4000'],
     'failcont_splicelivepar_slow': PROD_OPTIONS + ['DownloadRate=4000'],
+    'failcont_splicedeadslow': PROD_OPTIONS + ['DownloadRate=4000'],
     'failcont_splicetwin': PROD_OPTIONS + ['DownloadRate=4000'],
     'failcont_keepverified': PROD_OPTIONS + ['DownloadRate=4000'],
     'failcont_keepheads': PROD_OPTIONS + ['DownloadRate=4000'],
@@ -22472,7 +22487,7 @@ def _promote_fallback(options, mode):
 FALLBACK_MODE_BOUND = {'livegate', 'streamrestartcredit', 'wholefilerestart', 'wholefilestale'}
 # scenarios that read nserv's request log (nserv.log)
 CAPTURE_REQUESTS = {'crcbadonce', 'crcbadtwoserver', 'crcbadpasses', 'repost', 'slowtwin', 'failcont_twindeadlast', 'repairbudget', 'repairbudgettwin', 'repairbudgetsplit', 'repairbudgetsamesize', 'diskfullrestart', 'cachecommitfull', 'interdirbudget', 'interdirbudgetprio', 'altfetchonce', 'wholefileproofcost', 'dropnzbdir', 'fleetstaysqueued', 'fleetprimaryfirst', 'forecastwholefirst', 'mapcostskip'} | {
-    'failcont_twin25', 'failcont_twin50', 'failcont_twin90', 'failcont_alt25', 'failcont_alt50', 'failcont_altlive', 'failcont_alt90', 'failcont_aes25', 'failcont_aes50', 'failcont_aes90', 'failcont_compressed', 'failcont_othervideo', 'failcont_twinlabel', 'failcont_fleettwin', 'failcont_fleetalt', 'failcont_fleetaes', 'failcont_aestwin', 'failcont_aesalt', 'failcont_rar5m3', 'failcont_rar5m3aes', 'failcont_rar5m3other', 'failcont_lzma2', 'failcont_lzma2aes', 'failcont_norestart', 'weakswitchalt', 'weakswitchtwin', 'weakswitchaes', 'weakswitchm3', 'failcont_aescontainer', 'failcont_alt25busy'} | {'failcont_paesstore', 'failcont_paesm3', 'failcont_paesm3damaged', 'failcont_hpstore', 'failcont_m3store', 'failcont_rar4last', 'failcont_splicetwin', 'failcont_keepverified', 'failcont_keepheads', 'failcont_heldends', 'failcont_heldlive', 'failcont_lentonce', 'failcont_splicepast', 'failcont_splicepastnp', 'failcont_splitheads', 'failcont_splicelivepar', 'failcont_splicelivepar_slow'}
+    'failcont_twin25', 'failcont_twin50', 'failcont_twin90', 'failcont_alt25', 'failcont_alt50', 'failcont_altlive', 'failcont_alt90', 'failcont_aes25', 'failcont_aes50', 'failcont_aes90', 'failcont_compressed', 'failcont_othervideo', 'failcont_twinlabel', 'failcont_fleettwin', 'failcont_fleetalt', 'failcont_fleetaes', 'failcont_aestwin', 'failcont_aesalt', 'failcont_rar5m3', 'failcont_rar5m3aes', 'failcont_rar5m3other', 'failcont_lzma2', 'failcont_lzma2aes', 'failcont_norestart', 'weakswitchalt', 'weakswitchtwin', 'weakswitchaes', 'weakswitchm3', 'failcont_aescontainer', 'failcont_alt25busy'} | {'failcont_paesstore', 'failcont_paesm3', 'failcont_paesm3damaged', 'failcont_hpstore', 'failcont_m3store', 'failcont_rar4last', 'failcont_splicetwin', 'failcont_keepverified', 'failcont_keepheads', 'failcont_heldends', 'failcont_heldlive', 'failcont_lentonce', 'failcont_splicepast', 'failcont_splicepastnp', 'failcont_splitheads', 'failcont_splicelivepar', 'failcont_splicelivepar_slow', 'failcont_splicedeadslow'}
 # extra nserv arguments per scenario (-w: response latency in ms)
 SCENARIO_NSERV_ARGS = {'slowtwin': ['-x', '2000'], 'failcont_twindeadlast': ['-x', '3000'], 'diskfullrestart': ['-w', '300'], 'cachecommitfull': ['-w', '100'], 'interdirbudget': ['-w', '2000'], 'interdirbudgetprio': ['-w', '2000'], 'streamtimeoutwrites': ['-w', '800'], 'fleetslowprobe': ['-x', '2000'], 'fleetprobespeed': ['-w', '300'], 'fleetprobebusy': ['-w', '300'], 'fleetprobehealthfail': ['-w', '800'], 'finaldeletemidway': ['-w', '300'], 'finaldeleterestart': ['-w', '300'], 'restartmidway': ['-w', '300'], 'xpacklatency': ['-w', '1000'], 'xpack7zmanyvols': ['-w', '300'], 'xpackrarmanyvols': ['-w', '300'], 'deadpickprobe': ['-w', '500'], 'deadpickafterreload': ['-w', '500'],
                        'deadpickpartial': ['-w', '100'], 'deadpickstray': ['-w', '500'], 'forcefailover': ['-w', '500'], 'copybackup': ['-w', '500'], 'copyoffailed': ['-w', '500'], 'deaddownloadstray2': ['-w', '300'], 'deaddownloadrestart': ['-w', '300'], 'deadbackupsonly': ['-w', '500'], 'backuporder': ['-w', '500'], 'deaddownloadlate': ['-w', '300'], 'deadpickservers': ['-w', '200'],
@@ -22480,7 +22495,8 @@ SCENARIO_NSERV_ARGS = {'slowtwin': ['-x', '2000'], 'failcont_twindeadlast': ['-x
                        # a missing article answers late, so the dead volumes fail one after another and later
                        # repair runs find them, as on 6790 (XB: one dead volume every 10-15 s, each borrowed by its own run)
                        'failcont_aescontainer': ['-x', '15000'], 'failcont_splitheads': ['-x', '3000'],
-                       'failcont_splicelivepar_slow': ['-x', '3000']}
+                       'failcont_splicelivepar_slow': ['-x', '3000'],
+                       'failcont_splicedeadslow': ['-x', '3000']}
 
 # extra news servers behind the same nserv: (servers answering, unreachable
 # optional servers); Server1 counts among the answering ones

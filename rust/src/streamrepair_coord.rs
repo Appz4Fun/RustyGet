@@ -4079,8 +4079,109 @@ impl NzbgetRsStreamRepairCtrl {
             }
         }
         if ran {
+            #[cfg(unix)]
+            if !self.host_is_stopped(q) {
+                self.splice_live(q);
+            }
             self.release_live_job(q);
         }
+    }
+
+    /// Starts the splice while the download goes on (flip-continue, live): direct unpack holds
+    /// damaged volumes of a set that cannot be rebuilt as its own container (compressed or
+    /// encrypted), the passes of this live repair could not fill them (no twin lent them), and
+    /// par2 cannot cover the damage. Post-processing would only find the same after the
+    /// download (stream repair, then par2, both failing) and splice then: the extraction keeps
+    /// what it wrote to its frontier now and another copy's video completes the member here,
+    /// so the download and the splice end together and nothing is left for post-processing.
+    #[cfg(unix)]
+    fn splice_live(&self, q: JobQueue<'_>) {
+        let id = q.nzb_id();
+        let held = crate::postproc::direct_unpack_held_paths(id);
+        if held.is_empty() || crate::postproc::direct_unpack_splice_wanted_or_abandoned(id) {
+            return;
+        }
+        let due = q.host.with_locked_queue(|dq_ptr| {
+            let n = q.host.queue_find_by_id(dq_ptr, id);
+            if n.is_none() || q.host.nzb_snap(n, false).live_repair_thread_ptr != q.thread_ptr() {
+                return None;
+            }
+            let nzb = q.host.nzb_snap(n, false);
+            let opts = q.host.opts();
+            (nzb.direct_unpack_status == crate::status::DirectUnpackStatus::Running
+                && crate::prepost::splice_possible(&opts, &nzb)
+                // a copy its fleet holds is a donor: its extraction is stopped (`hold_host`)
+                && !crate::fleethold::is_held(q.host, n)
+                // par2 cannot cover the damage (no recovery volumes, or too few)
+                && nzb.health > 0
+                && nzb.health < nzb.critical_health_exact)
+                .then(|| nzb.dest_dir.clone())
+        });
+        let Some(dest_dir) = due else {
+            return;
+        };
+        let base = |p: &[u8]| -> Vec<u8> {
+            p.rsplit(|&b| b == crate::paths::PATH_SEPARATOR).next().unwrap_or(p).to_vec()
+        };
+        if !held
+            .iter()
+            .all(|p| crate::streamrepair::rar_set_cannot_be_rebuilt(&dest_dir, &base(p)))
+        {
+            return;
+        }
+        // Another copy must be there to splice from: without one the damage is left to
+        // post-processing as before.
+        let mut counters = RunCounters::default();
+        let Some((nzb_name, _, targets, donors, _)) = q.host.with_locked_queue(|dq_ptr| {
+            self.collect_targets_and_donors(q, dq_ptr, false, false, &mut counters)
+        }) else {
+            return;
+        };
+        if donors.is_empty() {
+            return;
+        }
+        // Only volumes this repair tried and could not fill: one it has not taken on yet may
+        // still be lent by a twin.
+        if held.iter().any(|p| {
+            let name = base(p);
+            !targets.iter().any(|t| t.filename.eq_ignore_ascii_case(&name) && t.needs_repair())
+        }) {
+            return;
+        }
+        let mut msg = b"Keeping what direct unpack extracted of ".to_vec();
+        msg.extend_from_slice(&nzb_name);
+        msg.extend_from_slice(
+            b" to complete it from another copy's video while the download goes on: its damaged \
+              volumes cannot be rebuilt as its own container and par2 cannot cover them",
+        );
+        self.print_message(q, MessageKind::Info, &msg);
+        crate::postproc::direct_unpack_abandon_for_splice(id);
+        // The extraction stops at its frontier and registers the member to complete (at once
+        // when it waits on the held volumes; once it reaches them otherwise).
+        let started = std::time::Instant::now();
+        let splice = loop {
+            if let Some(t) = crate::postproc::direct_unpack_take_splice(id) {
+                break t;
+            }
+            let running = q.host.with_locked_queue(|dq_ptr| {
+                let n = q.host.queue_find_by_id(dq_ptr, id);
+                !n.is_none()
+                    && q.host.nzb_snap(n, false).direct_unpack_status
+                        == crate::status::DirectUnpackStatus::Running
+            });
+            // given up, or still on its way: post-processing takes the member on then
+            if !running || self.host_is_stopped(q) || started.elapsed() >= LIVE_SPLICE_WAIT {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        };
+        // Direct unpack stands still until the member is complete: fetch at full speed.
+        self.parallel_live_fetch.store(true, Ordering::SeqCst);
+        let opts = self.query_host_options();
+        let workers = live_borrow_fetch_worker_count(opts.primary_connections);
+        self.batch_fetcher.set_worker_count(opts.fit_workers(workers));
+        let filled = self.run_splice(q, &splice);
+        crate::postproc::direct_unpack_splice_done(id, filled);
     }
 
     /// Clears the live-tried marks of `targets` still holding holes after a pass that ended with
@@ -4700,6 +4801,11 @@ const YIELD_CHECK: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Bounds the passes one live repair stops early for volumes that went dead while it borrowed.
 const MAX_LIVE_YIELDS: usize = 32;
+
+/// How long a live repair waits for the extraction to reach the member it gave up for a
+/// splice; past it post-processing completes the member once it is registered.
+#[cfg(unix)]
+const LIVE_SPLICE_WAIT: std::time::Duration = std::time::Duration::from_secs(120);
 
 /// Bounds the borrow passes one live repair makes for volumes that go dead while it runs.
 const MAX_LIVE_BORROW_PASSES: usize = 8;

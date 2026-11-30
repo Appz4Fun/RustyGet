@@ -10037,6 +10037,40 @@ pub(crate) fn rar_part_name(prefix: &[u8], n: u32, width: usize, suffix: &[u8]) 
     Some(v)
 }
 
+/// True when the RAR set volume `name` (in `dest_dir`) belongs to cannot have a dead volume
+/// rebuilt as its own container: its first volume's headers are encrypted, or its largest member
+/// is compressed or its data encrypted, as `plan_dead_fills` finds before it declines the set.
+/// False when that cannot be told (no first volume on disk, no readable headers).
+pub(crate) fn rar_set_cannot_be_rebuilt(dest_dir: &[u8], name: &[u8]) -> bool {
+    let Some((prefix, _, width, suffix)) = rar_set_number(name) else {
+        return false;
+    };
+    let Some(first) = rar_part_name(&prefix, 1, width, &suffix) else {
+        return false;
+    };
+    let path = crate::artwritercore::article_writer_format_dest_file_path(
+        dest_dir,
+        std::path::MAIN_SEPARATOR as u8,
+        &first,
+    );
+    let size = file_size_bytes(&path);
+    let Ok(file) = std::fs::File::open(crate::fsops::path(&path)) else {
+        return false;
+    };
+    let src = DiskContentSource::new(file, size);
+    let mut adapter = ContentSourceRarAdapter(&src);
+    let mut vol = crate::rarreader::Volume::default();
+    let mut files: Vec<crate::rarreader::RarFile> = Vec::new();
+    let ok = crate::rarreader::read_from(&mut vol, &mut adapter, None, &mut files);
+    if vol.encrypted {
+        return true;
+    }
+    if !ok && files.is_empty() {
+        return false;
+    }
+    files.iter().max_by_key(|f| f.size).is_some_and(|f| !f.stored || f.encrypted_data)
+}
+
 /// `name`'s exact length as a par2 file in `dest_dir` lists it, from the smallest par2 files
 /// there (lost articles leave gaps, which the parser skips). `None` when none names it.
 fn par2_length_of(dest_dir: &[u8], name: &[u8]) -> Option<i64> {

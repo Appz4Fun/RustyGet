@@ -538,7 +538,7 @@ fn backup_can_lend(
 /// borrow from. The splice runs in the download's own post-processing, before any failover; a
 /// copy held by its fleet meanwhile has its extraction stopped, which drops the splice (the
 /// extraction's wait ends as cancelled) and holds nothing up.
-fn splice_possible(opts: &crate::queuesubsys_host::GlobalOptsSnap, nzb: &crate::queuesubsys_host::NzbSnap) -> bool {
+pub(crate) fn splice_possible(opts: &crate::queuesubsys_host::GlobalOptsSnap, nzb: &crate::queuesubsys_host::NzbSnap) -> bool {
     opts.dupe_article_fallback >= crate::queuesubsys_host::DAF_STREAM && !nzb.dupe_key.is_empty()
 }
 
@@ -591,6 +591,10 @@ pub(crate) fn direct_unpack_verified_everything(
     nzb: &crate::queuesubsys_host::NzbSnap,
     par_status: NzbParStatus,
 ) -> bool {
+    // A member completed by a splice matched the CRC32 the alt records, and the extraction
+    // checked every other member: a volume of the set that never arrived was read past (its
+    // bytes came from the alt's video), as a borrowed one is.
+    let spliced = crate::postproc::direct_unpack_was_spliced(nzb.id);
     nzb.par_status == par_status
         && nzb.delete_status == DeleteStatus::None
         && host.opts().par_check == crate::queuesubsys_host::PC_AUTO
@@ -599,8 +603,8 @@ pub(crate) fn direct_unpack_verified_everything(
             &host.nzb_completed_files(nzb.ptr),
             &host.nzb_extracted_archives(nzb.ptr),
             &nzb.dest_dir,
-            crate::postproc::dead_volumes_borrowed_count(nzb.id),
-            crate::postproc::volume_end_was_rebuilt(nzb.id) || nzb.dupe_recovered_bytes > 0,
+            if spliced { usize::MAX } else { crate::postproc::dead_volumes_borrowed_count(nzb.id) },
+            spliced || crate::postproc::volume_end_was_rebuilt(nzb.id) || nzb.dupe_recovered_bytes > 0,
         )
 }
 
@@ -2500,6 +2504,9 @@ impl NzbgetRsPrePostProcessor {
                 && opts.par_check == PC_AUTO
                 && par_cannot_cover_host(host, &nzb)
                 && has_main_pars(&nzb.dest_dir)
+                // a splice during the download completed what direct unpack read, verified
+                && !(nzb.par_status <= NzbParStatus::Skipped
+                    && direct_unpack_verified_everything(host, &nzb, nzb.par_status))
             {
                 let h_s = fmt_tenths(nzb.health);
                 let c_s = fmt_tenths(nzb.critical_health_exact);
@@ -2596,6 +2603,7 @@ impl NzbgetRsPrePostProcessor {
                 host.nzb_set_int(nzb.ptr, NZB_INT_CHANGED, 1);
                 let _ = crate::postproc::take_dead_volumes_borrowed(nzb.id);
                 let _ = crate::postproc::take_volume_end_rebuilt(nzb.id);
+                let _ = crate::postproc::take_direct_unpack_spliced(nzb.id);
                 return;
             }
 

@@ -3006,10 +3006,27 @@ fn hold_path_filename(path: &[u8]) -> &[u8] {
 pub(crate) fn direct_unpack_hold(nzb_id: i32, full_path: &[u8]) {
     let mut map = direct_unpack_holds();
     let st = map.entry(nzb_id).or_default();
+    if splice_takes_hold(st, full_path) {
+        return;
+    }
     if !st.held.iter().any(|p| p == full_path) {
         st.held.push(full_path.to_vec());
         st.repaired.remove(full_path);
     }
+}
+
+/// A volume going dead after the extraction gave its damaged volumes up for a splice (the live
+/// repair starts the splice while the download goes on): another copy's video completes the
+/// member, so the volume is answered missing like those given up then, and never held for a
+/// repair nothing waits for (post-processing would repair it after the download).
+fn splice_takes_hold(st: &mut DirectUnpackHoldState, full_path: &[u8]) -> bool {
+    if !st.splice_wanted {
+        return false;
+    }
+    if !st.splice_unread.iter().any(|p| p == full_path) {
+        st.splice_unread.push(full_path.to_vec());
+    }
+    true
 }
 
 /// Holds `full_path` and records its lost byte ranges (`offset`, `len`), so extraction can run
@@ -3017,6 +3034,9 @@ pub(crate) fn direct_unpack_hold(nzb_id: i32, full_path: &[u8]) {
 pub(crate) fn direct_unpack_hold_with_holes(nzb_id: i32, full_path: &[u8], holes: Vec<(u64, u64)>) {
     let mut map = direct_unpack_holds();
     let st = map.entry(nzb_id).or_default();
+    if splice_takes_hold(st, full_path) {
+        return;
+    }
     if !st.held.iter().any(|p| p == full_path) {
         st.held.push(full_path.to_vec());
         st.repaired.remove(full_path);
@@ -4679,6 +4699,27 @@ pub(crate) fn direct_unpack_abandon_for_splice(nzb_id: i32) {
         // not `abandoned`: that stops the extraction thread, which must go on to the splice
         st.splice_wanted = true;
     }
+}
+
+/// Full paths of the volumes direct unpack of `nzb_id` holds for a repair now.
+pub(crate) fn direct_unpack_held_paths(nzb_id: i32) -> Vec<Vec<u8>> {
+    direct_unpack_holds()
+        .get(&nzb_id)
+        .map(|st| st.held.clone())
+        .unwrap_or_default()
+}
+
+/// True once direct unpack of `nzb_id` gave its damaged volumes up for a splice, or for good.
+pub(crate) fn direct_unpack_splice_wanted_or_abandoned(nzb_id: i32) -> bool {
+    direct_unpack_holds()
+        .get(&nzb_id)
+        .is_some_and(|st| st.splice_wanted || st.abandoned)
+}
+
+/// True while direct unpack of `nzb_id` has a member placed by a splice (see
+/// [`take_direct_unpack_spliced`], which also forgets it).
+pub(crate) fn direct_unpack_was_spliced(nzb_id: i32) -> bool {
+    spliced().contains(&nzb_id)
 }
 
 /// The splice target direct unpack of `nzb_id` registered and waits on, while no repair run

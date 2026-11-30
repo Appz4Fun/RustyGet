@@ -6105,8 +6105,12 @@ def _failcont(daemon, t, name, backup, die, fleet=False, twin_label='DupeCopyKin
                        + _grep_log(t, 'still missing after stream repair')
                        + _grep_log(t, 'recovering from duplicates before par-check')
                        + _grep_log(t, 'Requesting par-check/repair for Primary'))
-            name = '%s (live_par_stops=%d pp_work=%d)' % (name, stops, pp_work)
-            ok = ok and stops == 0
+            # live PAR read the primary before the splice (else no stop would say nothing)
+            started = re.search(r'Live PAR for Show\.par2: hashing on', log)
+            spliced = log.find('Splicing another copy')
+            live_before = started is not None and 0 <= started.start() < spliced
+            name = '%s (live_par_stops=%d live_par_before_splice=%s pp_work=%d)' % (name, stops, live_before, pp_work)
+            ok = ok and stops == 0 and live_before
         if primary == 'rar4':
             # the volume in front of the dead one lost its end block with its data: once the
             # borrow made the data whole, zipfast rebuilt the block (its data CRC from the

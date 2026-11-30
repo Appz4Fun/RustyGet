@@ -288,9 +288,19 @@ impl SourceWriteContext {
     /// file of the download's par2 set, so live PAR never reads it and a write into it changes
     /// nothing live PAR verified (soak r0103: each borrowed range into `movie.rgsplice.mkv`
     /// stopped live PAR, nine times).
+    /// (A file named like a splice output that a live session does read, one of the par2 set,
+    /// is not skipped: the name alone never hides a change from live PAR.)
     pub fn names_scratch_file(&self) -> bool {
-        self.identity_path()
-            .is_ok_and(|p| crate::deadvolume::is_scratch(p) || crate::progressive_unpack::is_splice_output(p))
+        self.identity_path().is_ok_and(|p| {
+            crate::deadvolume::is_scratch(p)
+                || (crate::progressive_unpack::is_splice_output(p)
+                    && p.file_name().is_some_and(|name| {
+                        !self
+                            .live_jobs()
+                            .into_iter()
+                            .any(|id| crate::parchecker::streaming_session_knows_file(id, name.as_encoded_bytes()))
+                    }))
+        })
     }
     /// Whether a live PAR session reads the download this context writes into.
     pub fn watched_by_live_par(&self) -> bool {

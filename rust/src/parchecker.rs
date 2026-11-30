@@ -4986,6 +4986,13 @@ fn start_streaming_session_with(
     install_streaming_session(nzb_id, entry)
 }
 
+/// Whether the live session of `nzb_id` reads a file named `name` (one of its par2 set); false
+/// when no live session runs for the download.
+pub fn streaming_session_knows_file(nzb_id: i32, name: &[u8]) -> bool {
+    with_live_session(nzb_id, |entry| Ok(entry.session.file_id_by_name(name).is_some()))
+        .is_some_and(|known| known.unwrap_or(false))
+}
+
 /// Tells the live session of `nzb_id` that `size` bytes at `offset` of file `name` were
 /// rewritten on disk (a stream-repair patch, a rebuilt volume head or end): it reads the range
 /// back and re-verifies the slices it touches instead of being cancelled. `Some(true)` when

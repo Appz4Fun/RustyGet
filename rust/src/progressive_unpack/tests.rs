@@ -7563,4 +7563,7 @@ fn a_splice_output_is_told_from_the_downloads_files() {
     for other in ["/dl/Show.part01.rar", "/dl/rgsplice.mkv", "/dl/.rgsplice", "/dl/movie.rgsplice.mkv.par2"] {
         assert!(!is_splice_output(std::path::Path::new(other)), "{other}");
     }
+    // by name only: a release file so named matches too (live PAR's own file list then decides,
+    // `SourceWriteContext::names_scratch_file`)
+    assert!(is_splice_output(std::path::Path::new("/dl/Show.rgsplice.par2")));
 }

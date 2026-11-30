@@ -114,12 +114,13 @@ struct CandSnap {
     /// A fleet found its video compressed (or encrypted with no password): it can lend only
     /// through a restart near the frontier (`restartlend`) or a whole decompression.
     unborrowable: bool,
-    /// The fleet measured articles of it missing ([`measured_damaged`]).
+    /// Articles of it are known missing ([`measured_damaged`]).
     damaged: bool,
 }
 
-/// Whether a copy's fleet measurement found articles of it missing: an alive share below
-/// 100% (`DupeAlive`) or a sampled article that did not answer (`DupeAliveSample`). Such a
+/// Whether articles of a copy are known missing: an alive share below 1000 per mille
+/// (`DupeAlive`, from the fleet probe or the articles a parked copy downloaded) or a sampled
+/// article the server answered as missing (`DupeAliveSample`; no answer is no evidence). Such a
 /// copy cannot run a compressed decode through to the end of its video: the restart a splice
 /// would try near the frontier stops at the first lost article past it (soak r0046: three
 /// compressed copies of 96 to 98% read 74 MB in a splice, each restart failing on a hole in
@@ -339,7 +340,7 @@ struct DonorSource {
     twin: bool,
     /// A fleet found its video compressed ([`CandSnap::unborrowable`]).
     unborrowable: bool,
-    /// The fleet measured articles of it missing ([`measured_damaged`]).
+    /// Articles of it are known missing ([`measured_damaged`]).
     damaged: bool,
     /// Its par2 fingerprint (`DupeFiles`): two donors with the same known one are twins of
     /// each other ([`files_relation`]), so a video match of one stands for the other.
@@ -2326,6 +2327,9 @@ impl NzbgetRsStreamRepairCtrl {
         // volume of a split given its length and a file (`presize_dead_split_pieces`) is one
         // hole now: the job keeps it even when no donor pass follows, or a later pass would
         // take the file's zeros for the download's own bytes.
+        // (as they were: a placeholder the session removes again restores its target)
+        let before: Vec<(i64, Vec<NzbgetRsByteRange>, bool)> =
+            targets.iter().map(|t| (t.decoded_file_size, t.holes.clone(), t.recreated)).collect();
         for (t, holes) in targets.iter_mut().zip(session.target_holes()) {
             if holes.is_empty() {
                 t.holes.clear();
@@ -2795,6 +2799,15 @@ impl NzbgetRsStreamRepairCtrl {
                 }
                 proven = Some((ok, donor.info_name.clone()));
                 break;
+            }
+        }
+        // A lost split volume's file removed again (its set borrowed nothing) is the file of
+        // which nothing arrived it was: a later pass gives it a file again.
+        for &t in session.dropped_placeholders() {
+            if let (Some(target), Some((size, holes, recreated))) = (targets.get_mut(t), before.get(t)) {
+                target.decoded_file_size = *size;
+                target.holes = holes.clone();
+                target.recreated = *recreated;
             }
         }
         proven
@@ -3994,6 +4007,8 @@ fn rar4_tail_only(full: &[u8], holes: &[(u64, u64)]) -> Option<u64> {
 #[cfg(test)]
 mod tests {
 
+    use super::*;
+
     #[test]
     fn measured_damaged_reads_the_fleet_measurement() {
         use super::measured_damaged;
@@ -4012,8 +4027,6 @@ mod tests {
         assert!(!measured_damaged(Some(b"x"), Some(b"5/3")));
         assert!(!measured_damaged(Some(b""), Some(b"")));
     }
-
-    use super::*;
 
     /// The memos are process-wide: their tests take turns.
     static MEMO_TESTS: Mutex<()> = Mutex::new(());

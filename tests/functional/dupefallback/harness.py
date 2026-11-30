@@ -6618,6 +6618,7 @@ FLIP_CONTINUE = {
     'failcont_hpstore': 'splice',
     'failcont_m3store': 'splice',
     'failcont_splicelivepar': 'splice',
+    'failcont_splicelivepar_slow': 'splice',
     'failcont_splicetwin': 'splice',
     'failcont_aesalt': 'splice',
     'failcont_rar4last': 'splice',
@@ -6662,6 +6663,12 @@ def scenario_failcont_splicelivepar(daemon, t):
     primary: the splice output written beside the volumes must not stop live PAR (it did nine
     times)."""
     return _failcont(daemon, t, 'failcont_splicelivepar', 'alt', 0.50, primary='m3', livepar_quiet=True)
+
+
+def scenario_failcont_splicelivepar_slow(daemon, t):
+    """#810 item 2: failcont_splicelivepar with slow dead articles (-x 3000) so health keeps
+    dropping while the splice runs: primary must finish without health/failover aborts."""
+    return _failcont(daemon, t, 'failcont_splicelivepar_slow', 'alt', 0.50, primary='m3', livepar_quiet=True)
 
 
 def scenario_failcont_splicetwin(daemon, t):
@@ -21684,6 +21691,7 @@ SCENARIOS = {
     'failcont_hpstore': scenario_failcont_hpstore,
     'failcont_m3store': scenario_failcont_m3store,
     'failcont_splicelivepar': scenario_failcont_splicelivepar,
+    'failcont_splicelivepar_slow': scenario_failcont_splicelivepar_slow,
     'failcont_splicetwin': scenario_failcont_splicetwin,
     'failcont_keepverified': scenario_failcont_keepverified,
     'failcont_keepheads': scenario_failcont_keepheads,
@@ -22343,6 +22351,7 @@ SCENARIO_OPTIONS = {
     'failcont_hpstore': PROD_OPTIONS + ['DownloadRate=4000'],
     'failcont_m3store': PROD_OPTIONS + ['DownloadRate=4000'],
     'failcont_splicelivepar': PROD_OPTIONS + ['DownloadRate=4000'],
+    'failcont_splicelivepar_slow': PROD_OPTIONS + ['DownloadRate=4000'],
     'failcont_splicetwin': PROD_OPTIONS + ['DownloadRate=4000'],
     'failcont_keepverified': PROD_OPTIONS + ['DownloadRate=4000'],
     'failcont_keepheads': PROD_OPTIONS + ['DownloadRate=4000'],
@@ -22454,14 +22463,15 @@ def _promote_fallback(options, mode):
 FALLBACK_MODE_BOUND = {'livegate', 'streamrestartcredit', 'wholefilerestart', 'wholefilestale'}
 # scenarios that read nserv's request log (nserv.log)
 CAPTURE_REQUESTS = {'crcbadonce', 'crcbadtwoserver', 'crcbadpasses', 'repost', 'slowtwin', 'failcont_twindeadlast', 'repairbudget', 'repairbudgettwin', 'repairbudgetsplit', 'repairbudgetsamesize', 'diskfullrestart', 'cachecommitfull', 'interdirbudget', 'interdirbudgetprio', 'altfetchonce', 'wholefileproofcost', 'dropnzbdir', 'fleetstaysqueued', 'fleetprimaryfirst', 'forecastwholefirst', 'mapcostskip'} | {
-    'failcont_twin25', 'failcont_twin50', 'failcont_twin90', 'failcont_alt25', 'failcont_alt50', 'failcont_altlive', 'failcont_alt90', 'failcont_aes25', 'failcont_aes50', 'failcont_aes90', 'failcont_compressed', 'failcont_othervideo', 'failcont_twinlabel', 'failcont_fleettwin', 'failcont_fleetalt', 'failcont_fleetaes', 'failcont_aestwin', 'failcont_aesalt', 'failcont_rar5m3', 'failcont_rar5m3aes', 'failcont_rar5m3other', 'failcont_lzma2', 'failcont_lzma2aes', 'failcont_norestart', 'weakswitchalt', 'weakswitchtwin', 'weakswitchaes', 'weakswitchm3', 'failcont_aescontainer', 'failcont_alt25busy'} | {'failcont_paesstore', 'failcont_paesm3', 'failcont_paesm3damaged', 'failcont_hpstore', 'failcont_m3store', 'failcont_rar4last', 'failcont_splicetwin', 'failcont_keepverified', 'failcont_keepheads', 'failcont_heldends', 'failcont_heldlive', 'failcont_lentonce', 'failcont_splicepast', 'failcont_splicepastnp', 'failcont_splitheads', 'failcont_splicelivepar'}
+    'failcont_twin25', 'failcont_twin50', 'failcont_twin90', 'failcont_alt25', 'failcont_alt50', 'failcont_altlive', 'failcont_alt90', 'failcont_aes25', 'failcont_aes50', 'failcont_aes90', 'failcont_compressed', 'failcont_othervideo', 'failcont_twinlabel', 'failcont_fleettwin', 'failcont_fleetalt', 'failcont_fleetaes', 'failcont_aestwin', 'failcont_aesalt', 'failcont_rar5m3', 'failcont_rar5m3aes', 'failcont_rar5m3other', 'failcont_lzma2', 'failcont_lzma2aes', 'failcont_norestart', 'weakswitchalt', 'weakswitchtwin', 'weakswitchaes', 'weakswitchm3', 'failcont_aescontainer', 'failcont_alt25busy'} | {'failcont_paesstore', 'failcont_paesm3', 'failcont_paesm3damaged', 'failcont_hpstore', 'failcont_m3store', 'failcont_rar4last', 'failcont_splicetwin', 'failcont_keepverified', 'failcont_keepheads', 'failcont_heldends', 'failcont_heldlive', 'failcont_lentonce', 'failcont_splicepast', 'failcont_splicepastnp', 'failcont_splitheads', 'failcont_splicelivepar', 'failcont_splicelivepar_slow'}
 # extra nserv arguments per scenario (-w: response latency in ms)
 SCENARIO_NSERV_ARGS = {'slowtwin': ['-x', '2000'], 'failcont_twindeadlast': ['-x', '3000'], 'diskfullrestart': ['-w', '300'], 'cachecommitfull': ['-w', '100'], 'interdirbudget': ['-w', '2000'], 'interdirbudgetprio': ['-w', '2000'], 'streamtimeoutwrites': ['-w', '800'], 'fleetslowprobe': ['-x', '2000'], 'fleetprobespeed': ['-w', '300'], 'fleetprobebusy': ['-w', '300'], 'fleetprobehealthfail': ['-w', '800'], 'finaldeletemidway': ['-w', '300'], 'finaldeleterestart': ['-w', '300'], 'restartmidway': ['-w', '300'], 'xpacklatency': ['-w', '1000'], 'xpack7zmanyvols': ['-w', '300'], 'xpackrarmanyvols': ['-w', '300'], 'deadpickprobe': ['-w', '500'], 'deadpickafterreload': ['-w', '500'],
                        'deadpickpartial': ['-w', '100'], 'deadpickstray': ['-w', '500'], 'forcefailover': ['-w', '500'], 'copybackup': ['-w', '500'], 'copyoffailed': ['-w', '500'], 'deaddownloadstray2': ['-w', '300'], 'deaddownloadrestart': ['-w', '300'], 'deadbackupsonly': ['-w', '500'], 'backuporder': ['-w', '500'], 'deaddownloadlate': ['-w', '300'], 'deadpickservers': ['-w', '200'],
                        'deadpickfewservers': ['-w', '200'],
                        # a missing article answers late, so the dead volumes fail one after another and later
                        # repair runs find them, as on 6790 (XB: one dead volume every 10-15 s, each borrowed by its own run)
-                       'failcont_aescontainer': ['-x', '15000'], 'failcont_splitheads': ['-x', '3000']}
+                       'failcont_aescontainer': ['-x', '15000'], 'failcont_splitheads': ['-x', '3000'],
+                       'failcont_splicelivepar_slow': ['-x', '3000']}
 
 # extra news servers behind the same nserv: (servers answering, unreachable
 # optional servers); Server1 counts among the answering ones

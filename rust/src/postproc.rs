@@ -4722,6 +4722,19 @@ pub(crate) fn direct_unpack_was_spliced(nzb_id: i32) -> bool {
     spliced().contains(&nzb_id)
 }
 
+/// True while direct unpack of `nzb_id` has requested, is running, or has placed a splice
+/// (anything except a failed or abandoned splice): health and failover checks must not
+/// cancel, park, or fail over the download while its video is being completed or verified.
+pub(crate) fn direct_unpack_splice_in_progress_or_placed(nzb_id: i32) -> bool {
+    if spliced().contains(&nzb_id) {
+        return true;
+    }
+    direct_unpack_holds().get(&nzb_id).is_some_and(|st| match st.splice.as_ref() {
+        Some(t) => t.state != SpliceState::Failed,
+        None => st.splice_wanted && !st.abandoned,
+    })
+}
+
 /// The splice target direct unpack of `nzb_id` registered and waits on, while no repair run
 /// has taken it on yet.
 pub(crate) fn direct_unpack_splice_pending(nzb_id: i32) -> bool {
@@ -7843,6 +7856,55 @@ mod dead_volume_case_tests {
         assert!(!direct_unpack_has_holds(id), "the hold is released");
         assert_eq!(direct_unpack_virtual(id, extractor), Some(v));
         assert!(direct_unpack_has_virtual(extractor));
+        direct_unpack_holds().remove(&id);
+    }
+
+    #[test]
+    fn splice_in_progress_or_placed_tracks_lifecycle() {
+        let id = -4_242_499;
+        let _ = take_direct_unpack_spliced(id);
+        direct_unpack_holds().remove(&id);
+
+        assert!(!direct_unpack_splice_in_progress_or_placed(id));
+
+        direct_unpack_hold(id, b"/dl/Set.part05.rar");
+        assert!(!direct_unpack_splice_in_progress_or_placed(id));
+
+        direct_unpack_abandon_for_splice(id);
+        assert!(direct_unpack_splice_in_progress_or_placed(id));
+
+        {
+            let mut map = direct_unpack_holds();
+            let st = map.get_mut(&id).unwrap();
+            st.splice = Some(SpliceTarget {
+                name: b"movie.mkv".to_vec(),
+                size: 1_000,
+                frontier: 100,
+                holes: Vec::new(),
+                state: SpliceState::Pending,
+            });
+        }
+        assert!(direct_unpack_splice_in_progress_or_placed(id));
+
+        assert!(direct_unpack_take_splice(id).is_some());
+        assert!(direct_unpack_splice_in_progress_or_placed(id));
+
+        direct_unpack_splice_done(id, true);
+        assert!(direct_unpack_splice_in_progress_or_placed(id));
+
+        direct_unpack_holds().get_mut(&id).unwrap().splice.as_mut().unwrap().state =
+            SpliceState::Failed;
+        assert!(!direct_unpack_splice_in_progress_or_placed(id));
+
+        spliced().insert(id);
+        assert!(direct_unpack_splice_in_progress_or_placed(id));
+        assert!(take_direct_unpack_spliced(id));
+        assert!(!direct_unpack_splice_in_progress_or_placed(id));
+
+        direct_unpack_holds().get_mut(&id).unwrap().splice = None;
+        direct_unpack_holds().get_mut(&id).unwrap().abandoned = true;
+        assert!(!direct_unpack_splice_in_progress_or_placed(id));
+
         direct_unpack_holds().remove(&id);
     }
 }

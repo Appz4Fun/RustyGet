@@ -1124,6 +1124,7 @@ fn dead_check_skipped(nzb: &crate::queuesubsys_host::NzbSnap) -> bool {
         || nzb.parking
         || nzb.delete_status != DeleteStatus::None
         || direct_unpack_verified(nzb.direct_unpack_status)
+        || crate::postproc::direct_unpack_splice_in_progress_or_placed(nzb.id)
 }
 
 /// Direct unpack finished and verified the extraction.
@@ -6806,6 +6807,9 @@ impl NzbgetRsQueueCoordinator {
     ) {
         let file = host.file_snap(file_ptr);
         let nzb = host.nzb_snap(file.nzb_ptr, false);
+        if crate::postproc::direct_unpack_splice_in_progress_or_placed(nzb.id) {
+            return;
+        }
         let dl_crit = self.download_critical_health(host, opts, dq_ptr, &nzb);
         if should_skip_health_check(
             opts.health_check,
@@ -7063,7 +7067,10 @@ impl NzbgetRsQueueCoordinator {
         dq_ptr: usize,
         nzb: &crate::queuesubsys_host::NzbSnap,
     ) {
-        if nzb.deleting || nzb.parking {
+        if nzb.deleting
+            || nzb.parking
+            || crate::postproc::direct_unpack_splice_in_progress_or_placed(nzb.id)
+        {
             return;
         }
         let attempted = nzb.dupe_attempted_articles + nzb.dupe_unsourced_articles;
@@ -9814,6 +9821,16 @@ mod tests {
         assert!(!dead_check_skipped(&nzb));
         nzb.parking = true;
         assert!(dead_check_skipped(&nzb));
+
+        nzb.parking = false;
+        nzb.id = -9_817_001;
+        assert!(!dead_check_skipped(&nzb));
+        crate::postproc::direct_unpack_hold(nzb.id, b"/dl/Set.part02.rar");
+        crate::postproc::direct_unpack_abandon_for_splice(nzb.id);
+        assert!(dead_check_skipped(&nzb));
+        crate::postproc::direct_unpack_abandon(nzb.id);
+        assert!(!dead_check_skipped(&nzb));
+        crate::postproc::direct_unpack_forget_holds(nzb.id);
     }
 
     #[test]

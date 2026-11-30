@@ -6185,10 +6185,21 @@ def _failcont(daemon, t, name, backup, die, fleet=False, twin_label='DupeCopyKin
                 if mid.startswith(tag + 'A/') and not mid.endswith('!2') and '.par2?' not in mid:
                     a_check_again += mid in a_seen
                     a_seen.add(mid)
+        raw_name = name
         ok = (integ and winner == 'Primary' and a_check_again == 0 and b_again <= b_again_ok and failed_over == 0
               and used_direct == 1 and backup_unpacks == 0 and b_bytes + c_bytes <= b_budget
               and _grep_log(t, 'Spliced the video of Backup') >= 1)
-        if name == 'failcont_splicedeadslow':
+        if raw_name == 'failcont_splicepast':
+            # Linux persistent unpack splices the holed PartialFile in place (no fallback restart)
+            ok = ok and restarts == 0
+        pp_work = (_grep_log(t, 'Checking pars for Primary') + _grep_log(t, 'Not resuming direct unpack')
+                   + _grep_log(t, 'still missing after stream repair')
+                   + _grep_log(t, 'recovering from duplicates before par-check')
+                   + _grep_log(t, 'Requesting par-check/repair for Primary'))
+        pp_splice = _grep_log(t, 'post-processing completes it from another copy')
+        live_splice = _grep_log(t, 'to complete it from another copy\'s video while the download goes on')
+        ok = ok and pp_work == 0 and pp_splice == 0 and live_splice >= 1
+        if raw_name == 'failcont_splicedeadslow':
             a_missing_asked = sum(1 for mid in ids if mid.startswith(tag + 'A/') and mid.endswith('!2'))
             name = '%s (missing_asked=%d a_again=%d)' % (name, a_missing_asked, a_again)
             ok = ok and a_missing_asked <= 60
@@ -6212,19 +6223,15 @@ def _failcont(daemon, t, name, backup, die, fleet=False, twin_label='DupeCopyKin
             log = _log_text(t)
             ended = log.find('Collection Primary added to history')
             stops = len(re.findall(r'Live PAR \(job \d+\) stopped', log[:ended] if ended >= 0 else log))
-            pp_work = (_grep_log(t, 'Checking pars for Primary') + _grep_log(t, 'Not resuming direct unpack')
-                       + _grep_log(t, 'still missing after stream repair')
-                       + _grep_log(t, 'recovering from duplicates before par-check')
-                       + _grep_log(t, 'Requesting par-check/repair for Primary'))
             # live PAR read the primary before the splice (else no stop would say nothing)
             started = re.search(r'Live PAR for Show\.par2: hashing on', log)
             spliced = log.find('Splicing another copy')
             live_before = started is not None and 0 <= started.start() < spliced
-            pp_splice = _grep_log(t, 'post-processing completes it from another copy')
-            live_splice = _grep_log(t, 'to complete it from another copy\'s video while the download goes on')
             name = ('%s (live_par_stops=%d live_par_before_splice=%s pp_work=%d pp_splice=%d live_splice=%d)'
                     % (name, stops, live_before, pp_work, pp_splice, live_splice))
-            ok = ok and stops == 0 and live_before and pp_work == 0 and pp_splice == 0 and live_splice >= 1
+            ok = ok and stops == 0 and live_before
+        else:
+            name = '%s (pp_work=%d pp_splice=%d live_splice=%d)' % (name, pp_work, pp_splice, live_splice)
         if primary == 'rar4':
             # the volume in front of the dead one lost its end block with its data: once the
             # borrow made the data whole, zipfast rebuilt the block (its data CRC from the

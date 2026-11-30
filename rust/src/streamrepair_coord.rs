@@ -2784,12 +2784,17 @@ impl NzbgetRsStreamRepairCtrl {
             session.set_donor_restartable(!donor.other_video && !(splice && donor.damaged));
             session.set_map_memo_donor(donor.id);
             // what the download fetches instead of this donor's lending: a failover once par2
-            // failed or cannot cover, the par2 recovery while it covers and repairs live
-            // (`LiveParRepair`), else not known: a par2 repair after the download is
+            // failed or cannot cover, the par2 recovery while it covers and a live session of
+            // this download runs to repair it (`LiveParRepair` yes or auto: the option alone
+            // does not say the job gets one, as after a restart, with too small a ParBuffer or
+            // too many pieces), else not known: a par2 repair after the download is
             // post-processing work, which a live borrow beats whatever its bytes
             session.set_map_alternative(if opts.alternative_bytes > 0 {
                 Some(opts.alternative_bytes)
-            } else if counters.par_covers && crate::options::live_par_repair() {
+            } else if counters.par_covers
+                && crate::options::live_par_for_damage()
+                && crate::parchecker::streaming_session_has_session(self.nzb_id)
+            {
                 Some(0)
             } else {
                 None

@@ -221,9 +221,17 @@ pub fn missing_permille(f: &MemberFacts) -> Option<i64> {
 }
 
 /// The forecast for copy `f` with `lenders` among the other copies, with the
-/// post-processing work it implies under the loaded options.
+/// post-processing work it implies under the loaded options. `LiveParRepair` yes or auto
+/// counts a par2 repair as live work for every copy: a forecast made before a copy downloads
+/// cannot tell whether its live session will start (its par2 block size against ParBuffer,
+/// a restart in between, more than 4096 pieces in one file), so a copy that ends up repaired
+/// after its download is forecast as one without post-processing work (a known limit).
 pub fn forecast(f: &MemberFacts, lenders: Lenders) -> CopyCost {
-    let live_par = crate::options::live_par_repair();
+    forecast_live(f, lenders, crate::options::live_par_for_damage())
+}
+
+/// [`forecast`] with `live_par` (`LiveParRepair` yes or auto) given.
+fn forecast_live(f: &MemberFacts, lenders: Lenders, live_par: bool) -> CopyCost {
     let mut c = forecast_path(f, lenders, live_par);
     c.post = post_work_with(f, &c, live_par, crate::options::direct_unpack());
     c
@@ -364,6 +372,12 @@ fn forecast_path(f: &MemberFacts, lenders: Lenders, live_par: bool) -> CopyCost 
 /// the fleet that are not among them: the primary, a copy failing over), as
 /// lenders.
 pub fn forecast_all(members: &[MemberFacts], extra: &[MemberFacts]) -> Vec<CopyCost> {
+    forecast_all_with(members, extra, crate::options::live_par_for_damage())
+}
+
+/// [`forecast_all`] with `live_par` given instead of read from the loaded options (tests: the
+/// option is process-wide and other tests load configurations meanwhile).
+pub(crate) fn forecast_all_with(members: &[MemberFacts], extra: &[MemberFacts], live_par: bool) -> Vec<CopyCost> {
     (0..members.len())
         .map(|i| {
             let others = members
@@ -372,7 +386,7 @@ pub fn forecast_all(members: &[MemberFacts], extra: &[MemberFacts]) -> Vec<CopyC
                 .filter(|(j, _)| *j != i)
                 .map(|(_, f)| f)
                 .chain(extra.iter());
-            forecast(&members[i], lenders_for(&members[i], others))
+            forecast_live(&members[i], lenders_for(&members[i], others), live_par)
         })
         .collect()
 }

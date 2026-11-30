@@ -5195,7 +5195,11 @@ def scenario_prodwholefile(daemon, t):
     fetched = [int(n) for n in re.findall(r'Donor DonPW article use: (\d+) article\(s\) fetched', log)]
     vol_len, donor_seg = 1_536_000, 200_000   # the lost volume; _prod_wholefile's donor article size
     vol_articles = -(-vol_len // donor_seg)
-    no_par_repair = log.count('Repair not needed for RelPW') == 1 and 'Successfully repaired RelPW' not in log
+    # Under LiveParRepair=auto a live session may verify every file first;
+    # post-processing then skips the par-check. Nothing is repaired either way.
+    live_skip = 'Skipping par-check for RelPW: live PAR verified every file' in log
+    no_par_repair = ((log.count('Repair not needed for RelPW') == 1 or live_skip)
+                     and 'Successfully repaired RelPW' not in log)
     path_ok = ((recreated == 1 and not lent_live)
                or (recreated == 0 and lent_live and len(fetched) == 1 and fetched[0] <= 2 * vol_articles))
     return ('prodwholefile', ok and path_ok and no_par_repair and h['Status'].startswith('SUCCESS'),
@@ -5224,7 +5228,12 @@ def scenario_prodwholefileearly(daemon, t):
     lent_live = (log.count('Lost volume Rel.7z.003 of a split taken as long as its first') == 1
                  and len(re.findall(r'Recovered [0-9.]+ MB \(\d+ donor article\(s\)\) of movie\.mkv from duplicate DonPE \(cross-packing\)', log)) == 1)
     fetched = int(_params(h).get('DupeBorrowFetched', '0') or 0)
-    no_par_repair = log.count('Repair not needed for RelPE') == 1 and 'Successfully repaired RelPE' not in log
+    # LiveParRepair=auto starts a live session for the dead volume when it
+    # arms in time; it then verifies every file and post-processing skips the
+    # par-check (no "Repair not needed" line). Either way nothing is repaired.
+    live_skip = 'Skipping par-check for RelPE: live PAR verified every file' in log
+    no_par_repair = ((log.count('Repair not needed for RelPE') == 1 or live_skip)
+                     and 'Successfully repaired RelPE' not in log)
     good = (ok and h['Status'].startswith('SUCCESS') and recreated == 0 and lent_live
             and 0 < fetched <= 2_150_000 and no_par_repair)
     return ('prodwholefileearly', good,
@@ -10094,7 +10103,20 @@ def _edge_hole_par(t, work, names, seg):
     return members
 
 
-def scenario_liveedgehole(daemon, t):
+
+def _no_post_par(t, name):
+    """Post-processing par work of job <name> in the log: (par-check requests left unskipped,
+    "Verifying" lines, "Repairing"/repair-timing lines, live repairs)."""
+    log = t.read_file('nzbget.log').decode(errors='replace')
+    requested = log.count('Requesting par-check/repair for %s' % name)
+    skipped = log.count('Skipping par-check for %s' % name)
+    verifying = len(re.findall(r'\tVerifying file ', log)) + log.count('Verifying %s/' % name)
+    repairing = log.count('Repairing %s/' % name) + log.count('PAR repair timings for %s' % name)
+    live = log.count('Live par-repair for %s' % name)
+    return max(0, requested - skipped), verifying, repairing, live
+
+
+def scenario_liveedgehole(daemon, t, live=False):
     """A stored rar set (no duplicate; par2 recovery only) loses an article 20 KB into
     its second volume, inside member data but within the 64 KiB that used to count as
     header, and one ending 61 bytes before its third volume's data ends, within the
@@ -10125,6 +10147,16 @@ def scenario_liveedgehole(daemon, t):
     patched = _grep_log(t, 'repaired movie.mkv from the repaired volumes')
     paused = _grep_log(t, 'Pausing direct unpack at')
     went_on = _before_download_end(clock, 'RelLEH', past)
+    if live:
+        # Default options (LiveParRepair=auto): live PAR repairs the volumes, here before the
+        # extraction reaches the holes; nothing stops it and nothing is repaired afterwards.
+        unskipped, verifying, repairing, live_repairs = _no_post_par(t, 'RelLEH')
+        good = (ok and h['Status'].startswith('SUCCESS') and paused == 0 and went_on and live_repairs >= 1
+                and unskipped == 0 and verifying == 0 and repairing == 0)
+        return ('liveedgeholeauto', good, 'status=%s extracted_ok=%s skipped=%d patched=%d paused=%d '
+                'past_damage_before_download_end=%s live_repairs=%d par_requests_unskipped=%d verifying=%d '
+                'repairing=%d %s' % (h['Status'], ok, skipped, patched, paused, went_on, live_repairs, unskipped,
+                                     verifying, repairing, _live_timing(clock, 'RelLEH')))
     good = (ok and h['Status'].startswith('SUCCESS') and skipped >= 1 and patched >= 1 and paused == 0 and
             went_on)
     return ('liveedgehole', good, 'status=%s par=%s unpack=%s extracted_ok=%s skipped=%d patched=%d paused=%d '
@@ -10133,7 +10165,7 @@ def scenario_liveedgehole(daemon, t):
                 _live_timing(clock, 'RelLEH')))
 
 
-def scenario_liveedgehole5(daemon, t):
+def scenario_liveedgehole5(daemon, t, live=False):
     """A RAR5 store set made by rar (no duplicate; par2 recovery only) loses the last
     article of its third volume: the end of the movie's data there and the whole
     tail behind it (quick-open record, end of archive header). The tail is rebuilt
@@ -10170,6 +10202,19 @@ def scenario_liveedgehole5(daemon, t):
     patched = _grep_log(t, 'repaired movie.mkv from the repaired volumes')
     # (the volume is held while its tail is rebuilt, a moment after it finishes)
     went_on = _before_download_end(clock, 'RelLE5', past)
+    if live:
+        # (part03 is held a moment while its tail is rebuilt, live PAR or not: only a stop at
+        # another volume counts)
+        paused = len(re.findall(r'Pausing direct unpack at (?!Rel\.part03\.rar until)',
+                                t.read_file('nzbget.log').decode(errors='replace')))
+        unskipped, verifying, repairing, live_repairs = _no_post_par(t, 'RelLE5')
+        good = (ok and h['Status'].startswith('SUCCESS') and rebuilt == 1 and paused == 0 and went_on
+                and live_repairs >= 1 and unskipped == 0 and verifying == 0 and repairing == 0)
+        return ('liveedgehole5auto', good, 'status=%s extracted_ok=%s tail_rebuilt=%d skipped=%d patched=%d '
+                'paused=%d past_damage_before_download_end=%s live_repairs=%d par_requests_unskipped=%d '
+                'verifying=%d repairing=%d %s' % (h['Status'], ok, rebuilt, skipped, patched, paused, went_on,
+                                                  live_repairs, unskipped, verifying, repairing,
+                                                  _live_timing(clock, 'RelLE5')))
     good = (ok and h['Status'].startswith('SUCCESS') and rebuilt == 1 and skipped >= 1 and patched >= 1 and
             went_on)
     return ('liveedgehole5', good, 'status=%s par=%s unpack=%s extracted_ok=%s tail_rebuilt=%d skipped=%d patched=%d '
@@ -10186,6 +10231,26 @@ WRITER_FED_OPTIONS = ['Unpack=yes', 'DirectUnpack=yes', 'ParCheck=auto', 'ParRep
 _LIVE_READS = re.compile(r'Live extraction read ([\d.]+) MB as written, ([\d.]+) MB read back after their volume '
                          r'finished, ([\d.]+) MB from volumes finished before')
 
+
+
+def scenario_liveedgeholeauto(daemon, t):
+    """liveedgehole on the default options (LiveParRepair=auto; liveedgehole pins it off to
+    cover reading past the holes and patching them afterwards). Under auto the first damaged
+    volume arms live PAR, which repairs both volumes while the download goes on: the
+    extraction never stops at a volume, goes past part04 before the download ends, and no
+    par-check or repair runs in post-processing. (Before the pin, liveedgehole under auto
+    failed only on skipped>=1 and patched>=1: skipped=0 patched=0 paused=0
+    past_damage_before_download_end=True, farm-val-7a94fa5a-1796009165ujxx.)"""
+    return scenario_liveedgehole(daemon, t, live=True)
+
+
+def scenario_liveedgehole5auto(daemon, t):
+    """liveedgehole5 on the default options (LiveParRepair=auto): the tail is still rebuilt as
+    the volume finishes, live PAR repairs the lost data while the download goes on, the
+    extraction never stops at a volume and no par-check or repair runs in post-processing.
+    (Under auto, liveedgehole5 failed only on skipped>=1 and patched>=1: tail_rebuilt=1
+    skipped=0 patched=0 past_damage_before_download_end=True, farm-val-7a94fa5a-1796009165ujxx.)"""
+    return scenario_liveedgehole5(daemon, t, live=True)
 
 def _live_reads(t):
     """(MB read as written, MB read back, MB from volumes finished before) summed over the
@@ -15930,6 +15995,82 @@ def scenario_liveparrestart(daemon, t):
                                                          rearmed, live, batch, io))
 
 
+
+def scenario_liveparrestartauto(daemon, t, no_job=False):
+    """liveparrestart on the default LiveParRepair=auto: a file of the par2 set completes
+    damaged early, the session starts, and the daemon restarts while data is still left.
+    The damage record (pardamage) is memory only; after the restart it is rebuilt from the
+    queue (the completed par2 files, the damaged file's holes from its stream repair job), so
+    auto arms again, the completed index is queued as the start ("queued a session start
+    from ... LiveParRepair=auto"), the session comes back while data is left and the live
+    repair finishes the job as the download ends: no par-check or repair in
+    post-processing, byte-exact. Before, auto never armed after a restart and the job was
+    repaired in post-processing.
+
+    With <no_job> (liveparrestartnojob, DupeArticleFallback=no) the damaged file has no stream
+    repair job when the daemon restarts, so no holes are kept for it. The same happens when a
+    stream repair ends before the restart (given up, or without a donor): it erases the
+    download's jobs. The harness cannot end the live stream repair early, because it keeps its
+    job until the download ends (farm-val-76c9078a-1796015804n44k), so the variant turns the
+    fallback off. The file is rebuilt as damaged with unknown holes, which still arms auto, and
+    the same holds.
+
+    Both require no post-processing repair line and the job done within 5 s of the
+    download's end."""
+    members, payloads = _livepar_release(t, 'lra', 12571, {2: {20}}, 8, size=4_000_000, volumes=4)
+    api = daemon.wait_ready()
+    daemon.append(api, 'Live', build_multi_nzb(members), False, 'lra-key', 100)
+    deadline = time.time() + 60
+    while time.time() < deadline and _grep_log(t, 'Live par2 for Live') == 0:
+        time.sleep(0.2)
+    started = _grep_log(t, 'Live par2 for Live')
+    g = next((g for g in api.listgroups() if g['NZBName'] == 'Live'), None)
+    left_mb = g.get('RemainingSizeMB', 0) if g else 0
+    try:
+        api.shutdown()
+    except Exception:
+        pass
+    t.procs[-1].wait(timeout=60)
+    sessions_before = _grep_log(t, 'Live par2 for Live')
+    starts_before = _grep_log(t, '(LiveParRepair=auto: a file of its par2 set is damaged)')
+    daemon.start()
+    api = daemon.wait_ready()
+    clock = _LogClock(t, ['Collection Live completely downloaded'])
+    left_at_resume = None
+    deadline = time.time() + 120
+    while time.time() < deadline and left_at_resume is None:
+        g = next((g for g in api.listgroups() if g['NZBName'] == 'Live'), None)
+        if g is None:
+            break
+        if _grep_log(t, 'Live par2 for Live') > sessions_before:
+            left_at_resume = g.get('RemainingSizeMB', 0)
+        time.sleep(0.2)
+    h = daemon.wait_history(api, 'Live', timeout=300)
+    done_at = time.time()
+    clock.close()
+    end_at = clock.seen.get('Collection Live completely downloaded')
+    done_after_end = round(done_at - end_at, 2) if end_at is not None else None
+    intact = all(_verify_output(t, data, name, dirs=(('main', 'dst'), ('main', 'inter')))
+                 for name, data in payloads.items())
+    rearmed = _grep_log(t, '(LiveParRepair=auto: a file of its par2 set is damaged)') - starts_before
+    unskipped, verifying, repairing, live = _no_post_par(t, 'Live')
+    batch = _grep_log(t, 'PAR repair timings for')
+    stream = _grep_log(t, 'Starting live stream repair for Live')
+    ok = (h['Status'].startswith('SUCCESS') and intact and started > 0 and left_mb > 0 and rearmed >= 1
+          and bool(left_at_resume) and live >= 1 and batch == 0 and unskipped == 0 and verifying == 0
+          and repairing == 0 and done_after_end is not None and done_after_end <= 5
+          and (stream == 0 or not no_job))
+    return ('liveparrestartnojob' if no_job else 'liveparrestartauto', ok,
+            'status=%s intact=%s started=%d left_mb=%s left_at_resume=%s '
+            'auto_starts_after_restart=%d live_repairs=%d batch_repairs=%d par_requests_unskipped=%d '
+            'verifying=%d repairing=%d done_after_end_s=%s stream_repairs=%d'
+            % (h['Status'], intact, started, left_mb, left_at_resume, rearmed, live,
+               batch, unskipped, verifying, repairing, done_after_end, stream))
+
+
+def scenario_liveparrestartnojob(daemon, t):
+    return scenario_liveparrestartauto(daemon, t, no_job=True)
+
 def scenario_liveparheldvolume(daemon, t):
     """The planned recovery volumes cover the damage, but the volume past the plan is never
     fetched for it (6790, PR #729: a volume past the plan was fetched after ~620 of 634 slices
@@ -16179,6 +16320,104 @@ def scenario_liveparrarlatedeclare(daemon, t):
             'handed_back=%d waits=%d resumed=%d repaired=%d first_reads=%d end_to_history_s=%s'
             % (h['Status'], h['ParStatus'], h['UnpackStatus'], intact, declared_after, handed,
                waits, resumed, repaired, first_reads, end_s))
+
+
+def scenario_liveparheadlost(daemon, t, name='liveparheadlost', last=False):
+    """Soak r0071p (c01, a RAR5 store set with a par2 set): the first article of a middle
+    volume is lost (its headers and the start of its data), the queued twin lost the same
+    article so stream repair recovers nothing, and the paused recovery volumes hold enough
+    blocks. LiveParRepair is left at its default, as in the soak. The headers are rebuilt
+    from the volume's quick-open record, direct unpack reads on past the lost data, and the
+    repair of that data must finish live as the download ends: no par-check or repair in
+    post-processing (no unskipped "Requesting par-check/repair", no "Verifying file", no
+    "Repairing"), direct unpack successful, the movie byte-exact. Before: no live PAR
+    session ran (LiveParRepair=no), the job waited for the stream repair to give up
+    (DupeStreamTimeout) and a post-processing par-check repaired the volume. Live PAR
+    must repair it (a live repair line), direct unpack must finish within 5 s of the end of
+    the download, it must never stop at a volume ("Pausing direct unpack at"), and the
+    stream repair must not have to give up first: DupeStreamTimeout keeps its default (60 s),
+    so a repair that still waited for it fails the scenario. With <last> the lost article is
+    in the middle of the last data volume instead (liveparlastvolume)."""
+    if not generators.HAVE_RAR:
+        return (name, None, 'SKIP: rar not installed')
+    import subprocess as _sp
+    tag = 'lpl' if last else 'lph'
+    seg = 100_000
+    movie = _payload(20_500_000, 23171) if last else _payload(20_000_000, 23170)
+    with tempfile.TemporaryDirectory(prefix='lph-') as workdir:
+        vols = generators.rar5_store_volumes_hp('movie.mkv', movie, 1_000_000, None, workdir)
+    lost_vol = len(vols) - 1 if last else 6
+    lost_part = max(1, (len(vols[lost_vol]) // seg) // 2 + 1) if last else 1
+    work = t.path('data', tag + 'A')
+    os.makedirs(work, exist_ok=True)
+    names = []
+    for i, data in enumerate(vols):
+        name = 'Show.part%02d.rar' % (i + 1)
+        for sub in ('A', 'B'):
+            t.write_file(os.path.join('data', tag + sub, name), data)
+        names.append(name)
+    _sp.run(['par2', 'create', '-q', '-q', '-s65536', '-c12', '-n3', '-a', 'Show', 'Show.par2'] + names,
+            cwd=work, check=True, capture_output=True)
+    pars = sorted(n for n in os.listdir(work) if n.endswith('.par2'))
+    for n in pars:
+        with open(os.path.join(work, n), 'rb') as f:
+            t.write_file(os.path.join('data', tag + 'B', n), f.read())
+
+    def members(sub):
+        out = [('%s%s/%s' % (tag, sub, n), n, os.path.getsize(os.path.join(work, n)), seg, set())
+               for n in pars]
+        out += [('%s%s/%s' % (tag, sub, n), n, len(vols[i]), seg, {lost_part} if i == lost_vol else set())
+                for i, n in enumerate(names)]
+        return out
+    api = daemon.wait_ready()
+    daemon.append(api, 'Twin', build_multi_nzb(members('B')), True, tag + '-key', 50)
+    daemon.append(api, 'Primary', build_multi_nzb(members('A')), False, tag + '-key', 100)
+    h = daemon.wait_history(api, 'Primary', timeout=300)
+    log = t.read_file('nzbget.log').decode(errors='replace')
+    lost_name = names[lost_vol]
+    rebuilt = log.count('Rebuilt the headers of %s' % lost_name)
+    stream = log.count('Starting live stream repair for Primary')
+    requested = log.count('Requesting par-check/repair for Primary')
+    skipped = log.count('Skipping par-check for Primary')
+    verifying = len(re.findall(r'Verifying file Show\.', log)) + log.count('Verifying Primary/')
+    repairing = log.count('Repairing Primary/') + log.count('PAR repair timings for Primary')
+    live = log.count('Live par-repair for Primary')
+    du_ok = log.count('Direct unpack for Primary successful')
+    stream_stopped = log.count('Stream repair of Primary stopped')
+
+    def when(pattern):
+        m = re.search(r'^(\w{3} \w{3} +\d+ [\d:]+ \d{4})\t(?:\d+\t\d+\t)?\w+\t' + pattern, log, re.M)
+        return time.mktime(time.strptime(m.group(1), '%a %b %d %H:%M:%S %Y')) if m else None
+    end, du = when('Collection Primary completely downloaded'), when('Direct unpack for Primary successful')
+    du_after_end = du - end if end is not None and du is not None else None
+    intact = _verify_output(t, movie, '.mkv', dirs=(('main', 'dst'), ('main', 'inter')))
+    # The lost volume is held a moment while its headers are rebuilt from its quick-open
+    # record ("Pausing direct unpack at <it>", then "direct unpack reads on past its lost
+    # data"), with or without par2: only a stop at any other volume, or one at it that the
+    # rebuild did not release, counts.
+    paused = len(re.findall(r'Pausing direct unpack at (?!%s until)' % re.escape(lost_name), log))
+    if not last and log.count('Pausing direct unpack at %s' % lost_name) > \
+            log.count('Rebuilt the headers of %s (' % lost_name):
+        paused += 1
+    ok = (h['Status'].startswith('SUCCESS') and intact and du_ok == 1 and (last or rebuilt >= 1)
+          and requested <= skipped and verifying == 0 and repairing == 0 and live >= 1 and paused == 0
+          and stream_stopped == 0 and du_after_end is not None and du_after_end <= 5)
+    return (name, ok, 'status=%s par=%s unpack=%s intact=%s lost=%s[%d] headers_rebuilt=%d stream_repairs=%d '
+            'stream_stopped=%d live_par_repairs=%d par_requests=%d par_skips=%d verifying_lines=%d '
+            'repairing_lines=%d du_ok=%d du_paused=%d du_after_end_s=%s'
+            % (h['Status'], h.get('ParStatus'), h.get('UnpackStatus'), intact, lost_name, lost_part, rebuilt,
+               stream, stream_stopped, live, requested, skipped, verifying, repairing, du_ok, paused,
+               du_after_end))
+
+
+def scenario_liveparlastvolume(daemon, t):
+    """liveparheadlost with the lost article in the middle of the last data volume: the
+    damage is found as the last data file completes, when nothing but the recovery volumes is
+    left to download. The live session must still start (from the par2 index) and repair it
+    live: no par-check or repair in post-processing, direct unpack done within 5 s of the end
+    of the download, byte-exact. Before, a session was only started while data files were
+    left, so this went to a post-processing par-check."""
+    return scenario_liveparheadlost(daemon, t, name='liveparlastvolume', last=True)
 
 
 def scenario_liveparrartrustlatedeclare(daemon, t):
@@ -19719,6 +19958,8 @@ SCENARIOS = {
     'livesplitjoin': scenario_livesplitjoin,
     'liveedgehole': scenario_liveedgehole,
     'liveedgehole5': scenario_liveedgehole5,
+    'liveedgeholeauto': scenario_liveedgeholeauto,
+    'liveedgehole5auto': scenario_liveedgehole5auto,
     'livefedrar5store': scenario_livefedrar5store,
     'livefedrar5m3': scenario_livefedrar5m3,
     'livefedrar5aescut': scenario_livefedrar5aescut,
@@ -19817,6 +20058,8 @@ SCENARIOS = {
     'liveparzeroreads': scenario_liveparzeroreads,
     'liveparflushrace': scenario_liveparflushrace,
     'liveparrestart': scenario_liveparrestart,
+    'liveparrestartauto': scenario_liveparrestartauto,
+    'liveparrestartnojob': scenario_liveparrestartnojob,
     'liveparheldvolume': scenario_liveparheldvolume,
     'livepardecodeahead': scenario_livepardecodeahead,
     'liveparrarclean': scenario_liveparrarclean,
@@ -19826,6 +20069,8 @@ SCENARIOS = {
     'liveparraroff': scenario_liveparraroff,
     'liveparrarlatedeclare': scenario_liveparrarlatedeclare,
     'liveparrartrustlatedeclare': scenario_liveparrartrustlatedeclare,
+    'liveparheadlost': scenario_liveparheadlost,
+    'liveparlastvolume': scenario_liveparlastvolume,
     'livepartrusted': scenario_livepartrusted,
     'livepartrustedtemp': scenario_livepartrustedtemp,
     'parinplace': scenario_parinplace,
@@ -20343,8 +20588,12 @@ SCENARIO_OPTIONS = {
     'livezipsplit': ['Unpack=yes', 'DirectUnpack=yes', 'ParCheck=auto', 'ParRepair=yes', 'DupeCheck=no', 'KeepHistory=1', 'UnpackCleanupDisk=yes', 'DownloadRate=8000'],
     'livezipz01': ['Unpack=yes', 'DirectUnpack=yes', 'ParCheck=auto', 'ParRepair=yes', 'DupeCheck=no', 'KeepHistory=1', 'UnpackCleanupDisk=yes', 'DownloadRate=8000'],
     'livesplitjoin': ['Unpack=yes', 'DirectUnpack=yes', 'ParCheck=auto', 'ParRepair=yes', 'DupeCheck=no', 'KeepHistory=1', 'UnpackCleanupDisk=yes', 'DownloadRate=8000'],
-    'liveedgehole': PROD_OPTIONS + ['DownloadRate=3000'],
-    'liveedgehole5': PROD_OPTIONS + ['DownloadRate=3000'],
+    # LiveParRepair=no: these test reading past the holes and patching them from the volumes par2
+    # repairs; under the default "auto" live PAR repairs the volumes before the extraction reaches them.
+    'liveedgehole': PROD_OPTIONS + ['DownloadRate=3000', 'LiveParRepair=no'],
+    'liveedgehole5': PROD_OPTIONS + ['DownloadRate=3000', 'LiveParRepair=no'],
+    'liveedgeholeauto': PROD_OPTIONS + ['DownloadRate=3000'],
+    'liveedgehole5auto': PROD_OPTIONS + ['DownloadRate=3000'],
     # Writer-fed live extraction: a download slower than the decode, as on a real line.
     'livefedrar5store': WRITER_FED_OPTIONS + ['DownloadRate=8000'],
     'livefedrar5m3': WRITER_FED_OPTIONS + ['DownloadRate=6000'],
@@ -20405,6 +20654,10 @@ SCENARIO_OPTIONS = {
     'liveparzeroreads': ['ParCheck=auto', 'LiveParRepair=yes', 'ArticleCache=256', 'DirectWrite=yes'],
     'liveparrestart': ['ParCheck=auto', 'LiveParRepair=yes', 'ArticleCache=256', 'DirectWrite=yes',
                        'DownloadRate=3000'],
+    'liveparrestartauto': ['ParCheck=auto', 'ArticleCache=256', 'DirectWrite=yes', 'DupeArticleFallback=live',
+                           'DownloadRate=3000'],
+    'liveparrestartnojob': ['ParCheck=auto', 'ArticleCache=256', 'DirectWrite=yes', 'DupeArticleFallback=no',
+                            'DownloadRate=3000'],
     'liveparflushrace': ['ParCheck=auto', 'LiveParRepair=yes', 'ArticleCache=4', 'DirectWrite=yes',
                          'Server1.Connections=16'],
     'liveparheldvolume': ['ParCheck=auto', 'LiveParRepair=yes', 'ArticleCache=256', 'DirectWrite=yes'],
@@ -20419,6 +20672,8 @@ SCENARIO_OPTIONS = {
     'liveparraroff': PROD_OPTIONS + ['LiveParRepair=no', 'ArticleCache=256', 'DirectWrite=yes', 'UnpackCleanupDisk=no'],
     'liveparrarlatedeclare': PROD_OPTIONS + ['LiveParRepair=no', 'ParCheck=force', 'ArticleCache=256',
                                              'DirectWrite=yes', 'UnpackCleanupDisk=no'],
+    'liveparheadlost': PROD_OPTIONS + ['DirectWrite=yes', 'DownloadRate=1500'],
+    'liveparlastvolume': PROD_OPTIONS + ['DirectWrite=yes', 'DownloadRate=1500'],
     'liveparrartrustlatedeclare': PROD_OPTIONS + ['LiveParRepair=yes', 'ArticleCache=256', 'DirectWrite=yes',
                                                   'UnpackCleanupDisk=no'],
     'parinplace': ['ParCheck=auto', 'LiveParRepair=no'],

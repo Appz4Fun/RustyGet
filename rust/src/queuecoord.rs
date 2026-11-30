@@ -44,10 +44,13 @@ const LIVE_REARM_CHECK_MS: u64 = 5_000;
 /// and at most this many times.
 const LIVE_REARM_RETRY_MS: u64 = 120_000;
 const LIVE_REARM_ATTEMPTS: u32 = 5;
+/// With `LiveParRepair=auto`: a damaged download's start is retried at every re-arm check
+/// (`LIVE_REARM_CHECK_MS`), at most this many times.
+const LIVE_REARM_AUTO_ATTEMPTS: u32 = 24;
 static NEXT_LIVE_REARM_CHECK_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Queued jobs by id: when their live session start was last re-armed
 /// (`liveorder::now_ms`) and how often. A job seen with a session, or re-armed from a
-/// recovery volume (parsing it reads the whole volume), is done (`LIVE_REARM_ATTEMPTS`):
+/// recovery volume (parsing it reads the whole volume), is done (`u32::MAX` attempts):
 /// a session that ended is not started again by this.
 static LIVE_REARMED: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<i32, (u64, u32)>>> =
     std::sync::LazyLock::new(Default::default);
@@ -2495,13 +2498,154 @@ fn live_written_file(file: &crate::queuesubsys_host::FileSnap) -> Option<std::pa
         .then(|| crate::fsops::path(&file.output_filename).to_path_buf())
 }
 
-/// Live par2 syndromes while downloading: automatic repair plus the
-/// `LiveParRepair` switch. Without it no live session starts and repair runs
-/// after the download; damage tracking and recovery-volume unpausing
-/// (`pardamage`) still follow [`automatic_live_par_repair`] alone.
+/// Live par2 syndromes while downloading for any download: automatic repair plus
+/// `LiveParRepair=yes` or `auto`. Without either no live session starts and repair runs
+/// after the download; damage tracking and recovery-volume unpausing (`pardamage`) still
+/// follow [`automatic_live_par_repair`] alone.
 #[cfg(unix)]
 fn live_par_syndromes(opts: &crate::queuesubsys_host::GlobalOptsSnap) -> bool {
-    automatic_live_par_repair(opts) && crate::options::live_par_repair()
+    automatic_live_par_repair(opts)
+        && (crate::options::live_par_repair() || crate::options::live_par_on_damage())
+}
+
+/// Live par2 syndromes for download `nzb_id`: with `LiveParRepair=yes` always; with `auto`
+/// once a file of its par2 set is known to be damaged and a par2 file of it completed whole
+/// (`pardamage::live_armed`; soak r0071p: a lost volume head only par2 could restore waited
+/// for post-processing because no live session ran), and for as long as a session of it runs
+/// or a completion of it waits for one, so it is never dropped midway.
+#[cfg(unix)]
+fn live_par_for(opts: &crate::queuesubsys_host::GlobalOptsSnap, nzb_id: i32) -> bool {
+    live_par_syndromes(opts)
+        && (crate::options::live_par_repair()
+            || crate::parchecker::streaming_session_has_session(nzb_id)
+            || crate::pardamage::live_armed(nzb_id)
+            || crate::parchecker::streaming_session_pending_completed_jobs().contains(&nzb_id))
+}
+
+/// The par2 file a live session of download `ptr` starts from: its index (no recovery
+/// blocks) if it completed, else its first completed recovery volume (`true`: parsing it reads
+/// the whole volume). The caller holds the queue lock.
+#[cfg(unix)]
+fn live_start_file(
+    host: &crate::queuesubsys_host::QueueSubsysHost,
+    ptr: NzbRef,
+) -> Option<(bool, crate::queuesubsys_host::CompletedFileSnap)> {
+    let mut found: Option<(bool, crate::queuesubsys_host::CompletedFileSnap)> = None;
+    for j in 0..host.nzb_completed_files_len(ptr) {
+        let file = host.nzb_completed_file_at(ptr, j);
+        let par = file.par_file || crate::parparser::parse_par_filename(&file.filename, true).is_some();
+        if !par || file.status != crate::queuesubsys_host::CF_SUCCESS {
+            continue;
+        }
+        let volume = crate::parchecker::volume_range(&file.filename).is_some();
+        if found.is_none() || !volume {
+            found = Some((volume, file));
+        }
+        if !volume {
+            break;
+        }
+    }
+    found
+}
+
+/// Queues completed par2 file `file` of download `nzb` as the start of its live session (the
+/// same path as its completion). Returns the detail line to log when it was queued.
+#[cfg(unix)]
+fn queue_live_start(
+    nzb: &crate::queuesubsys_host::NzbSnap,
+    file: &crate::queuesubsys_host::CompletedFileSnap,
+) -> Option<Vec<u8>> {
+    let bytes = 1024 + 2 * (nzb.dest_dir.len() + file.filename.len() + file.hash16k.len());
+    crate::parchecker::streaming_session_queue_completed_file(nzb.id, bytes as u64, || {
+        let path = join_path(&nzb.dest_dir, &file.filename);
+        Ok(crate::parchecker::LiveCompletedFile {
+            nzb_id: nzb.id,
+            base_dir: crate::fsops::path(&nzb.dest_dir).to_path_buf(),
+            path: crate::fsops::path(&path).to_path_buf(),
+            name: file.filename.clone(),
+            hash16k: file.hash16k.clone(),
+            par_file: true,
+            successful: true,
+            accepted: Vec::new(),
+            queued_id: u64::try_from(file.id).ok(),
+        })
+    })
+    .ok()?;
+    let mut message = b"Live PAR: queued a session start from ".to_vec();
+    message.extend_from_slice(&file.filename);
+    if crate::options::live_par_repair() {
+        message.extend_from_slice(b", which completed before (a restart, or a start that did not happen then)");
+    } else {
+        message.extend_from_slice(b" (LiveParRepair=auto: a file of its par2 set is damaged)");
+    }
+    Some(message)
+}
+
+/// After a restart nothing of download `ptr` is recorded in `pardamage` (memory only, filled
+/// as files complete): rebuilds it from what the queue kept, so `LiveParRepair=auto` can arm
+/// and a live session's catch-up knows each damaged file's holes. The par2 files completed
+/// whole are counted from the completed files; a damaged file's holes come from its stream
+/// repair job (kept across restarts), a file of which nothing arrived counts as lost whole.
+/// A file that arrived in part without a stream repair job (its stream repair ended before the
+/// restart, given up or without a donor, which erases the download's jobs) is recorded as
+/// damaged with unknown holes: enough to arm `LiveParRepair=auto`, while the damage judge
+/// leaves it out and a live session's catch-up reads it whole (`pardamage::unknown_holes`).
+/// The caller holds the queue lock.
+#[cfg(unix)]
+fn seed_damage_after_restart(
+    host: &crate::queuesubsys_host::QueueSubsysHost,
+    ptr: NzbRef,
+    nzb: &crate::queuesubsys_host::NzbSnap,
+) {
+    if crate::pardamage::has_state(nzb.id) {
+        return;
+    }
+    let completed = host.nzb_completed_files(ptr);
+    let is_par = |cf: &crate::queuesubsys_host::CompletedFileSnap| {
+        cf.par_file || crate::parparser::parse_par_filename(&cf.filename, true).is_some()
+    };
+    let par_done = completed.iter().filter(|cf| is_par(cf)).count();
+    let par_ok = completed
+        .iter()
+        .filter(|cf| is_par(cf) && cf.status == crate::queuesubsys_host::CF_SUCCESS)
+        .count();
+    let jobs: Vec<_> = (0..host.nzb_stream_repair_jobs_len(ptr))
+        .map(|i| host.nzb_stream_repair_job_detail(ptr, i))
+        .collect();
+    let mut files = Vec::new();
+    let mut unknown = Vec::new();
+    for cf in completed.iter().filter(|cf| !is_par(cf)) {
+        if cf.status == crate::queuesubsys_host::CF_PARTIAL {
+            if let Some(job) = jobs.iter().find(|j| {
+                !j.par_file && j.decoded_file_size > 0 && (j.filename == cf.filename || j.filename == cf.origname)
+            }) {
+                files.push(crate::pardamage::FileDamage {
+                    name: cf.filename.clone(),
+                    size: job.decoded_file_size,
+                    holes: job.holes.clone(),
+                });
+            } else {
+                unknown.push(cf.filename.clone());
+            }
+        } else if cf.status == crate::queuesubsys_host::CF_FAILURE {
+            files.push(crate::pardamage::FileDamage {
+                name: cf.filename.clone(),
+                size: 0,
+                holes: vec![crate::dupefallback::NzbgetRsByteRange { offset: 0, size: 1 }],
+            });
+        }
+    }
+    let positive = |v: i64| v.max(0);
+    let done = positive(nzb.current_failed_size - nzb.par_current_failed_size)
+        + positive(nzb.current_success_size - nzb.par_current_success_size);
+    crate::pardamage::seed_after_restart(
+        nzb.id,
+        i32::try_from(par_ok).unwrap_or(i32::MAX),
+        i32::try_from(par_done).unwrap_or(i32::MAX),
+        done,
+        files,
+        unknown,
+    );
 }
 
 #[cfg(unix)]
@@ -4199,7 +4343,7 @@ impl NzbgetRsQueueCoordinator {
                 let nzb = host.nzb_snap(ptr, false);
                 queued_ids.insert(nzb.id);
                 if crate::parchecker::streaming_session_has_session(nzb.id) {
-                    rearmed.insert(nzb.id, (now, LIVE_REARM_ATTEMPTS));
+                    rearmed.insert(nzb.id, (now, u32::MAX));
                     continue;
                 }
                 if pending.contains(&nzb.id) {
@@ -4211,39 +4355,43 @@ impl NzbgetRsQueueCoordinator {
                     }
                     continue;
                 }
+                // `LiveParRepair=auto`: only a download with a damaged file of its par2 set
+                // (after a restart, the damage record is rebuilt from the queue first).
+                if !crate::options::live_par_repair() {
+                    seed_damage_after_restart(host, ptr, &nzb);
+                    if !crate::pardamage::has_damage_with_par(nzb.id, crate::fsops::path(&nzb.dest_dir)) {
+                        continue;
+                    }
+                }
+                // A damaged download (`auto`) is tried again at every check, up to
+                // LIVE_REARM_AUTO_ATTEMPTS times: a start is refused (silently, as cancelled)
+                // when the job's files change between its capture and its install, which is
+                // common right as damage is found (recovery volumes unpaused, headers rebuilt,
+                // stream repair starting), and a retry two minutes later comes after the end.
+                let (retry, cap) = if crate::options::live_par_repair() {
+                    (LIVE_REARM_RETRY_MS, LIVE_REARM_ATTEMPTS)
+                } else {
+                    (LIVE_REARM_CHECK_MS, LIVE_REARM_AUTO_ATTEMPTS)
+                };
                 if rearmed.get(&nzb.id).is_some_and(|&(at, attempts)| {
-                    attempts >= LIVE_REARM_ATTEMPTS || now < at.saturating_add(LIVE_REARM_RETRY_MS)
+                    attempts >= cap || now < at.saturating_add(retry)
                 }) || !live_start_context_matches(&nzb, crate::fsops::path(&nzb.dest_dir), true)
                 {
                     continue;
                 }
-                // Only while data is still to come: what is on disk already is read once
-                // either way, the point is to capture the rest from RAM.
+                // Only while something is still to come: what is on disk already is read once
+                // either way, the point is to capture the rest from RAM. With `yes` that is
+                // data; a damaged download (`auto`) also starts while its recovery volumes
+                // download, so its repair still finishes live (damage in its last data file).
+                let auto = !crate::options::live_par_repair();
                 let downloading = (0..host.nzb_file_len(ptr)).any(|j| {
                     let file = host.file_snap(host.nzb_file_at(ptr, j));
-                    !file.deleted && !file.paused && !file.par_file
+                    !file.deleted && !file.paused && (auto || !file.par_file)
                 });
                 if !downloading {
                     continue;
                 }
-                // The index (no recovery blocks) if it completed, else the first volume.
-                let mut found: Option<(bool, crate::queuesubsys_host::CompletedFileSnap)> = None;
-                for j in 0..host.nzb_completed_files_len(ptr) {
-                    let file = host.nzb_completed_file_at(ptr, j);
-                    let par = file.par_file
-                        || crate::parparser::parse_par_filename(&file.filename, true).is_some();
-                    if !par || file.status != crate::queuesubsys_host::CF_SUCCESS {
-                        continue;
-                    }
-                    let volume = crate::parchecker::volume_range(&file.filename).is_some();
-                    if found.is_none() || !volume {
-                        found = Some((volume, file));
-                    }
-                    if !volume {
-                        break;
-                    }
-                }
-                if let Some((volume, file)) = found {
+                if let Some((volume, file)) = live_start_file(host, ptr) {
                     starts.push((nzb, file, volume));
                 }
             }
@@ -4251,26 +4399,8 @@ impl NzbgetRsQueueCoordinator {
         rearmed.retain(|id, _| queued_ids.contains(id));
         for (nzb, file, volume) in starts {
             let attempts = rearmed.get(&nzb.id).map_or(0, |&(_, n)| n) + 1;
-            rearmed.insert(nzb.id, (now, if volume { LIVE_REARM_ATTEMPTS } else { attempts }));
-            let bytes = 1024 + 2 * (nzb.dest_dir.len() + file.filename.len() + file.hash16k.len());
-            let queued = crate::parchecker::streaming_session_queue_completed_file(nzb.id, bytes as u64, || {
-                let path = join_path(&nzb.dest_dir, &file.filename);
-                Ok(crate::parchecker::LiveCompletedFile {
-                    nzb_id: nzb.id,
-                    base_dir: crate::fsops::path(&nzb.dest_dir).to_path_buf(),
-                    path: crate::fsops::path(&path).to_path_buf(),
-                    name: file.filename.clone(),
-                    hash16k: file.hash16k.clone(),
-                    par_file: true,
-                    successful: true,
-                    accepted: Vec::new(),
-                    queued_id: u64::try_from(file.id).ok(),
-                })
-            });
-            if queued.is_ok() {
-                let mut message = b"Live PAR: queued a session start from ".to_vec();
-                message.extend_from_slice(&file.filename);
-                message.extend_from_slice(b", which completed before (a restart, or a start that did not happen then)");
+            rearmed.insert(nzb.id, (now, if volume { u32::MAX } else { attempts }));
+            if let Some(message) = queue_live_start(&nzb, &file) {
                 host.with_locked_queue(|dq| {
                     let ptr = host.queue_find_by_id(dq, nzb.id);
                     host.nzb_print_message(ptr, crate::queuesubsys_host::MK_DETAIL, &message);
@@ -4553,7 +4683,7 @@ impl NzbgetRsQueueCoordinator {
         let mut result = Err(crate::parchecker::RepairError::Cancelled);
         host.with_locked_queue(|dq| {
             let ptr = host.queue_find_by_id(dq, file.nzb_id);
-            if ptr.is_none() || !live_par_syndromes(&host.opts()) {
+            if ptr.is_none() || !live_par_for(&host.opts(), file.nzb_id) {
                 return;
             }
             let nzb = host.nzb_snap(ptr, false);
@@ -4610,7 +4740,7 @@ impl NzbgetRsQueueCoordinator {
                 return Err(RepairError::Cancelled);
             }
             let ptr = host.queue_find_by_id(dq, file.nzb_id);
-            if ptr.is_none() || !live_par_syndromes(&host.opts()) {
+            if ptr.is_none() || !live_par_for(&host.opts(), file.nzb_id) {
                 return Err(RepairError::Cancelled);
             }
             let nzb = host.nzb_snap(ptr, false);
@@ -4740,7 +4870,7 @@ impl NzbgetRsQueueCoordinator {
         let mut live = false;
         host.with_locked_queue(|dq| {
             let ptr = host.queue_find_by_id(dq, id);
-            if ptr.is_none() || !live_par_syndromes(&host.opts()) {
+            if ptr.is_none() || !live_par_for(&host.opts(), id) {
                 return;
             }
             let nzb = host.nzb_snap(ptr, false);
@@ -4807,7 +4937,7 @@ impl NzbgetRsQueueCoordinator {
                 let mut done = false;
                 host.with_locked_queue(|dq| {
                     let ptr = host.queue_find_by_id(dq, id);
-                    if ptr.is_none() || !live_par_syndromes(&host.opts()) {
+                    if ptr.is_none() || !live_par_for(&host.opts(), id) {
                         done = true;
                         return;
                     }
@@ -4874,7 +5004,7 @@ impl NzbgetRsQueueCoordinator {
             let mut captured = Ok(false);
             host.with_locked_queue(|dq| {
                 let ptr = host.queue_find_by_id(dq, id);
-                if ptr.is_none() || !live_par_syndromes(&host.opts()) {
+                if ptr.is_none() || !live_par_for(&host.opts(), id) {
                     done = true;
                     return;
                 }
@@ -4919,6 +5049,18 @@ impl NzbgetRsQueueCoordinator {
                                         &file.origname,
                                         length,
                                     )
+                                })
+                                .or_else(|| {
+                                    // Holes unknown (no stream repair job kept them over a
+                                    // restart; nothing writes into the file any more): read
+                                    // it whole like a file that completed, so its damaged
+                                    // slices fail their check and count as damaged.
+                                    (crate::pardamage::unknown_holes(id, &file.filename)
+                                        || crate::pardamage::unknown_holes(id, &file.origname))
+                                    .then(|| {
+                                        vec![crate::parchecker::ByteRange::new(0, length as i64)]
+                                    })
+                                    .filter(|_| length <= i64::MAX as u64)
                                 })
                                 .ok_or_else(|| crate::parchecker::RepairError::Io {
                                     context: "live partial-file history".into(),
@@ -4998,7 +5140,7 @@ impl NzbgetRsQueueCoordinator {
             let polled = crate::parchecker::streaming_session_poll(id, false);
             host.with_locked_queue(|dq| {
                 let ptr = host.queue_find_by_id(dq, id);
-                if ptr.is_none() || !live_par_syndromes(&host.opts()) {
+                if ptr.is_none() || !live_par_for(&host.opts(), id) {
                     crate::parchecker::streaming_session_forget(id);
                     return;
                 }
@@ -5234,7 +5376,7 @@ impl NzbgetRsQueueCoordinator {
                     && art.segment_size > 0
                     && crate::parchecker::streaming_session_has_session(nzb.id)
                 {
-                    if live_par_syndromes(&opts) {
+                    if live_par_for(&opts, nzb.id) {
                         let written = live_written_file(&file);
                         if let Some(Err(_error)) = crate::parchecker::streaming_session_defer_committed_article(
                             nzb.id, (Some(file.id), &file.filename, &file.hash16k), art.segment_offset as u64,
@@ -5317,7 +5459,7 @@ impl NzbgetRsQueueCoordinator {
                     && art.segment_size > 0
                     && art.segment_offset >= 0
                 {
-                    if live_par_syndromes(&opts) {
+                    if live_par_for(&opts, nzb.id) {
                         if let Some(Err(_error)) = crate::parchecker::streaming_session_defer_failure_for_queue(
                             nzb.id, (Some(file.id), &file.filename, &file.hash16k), art.segment_offset as u64, art.segment_size as u64,
                         ) {
@@ -5816,7 +5958,29 @@ impl NzbgetRsQueueCoordinator {
                 crate::dupefallback::par_damage_file_completed_host(
                     host, &fresh_nzb, &file, &articles, &filename,
                 );
-                if live_par_syndromes(&opts) {
+                // `LiveParRepair=auto`: the first damage to a file of the par2 set (or the first
+                // par2 file completing after such damage) starts the download's live session
+                // at once, from its par2 file completed before: whatever is still to come is
+                // folded from RAM, and a start is queued even when this was the last data file
+                // (the recovery volumes still download, or the download-end repair waits for
+                // the session), so post-processing never takes the repair.
+                if live_par_syndromes(&opts)
+                    && !crate::options::live_par_repair()
+                    && !crate::pardamage::live_armed(fresh_nzb.id)
+                    && crate::pardamage::has_damage_with_par(fresh_nzb.id, crate::fsops::path(&fresh_nzb.dest_dir))
+                    && !crate::parchecker::streaming_session_has_session(fresh_nzb.id)
+                    && !crate::parchecker::streaming_session_pending_completed_jobs().contains(&fresh_nzb.id)
+                    && live_start_context_matches(&fresh_nzb, crate::fsops::path(&fresh_nzb.dest_dir), true)
+                {
+                    // (LIVE_REARMED is not touched here: the re-arm takes it before the queue
+                    // lock. The pending start keeps the re-arm from queueing a second one.)
+                    if let Some((_, start)) = live_start_file(host, nzb.ptr) {
+                        if let Some(message) = queue_live_start(&fresh_nzb, &start) {
+                            host.nzb_print_message(nzb.ptr, crate::queuesubsys_host::MK_DETAIL, &message);
+                        }
+                    }
+                }
+                if live_par_for(&opts, fresh_nzb.id) {
                     if let Err(error) = Self::capture_live_completed_file(
                         &fresh_nzb,
                         &file,
@@ -8201,6 +8365,7 @@ fn discard_direct_rename_host(
     let mut discarded_size = 0i64;
     let mut discarded_count = 0i32;
     let flen = host.nzb_file_len(nzb_ptr);
+    let nzb_id = host.nzb_snap(nzb_ptr, false).id;
 
     for i in 0..flen {
         let fp = host.nzb_file_at(nzb_ptr, i);
@@ -8219,7 +8384,7 @@ fn discard_direct_rename_host(
         // Live PAR unpauses recovery volumes while the download runs: one unpaused would
         // fetch its probed first article a second time. A paused volume keeps the article
         // until the download ends (`discard_par_probes_at_download_end`).
-        let keep_probe = f.paused && live_par_syndromes(opts);
+        let keep_probe = f.paused && live_par_for(opts, nzb_id);
         if discard_par && !keep_probe && host.file_try_acquire_flush_lock(fp) {
             discarded_size += f.success_size;
             discarded_count += 1;

@@ -29,6 +29,15 @@ pub struct ParDamageState {
     /// Bytes the par2 listings for this job read (`list_par2_files_counted`).
     pub par2_scan_bytes: u64,
     pub reported: bool,
+    /// Par2 files of the job that completed whole (`par_files_done` counts failed ones too).
+    pub par_files_ok: i32,
+    /// [`has_damage_with_par`] found damage in a file of the par2 set: stays so.
+    pub live_armed: bool,
+    /// Files that arrived in part whose holes are not known (after a restart, when the stream
+    /// repair that held them had ended): damage for [`has_damage_with_par`] only. [`judge`]
+    /// does not count them, and a live session's catch-up verifies them whole
+    /// ([`unknown_holes`]).
+    pub unknown_damage: Vec<Vec<u8>>,
 }
 
 impl ParDamageState {
@@ -41,6 +50,9 @@ impl ParDamageState {
             par2: Vec::new(),
             par2_scan_bytes: 0,
             reported: false,
+            par_files_ok: 0,
+            live_armed: false,
+            unknown_damage: Vec::new(),
         }
     }
 }
@@ -110,6 +122,9 @@ pub fn file_completed(
 
     if is_par {
         state.par_files_done += 1;
+        if failed_plus_missed == 0 {
+            state.par_files_ok += 1;
+        }
         return;
     }
 
@@ -184,6 +199,94 @@ fn bytes_to_path_buf(bytes: &[u8]) -> std::path::PathBuf {
 pub fn has_damage(nzb_id: i32) -> bool {
     let guard = STATES.lock().unwrap_or_else(|e| e.into_inner());
     guard.get(&nzb_id).is_some_and(|s| !s.files.is_empty())
+}
+
+/// Damage recorded for `nzb_id` in a file its par2 set describes, and at least one of its par2
+/// files completed whole: a download a live par2 session can repair (`LiveParRepair=auto`).
+/// Damage to a file outside the set (a side file such as an .nfo) does not count, nor does a
+/// failed par2 file. The par2 listing is read again (as [`judge`] does) when a par2 file
+/// completed since it was last read. Once true it stays true for the job.
+pub fn has_damage_with_par(nzb_id: i32, dest_dir: &Path) -> bool {
+    let mut guard = STATES.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(state) = guard.get_mut(&nzb_id) else {
+        return false;
+    };
+    if state.live_armed {
+        return true;
+    }
+    if (state.files.is_empty() && state.unknown_damage.is_empty()) || state.par_files_ok == 0 {
+        return false;
+    }
+    if state.par_files_read != state.par_files_done {
+        let (par2, read) = list_par2_files_counted(dest_dir);
+        state.par2 = par2;
+        state.par2_scan_bytes = state.par2_scan_bytes.saturating_add(read);
+        state.par_files_read = state.par_files_done;
+    }
+    let in_set = state.files.iter().any(|damage| {
+        state.par2.iter().any(|desc| {
+            desc_matches_file_damage(desc.2, MAX_PAR2_BLOCK_SIZE, &desc.0, &damage.name, damage.size, desc.1)
+        })
+    }) || state.unknown_damage.iter().any(|name| {
+        state.par2.iter().any(|desc| {
+            desc_matches_file_damage(desc.2, MAX_PAR2_BLOCK_SIZE, &desc.0, base_file_name(name), 0, desc.1)
+        })
+    });
+    state.live_armed = in_set;
+    in_set
+}
+
+/// Whether `name` of job `nzb_id` is a file that arrived in part with unknown holes
+/// ([`ParDamageState::unknown_damage`]): a live session's catch-up reads it whole, and its
+/// slices that fail their check count as damaged, as a post-processing verify would find them.
+pub(crate) fn unknown_holes(nzb_id: i32, name: &[u8]) -> bool {
+    let name = base_file_name(name);
+    STATES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&nzb_id)
+        .is_some_and(|s| s.unknown_damage.iter().any(|n| base_file_name(n) == name))
+}
+
+/// What [`has_damage_with_par`] last found for `nzb_id` (no I/O, no listing refresh).
+pub fn live_armed(nzb_id: i32) -> bool {
+    STATES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&nzb_id)
+        .is_some_and(|s| s.live_armed)
+}
+
+/// Whether anything is recorded for `nzb_id` (a file of it completed in this process).
+pub fn has_state(nzb_id: i32) -> bool {
+    STATES.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&nzb_id)
+}
+
+/// After a restart (nothing recorded for `nzb_id`): rebuilds the damage record from what the
+/// queue kept, `par_ok` par2 files completed whole, `done_bytes` of data downloaded and the
+/// damaged files with their holes (decoded size and holes as the file's completion recorded
+/// them, or size 0 for a file of which nothing arrived) and `unknown`, the files that arrived
+/// in part with no holes kept (see [`ParDamageState::unknown_damage`]). Does nothing when a
+/// record exists.
+pub fn seed_after_restart(
+    nzb_id: i32,
+    par_ok: i32,
+    par_done: i32,
+    done_bytes: i64,
+    files: Vec<FileDamage>,
+    unknown: Vec<Vec<u8>>,
+) {
+    let mut guard = STATES.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.contains_key(&nzb_id) {
+        return;
+    }
+    let mut state = ParDamageState::new();
+    state.par_files_ok = par_ok;
+    state.par_files_done = par_done;
+    state.done_bytes = done_bytes;
+    state.files = files.into_iter().filter(|f| !f.holes.is_empty()).collect();
+    state.unknown_damage = unknown;
+    guard.insert(nzb_id, state);
 }
 
 /// Evaluates `ParDamage::Judge` for download `nzb_id`.

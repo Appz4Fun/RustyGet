@@ -1836,12 +1836,11 @@ mod tests {
     }
 
     /// The user's bar, zero post-processing work: within a tier a copy that would finish only
-    /// through a par2 repair after the download (no `LiveParRepair`, the default) goes after
+    /// through a par2 repair after the download (`LiveParRepair=no`) goes after
     /// one a range borrow finishes live, though that costs more bytes.
     #[test]
     fn a_copy_finishing_through_post_processing_goes_after_a_live_one() {
         use crate::donorkind::DonorKind;
-        assert!(!crate::options::live_par_repair());
         let copy = |id: i32, alive: i32, sample: (i32, i32), kind: DonorKind, ease: u8| MemberFacts {
             alive,
             sample,
@@ -1861,14 +1860,16 @@ mod tests {
         };
         let stored = copy(3, 920, (46, 50), DonorKind::Borrowable, 1);
         let members = [par_only, stored, lender];
-        let costs = crate::repaircost::forecast_all(&members, &[]);
+        // live_par false: LiveParRepair=no, given here (the option is process-wide and other
+        // tests load configurations, whose default is now auto, meanwhile)
+        let costs = crate::repaircost::forecast_all_with(&members, &[], false);
         assert_eq!(costs[0].path, crate::repaircost::Path::Par2);
         assert_eq!(costs[0].post, Some("par2 repair after the download"));
         assert_eq!(costs[1].path, crate::repaircost::Path::Range);
         assert_eq!(costs[1].post, None);
         assert!(costs[1].bytes() > costs[0].bytes(), "the live copy costs more bytes");
         assert_eq!(members[0].tier(), members[1].tier());
-        let ids: Vec<i32> = failover_order(&members).into_iter().map(|i| members[i].id).collect();
+        let ids: Vec<i32> = order_by_costs(&members, &costs).into_iter().map(|i| members[i].id).collect();
         assert_eq!(ids, vec![1, 3, 2]);
     }
 

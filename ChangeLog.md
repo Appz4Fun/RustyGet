@@ -41,6 +41,19 @@ rustyget (unreleased)
       disk yet download into the new InterDir, and those already started
       finish in the old one and are still unpacked and moved to their final
       folder (before, they stayed in the old InterDir as if finished there).
+    - LiveParRepair has a new default, "auto": a download gets live par2
+      repair once a file of its par2 set is known to be damaged, so the
+      repair runs while the rest arrives and direct unpack completes without
+      a par-check in post-processing. The data downloaded before the damage
+      is read back once; a clean download holds no par2 memory. Damage found
+      in the last data file is repaired while the recovery volumes download,
+      or as the download ends. "yes" (every download) and "no" (repair in
+      post-processing) are unchanged.
+    - Existing installations keep repairing in post-processing: the
+      configuration template of earlier versions wrote "LiveParRepair=no"
+      into rustyget.conf, and an explicit "no" is kept. Change it to "auto"
+      (Settings > Check and repair > Repair while downloading) to get the new
+      behaviour. Only a configuration without the line gets "auto".
     - Direct unpack of a compressed RAR set (-m1 to -m5) no longer gives up
       at a lost article: it waits at that volume until live PAR repairs it,
       then goes on from where it stopped. Before, it failed with "DataHole"

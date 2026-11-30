@@ -1653,6 +1653,24 @@ const BOOL_NAMES: [&CStr; 12] = [
 ];
 const BOOL_VALUES: [i32; 12] = [1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0];
 
+/// `LiveParRepair`: the yes/no words, and "auto" (a session once the download is damaged).
+const LIVE_PAR_NAMES: [&CStr; 13] = [
+    c"yes",
+    c"no",
+    c"true",
+    c"false",
+    c"1",
+    c"0",
+    c"on",
+    c"off",
+    c"enable",
+    c"disable",
+    c"enabled",
+    c"disabled",
+    c"auto",
+];
+const LIVE_PAR_VALUES: [i32; 13] = [1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 2];
+
 const CERT_VERIF_NAMES: [&CStr; 3] = [c"none", c"minimal", c"strict"];
 const CERT_VERIF_VALUES: [i32; 3] = [0, 1, 2];
 
@@ -1771,6 +1789,7 @@ pub(crate) fn known_enum_names(option: &str) -> Option<&'static [&'static CStr]>
         "server1.ipversion" => &IP_VERSION_NAMES,
         "nzbdirarchiveaction" => &ARCHIVE_ACTION_NAMES,
         "parcheck" => &PAR_CHECK_NAMES,
+        "liveparrepair" => &LIVE_PAR_NAMES,
         "parscan" => &PAR_SCAN_NAMES,
         "poststrategy" => &POST_STRATEGY_NAMES,
         "filenaming" => &FILE_NAMING_NAMES,
@@ -1866,7 +1885,7 @@ pub fn init_defaults_with(disable_curses: bool, mut set_opt: impl FnMut(&CStr, &
         // a config without the line keeps its written ParBuffer/ParThreads/ParPauseQueue;
         // new installs get "large" from the rustyget.conf template
         (c"ParPreset", c"custom"),
-        (c"LiveParRepair", c"no"),
+        (c"LiveParRepair", c"auto"),
         (c"ParBuffer", c"500"),
         (c"ParThreads", c"0"),
         (c"RarRename", c"yes"),
@@ -2041,8 +2060,8 @@ pub fn par_preset() -> i32 {
     PAR_PRESET.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// `LiveParRepair`: fold par2 syndromes while downloading (off by default:
-/// repair runs after the download, which measured faster and lighter).
+/// `LiveParRepair=yes`: fold par2 syndromes while downloading every download with a
+/// par2 set, damaged or not.
 pub static LIVE_PAR_REPAIR: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
@@ -2055,9 +2074,26 @@ pub fn direct_unpack() -> bool {
     DIRECT_UNPACK.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// `LiveParRepair` of the loaded configuration.
+/// `LiveParRepair=auto` (the default): a download gets a live par2 session once it is known
+/// to be damaged, so the repair finishes as the download ends instead of in
+/// post-processing; a clean download holds no syndromes. (Off until a configuration loads.)
+pub static LIVE_PAR_ON_DAMAGE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// `LiveParRepair=yes` of the loaded configuration.
 pub fn live_par_repair() -> bool {
     LIVE_PAR_REPAIR.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// `LiveParRepair=auto` of the loaded configuration.
+pub fn live_par_on_damage() -> bool {
+    LIVE_PAR_ON_DAMAGE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether a damaged download with par2 files repairs live (`LiveParRepair=yes` or `auto`):
+/// what the repair cost forecast counts as no post-processing work.
+pub fn live_par_for_damage() -> bool {
+    live_par_repair() || live_par_on_damage()
 }
 
 /// Option `DupeWatch`: look after the queued and history backups of a download
@@ -2674,10 +2710,9 @@ pub fn init_scalar_options_host<H: OptionsHost>(
     s.crash_trace = i32::from(host.parse_bool_value(c"CrashTrace"));
     s.crash_dump = i32::from(host.parse_bool_value(c"CrashDump"));
     s.par_pause_queue = i32::from(host.parse_bool_value(c"ParPauseQueue"));
-    LIVE_PAR_REPAIR.store(
-        host.parse_bool_value(c"LiveParRepair"),
-        std::sync::atomic::Ordering::Relaxed,
-    );
+    let live_par = host.parse_enum_value(c"LiveParRepair", &LIVE_PAR_NAMES, &LIVE_PAR_VALUES);
+    LIVE_PAR_REPAIR.store(live_par == 1, std::sync::atomic::Ordering::Relaxed);
+    LIVE_PAR_ON_DAMAGE.store(live_par == 2, std::sync::atomic::Ordering::Relaxed);
     let par_preset = host.parse_enum_value(
         c"ParPreset",
         &crate::parpreset::PRESET_NAMES,

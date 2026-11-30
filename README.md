@@ -35,7 +35,7 @@ RustyGet is a Usenet downloader written in Rust. It treats every copy of a relea
 | Byte-identical copies | **Twins** proven by par2 checksums (MD5, 16 KB hash, and length of every file); the same video in other packaging is an **alt** |
 | Not enough par2 blocks | Repairs with the fewest recovery volumes of a twin that cover the damage |
 | Holes after the download | Stream repair patches verified bytes from other copies, even across RAR, ZIP, 7-Zip, raw splits, and encrypted RAR |
-| PAR2 repair | With `LiveParRepair=yes`, runs while the download arrives and finishes as the last article lands |
+| PAR2 repair | Runs while the download arrives once it is damaged (`LiveParRepair=auto`, or `yes` for every download) and finishes as the last article lands |
 | A download that can't complete | `HealthCheck=dupe` fails over within seconds, and a probe parks dead copies before they download |
 | Clients with many copies | One `appendfleet` call: RustyGet checks every copy and downloads the most complete one |
 | Unpacking | Built in, with no external programs |

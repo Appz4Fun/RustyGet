@@ -5103,12 +5103,31 @@ def scenario_prodwholefile(daemon, t):
     par-rename, quick par-check, unpack, article cache, HealthCheck=dupe):
     one 7z volume missing entirely, the rest intact. The volume is recreated
     from the proven repost, the par-check passes, and unpack extracts a
-    byte-identical movie.mkv."""
+    byte-identical movie.mkv.
+
+    When direct unpack reaches the lost volume before post-processing proves
+    the repost byte-identical (a loaded host: soak 20261129T235827Z), the live
+    borrow maps movie.mkv's bytes from the repost instead (cross-packing) and
+    patches the volume in: nothing needs recreating then. Either way par2
+    repairs nothing, the two paths never both fetch the volume, and the live
+    borrow fetches at most twice the repost's articles of that volume (8;
+    13 there, its 7z header reads included, 2 of them never read)."""
     h, ok = _prod_wholefile(daemon, t, 'PW', {2: set(range(1, 7))})
     recreated = _grep_log(t, 'Recreating')
-    return ('prodwholefile', ok and recreated == 1 and h['Status'].startswith('SUCCESS'),
-            'status=%s par=%s unpack=%s recreated_logs=%d extracted_ok=%s'
-            % (h['Status'], h['ParStatus'], h['UnpackStatus'], recreated, ok))
+    log = t.read_file('nzbget.log').decode(errors='replace')
+    lent_live = (log.count('Lost volume Rel.7z.003 of a split taken as long as its first') == 1
+                 and len(re.findall(r'Recovered [0-9.]+ MB \(\d+ donor article\(s\)\) of movie\.mkv from duplicate DonPW \(cross-packing\)', log)) == 1)
+    fetched = [int(n) for n in re.findall(r'Donor DonPW article use: (\d+) article\(s\) fetched', log)]
+    vol_len, donor_seg = 1_536_000, 200_000   # the lost volume; _prod_wholefile's donor article size
+    vol_articles = -(-vol_len // donor_seg)
+    no_par_repair = log.count('Repair not needed for RelPW') == 1 and 'Successfully repaired RelPW' not in log
+    path_ok = ((recreated == 1 and not lent_live)
+               or (recreated == 0 and lent_live and len(fetched) == 1 and fetched[0] <= 2 * vol_articles))
+    return ('prodwholefile', ok and path_ok and no_par_repair and h['Status'].startswith('SUCCESS'),
+            'status=%s par=%s unpack=%s recreated_logs=%d lent_to_direct_unpack=%s donor_articles_fetched=%s '
+            'par_repaired=%s extracted_ok=%s'
+            % (h['Status'], h['ParStatus'], h['UnpackStatus'], recreated, lent_live, fetched,
+               not no_par_repair, ok))
 
 
 def scenario_prodstream(daemon, t):

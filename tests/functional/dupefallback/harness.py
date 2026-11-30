@@ -6054,7 +6054,14 @@ def _failcont(daemon, t, name, backup, die, fleet=False, twin_label='DupeCopyKin
                    + _grep_log(t, 'recovering from duplicates before par-check')
                    + _grep_log(t, 'Requesting par-check/repair for Primary')
                    + _grep_log(t, 'Joining splitted file'))
-        ok = (integ and winner == 'Primary' and failed_over == 0 and pp_work == 0 and a_again == 0
+        # (nothing served twice: a dead article asked again once its slow "not found" ran past
+        # the straggler limit serves no byte, so only served articles count here)
+        a_seen, a_served_again = set(), 0
+        for mid in ids:
+            if mid.startswith(tag + 'A/') and not mid.endswith('!2') and '.par2?' not in mid:
+                a_served_again += mid in a_seen
+                a_seen.add(mid)
+        ok = (integ and winner == 'Primary' and failed_over == 0 and pp_work == 0 and a_served_again == 0
               and b_again <= b_again_ok and b_bytes <= b_budget and backup_unpacks == 0
               and _grep_log(t, 'lent nothing within') == 0
               and _grep_log(t, 'waits for the volumes still downloading') == 0

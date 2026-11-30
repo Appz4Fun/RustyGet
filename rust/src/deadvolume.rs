@@ -1205,13 +1205,28 @@ const TAIL_HEAD_MAX: u64 = 64 << 20;
 /// they agree with every tail byte that arrived. Returns the holes left (those in member data).
 /// The write is announced to live PAR as a range replacement, as for a rebuilt head.
 pub fn restore_tail_guarded(path: &[u8], holes: &[(u64, u64)], data_end: u64) -> Option<Vec<(u64, u64)>> {
+    restore_tail_guarded_final(path, holes, data_end, false)
+}
+
+/// [`restore_tail_guarded`] for a volume the caller knows to be its set's last (`last_volume`:
+/// no later volume of the set is in the download, every file of it arrived). Its end block
+/// then says no volume follows, which zipfast cannot infer when the volume's last file ends in
+/// it (soak c11: the last volume of a RAR5 set around a stored 7z lost its last article, the
+/// 7z's end header and the end block; the header was borrowed, the end block is rebuilt here).
+pub fn restore_tail_guarded_final(
+    path: &[u8],
+    holes: &[(u64, u64)],
+    data_end: u64,
+    last_volume: bool,
+) -> Option<Vec<(u64, u64)>> {
     let os = crate::fsops::path(path);
     let file = std::path::Path::new(&os);
     let context = crate::parlive::donor_write_context(file.parent()?, file).ok()?;
     let live = context.watched_by_live_par();
     let (left, written) = context
         .perform_io(|| {
-            restore_tail(file, holes, data_end).ok_or_else(|| std::io::ErrorKind::NotFound.into())
+            restore_tail(file, holes, data_end, last_volume)
+                .ok_or_else(|| std::io::ErrorKind::NotFound.into())
         })
         .ok()?;
     if let Some((start, len)) = written {
@@ -1228,6 +1243,7 @@ fn restore_tail(
     file: &std::path::Path,
     holes: &[(u64, u64)],
     data_end: u64,
+    last_volume: bool,
 ) -> Option<(Vec<(u64, u64)>, Option<(u64, u64)>)> {
     use std::io::{Read, Seek, SeekFrom, Write};
     use zipfast::map::{MapOptions, VolumeEnd};
@@ -1284,7 +1300,11 @@ fn restore_tail(
         f.seek(SeekFrom::Start(r.start)).ok()?;
         f.read_exact(&mut head[s..e]).ok()?;
     }
-    let more = last.split_after.then_some(true);
+    let more = if last.split_after {
+        Some(true)
+    } else {
+        last_volume.then_some(false)
+    };
     let tail = if rar4 {
         let sibling = rar4_sibling_tail(file);
         let options = zipfast::rar5::Rar4TailOptions {
@@ -2096,25 +2116,25 @@ mod tests {
         let mut lost = b.clone();
         lost[hole.0 as usize..].fill(0);
         std::fs::write(&path, &lost).unwrap();
-        let (left, written) = restore_tail(&path, &[hole], data_end).unwrap();
+        let (left, written) = restore_tail(&path, &[hole], data_end, false).unwrap();
         assert_eq!(left, vec![(data_end - 100, 100)], "the data part stays lost");
         assert_eq!(written, Some((data_end, len - data_end)));
         let now = std::fs::read(&path).unwrap();
         assert_eq!(now[data_end as usize..], b[data_end as usize..]);
         assert!(now[(data_end - 100) as usize..data_end as usize].iter().all(|&c| c == 0));
         // Again: nothing left to write.
-        assert_eq!(restore_tail(&path, &[hole], data_end).unwrap().1, None);
+        assert_eq!(restore_tail(&path, &[hole], data_end, false).unwrap().1, None);
         // Bytes of the tail that arrived and disagree with the rebuild: nothing is written.
         let mut odd = b.clone();
         let end = odd.len();
         odd[end - 5..].fill(0);
         odd[end - 30] ^= 0x55;
         std::fs::write(&path, &odd).unwrap();
-        assert!(restore_tail(&path, &[(len - 5, 5)], data_end).is_none());
+        assert!(restore_tail(&path, &[(len - 5, 5)], data_end, false).is_none());
         assert_eq!(std::fs::read(&path).unwrap(), odd);
         // A data end that is not the last piece's: refused.
         std::fs::write(&path, &lost).unwrap();
-        assert!(restore_tail(&path, &[hole], data_end - 1).is_none());
+        assert!(restore_tail(&path, &[hole], data_end - 1, false).is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2138,7 +2158,7 @@ mod tests {
             crate::progressive_unpack::place_holes(&path, &[(data_end, 20)]),
             crate::progressive_unpack::HolePlacement::Tail { data_end }
         );
-        let (left, written) = restore_tail(&path, &[(data_end, 20)], data_end).unwrap();
+        let (left, written) = restore_tail(&path, &[(data_end, 20)], data_end, false).unwrap();
         assert!(left.is_empty());
         assert_eq!(written, Some((data_end, 20)));
         assert_eq!(std::fs::read(&path).unwrap(), b, "byte for byte as rar wrote it");
@@ -2146,7 +2166,7 @@ mod tests {
         let mut holed = lost.clone();
         holed[100] ^= 0xff;
         std::fs::write(&path, &holed).unwrap();
-        assert!(restore_tail(&path, &[(100, 1), (data_end, 20)], data_end).is_none());
+        assert!(restore_tail(&path, &[(100, 1), (data_end, 20)], data_end, false).is_none());
         assert_eq!(std::fs::read(&path).unwrap(), holed);
         let _ = std::fs::remove_dir_all(&dir);
     }

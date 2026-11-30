@@ -2182,6 +2182,15 @@ pub(crate) fn mark_repair_job_live_attempted(nzb: NzbRef, idx: usize) -> bool {
     })
 }
 
+/// Clears the live-tried mark of the `idx`-th job: the next live pass takes it on again.
+pub(crate) fn unmark_repair_job_live_attempted(nzb: NzbRef, idx: usize) {
+    if let Some(d) = nzb_data(nzb) {
+        if let Some(j) = d.files().jobs.get_mut(idx) {
+            j.live_attempted = false;
+        }
+    }
+}
+
 /// Removes the `idx`-th job, marking the download changed when asked.
 pub(crate) fn erase_repair_job(nzb: NzbRef, idx: usize, set_changed: bool) {
     let Some(d) = nzb_data(nzb) else {

@@ -925,6 +925,10 @@ pub struct NzbgetRsStreamRepairCtrl {
     /// it are kept in the donor article store for it too, so it does not fetch them again
     /// once it downloads itself (soak r0045: a twin released after it lent refetched 27 MB).
     lending: AtomicI32,
+    /// Files of sets whose 7-Zip headers lie in a volume still downloading, as the last live
+    /// cross-packing pass left them: taken on again by a later live pass, which can map them
+    /// once the headers are back (soak c11).
+    headers_wait: Mutex<Vec<i32>>,
     waiting_for_connection: Arc<AtomicI32>,
     slow_reason: Arc<Mutex<Vec<u8>>>,
     watchdog_pair: Arc<(Mutex<bool>, Condvar)>,
@@ -1025,6 +1029,7 @@ impl NzbgetRsStreamRepairCtrl {
             checking_donor: Arc::new(AtomicI32::new(0)),
             materializing: Arc::new(AtomicI32::new(0)),
             lending: AtomicI32::new(0),
+            headers_wait: Mutex::new(Vec::new()),
             waiting_for_connection: Arc::new(AtomicI32::new(0)),
             slow_reason: Arc::new(Mutex::new(Vec::new())),
             watchdog_pair: Arc::new((Mutex::new(false), Condvar::new())),
@@ -2362,6 +2367,7 @@ impl NzbgetRsStreamRepairCtrl {
             pending_data_files,
             nzb_id,
             materialize,
+            live: self.live_mode,
         };
         let Some(mut session) = CrossPackRepairSession::new_with_dead(
             dest_dir,
@@ -2877,6 +2883,14 @@ impl NzbgetRsStreamRepairCtrl {
                 }
                 proven = Some((ok, donor.info_name.clone()));
                 break;
+            }
+        }
+        if self.live_mode && !session.arrival_wait_targets().is_empty() {
+            let mut ids = self.headers_wait.lock().unwrap_or_else(|e| e.into_inner());
+            for t in session.arrival_wait_targets().iter().filter_map(|&t| targets.get(t)) {
+                if !ids.contains(&t.file_id) {
+                    ids.push(t.file_id);
+                }
             }
         }
         // A lost split volume's file removed again (its set borrowed nothing) is the file of
@@ -3521,6 +3535,31 @@ impl NzbgetRsStreamRepairCtrl {
         }
     }
 
+    /// Clears the live-tried marks of `targets` still holding holes after a pass that ended with
+    /// a 7-Zip set waiting for its lost headers (soak c11: a stored 7z's end header in the lost
+    /// last article of the last RAR volume, still downloading): the next pass, started when
+    /// that volume completes, takes them on again and borrows them once the headers are back.
+    fn retake_waiting_files(&self, q: JobQueue<'_>, targets: &[RepairTarget], waiting: &[i32]) {
+        let ids: Vec<i32> = targets
+            .iter()
+            .filter(|t| t.needs_repair() && waiting.contains(&t.file_id))
+            .map(|t| t.file_id)
+            .collect();
+        if ids.is_empty() {
+            return;
+        }
+        q.host.with_locked_queue(|dq_ptr| {
+            let Some(target) = self.inspect_target(q, dq_ptr, false) else {
+                return;
+            };
+            for idx in 0..target.job_count {
+                if ids.contains(&Self::repair_job(q, target.nzb_ptr, idx).file_id) {
+                    q.host.nzb_stream_repair_unmark_live_attempted(target.nzb_ptr, idx);
+                }
+            }
+        });
+    }
+
     /// Restores the ends of RAR volumes whose only lost bytes lie behind their file's data (the
     /// end block and the quick-open record in front of it, lost with a volume's last article):
     /// no duplicate lends those, they belong to no file, and without them the extraction stops
@@ -3585,6 +3624,8 @@ impl NzbgetRsStreamRepairCtrl {
             .map(|t| t.filename.to_ascii_lowercase())
             .collect();
         let path = |name: &[u8]| [dest_dir, &[crate::paths::PATH_SEPARATOR], name].concat();
+        // (looked up once, and only when a volume may need it)
+        let mut all_arrived: Option<bool> = None;
         for t in targets
             .iter_mut()
             .filter(|t| t.patch_eligible && !t.holes.is_empty() && t.decoded_file_size > 0)
@@ -3597,13 +3638,39 @@ impl NzbgetRsStreamRepairCtrl {
                 .into_iter()
                 .filter_map(|(s, e)| Some((u64::try_from(s).ok()?, u64::try_from(e).ok()?)))
                 .collect();
-            // A RAR 1.5-4 volume's end block records its number and the CRC32 of every byte
-            // in front of it: no sibling's can be copied, but once the data in front of it is
-            // whole again (the borrow above), zipfast rebuilds it from the volume itself.
-            if let Some(data_end) = rar4_tail_only(&path(&t.filename), &holes) {
+            // Once the data in front of it is whole again (the borrow above), zipfast rebuilds
+            // the tail from the volume itself. A RAR 1.5-4 end block records its number and the
+            // CRC32 of every byte in front of it, so no sibling's can be copied; nor can one for
+            // a RAR5 last volume, whose end block says no volume follows (soak c11: the lost
+            // last article held a stored 7z's end header, borrowed above, and the end block).
+            if let Some(data_end) = rar_tail_only(&path(&t.filename), &holes) {
                 let spans: Vec<(u64, u64)> = holes.iter().map(|&(s, e)| (s, e - s)).collect();
-                if crate::deadvolume::restore_tail_guarded(&path(&t.filename), &spans, data_end)
-                    .is_some_and(|left| left.is_empty())
+                // The set's last volume: no later one among the download's files, every file
+                // of the download arrived, and it is shorter than an earlier volume of the set
+                // on disk (the names are from the pass's start: a later volume that arrived
+                // since, or one lost whole, is never on that list; a volume in the middle of
+                // the set is as long as the first).
+                let same_set = |n: &&Vec<u8>| {
+                    crate::streamrepair::rar_part_number(n)
+                        .filter(|(p, _, _, _)| p.eq_ignore_ascii_case(&prefix))
+                        .map(|(_, k, _, _)| k)
+                };
+                let later = member_names.iter().any(|n| same_set(&n).is_some_and(|k| k > number));
+                let shorter = member_names
+                    .iter()
+                    .filter(|n| same_set(n).is_some_and(|k| k < number))
+                    .filter_map(|n| std::fs::metadata(crate::cleanup::bytes_to_path_buf(&path(n))).ok())
+                    .any(|m| i64::try_from(m.len()).is_ok_and(|len| len > t.decoded_file_size));
+                let last_volume = !later
+                    && shorter
+                    && *all_arrived.get_or_insert_with(|| self.pending_data_files(q).0 == Some(0));
+                if crate::deadvolume::restore_tail_guarded_final(
+                    &path(&t.filename),
+                    &spans,
+                    data_end,
+                    last_volume,
+                )
+                .is_some_and(|left| left.is_empty())
                 {
                     t.holes.clear();
                     if let Some(id) = self.target_nzb_id(q) {
@@ -3781,6 +3848,8 @@ impl NzbgetRsStreamRepairCtrl {
         again: &std::collections::BTreeSet<Vec<u8>>,
     ) -> Option<(Vec<Vec<u8>>, Vec<(Vec<u8>, Vec<(i64, i64)>)>)> {
         let mut counters = RunCounters::default();
+        // Only this pass's own waits are taken on at its end.
+        self.headers_wait.lock().unwrap_or_else(|e| e.into_inner()).clear();
         let Some((nzb_name, dest_dir, mut targets, donors, mut member_names)) =
             q.host.with_locked_queue(|dq_ptr| {
                 self.collect_targets_and_donors(q, dq_ptr, false, true, &mut counters)
@@ -3930,6 +3999,10 @@ impl NzbgetRsStreamRepairCtrl {
         self.repair_completed_live(q, &targets, &counters);
         // A volume the live repair completed can be read by a paused direct unpack again.
         release_completed_holds(&dest_dir, &targets);
+        let waiting_ids = std::mem::take(&mut *self.headers_wait.lock().unwrap_or_else(|e| e.into_inner()));
+        if !waiting_ids.is_empty() {
+            self.retake_waiting_files(q, &targets, &waiting_ids);
+        }
         // A dead `partNN` volume still waiting for an earlier volume does not count as tried: it
         // gets another pass once that volume finishes. Any other one does.
         let waiting = |name: &[u8]| {
@@ -4064,14 +4137,15 @@ fn release_completed_holds(dest_dir: &[u8], targets: &[RepairTarget]) {
     let _ = (dest_dir, targets);
 }
 
-/// Where the data of RAR 1.5-4 volume `full` ends when `place_holes` puts its lost ranges in
-/// `holes` (`start`, `end`) at its tail (`restore_tail` refuses any that start in the data).
-fn rar4_tail_only(full: &[u8], holes: &[(u64, u64)]) -> Option<u64> {
+/// Where the data of RAR volume `full` (1.5-4 or 5) ends when `place_holes` puts its lost
+/// ranges in `holes` (`start`, `end`) at its tail (`restore_tail` refuses any that start in the
+/// data).
+fn rar_tail_only(full: &[u8], holes: &[(u64, u64)]) -> Option<u64> {
     use std::io::Read;
     let path = crate::fsops::path(full);
     let mut sig = [0u8; 7];
     std::fs::File::open(path).ok()?.read_exact(&mut sig).ok()?;
-    if &sig != b"Rar!\x1a\x07\x00" || holes.iter().any(|&(s, e)| s >= e) {
+    if &sig[..6] != b"Rar!\x1a\x07" || sig[6] > 1 || holes.iter().any(|&(s, e)| s >= e) {
         return None;
     }
     let spans: Vec<(u64, u64)> = holes.iter().map(|&(s, e)| (s, e - s)).collect();

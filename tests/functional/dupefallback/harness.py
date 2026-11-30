@@ -5988,6 +5988,7 @@ def _failcont(daemon, t, name, backup, die, fleet=False, twin_label='DupeCopyKin
             # under load the fleet may not release the backup before the primary's download
             # ends: the primary then borrows its holes live from the held backup and finishes
             # with nothing left for post-processing (no par repair); nothing is retired then
+            # (only the persistent extraction logs the patched holes: Linux, or the env pin)
             live_win = (integ and winner == 'Primary' and failed_over == 0
                         and _grep_log(t, 'every hole was patched while extracting') >= 1
                         and _grep_log(t, 'Moving Primary to history as a donor') == 0
@@ -6382,11 +6383,16 @@ def scenario_failcont_lentonce(daemon, t):
 
 
 def scenario_failcont_heldends(daemon, t):
-    """A fleet's primary, its data lost past 95 %, fails over to a compressed copy (it cannot
-    lend live) as its last articles fail: held as a donor, its download ends a moment later.
-    It goes to history as a donor instead of being post-processed and repaired from the other
-    copies (soak r0048: 18.8 MB borrowed into a copy nobody would extract, some after the copy
-    released in its place had extracted the movie)."""
+    """A fleet's primary, its data lost past 95 %, fails over to a compressed copy as its last
+    articles fail: held as a donor, its download ends a moment later. It goes to history as a
+    donor instead of being post-processed and repaired from the other copies (soak r0048:
+    18.8 MB borrowed into a copy nobody would extract, some after the copy released in its
+    place had extracted the movie). The -m3 copy can restart its decoder and lend: under load
+    the primary may instead borrow its holes live from it and finish with no failover, which
+    is accepted (nothing is left for post-processing then, and nothing is retired). Holding
+    the copy's articles back does not force the failover: the borrow waits for them, and the
+    keep timer outlasts the primary's download. A copy that cannot restart is not failed over
+    to at all (it is decompressed for the primary after the download)."""
     return _failcont(daemon, t, 'failcont_heldends', 'compressed', 0.95, fleet=True, held_ends=True)
 
 
@@ -15169,7 +15175,7 @@ def scenario_nested7zdeadouter(daemon, t):
             and whole == 0, detail)
 
 
-def _nested_7z_dead_last(daemon, t, label, donor_kind):
+def _nested_7z_dead_last(daemon, t, label, donor_kind, end_hole=False, donor_dead_mid=False):
     """A 7z archive (Copy, 7-Zip's own LZMA-packed header) stored in RAR5 volumes lost its
     whole last RAR volume, which holds the end of the movie and the archive's headers; a par2
     index gives the volume's length, no recovery. The archive does not map until its headers
@@ -15196,7 +15202,16 @@ def _nested_7z_dead_last(daemon, t, label, donor_kind):
     members = []
     for i, (n, v) in enumerate(zip(names, vols)):
         parts = (len(v) + 99_999) // 100_000
-        members.append((label + 'A/' + n, n, len(v), 100_000, set(range(1, parts + 1)) if i == len(vols) - 1 else set()))
+        if not end_hole:
+            dead = set(range(1, parts + 1)) if i == len(vols) - 1 else set()
+        elif i == len(vols) - 1:
+            # soak c11: only the articles holding the last 2000 bytes of the last volume are lost
+            # (the end of the movie, the archive's end header and the RAR end block)
+            dead = {p for p in range(1, parts + 1) if (p * 100_000) > len(v) - 2000}
+        else:
+            # and one article in the middle of another volume
+            dead = {2} if i == 1 else set()
+        members.append((label + 'A/' + n, n, len(v), 100_000, dead))
     par = generators.par2_index(list(zip(names, vols)))
     t.write_file(os.path.join('data', label + 'A', 'Rel.L.par2'), par)
     members.append((label + 'A/Rel.L.par2', 'Rel.L.par2', len(par), 100_000, set()))
@@ -15217,8 +15232,12 @@ def _nested_7z_dead_last(daemon, t, label, donor_kind):
                 cwd=dwork, check=True, capture_output=True)
         os.remove(os.path.join(dwork, 'Other.inner.7z'))
     bnames = sorted(os.listdir(dwork))
-    bmembers = [('%sB/%s' % (label, n), n, os.path.getsize(os.path.join(dwork, n)), 100_000, set())
-                for n in bnames]
+    bmembers = []
+    for n in bnames:
+        size = os.path.getsize(os.path.join(dwork, n))
+        # soak c08 (r0073): the duplicate's second 7z volume is dead, so it tells no length
+        dead = set(range(1, (size + 99_999) // 100_000 + 1)) if donor_dead_mid and n.endswith('.7z.002') else set()
+        bmembers.append(('%sB/%s' % (label, n), n, size, 100_000, dead))
     api = daemon.wait_ready()
     # (labelled as TwinCheck labels an alt holding the same video, as in deadlastvolume: a
     # dead last volume takes the set below critical health, and an unlabelled duplicate
@@ -15238,6 +15257,17 @@ def _nested_7z_dead_last(daemon, t, label, donor_kind):
     whole_dl = _grep_log(t, 'Failing over ')
     detail = 'status=%s mkv_identical=%s vols=%d waiting=%d header_borrowed=%d rebuilt=%d lent=%d failovers=%d' % (
         h['Status'], ok, len(vols), waiting, borrowed, rebuilt, lent, whole_dl)
+    if end_hole:
+        # no dead volume: the headers lie in the holes of the last volume; once they are back the
+        # archive maps to the movie and the duplicate lends every hole live, so direct unpack
+        # completes and post-processing has nothing to repair or extract
+        end_borrowed = _grep_log(t, 'borrowed from duplicate SameArchive')
+        pp_work = (_grep_log(t, 'still missing after stream repair') + _grep_log(t, 'Checking pars for Rel')
+                   + _grep_log(t, 'Not resuming direct unpack') + _grep_log(t, 'Keeping what direct unpack extracted'))
+        du = _grep_log(t, 'Direct unpack for Rel%s successful' % label)
+        detail += ' end_borrowed=%d pp_work=%d du_ok=%d' % (end_borrowed, pp_work, du)
+        return (label, ok and h['Status'].startswith('SUCCESS') and end_borrowed >= 1 and lent >= 1
+                and whole_dl == 0 and pp_work == 0 and du == 1, detail)
     if donor_kind == 'othername':
         # (the release's end is not asserted: a failover to that alt, downloaded whole, may still
         # complete it)
@@ -15255,6 +15285,26 @@ def scenario_nested7zdeadlast(daemon, t):
 def scenario_nested7zdeadlastrar(daemon, t):
     """As nested7zdeadlast, the same 7z stored in RAR volumes of another size."""
     return _nested_7z_dead_last(daemon, t, 'nested7zdeadlastrar', 'rar')
+
+
+def scenario_nested7zendhole(daemon, t):
+    """Soak c11 (r0073): no volume dead, but the articles of the last RAR volume holding the
+    stored 7z's end header are lost, with one more hole elsewhere and no par2 recovery. The
+    same 7z, posted again as 7z volumes of another size, gives the headers back while the
+    download runs; then it lends the holes live and direct unpack completes."""
+    return _nested_7z_dead_last(daemon, t, 'nested7zendhole', 'split', end_hole=True)
+
+
+def scenario_nested7zendholedeaddonor(daemon, t):
+    """As nested7zendhole, and the duplicate's second 7z volume is dead (soak c08 in r0073: its
+    volume 10 of 24): its length is taken from the other volumes, so the end header in its
+    last volume is found and lent all the same."""
+    return _nested_7z_dead_last(daemon, t, 'nested7zendholedeaddonor', 'split', end_hole=True, donor_dead_mid=True)
+
+
+def scenario_nested7zendholerar(daemon, t):
+    """As nested7zendhole, the same 7z stored in RAR volumes of another size."""
+    return _nested_7z_dead_last(daemon, t, 'nested7zendholerar', 'rar', end_hole=True)
 
 
 def scenario_nested7zdeadlastother(daemon, t):
@@ -19460,6 +19510,9 @@ SCENARIOS = {
     'nested7zdeadlast': scenario_nested7zdeadlast,
     'nested7zdeadlastrar': scenario_nested7zdeadlastrar,
     'nested7zdeadlastother': scenario_nested7zdeadlastother,
+    'nested7zendhole': scenario_nested7zendhole,
+    'nested7zendholerar': scenario_nested7zendholerar,
+    'nested7zendholedeaddonor': scenario_nested7zendholedeaddonor,
     'splitdeadpiecelive': scenario_splitdeadpiecelive,
     'split7zdeadvolume': scenario_split7zdeadvolume,
     'lost7zendnested': scenario_lost7zendnested,
@@ -19951,6 +20004,8 @@ SCENARIO_ENV = {
     # progressive_unpack/persistent.rs `enabled`): the scenarios that test them
     # turn them on, so they test the same path on every platform.
     'persistdeadprimary': {'RUSTYGET_PERSISTENT_UNPACK': '1'},
+    'failcont_splicepast': {'RUSTYGET_PERSISTENT_UNPACK': '1'},
+    'failcont_heldends': {'RUSTYGET_PERSISTENT_UNPACK': '1'},
     # a body cache too small for any article: the released copy finds nothing it lent there
     'failcont_lentonce': {'RUSTYGET_TEST_BODY_CACHE_BYTES': '1'},
     'failcont_splicepastnp': {'RUSTYGET_PERSISTENT_UNPACK': '0'},
@@ -20432,6 +20487,9 @@ SCENARIO_OPTIONS = {
     'nested7zdeadlast': PROD_OPTIONS + ['DownloadRate=4000'],
     'nested7zdeadlastrar': PROD_OPTIONS + ['DownloadRate=4000'],
     'nested7zdeadlastother': PROD_OPTIONS + ['DownloadRate=4000'],
+    'nested7zendhole': PROD_OPTIONS + ['DownloadRate=4000'],
+    'nested7zendholerar': PROD_OPTIONS + ['DownloadRate=4000'],
+    'nested7zendholedeaddonor': PROD_OPTIONS + ['DownloadRate=4000'],
     'failcont_twin25': PROD_OPTIONS + ['DownloadRate=4000'],
     'failcont_twin50': PROD_OPTIONS + ['DownloadRate=4000'],
     'failcont_twin90': PROD_OPTIONS + ['DownloadRate=4000'],

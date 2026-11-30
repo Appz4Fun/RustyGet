@@ -10785,6 +10785,7 @@ fn plan_dead_fills(
                         fills: set_fills,
                         counted,
                         first_volume: volume_name(1),
+                        arriving: ctx.live && !all_arrived,
                     });
                     continue;
                 }
@@ -10976,6 +10977,10 @@ struct NestedHeaderWait {
     counted: Vec<i32>,
     /// The set's first volume, for the log.
     first_volume: Vec<u8>,
+    /// Volumes of the download were still arriving when it was planned: a header byte beyond
+    /// the volumes on disk may still come (soak c11: the end header sits in the last volume,
+    /// whose last article is lost), so the set waits for a later pass instead of giving up.
+    arriving: bool,
 }
 
 /// Why a 7-Zip's lost headers are given up ([`EndBorrow::GiveUp`]).
@@ -11267,6 +11272,12 @@ pub struct CrossPackRepairSession {
     nested_waits: Vec<NestedHeaderWait>,
     /// The repair targets whose placeholders were removed: the job restores them as they were.
     dropped_placeholders: Vec<usize>,
+    /// Set by [`Self::borrow_seven_zip_end`] when a header byte lies in a volume still to
+    /// arrive: the set waits for it rather than for another duplicate.
+    header_awaits_arrival: bool,
+    /// The repair targets of sets that wait for a volume still to arrive to hold their 7-Zip's
+    /// headers: the live repair takes their files again once it comes (soak c11).
+    arrival_wait_targets: Vec<usize>,
 }
 
 /// What live stream repair knows about the download beyond its repair jobs.
@@ -11282,6 +11293,9 @@ pub struct DeadVolumeContext {
     /// without extracting them): each finished one is written as a real volume, so par
     /// verification and the ordinary unpack find it, and its borrowed bytes are not lost.
     pub materialize: bool,
+    /// The live repair runs while the download goes on: a 7-Zip header byte in a volume not on
+    /// disk yet is waited for ([`NestedHeaderWait::arriving`]). Post-processing never waits.
+    pub live: bool,
 }
 
 impl Drop for CrossPackRepairSession {
@@ -11546,6 +11560,8 @@ impl CrossPackRepairSession {
             presized,
             dropped_placeholders: Vec::new(),
             nested_waits,
+            header_awaits_arrival: false,
+            arrival_wait_targets: Vec::new(),
         };
         // A volume that lost only its headers has nothing left to borrow: rebuilt now. Extraction
         // need not wait while the other dead volumes are borrowed: they are handed over now,
@@ -11630,7 +11646,7 @@ impl CrossPackRepairSession {
 
     /// A 7-Zip set that waits for its lost end header (see `borrow_lost_seven_zip_ends`).
     /// Or a dead-volume set whose stored 7-Zip waits for its headers ([`NestedHeaderWait`]).
-    fn has_lost_seven_zip_end(&self) -> bool {
+    pub(crate) fn has_lost_seven_zip_end(&self) -> bool {
         !self.nested_waits.is_empty() || self.repair_sets.iter().any(lost_seven_zip_end)
     }
 
@@ -11911,6 +11927,7 @@ impl CrossPackRepairSession {
             let (outcome, written) = self.borrow_seven_zip_end(
                 total,
                 &pieces_of,
+                false,
                 &first_name,
                 donor_members,
                 donor_sets,
@@ -11970,10 +11987,12 @@ impl CrossPackRepairSession {
             self.repair_sets.extend(extra);
         }
         for wait in std::mem::take(&mut self.nested_waits) {
+            self.header_awaits_arrival = false;
             let pieces_of = |offset: i64, size: i64| wait.outer.map_from_inner(NzbgetRsByteRange { offset, size });
             let (outcome, written) = self.borrow_seven_zip_end(
                 wait.inner_size,
                 &pieces_of,
+                wait.arriving,
                 &wait.first_volume,
                 donor_members,
                 donor_sets,
@@ -11984,6 +12003,16 @@ impl CrossPackRepairSession {
             borrowed_any |= written > 0;
             let mapped = match outcome {
                 EndBorrow::Wait => {
+                    if std::mem::take(&mut self.header_awaits_arrival) {
+                        for &m in &wait.set.members {
+                            let t = self.member_targets.get(m as usize).copied().unwrap_or(-1);
+                            if let Ok(t) = usize::try_from(t) {
+                                if !self.arrival_wait_targets.contains(&t) {
+                                    self.arrival_wait_targets.push(t);
+                                }
+                            }
+                        }
+                    }
                     self.nested_waits.push(wait);
                     continue;
                 }
@@ -12069,6 +12098,7 @@ impl CrossPackRepairSession {
         &mut self,
         total: i64,
         pieces_of: &dyn Fn(i64, i64) -> Vec<NzbgetRsMemberRange>,
+        arriving: bool,
         first_name: &[u8],
         donor_members: &[SetMember],
         donor_sets: &[MemberSet],
@@ -12157,6 +12187,12 @@ impl CrossPackRepairSession {
             true
         };
         if !writable(end_at, &end_have) {
+            // A header byte in no volume on disk yet, while volumes still arrive: the volume
+            // holding it may come, with that byte or with it lost; the next pass looks again.
+            if arriving && covered(end_at, end.len() as i64).is_none() {
+                self.header_awaits_arrival = true;
+                return (EndBorrow::Wait, 0);
+            }
             return (EndBorrow::GiveUp(UNWRITABLE_HEADER), 0);
         }
         // The packed header an encoded end header points to: its streams, coder, place and
@@ -12204,19 +12240,25 @@ impl CrossPackRepairSession {
         // Every place this duplicate may hold the same archive: a 7-Zip set of the same
         // length, or a stored file of that length inside one of its archives.
         let mut offers: Vec<ContentMap> = Vec::new();
-        let mut direct: Vec<usize> = Vec::new();
+        // (each with its volumes' lengths)
+        let mut direct: Vec<(usize, Vec<i64>)> = Vec::new();
         for (si, dset) in donor_sets.iter().enumerate() {
             match dset.format {
                 MemberFormat::SevenZip => {
                     donor_sources.set_fetch_budget(Some(dset.members.len() as i32 + 2));
-                    let len: Option<i64> = dset
+                    // A split's middle volumes take their lengths from its first one (zipfast's
+                    // uniform split): a dead middle volume tells none (soak c08 in r0073, its
+                    // volume 10 of 24), and asking it would leave the copy's set unread for the
+                    // whole pass, its end header and its video both.
+                    ContentMapper::presize_uniform_split(dset, donor_sources);
+                    let sizes: Option<Vec<i64>> = dset
                         .members
                         .iter()
                         .map(|&m| donor_sources.get_source(m).map(|s| s.size()).filter(|&s| s > 0))
-                        .sum();
+                        .collect();
                     donor_sources.set_fetch_budget(None);
-                    if len == Some(total) {
-                        direct.push(si);
+                    if let Some(sizes) = sizes.filter(|z| z.iter().sum::<i64>() == total) {
+                        direct.push((si, sizes));
                     }
                 }
                 MemberFormat::Rar | MemberFormat::Zip => {
@@ -12263,19 +12305,15 @@ impl CrossPackRepairSession {
                 }
                 let range = NzbgetRsByteRange { offset: offset + i as i64, size: (j - i) as i64 };
                 let ok = if offer < direct.len() {
-                    let dset = &donor_sets[direct[offer]];
-                    let dsizes: Vec<i64> = dset
-                        .members
-                        .iter()
-                        .map(|&m| donor_sources.get_source(m).map_or(0, |s| s.size()))
-                        .collect();
+                    let (si, dsizes) = &direct[offer];
+                    let dset = &donor_sets[*si];
                     let mut dbases = Vec::with_capacity(dsizes.len());
                     let mut acc = 0i64;
-                    for &sz in &dsizes {
+                    for &sz in dsizes {
                         dbases.push(acc);
                         acc += sz;
                     }
-                    let pieces = composite_to_members(&dset.members, &dbases, &dsizes, range);
+                    let pieces = composite_to_members(&dset.members, &dbases, dsizes, range);
                     pieces.iter().map(|p| p.size).sum::<i64>() == range.size
                         && read_pieces(donor_sources, pieces, &mut buf[i..j]).is_ok()
                 } else {
@@ -12406,6 +12444,12 @@ impl CrossPackRepairSession {
     /// ([`Self::drop_unborrowable_placeholders`]).
     pub fn dropped_placeholders(&self) -> &[usize] {
         &self.dropped_placeholders
+    }
+
+    /// The repair targets of sets whose 7-Zip headers wait for a volume still to arrive
+    /// ([`NestedHeaderWait::arriving`]): the live repair takes their files again later.
+    pub fn arrival_wait_targets(&self) -> &[usize] {
+        &self.arrival_wait_targets
     }
 
     /// Once no 7-Zip set waits for its end header any more and nothing of the download maps,
@@ -23874,7 +23918,7 @@ mod dead_volume_fill_tests {
             None,
             &mut emit,
             None,
-            DeadVolumeContext { pending_data_files: Some(1), nzb_id: Some(nzb_id), materialize: false },
+            DeadVolumeContext { pending_data_files: Some(1), nzb_id: Some(nzb_id), materialize: false, live: true },
         )
         .is_none_or(|s| s.dead_fills.is_empty()));
         let mut session = CrossPackRepairSession::new_with_dead(
@@ -23886,7 +23930,7 @@ mod dead_volume_fill_tests {
             None,
             &mut emit,
             None,
-            DeadVolumeContext { pending_data_files: Some(0), nzb_id: Some(nzb_id), materialize: false },
+            DeadVolumeContext { pending_data_files: Some(0), nzb_id: Some(nzb_id), materialize: false, live: true },
         )
         .unwrap_or_else(|| panic!("dead volumes planned: {init:?}"));
         assert_eq!(session.dead_fills.len(), 3, "{init:?}");
@@ -24012,7 +24056,7 @@ mod dead_volume_fill_tests {
             None,
             &mut emit,
             None,
-            DeadVolumeContext { pending_data_files: Some(0), nzb_id: Some(-4_242_077), materialize: false },
+            DeadVolumeContext { pending_data_files: Some(0), nzb_id: Some(-4_242_077), materialize: false, live: true },
         );
         assert!(
             !init.iter().any(|m| m.contains("cannot be borrowed")),
@@ -24083,7 +24127,7 @@ mod dead_volume_fill_tests {
             None,
             &mut emit,
             None,
-            DeadVolumeContext { pending_data_files: Some(4), nzb_id: Some(nzb_id), materialize: false },
+            DeadVolumeContext { pending_data_files: Some(4), nzb_id: Some(nzb_id), materialize: false, live: true },
         )
         .unwrap_or_else(|| panic!("dead volume planned: {init:?}"));
         assert_eq!(session.dead_fills.len(), 1, "{init:?}");
@@ -24166,7 +24210,7 @@ mod dead_volume_fill_tests {
             holes: Vec::new(),
             all_articles_failed: true,
         }];
-        let ctx = DeadVolumeContext { pending_data_files: Some(4), nzb_id: Some(nzb_id), materialize: false };
+        let ctx = DeadVolumeContext { pending_data_files: Some(4), nzb_id: Some(nzb_id), materialize: false, live: true };
         let mut init = Vec::new();
         let mut emit = |_: TargetMessageKind, m: &[u8]| init.push(String::from_utf8_lossy(m).into_owned());
         let session = CrossPackRepairSession::new_with_dead(
@@ -24291,7 +24335,7 @@ mod dead_volume_fill_tests {
             all_articles_failed: true,
         }];
         // The live repair borrows the whole dead volume for direct unpack.
-        let live = DeadVolumeContext { pending_data_files: Some(4), nzb_id: Some(nzb_id), materialize: false };
+        let live = DeadVolumeContext { pending_data_files: Some(4), nzb_id: Some(nzb_id), materialize: false, live: true };
         let mut init = Vec::new();
         let mut emit = |_: TargetMessageKind, m: &[u8]| init.push(String::from_utf8_lossy(m).into_owned());
         let mut session = CrossPackRepairSession::new_with_dead(
@@ -24317,7 +24361,7 @@ mod dead_volume_fill_tests {
         assert!(scratch.is_file(), "the borrowed dead volume was deleted");
         assert!(crate::postproc::direct_unpack_borrowed(nzb_id, &dead_full).is_some());
         // Post-processing's stream repair: nothing left to fetch, and the volume is written.
-        let post = DeadVolumeContext { pending_data_files: Some(0), nzb_id: Some(nzb_id), materialize: true };
+        let post = DeadVolumeContext { pending_data_files: Some(0), nzb_id: Some(nzb_id), materialize: true, live: false };
         let mut init = Vec::new();
         let mut emit = |_: TargetMessageKind, m: &[u8]| init.push(String::from_utf8_lossy(m).into_owned());
         let session = CrossPackRepairSession::new_with_dead(
@@ -24434,7 +24478,7 @@ mod dead_volume_fill_tests {
             None,
             &mut emit,
             None,
-            DeadVolumeContext { pending_data_files: Some(4), nzb_id: Some(nzb_id), materialize: false },
+            DeadVolumeContext { pending_data_files: Some(4), nzb_id: Some(nzb_id), materialize: false, live: true },
         )
         .unwrap_or_else(|| panic!("holes placed: {init:?}"));
         assert!(session.dead_fills.is_empty(), "{init:?}");
@@ -24506,7 +24550,7 @@ mod dead_volume_fill_tests {
             None,
             &mut emit,
             None,
-            DeadVolumeContext { pending_data_files: Some(4), nzb_id: Some(-4_242_004), materialize: false },
+            DeadVolumeContext { pending_data_files: Some(4), nzb_id: Some(-4_242_004), materialize: false, live: true },
         )
         .unwrap_or_else(|| panic!("holes placed: {init:?}"));
         let mut env = BareDonor { bytes: data.clone(), messages: Vec::new() };
@@ -25275,6 +25319,7 @@ mod seven_zip_end_give_up_tests {
             fills: vec![fill],
             counted: Vec::new(),
             first_volume: b"x.part01.rar".to_vec(),
+            arriving: false,
         });
         assert!(s.has_lost_seven_zip_end(), "a set waiting for its stored archive's headers");
         (scratch_path, target)
@@ -25303,6 +25348,19 @@ mod seven_zip_end_give_up_tests {
         assert!(s.dead_fills.is_empty(), "nothing is borrowed for it");
         assert!(!scratch.exists(), "its dead volume's scratch file goes");
         assert!(dir.join(&vols[vols.len() - 1].0).exists(), "a volume on disk stays");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_stored_archive_s_end_header_in_a_volume_still_arriving_waits_for_it() {
+        let (dir, archive, vols, mut s) = lost_end("nestedarriving");
+        let (scratch, _) = nested_wait(&mut s, &dir, &vols, true, false);
+        s.nested_waits[0].arriving = true;
+        let env = lend(&mut s, &archive);
+        assert_eq!(env.fetches, 0, "no copy is read for bytes in no volume");
+        assert!(s.has_lost_seven_zip_end(), "it waits for the volume still to come");
+        assert!(!s.arrival_wait_targets().is_empty(), "its files are taken on again later");
+        assert!(scratch.exists(), "its dead volume's scratch file stays");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -5887,8 +5887,13 @@ impl NzbgetRsQueueCoordinator {
                     }
                 }
                 let latest_nzb = host.nzb_snap(nzb.ptr, false);
+                // The last file too while direct unpack runs: its extraction waits at this
+                // file, and the live repair (post-processing waits for it) lends its holes
+                // before any par-check runs (soak c11: the lost last article of the last
+                // volume held a stored 7z's end header; left to post-processing, par2 ran
+                // first and failed, and the extraction was dropped).
                 if opts.dupe_article_fallback == crate::queuesubsys_host::DAF_LIVE
-                    && more_files_queued
+                    && (more_files_queued || latest_nzb.has_unpack_thread)
                     && !latest_nzb.has_live_repair_thread
                 {
                     host.stream_repair_start_live(nzb.ptr);

@@ -5749,11 +5749,11 @@ def _failcont(daemon, t, name, backup, die, fleet=False, twin_label='DupeCopyKin
     assert not keep_pick or (fleet and backup == 'alt'), 'keep_pick needs a fleet of stored alts'
     if backup in ('lzma2', 'lzma2aes', 'norestart') and not generators.HAVE_7Z:
         return (name, None, 'SKIP: 7z not installed')
-    tag = 'fc' + {'aestwin': 'w', 'aesalt': 'x', 'rar5m3': 'm', 'rar5m3aes': 'q', 'lzma2': 'l', 'lzma2aes': 'y', 'norestart': 'n'}.get(
-        backup, backup[0])
+    tag = 'fc' + {'aestwin': 'w', 'aesalt': 'x', 'rar5m3': 'm', 'rar5m3aes': 'q', 'lzma2': 'l', 'lzma2aes': 'y', 'norestart': 'n',
+                  'container': 'u'}.get(backup, backup[0])
     # a primary the dead-volume borrow cannot rebuild as its own container (flip-continue):
     # its tag tells the scenarios apart
-    tag += {'paes': 'p', 'm3': 'k', 'rar4': 'r'}.get(
+    tag += {'paes': 'p', 'm3': 'k', 'rar4': 'r', 'split': 's'}.get(
         primary, 'h' if primary == 'aes' and backup not in ('aestwin', 'aesalt') else '')
     tag += 't' if twin_finishes else ''
     tag += 'v' if keep_pick else ''
@@ -5789,11 +5789,15 @@ def _failcont(daemon, t, name, backup, die, fleet=False, twin_label='DupeCopyKin
             vols = generators.rar5_method_volumes('movie.mkv', movie, 1_000_000, 3, workdir)
         elif primary == 'rar4':
             vols = generators.rar3_store_volumes_valid('movie.mkv', movie, 1_000_000)
+        elif primary == 'split':
+            # a plain byte split (movie.mkv.001 ...), its last piece shorter than the others
+            vols = generators.split_bytes(movie, [1_100_000] * 13)
         else:
             vols = generators.rar5_store_volumes_hp('movie.mkv', movie, 1_000_000, primary_password, workdir)
     total = sum(len(v) for v in vols)
     cut = int(total * die)
-    names = ['Show.part%02d.rar' % (i + 1) for i in range(len(vols))]
+    names = (['movie.mkv.%03d' % (i + 1) for i in range(len(vols))] if primary == 'split'
+             else ['Show.part%02d.rar' % (i + 1) for i in range(len(vols))])
     members, base = [], 0
     for i, (vname, data) in enumerate(zip(names, vols)):
         rel = '%sA/%s' % (tag, vname)
@@ -5811,14 +5815,17 @@ def _failcont(daemon, t, name, backup, die, fleet=False, twin_label='DupeCopyKin
         donor_vols = list(zip(names, vols))
         donor_seg = seg
         labels = [(twin_label, 'twin')]
-    elif backup in ('alt', 'other'):
-        donor_movie = movie if backup == 'alt' else _payload(len(movie), 25111)
+    elif backup in ('alt', 'other', 'container'):
+        donor_movie = movie if backup in ('alt', 'container') else _payload(len(movie), 25111)
         alt = generators.rar3_store_volumes_valid('movie.mkv', donor_movie, 1_400_000)
         donor_vols = [('Other.part%02d.rar' % (i + 1), d) for i, d in enumerate(alt)]
         donor_seg = 100_000
         # as a fleet's intake and TwinCheck label it (another container, the same video)
         labels = ([('DupeCopyKind', 'borrowable'), ('DupeVideo', 'same'), ('DupeKind', 'alt')]
                   if backup == 'alt' else [('DupeKind', 'container')])
+        if backup == 'container':
+            # borrowable, its video not verified yet (each borrow checks it first)
+            labels = [('DupeCopyKind', 'borrowable'), ('DupeKind', 'container')]
     elif backup in ('lzma2', 'lzma2aes', 'norestart'):
         with tempfile.TemporaryDirectory(prefix='fc-') as workdir:
             with open(os.path.join(workdir, 'movie.mkv'), 'wb') as f:
@@ -6033,6 +6040,25 @@ def _failcont(daemon, t, name, backup, die, fleet=False, twin_label='DupeCopyKin
               and _grep_log(t, 'Restarted the') == 0
               and _grep_log(t, 'Fetch cost of borrowing from Backup') == 0
               and not integ and winner not in ('Primary', 'Backup') and a_again == 0)
+    elif primary == 'split':
+        # soak r0072p: a plain split primary whose later volumes were still queued (their
+        # failing articles slow) waited for its video's size and never asked the unverified
+        # backup to lend; the 60 s keep ran out and the failover restarted it from its first
+        # byte. The queued volumes' exact sizes map the whole video now: the backup lends past
+        # the frontier while the download goes on, the primary finishes from its own join with
+        # nothing left for post-processing, nothing of it fetched twice and the backup's
+        # bytes within the budget
+        pp_work = (_grep_log(t, 'Not resuming direct unpack')
+                   + _grep_log(t, 'Keeping what direct unpack extracted')
+                   + _grep_log(t, 'still missing after stream repair')
+                   + _grep_log(t, 'recovering from duplicates before par-check')
+                   + _grep_log(t, 'Requesting par-check/repair for Primary')
+                   + _grep_log(t, 'Joining splitted file'))
+        ok = (integ and winner == 'Primary' and failed_over == 0 and pp_work == 0 and a_again == 0
+              and b_again <= b_again_ok and b_bytes <= b_budget and backup_unpacks == 0
+              and _grep_log(t, 'lent nothing within') == 0
+              and _grep_log(t, 'waits for the volumes still downloading') == 0
+              and _grep_log(t, 'Joined movie.mkv from') >= 1)
     elif flip and not FLIP_CONTINUE.get(name):
         # OPEN ITEM (flip-continue, docs/DROP_AS_FLEET.md): the primary's own container cannot
         # be rebuilt around the alt's bytes, so the release completes from the alt, whole;
@@ -6608,6 +6634,17 @@ def scenario_failcont_keepverified(daemon, t):
     ``alt``. The download is kept on the verified alt, which carries the extraction on: no
     failover, no wait for an unverified borrow to run out, nothing fetched twice (soak r0045)."""
     return _failcont(daemon, t, 'failcont_keepverified', 'alt', 0.50, fleet=True, keep_pick=True)
+
+
+def scenario_failcont_splitheads(daemon, t):
+    """Soak r0072p: a plain split primary (movie.mkv.001 ...) in a fleet dies at 46.5% of its
+    data, every volume's first article in (their exact sizes known), its failing articles slow
+    (each "not found" takes 3 s), so its later volumes stay queued. Its only backup, a stored
+    alt labelled ``container`` (video not verified), must lend past the frontier while those
+    volumes are queued: before, the set waited for its video's size, no borrow was tried, the
+    60 s keep ran out and the failover fetched the release again from its first byte."""
+    return _failcont(daemon, t, 'failcont_splitheads', 'container', 0.465, fleet=True, primary='split',
+                     heads_kept=True)
 
 
 def scenario_failcont_keepheads(daemon, t):
@@ -21037,6 +21074,7 @@ SCENARIOS = {
     'failcont_splicetwin': scenario_failcont_splicetwin,
     'failcont_keepverified': scenario_failcont_keepverified,
     'failcont_keepheads': scenario_failcont_keepheads,
+    'failcont_splitheads': scenario_failcont_splitheads,
     'failcont_heldends': scenario_failcont_heldends,
     'failcont_heldlive': scenario_failcont_heldlive,
     'failcont_lentonce': scenario_failcont_lentonce,
@@ -21685,6 +21723,7 @@ SCENARIO_OPTIONS = {
     'failcont_splicetwin': PROD_OPTIONS + ['DownloadRate=4000'],
     'failcont_keepverified': PROD_OPTIONS + ['DownloadRate=4000'],
     'failcont_keepheads': PROD_OPTIONS + ['DownloadRate=4000'],
+    'failcont_splitheads': PROD_OPTIONS + ['DownloadRate=4000'],
     'failcont_heldends': PROD_OPTIONS + ['DownloadRate=4000'],
     'failcont_heldlive': PROD_OPTIONS + ['DownloadRate=4000'],
     'failcont_lentonce': PROD_OPTIONS + ['DownloadRate=4000'],
@@ -21790,14 +21829,14 @@ def _promote_fallback(options, mode):
 FALLBACK_MODE_BOUND = {'livegate', 'streamrestartcredit', 'wholefilerestart', 'wholefilestale'}
 # scenarios that read nserv's request log (nserv.log)
 CAPTURE_REQUESTS = {'crcbadonce', 'crcbadtwoserver', 'crcbadpasses', 'repost', 'slowtwin', 'repairbudget', 'repairbudgettwin', 'repairbudgetsplit', 'repairbudgetsamesize', 'diskfullrestart', 'cachecommitfull', 'interdirbudget', 'interdirbudgetprio', 'altfetchonce', 'wholefileproofcost', 'dropnzbdir', 'fleetstaysqueued', 'fleetprimaryfirst', 'forecastwholefirst', 'mapcostskip'} | {
-    'failcont_twin25', 'failcont_twin50', 'failcont_twin90', 'failcont_alt25', 'failcont_alt50', 'failcont_altlive', 'failcont_alt90', 'failcont_aes25', 'failcont_aes50', 'failcont_aes90', 'failcont_compressed', 'failcont_othervideo', 'failcont_twinlabel', 'failcont_fleettwin', 'failcont_fleetalt', 'failcont_fleetaes', 'failcont_aestwin', 'failcont_aesalt', 'failcont_rar5m3', 'failcont_rar5m3aes', 'failcont_rar5m3other', 'failcont_lzma2', 'failcont_lzma2aes', 'failcont_norestart', 'weakswitchalt', 'weakswitchtwin', 'weakswitchaes', 'weakswitchm3', 'failcont_aescontainer', 'failcont_alt25busy'} | {'failcont_paesstore', 'failcont_paesm3', 'failcont_paesm3damaged', 'failcont_hpstore', 'failcont_m3store', 'failcont_rar4last', 'failcont_splicetwin', 'failcont_keepverified', 'failcont_keepheads', 'failcont_heldends', 'failcont_heldlive', 'failcont_lentonce', 'failcont_splicepast', 'failcont_splicepastnp'}
+    'failcont_twin25', 'failcont_twin50', 'failcont_twin90', 'failcont_alt25', 'failcont_alt50', 'failcont_altlive', 'failcont_alt90', 'failcont_aes25', 'failcont_aes50', 'failcont_aes90', 'failcont_compressed', 'failcont_othervideo', 'failcont_twinlabel', 'failcont_fleettwin', 'failcont_fleetalt', 'failcont_fleetaes', 'failcont_aestwin', 'failcont_aesalt', 'failcont_rar5m3', 'failcont_rar5m3aes', 'failcont_rar5m3other', 'failcont_lzma2', 'failcont_lzma2aes', 'failcont_norestart', 'weakswitchalt', 'weakswitchtwin', 'weakswitchaes', 'weakswitchm3', 'failcont_aescontainer', 'failcont_alt25busy'} | {'failcont_paesstore', 'failcont_paesm3', 'failcont_paesm3damaged', 'failcont_hpstore', 'failcont_m3store', 'failcont_rar4last', 'failcont_splicetwin', 'failcont_keepverified', 'failcont_keepheads', 'failcont_heldends', 'failcont_heldlive', 'failcont_lentonce', 'failcont_splicepast', 'failcont_splicepastnp', 'failcont_splitheads'}
 # extra nserv arguments per scenario (-w: response latency in ms)
 SCENARIO_NSERV_ARGS = {'slowtwin': ['-x', '2000'], 'diskfullrestart': ['-w', '300'], 'cachecommitfull': ['-w', '100'], 'interdirbudget': ['-w', '2000'], 'interdirbudgetprio': ['-w', '2000'], 'streamtimeoutwrites': ['-w', '800'], 'fleetslowprobe': ['-x', '2000'], 'fleetprobespeed': ['-w', '300'], 'fleetprobebusy': ['-w', '300'], 'fleetprobehealthfail': ['-w', '800'], 'finaldeletemidway': ['-w', '300'], 'finaldeleterestart': ['-w', '300'], 'restartmidway': ['-w', '300'], 'xpacklatency': ['-w', '1000'], 'xpack7zmanyvols': ['-w', '300'], 'xpackrarmanyvols': ['-w', '300'], 'deadpickprobe': ['-w', '500'], 'deadpickafterreload': ['-w', '500'],
                        'deadpickpartial': ['-w', '100'], 'deadpickstray': ['-w', '500'], 'forcefailover': ['-w', '500'], 'copybackup': ['-w', '500'], 'copyoffailed': ['-w', '500'], 'deaddownloadstray2': ['-w', '300'], 'deaddownloadrestart': ['-w', '300'], 'deadbackupsonly': ['-w', '500'], 'backuporder': ['-w', '500'], 'deaddownloadlate': ['-w', '300'], 'deadpickservers': ['-w', '200'],
                        'deadpickfewservers': ['-w', '200'],
                        # a missing article answers late, so the dead volumes fail one after another and later
                        # repair runs find them, as on 6790 (XB: one dead volume every 10-15 s, each borrowed by its own run)
-                       'failcont_aescontainer': ['-x', '15000']}
+                       'failcont_aescontainer': ['-x', '15000'], 'failcont_splitheads': ['-x', '3000']}
 
 # extra news servers behind the same nserv: (servers answering, unreachable
 # optional servers); Server1 counts among the answering ones

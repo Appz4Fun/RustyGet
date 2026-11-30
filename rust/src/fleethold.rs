@@ -1182,6 +1182,7 @@ mod host {
         crate::frontiercut::forget(nzb.id);
         // its compressed restarts too: their scratch files are not kept while it is parked
         crate::restartlend::forget(nzb.id);
+        crate::streamrepair::forget_live_decompressed(nzb.id);
         // a copy already held (failed over a moment ago: its last articles in
         // flight still report) is not failed over again: that would release a
         // second copy

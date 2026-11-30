@@ -2386,6 +2386,12 @@ impl NzbgetRsStreamRepairCtrl {
         let queued: Vec<Vec<u8>> = self.queued_data_files(q).into_iter().map(|(n, _)| n).collect();
         session.set_queued_members(&queued, &mut emit_msg);
         session.set_whole_proof(splice);
+        // Every file arrived: a held copy whose decoder cannot restart is decompressed in this
+        // live pass rather than after the download (zero post-processing work).
+        session.set_live_decompress(
+            self.live_mode && opts.allow_decompress_opt && !splice && dead_nzb_id.is_some()
+                && pending_data_files == Some(0),
+        );
         if let Some(id) = splice_id {
             session.set_splice_owner(id);
         }
@@ -2826,8 +2832,8 @@ impl NzbgetRsStreamRepairCtrl {
             }
             // A donor whose video was checked while dead volumes waited for it: the queue
             // stops keeping the download for it once it fails the check in a few runs. Live
-            // repair never decompresses, so a donor holding its video compressed cannot lend
-            // live and counts as one that failed it.
+            // repair decompresses only once every file arrived, so before that a donor holding
+            // its video compressed cannot lend live and counts as one that failed it.
             let identity = session
                 .donor_identity()
                 .or_else(|| (self.live_mode && session.donor_compressed()).then_some(false));
@@ -3661,11 +3667,19 @@ impl NzbgetRsStreamRepairCtrl {
                         .map(|(_, k, _, _)| k)
                 };
                 let later = member_names.iter().any(|n| same_set(&n).is_some_and(|k| k > number));
+                let disk_len = |n: &[u8]| {
+                    std::fs::metadata(crate::cleanup::bytes_to_path_buf(&path(n))).ok().map(|m| m.len())
+                };
+                // (lengths on disk: the one zipfast rebuilds the tail against)
+                // (never shorter than its posted size: a middle volume whose tail was never
+                // written is as long as the first)
+                let own_len = disk_len(&t.filename)
+                    .map(|len| len.max(u64::try_from(t.decoded_file_size).unwrap_or(0)));
                 let shorter = member_names
                     .iter()
                     .filter(|n| same_set(n).is_some_and(|k| k < number))
-                    .filter_map(|n| std::fs::metadata(crate::cleanup::bytes_to_path_buf(&path(n))).ok())
-                    .any(|m| i64::try_from(m.len()).is_ok_and(|len| len > t.decoded_file_size));
+                    .filter_map(|n| disk_len(n))
+                    .any(|len| own_len.is_some_and(|own| len > own));
                 let last_volume = !later
                     && shorter
                     && *all_arrived.get_or_insert_with(|| self.pending_data_files(q).0 == Some(0));

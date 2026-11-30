@@ -11070,6 +11070,10 @@ struct DonorMapMemo {
     /// Sets whose payload map was stopped at what lending could save then (the savings, see
     /// [`ContentMapper`]'s callers in `process_donor`): not read again for as much or less.
     costly: std::collections::HashMap<(i32, Vec<u8>), i64>,
+    /// (download, duplicate's set) pairs a live pass decompressed whole once, whatever came of
+    /// it: a later pass does not download the copy again (see
+    /// `CrossPackRepairSession::set_live_decompress`).
+    decompressed: std::collections::HashSet<(i32, (i32, Vec<u8>))>,
 }
 
 /// More than this many sets kept (every download together) and the memo starts over.
@@ -11156,6 +11160,12 @@ fn remember_lost_article(key: &(i32, Vec<u8>)) {
     memo.lost.insert(key.clone());
 }
 
+/// Forgets that download `nzb_id` decompressed its copies live (their kept outputs went with
+/// `restartlend::forget`): parked and released again, it decompresses them again.
+pub fn forget_live_decompressed(nzb_id: i32) {
+    donor_map_memo().decompressed.retain(|(owner, _)| *owner != nzb_id);
+}
+
 /// Forgets the maps kept of duplicate `nzb_id`: it left the queue, or came back to it to
 /// start over.
 pub fn forget_donor_maps(nzb_id: i32) {
@@ -11164,6 +11174,7 @@ pub fn forget_donor_maps(nzb_id: i32) {
     memo.maps.retain(|(id, _), _| *id != nzb_id);
     memo.lzma2.retain(|(id, _), _| *id != nzb_id);
     memo.costly.retain(|(id, _), _| *id != nzb_id);
+    memo.decompressed.retain(|(owner, (id, _))| *owner != nzb_id && *id != nzb_id);
 }
 
 /// The savings a payload map of the set was stopped at before (see [`remember_costly_map`]).
@@ -11208,6 +11219,8 @@ pub struct CrossPackRepairSession {
     repair_sets: Vec<RepairSetData>,
     target_files: DiskTargetFileSet,
     decompress_tried: std::collections::BTreeSet<(usize, Vec<u8>)>,
+    /// See [`Self::set_live_decompress`].
+    live_decompress: bool,
     tls_enabled: bool,
     /// Dead volumes whose inner bytes are borrowed into scratch files (see `deadvolume`).
     dead_fills: Vec<DeadFill>,
@@ -11536,6 +11549,7 @@ impl CrossPackRepairSession {
             repair_sets,
             target_files: DiskTargetFileSet::new(dest_dir),
             decompress_tried: std::collections::BTreeSet::new(),
+            live_decompress: false,
             tls_enabled,
             dead_fills,
             dead_nzb_id: dead_context.nzb_id.unwrap_or(0),
@@ -11804,6 +11818,14 @@ impl CrossPackRepairSession {
     /// restarted near its frontier, as for a dead tail.
     pub fn set_splice_owner(&mut self, nzb_id: i32) {
         self.splice_nzb_id = nzb_id;
+    }
+
+    /// A live pass after every file of the download arrived: its holes are final, so a copy
+    /// whose decoder cannot restart inside the member is decompressed from its start in this
+    /// pass, as post-processing would after the download, and lends its video's bytes before
+    /// the download ends (nothing is left to post-processing).
+    pub fn set_live_decompress(&mut self, on: bool) {
+        self.live_decompress = on;
     }
 
     fn restart_owner(&self) -> i32 {
@@ -12531,6 +12553,9 @@ impl CrossPackRepairSession {
         let mut restart_maps: Vec<Option<(ContentMap, RestartSource)>> = vec![None; donor_sets.len()];
         // sets whose restart failed on a read and is tried again: no verdict on the backup yet
         let mut restart_retry: Vec<bool> = vec![false; donor_sets.len()];
+        // sets whose restart was refused for good (no restart point inside the member): only
+        // decompressing them from their start lends (see [`Self::set_live_decompress`])
+        let mut restart_refused: Vec<bool> = vec![false; donor_sets.len()];
         // What lending could save at most (repair cost forecast): every hole a map can fill,
         // against what the download fetches instead.
         let lendable: i64 = self
@@ -12630,6 +12655,8 @@ impl CrossPackRepairSession {
                         if let Some(earlier) = earlier {
                             set_tried[set_index] = true;
                             set_compressed[set_index] = earlier.is_err();
+                            restart_refused[set_index] =
+                                earlier.as_ref().is_err_and(|why| crate::restartlend::starts_only_at_start(why));
                             if let Ok(r) = earlier {
                                 restart_maps[set_index] = self.restart_map(repair_set_idx, r);
                                 set_compressed[set_index] = restart_maps[set_index].is_none();
@@ -12934,13 +12961,30 @@ impl CrossPackRepairSession {
                                 crate::restartlend::transient(why)
                                     && !crate::restartlend::transient_gave_up(self.restart_owner(), &restart_key)
                             });
+                            restart_refused[set_index] = !restart_retry[set_index]
+                                && result.as_ref().is_err_and(|why| crate::restartlend::starts_only_at_start(why));
                             if !restart_retry[set_index] {
                                 crate::restartlend::keep(self.restart_owner(), &restart_key, result);
                             }
                             set_compressed[set_index] = restart_maps[set_index].is_none();
                         }
+                        // Live, once every file of the download arrived (its holes are final):
+                        // a copy whose decoder cannot restart is decompressed from its start
+                        // now, so nothing is left to post-processing (which would do the same
+                        // after the download ended).
+                        // (once per download and copy, whatever came of it: never downloaded
+                        // whole again by a later pass; never a copy labelled another video)
+                        let live_key = memo_key.as_ref().map(|k| (self.restart_owner(), k.clone()));
+                        let decompress_live = !allow_decompress
+                            && self.live_decompress
+                            && self.donor_restartable
+                            && restart_refused[set_index]
+                            && set_maps[set_index].is_none()
+                            && restart_maps[set_index].is_none()
+                            && live_key.as_ref().is_some_and(|k| !donor_map_memo().decompressed.contains(k));
+                        let decompress_now = allow_decompress || decompress_live;
                         let mut can_decompress =
-                            allow_decompress && ContentMapper::is_compressible_archive(donor_set);
+                            decompress_now && ContentMapper::is_compressible_archive(donor_set);
                         // Extracting it whole stops at its first missing article: one that a
                         // read of it found missing (this pass, or an earlier one) means the
                         // whole download would be for nothing (soak r0002: 40 and 47 MB of two
@@ -12974,15 +13018,43 @@ impl CrossPackRepairSession {
                             key.push(b'|');
                             key.extend_from_slice(first_donor_name);
                             if self.decompress_tried.insert((repair_set_idx, key)) {
-                                let none_sized = self.exec_decompress_repair(
+                                // live: a yield for a newly dead volume waits for it to finish
+                                // (as for a restart), so only a stop of the download ends it
+                                let held = env_cell.borrow().finishing_volume();
+                                if decompress_live {
+                                    env_cell.borrow_mut().set_finishing_volume(true);
+                                }
+                                let (none_sized, whole) = self.exec_decompress_repair(
                                     repair_set_idx,
                                     &donor_members,
                                     donor_set,
                                     donor_article_sizes,
                                     donor_info_name,
                                     donor_password,
+                                    decompress_live,
                                     &env_cell,
                                 );
+                                env_cell.borrow_mut().set_finishing_volume(held);
+                                // done once, whatever came of it, unless it was stopped
+                                if let (true, Some(k)) = (decompress_live, live_key.clone()) {
+                                    if !env_cell.borrow_mut().is_stopped() {
+                                        let mut memo = donor_map_memo();
+                                        if memo.decompressed.len() >= DONOR_MAP_MEMO_MAX {
+                                            memo.decompressed.clear();
+                                        }
+                                        memo.decompressed.insert(k);
+                                    }
+                                }
+                                // Live: the decompressed video is kept like a restart's output
+                                // and lent through the same map below (dead volumes too), by
+                                // this pass and every later one, never downloaded again.
+                                if let Some(whole) = whole {
+                                    restart_maps[set_index] = self.restart_map(repair_set_idx, whole.clone());
+                                    set_compressed[set_index] = restart_maps[set_index].is_none();
+                                    if restart_maps[set_index].is_some() {
+                                        crate::restartlend::keep(self.restart_owner(), &restart_key, Ok(whole));
+                                    }
+                                }
                                 media_extracted_unsized |= none_sized
                                     && donor_media == Some(set_index)
                                     && target_media == Some(repair_set_idx);
@@ -13019,7 +13091,9 @@ impl CrossPackRepairSession {
                 // A restarted set's output is proven already: the whole member's CRC32 matched
                 // the download's own bytes before the restart with the decoded rest, so its video
                 // is the download's (a check of a dead-volume set, with none of the download's
-                // bytes around its holes, cannot tell more). A check that differs still refuses.
+                // bytes around its holes, cannot tell more). A copy decompressed whole (from 0)
+                // was checked against the download's video before it was kept, and its
+                // extraction checked the member's CRC32. A check that differs still refuses.
                 let check = match (check, &restart_maps[set_index]) {
                     (DonorCheck::Inconclusive, Some(_)) if self.repair_sets[repair_set_idx].want.is_none() => {
                         DonorCheck::Same
@@ -13147,6 +13221,8 @@ impl CrossPackRepairSession {
         }
         if let Some(media) = donor_media {
             // a restart to be tried again says nothing yet: a timeout is no mismatch
+            // (a copy decompressed live and checked has its identity: this counts only when no
+            // check ran, the copy failing to lend as before)
             self.donor_compressed = !allow_decompress && set_compressed[media] && !restart_retry[media];
         }
         self.rebuild_container_tails(&env_cell);
@@ -14658,6 +14734,9 @@ impl CrossPackRepairSession {
     /// Extracts the donor set and lends from its inner file. Returns true when the extraction
     /// finished and none of the extracted files has the inner file's size: the set does not
     /// hold that file. A failed or skipped extraction returns false, as it shows nothing.
+    /// With `keep` (live) the inner file, once its identity is confirmed, is not lent here:
+    /// it is moved out of the scratch folder and returned as a whole decoded output
+    /// ([`crate::restartlend::Restarted::whole`]) for the caller to lend and keep.
     #[allow(clippy::too_many_arguments)]
     fn exec_decompress_repair(
         &mut self,
@@ -14667,8 +14746,10 @@ impl CrossPackRepairSession {
         donor_article_sizes: &[Vec<i32>],
         donor_info_name: &[u8],
         donor_password: &[u8],
+        keep: bool,
         env_cell: &std::cell::RefCell<&mut dyn CrossPackDonorEnv>,
-    ) -> bool {
+    ) -> (bool, Option<std::sync::Arc<crate::restartlend::Restarted>>) {
+        let started = std::time::Instant::now();
         let set_name = &donor_members[donor_set.members[0] as usize].name;
         let mut main_volume: Option<&[u8]> = None;
         for &member_index in &donor_set.members {
@@ -14687,7 +14768,7 @@ impl CrossPackRepairSession {
             env_cell
                 .borrow_mut()
                 .emit_message_bytes(TargetMessageKind::Info, &msg);
-            return false;
+            return (false, None);
         };
 
         let mut temp_dir: Vec<u8>;
@@ -14720,7 +14801,7 @@ impl CrossPackRepairSession {
                 env_cell
                     .borrow_mut()
                     .emit_message_bytes(TargetMessageKind::Info, &msg);
-                return false;
+                return (false, None);
             }
             suffix += 1;
         }
@@ -14794,11 +14875,11 @@ impl CrossPackRepairSession {
             env_cell
                 .borrow_mut()
                 .emit_message_bytes(TargetMessageKind::Info, &msg);
-            return false;
+            return (false, None);
         }
 
         if env_cell.borrow_mut().is_stopped() {
-            return false;
+            return (false, None);
         }
         {
             let mut label = b"Decompressing duplicate ".to_vec();
@@ -14821,7 +14902,8 @@ impl CrossPackRepairSession {
         let can_extract = crate::unpack::can_extract_with_zipfast(archive_path);
         let extracted_ok = if can_extract {
             let pw_str = String::from_utf8_lossy(donor_password);
-            let mut never_cancel = || false;
+            // (stopping the download or the program stops it, live or after the download)
+            let mut never_cancel = || env_cell.borrow_mut().is_stopped();
             crate::unpack::extract_single_archive_with_zipfast_cancellable(
                 archive_path,
                 extract_dir,
@@ -14851,12 +14933,12 @@ impl CrossPackRepairSession {
             env_cell
                 .borrow_mut()
                 .emit_message_bytes(TargetMessageKind::Info, &msg);
-            return false;
+            return (false, None);
         }
 
         let (target_inner_size, target_inner_name) = {
             let Some(map) = &self.repair_sets[repair_set_idx].map else {
-                return false;
+                return (false, None);
             };
             (map.inner_size(), map.inner_name_bytes().to_vec())
         };
@@ -14878,7 +14960,7 @@ impl CrossPackRepairSession {
                 .borrow_mut()
                 .emit_message_bytes(TargetMessageKind::Info, &msg);
             // Every extracted file was seen and none has the inner file's size.
-            return walked_all;
+            return (walked_all, None);
         }
 
         let Ok(inner_file) = std::fs::File::open(crate::fsops::path(&inner_path_bytes)) else {
@@ -14890,7 +14972,7 @@ impl CrossPackRepairSession {
             env_cell
                 .borrow_mut()
                 .emit_message_bytes(TargetMessageKind::Info, &msg);
-            return false;
+            return (false, None);
         };
         let inner_size = file_size_bytes(&inner_path_bytes);
         let donor_source = DiskContentSource::new(inner_file, inner_size);
@@ -14920,7 +15002,40 @@ impl CrossPackRepairSession {
             env_cell
                 .borrow_mut()
                 .emit_message_bytes(TargetMessageKind::Info, &msg);
-            return false;
+            return (false, None);
+        }
+
+        if keep {
+            drop(donor_source);
+            // out of the scratch folder (removed as this returns), named as a restart's output
+            let dest = crate::restartlend::scratch_path(crate::fsops::path(&self.dest_dir));
+            let kept = std::fs::rename(crate::fsops::path(&inner_path_bytes), &dest).ok().map(|()| dest);
+            let whole = kept.and_then(|path| {
+                crate::restartlend::Restarted::whole(
+                    path,
+                    u64::try_from(inner_size).unwrap_or(0),
+                    u64::try_from(total_bytes).unwrap_or(0),
+                    started.elapsed(),
+                )
+                .ok()
+            });
+            let mut msg = b"Decompressed ".to_vec();
+            msg.extend_from_slice(set_name);
+            msg.extend_from_slice(b" of duplicate ");
+            msg.extend_from_slice(donor_info_name);
+            match &whole {
+                Some(_) => msg.extend_from_slice(
+                    format!(
+                        " whole for {} while the download ends: read {:.1} MB of it, kept for the live repair",
+                        String::from_utf8_lossy(&target_inner_name),
+                        total_bytes as f64 / 1e6
+                    )
+                    .as_bytes(),
+                ),
+                None => msg.extend_from_slice(b": its output could not be kept"),
+            }
+            env_cell.borrow_mut().emit_message_bytes(TargetMessageKind::Info, &msg);
+            return (false, whole.map(std::sync::Arc::new));
         }
 
         let donor_info_str = String::from_utf8_lossy(donor_info_name);
@@ -14952,7 +15067,7 @@ impl CrossPackRepairSession {
                 .borrow_mut()
                 .emit_message_bytes(TargetMessageKind::Info, &msg);
         }
-        false
+        (false, None)
     }
 }
 

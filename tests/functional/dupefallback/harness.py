@@ -5594,7 +5594,7 @@ def _log_text(t):
 
 def _failcont(daemon, t, name, backup, die, fleet=False, twin_label='DupeCopyKind', need_live=False,
               primary='store', blocker=False, twin_finishes=False, keep_pick=False, heads_kept=False, damaged_backup=False,
-              held_ends=False, lent_once=False, splice_past=False):
+              held_ends=False, lent_once=False, splice_past=False, held_live=False):
     """The ultimate goal (extract while downloading, 2026-11-25): a stored rar
     set of movie.mkv extracts while it downloads, and the primary dies at
     ``die`` (a fraction of its data: every article from there on is gone). Its
@@ -5684,6 +5684,7 @@ def _failcont(daemon, t, name, backup, die, fleet=False, twin_label='DupeCopyKin
     tag += 'ue%d' % int(die * 100) if held_ends else ''
     tag += 'o' if lent_once else ''
     tag += 'j' if splice_past else ''
+    tag += 'z' if held_live else ''
     password = 'fleet-pw 9' if backup == 'aes' else None
     primary_password = 'prim-pw 3' if primary in ('aes', 'paes') else None
     if backup == 'aestwin':
@@ -5983,6 +5984,27 @@ def _failcont(daemon, t, name, backup, die, fleet=False, twin_label='DupeCopyKin
             # borrow made the data whole, zipfast rebuilt the block (its data CRC from the
             # volume), so extraction read through it and the splice starts at the dead volume
             ok = ok and _grep_log(t, 'Rebuilt the end block of Show.part14.rar') >= 1
+    elif held_live:
+        # a held copy whose coder cannot restart (7z BZip2): decompressed once, by the live
+        # pass that runs as the primary's last file arrives, so the primary finishes from its own extraction with nothing left for
+        # post-processing (no par repair, no unpack, no decompression of the copy after the
+        # download) and no failover
+        pp_work = (_grep_log(t, 'Checking pars for Primary') + _grep_log(t, 'Not resuming direct unpack')
+                   + _grep_log(t, 'Keeping what direct unpack extracted')
+                   + _grep_log(t, 'still missing after stream repair')
+                   + _grep_log(t, 'recovering from duplicates before par-check')
+                   + _grep_log(t, 'Requesting par-check/repair for Primary'))
+        ok = (integ and winner == 'Primary' and failed_over == 0 and pp_work == 0 and a_again == 0
+              # decompressed once, its output kept for every later pass: none of the copy's
+              # articles fetched twice
+              and _grep_log(t, 'of duplicate Backup whole for movie.mkv while the download ends') == 1
+              and b_again == 0
+              and _grep_log(t, 'no restart point inside it') >= 1
+              and _grep_log(t, 'Skipping par-check for Primary: direct unpack verified') >= 1)
+        # live: lent before the primary's direct unpack finished, which post-processing waits for
+        log = _log_text(t)
+        lent_at = log.find('of duplicate Backup whole for movie.mkv while the download ends')
+        ok = ok and 0 <= lent_at < log.find('Direct unpack for Primary successful')
     elif backup in ('compressed', 'norestart'):
         ok = (integ and winner == 'Backup' and failed_over == 1 and
               _grep_log(t, 'cannot continue the extraction of Primary') >= 1)
@@ -6403,6 +6425,17 @@ def scenario_failcont_heldends(daemon, t):
     keep timer outlasts the primary's download. A copy that cannot restart is not failed over
     to at all (it is decompressed for the primary after the download)."""
     return _failcont(daemon, t, 'failcont_heldends', 'compressed', 0.95, fleet=True, held_ends=True)
+
+
+def scenario_failcont_heldlive(daemon, t):
+    """A fleet's primary, its data lost past 95 %, with one held copy: the same movie in a 7z
+    BZip2 set, whose coder has no restart point inside the member. The live pass that runs as
+    the primary's last file arrives (its holes final) decompresses the copy and lends the
+    primary's holes by the video's bytes, so the primary's own extraction finishes live: nothing is decompressed, repaired or unpacked after the
+    download, and there is no failover. The copy is still read whole from its start: OPEN
+    ITEM (zipfast), a BZip2 restart at a block boundary near the frontier would read only what
+    lies past it."""
+    return _failcont(daemon, t, 'failcont_heldlive', 'norestart', 0.95, fleet=True, held_live=True)
 
 
 def scenario_failcont_compressed(daemon, t):
@@ -20145,6 +20178,7 @@ SCENARIOS = {
     'failcont_keepverified': scenario_failcont_keepverified,
     'failcont_keepheads': scenario_failcont_keepheads,
     'failcont_heldends': scenario_failcont_heldends,
+    'failcont_heldlive': scenario_failcont_heldlive,
     'failcont_lentonce': scenario_failcont_lentonce,
     'failcont_splicepast': scenario_failcont_splicepast,
     'failcont_splicepastnp': scenario_failcont_splicepastnp,
@@ -20251,6 +20285,7 @@ SCENARIO_ENV = {
     'persistdeadprimary': {'RUSTYGET_PERSISTENT_UNPACK': '1'},
     'failcont_splicepast': {'RUSTYGET_PERSISTENT_UNPACK': '1'},
     'failcont_heldends': {'RUSTYGET_PERSISTENT_UNPACK': '1'},
+    'failcont_heldlive': {'RUSTYGET_PERSISTENT_UNPACK': '1'},
     # a body cache too small for any article: the released copy finds nothing it lent there
     'failcont_lentonce': {'RUSTYGET_TEST_BODY_CACHE_BYTES': '1'},
     'failcont_splicepastnp': {'RUSTYGET_PERSISTENT_UNPACK': '0'},
@@ -20778,6 +20813,7 @@ SCENARIO_OPTIONS = {
     'failcont_keepverified': PROD_OPTIONS + ['DownloadRate=4000'],
     'failcont_keepheads': PROD_OPTIONS + ['DownloadRate=4000'],
     'failcont_heldends': PROD_OPTIONS + ['DownloadRate=4000'],
+    'failcont_heldlive': PROD_OPTIONS + ['DownloadRate=4000'],
     'failcont_lentonce': PROD_OPTIONS + ['DownloadRate=4000'],
     'failcont_splicepast': PROD_OPTIONS + ['DownloadRate=4000', 'DupeStreamTimeout=5'],
     'failcont_splicepastnp': PROD_OPTIONS + ['DownloadRate=4000', 'DupeStreamTimeout=5'],
@@ -20873,7 +20909,7 @@ def _promote_fallback(options, mode):
 FALLBACK_MODE_BOUND = {'livegate', 'streamrestartcredit', 'wholefilerestart', 'wholefilestale'}
 # scenarios that read nserv's request log (nserv.log)
 CAPTURE_REQUESTS = {'repost', 'repairbudget', 'repairbudgettwin', 'repairbudgetsplit', 'repairbudgetsamesize', 'diskfullrestart', 'cachecommitfull', 'interdirbudget', 'interdirbudgetprio', 'altfetchonce', 'wholefileproofcost', 'dropnzbdir', 'fleetstaysqueued', 'fleetprimaryfirst', 'forecastwholefirst', 'mapcostskip'} | {
-    'failcont_twin25', 'failcont_twin50', 'failcont_twin90', 'failcont_alt25', 'failcont_alt50', 'failcont_altlive', 'failcont_alt90', 'failcont_aes25', 'failcont_aes50', 'failcont_aes90', 'failcont_compressed', 'failcont_othervideo', 'failcont_twinlabel', 'failcont_fleettwin', 'failcont_fleetalt', 'failcont_fleetaes', 'failcont_aestwin', 'failcont_aesalt', 'failcont_rar5m3', 'failcont_rar5m3aes', 'failcont_rar5m3other', 'failcont_lzma2', 'failcont_lzma2aes', 'failcont_norestart', 'weakswitchalt', 'weakswitchtwin', 'weakswitchaes', 'weakswitchm3', 'failcont_aescontainer', 'failcont_alt25busy'} | {'failcont_paesstore', 'failcont_paesm3', 'failcont_paesm3damaged', 'failcont_hpstore', 'failcont_m3store', 'failcont_rar4last', 'failcont_splicetwin', 'failcont_keepverified', 'failcont_keepheads', 'failcont_heldends', 'failcont_lentonce', 'failcont_splicepast', 'failcont_splicepastnp'}
+    'failcont_twin25', 'failcont_twin50', 'failcont_twin90', 'failcont_alt25', 'failcont_alt50', 'failcont_altlive', 'failcont_alt90', 'failcont_aes25', 'failcont_aes50', 'failcont_aes90', 'failcont_compressed', 'failcont_othervideo', 'failcont_twinlabel', 'failcont_fleettwin', 'failcont_fleetalt', 'failcont_fleetaes', 'failcont_aestwin', 'failcont_aesalt', 'failcont_rar5m3', 'failcont_rar5m3aes', 'failcont_rar5m3other', 'failcont_lzma2', 'failcont_lzma2aes', 'failcont_norestart', 'weakswitchalt', 'weakswitchtwin', 'weakswitchaes', 'weakswitchm3', 'failcont_aescontainer', 'failcont_alt25busy'} | {'failcont_paesstore', 'failcont_paesm3', 'failcont_paesm3damaged', 'failcont_hpstore', 'failcont_m3store', 'failcont_rar4last', 'failcont_splicetwin', 'failcont_keepverified', 'failcont_keepheads', 'failcont_heldends', 'failcont_heldlive', 'failcont_lentonce', 'failcont_splicepast', 'failcont_splicepastnp'}
 # extra nserv arguments per scenario (-w: response latency in ms)
 SCENARIO_NSERV_ARGS = {'diskfullrestart': ['-w', '300'], 'cachecommitfull': ['-w', '100'], 'interdirbudget': ['-w', '2000'], 'interdirbudgetprio': ['-w', '2000'], 'streamtimeoutwrites': ['-w', '800'], 'fleetslowprobe': ['-x', '2000'], 'fleetprobespeed': ['-w', '300'], 'fleetprobebusy': ['-w', '300'], 'fleetprobehealthfail': ['-w', '800'], 'finaldeletemidway': ['-w', '300'], 'finaldeleterestart': ['-w', '300'], 'restartmidway': ['-w', '300'], 'xpacklatency': ['-w', '1000'], 'xpack7zmanyvols': ['-w', '300'], 'xpackrarmanyvols': ['-w', '300'], 'deadpickprobe': ['-w', '500'], 'deadpickafterreload': ['-w', '500'],
                        'deadpickpartial': ['-w', '100'], 'deadpickstray': ['-w', '500'], 'forcefailover': ['-w', '500'], 'copybackup': ['-w', '500'], 'copyoffailed': ['-w', '500'], 'deaddownloadstray2': ['-w', '300'], 'deaddownloadrestart': ['-w', '300'], 'deadbackupsonly': ['-w', '500'], 'backuporder': ['-w', '500'], 'deaddownloadlate': ['-w', '300'], 'deadpickservers': ['-w', '200'],

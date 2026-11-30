@@ -757,6 +757,7 @@ fn note_cannot_continue(
     // failing over ends a frontier cut (`frontiercut`): the download fetches its own articles
     // again if it is ever released
     crate::frontiercut::forget(nzb.id);
+    crate::streamrepair::forget_live_decompressed(nzb.id);
     if nzb.direct_unpack_status != DirectUnpackStatus::Running {
         crate::restartlend::forget(nzb.id);
         return;

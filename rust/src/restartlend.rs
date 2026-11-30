@@ -101,6 +101,23 @@ impl Restarted {
     }
 }
 
+impl Restarted {
+    /// The member decompressed whole from its start (a backup that cannot restart inside it,
+    /// extracted by a live pass once the download's holes were final): kept like a restart's
+    /// output, so every later borrow run lends from it and nothing is read again. The file at
+    /// `path` goes with the last holder.
+    pub fn whole(path: PathBuf, size: u64, fetched: u64, elapsed: Duration) -> std::io::Result<Self> {
+        let file = match File::open(&path) {
+            Ok(f) => f,
+            Err(e) => {
+                let _ = std::fs::remove_file(&path);
+                return Err(e);
+            }
+        };
+        Ok(Restarted { file: Mutex::new(file), path, from: 0, size, fetched, layer: "whole", window_checked: false, elapsed })
+    }
+}
+
 impl Drop for Restarted {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.path);
@@ -241,6 +258,15 @@ const PREFETCH_WINDOW: u64 = 16 << 20;
 /// false. The decoded output goes to a scratch file in `scratch_dir`.
 ///
 /// `Err` says why the backup cannot be restarted there, in words for the log.
+/// Why a backup whose member has no restart point inside it is refused ([`restart`]): only
+/// decompressing it from its start lends.
+const STARTS_ONLY_AT_START: &str = "restarts only at its start (no restart point inside it)";
+
+/// Whether [`restart`]'s refusal `why` is that its member restarts only at its start.
+pub fn starts_only_at_start(why: &str) -> bool {
+    why.ends_with(STARTS_ONLY_AT_START)
+}
+
 pub fn restart(
     backup: &mut Backup<'_>,
     size: u64,
@@ -263,9 +289,7 @@ pub fn restart(
             return Err("its member is stored: it lends by range, not by a restart".into());
         }
         other => {
-            return Err(format!(
-                "a {other:?} member restarts only at its start (no restart point inside it)"
-            ))
+            return Err(format!("a {other:?} member {STARTS_ONLY_AT_START}"))
         }
     }
     let member = &map.members[index];
@@ -394,7 +418,7 @@ pub fn restart(
     })
 }
 
-fn scratch_path(dir: &Path) -> PathBuf {
+pub(crate) fn scratch_path(dir: &Path) -> PathBuf {
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let n = NEXT.fetch_add(1, Ordering::Relaxed);

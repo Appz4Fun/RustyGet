@@ -4395,6 +4395,7 @@ impl NzbgetRsArticleDownloader {
                 std::ptr::null_mut(),
             );
             let missing_epoch = crate::articlefetcher::missing_epoch();
+            let bad_body_epoch = crate::articlefetcher::bad_body_epoch();
             let attempts = crate::nntprs_pool::AttemptLog::default();
             let fetch_opts = nntp_rs::FetchOptions {
                 cancel: Some(self.cancel.clone()),
@@ -4448,6 +4449,17 @@ impl NzbgetRsArticleDownloader {
             };
             let recs = attempts.take();
             self.log_attempts(w, host, shared, &recs, &mut noted_backbones);
+            // a body that did not decode: stream repair and the dupe fetches
+            // do not ask that server for this article again
+            crate::articlefetcher::note_bad_bodies(
+                shared,
+                &recs,
+                cstr::until_nul(&message_id),
+                bad_body_epoch,
+                b"",
+                b"; repair fetches will not ask it again",
+                |l| host.log(MK_DETAIL, l),
+            );
             let d = match got {
                 Ok(d) => {
                     // the body is read: from here on it is decoded and written,

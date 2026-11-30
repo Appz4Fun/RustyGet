@@ -3815,6 +3815,8 @@ impl NzbgetRsServerPool {
         crate::log::log_active_bytes(3, b"Server config has been changed");
         // An article missing on the old set of servers may exist on the new one.
         crate::articlefetcher::forget_missing_everywhere();
+        // A server id may name another server now.
+        crate::articlefetcher::forget_bad_bodies();
         self.init_connections();
         self.close_unused_connections();
         #[cfg(unix)]
@@ -4009,6 +4011,7 @@ pub(crate) fn install_server_pool() -> Arc<NzbgetRsServerPool> {
     // A new pool (start-up or a config reload) may hold servers that have
     // articles the old one lacked.
     crate::articlefetcher::forget_missing_everywhere();
+    crate::articlefetcher::forget_bad_bodies();
     if let Ok(mut g) = ACTIVE_SERVER_POOL.write() {
         *g = Some(Arc::downgrade(&arc));
     }

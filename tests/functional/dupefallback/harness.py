@@ -814,6 +814,83 @@ class CorruptingNntpProxy:
             pass
 
 
+class OneArticleCrcBadProxy(CorruptingNntpProxy):
+    """A news server in front of nserv whose copy of the articles with
+    ``marker`` in their message-id fails its CRC check: one byte inside the
+    yEnc data of each such BODY reply is changed, the declared crc32 kept
+    (soak r0075p: "article did not decode: CrcError"). Unlike
+    CorruptingNntpProxy, the reply is picked by its own status line
+    ("222 0 <message-id>"), so pipelined requests on one connection never
+    corrupt a neighbouring article. ``requests`` counts the BODY/ARTICLE
+    requests for those articles; ``corrupted`` the replies served bad."""
+
+    def __init__(self, listen_port, upstream_port, marker):
+        self.requests = 0
+        super().__init__(listen_port, upstream_port, marker)
+
+    def _requests(self, client, upstream, state):
+        pending = b''
+        try:
+            while True:
+                data = client.recv(65536)
+                if not data:
+                    break
+                pending += data
+                *lines, pending = pending.split(b'\r\n')
+                for line in lines:
+                    if line.startswith((b'BODY <', b'ARTICLE <')) and self.marker in line:
+                        self.requests += 1
+                upstream.sendall(data)
+        except OSError:
+            pass
+
+    def _scan(self, buf):
+        """(bytes ready to send, bytes to keep for the next read)."""
+        out = b''
+        while True:
+            start = buf.find(b'222 0 <')
+            if start < 0:
+                # keep back only the start of a status line cut off by the read
+                # (never the end of a reply: the client waits for it)
+                cut = buf.rfind(b'\n') + 1
+                if cut < len(buf) and b'222 0 <'.startswith(buf[cut:]):
+                    return out + buf[:cut], buf[cut:]
+                return out + buf, b''
+            line_end = buf.find(b'\r\n', start)
+            if line_end < 0:
+                return out + buf[:start], buf[start:]
+            if self.marker not in buf[start:line_end]:
+                out += buf[:line_end]
+                buf = buf[line_end:]
+                continue
+            head = buf.find(b'=ypart', line_end)
+            ypart_end = buf.find(b'\r\n', head) if head >= 0 else -1
+            if ypart_end < 0 or len(buf) < ypart_end + 600:
+                return out + buf[:start], buf[start:]
+            pos = ypart_end + 300
+            while buf[pos] in b'\r\n=.' or (buf[pos] + 1) % 256 in b'\r\n=.\0':
+                pos += 1
+            buf = buf[:pos] + bytes([(buf[pos] + 1) % 256]) + buf[pos + 1:]
+            self.corrupted += 1
+            out += buf[:pos + 1]
+            buf = buf[pos + 1:]
+
+    def _responses(self, upstream, client, state):
+        buf = b''
+        try:
+            while True:
+                data = upstream.recv(65536)
+                if not data:
+                    break
+                ready, buf = self._scan(buf + data)
+                if ready:
+                    client.sendall(ready)
+            if buf:
+                client.sendall(buf)
+        except OSError:
+            pass
+
+
 class RewritingNntpProxy:
     """A news server in front of nserv that rewrites ``old`` to ``new`` in
     its replies (same length): a provider that says "451" for a missing
@@ -8176,6 +8253,115 @@ def scenario_xpacklatency(daemon, t):
     integ = _verify_output(t, data, '.mkv', dirs=(('main', 'dst'), ('main', 'inter')))
     return ('xpacklatency', integ and h['Status'].startswith('SUCCESS'),
             'status=%s transient_logs=%d integrity=%s' % (h['Status'], retried, integ))
+
+
+def _crcbad_counts(daemon, t, label):
+    """(requests for the CRC-bad article that reached the bad server, replies
+    it served bad, BODY requests for it in nserv's log from every server,
+    "not asking it again" lines)."""
+    marker = SCENARIO_CORRUPT_PROXY[label][1]
+    asked = daemon.proxy.requests if daemon.proxy else -1
+    bad = daemon.proxy.corrupted if daemon.proxy else -1
+    served = len([m for m in re.findall(r'Received: (?:BODY|ARTICLE) <([^>]*)>',
+                                        t.read_file('nserv.log').decode(errors='replace'))
+                  if marker in m])
+    return asked, bad, served, _grep_log(t, 'gave an undecodable body for')
+
+
+def _crcbad_bare(daemon, t, label, tag):
+    """A bare movie that loses two articles, and an alt of it: the same movie in
+    stored RAR volumes (1 MB, another container). The alt's second volume
+    begins with the CRC-bad article (its RAR header, which cross-packing reads
+    to map the volume; soak r0075p's was one too). Returns the history entry,
+    the movie's integrity and the post-processing repair lines."""
+    size, seg = 3_000_000, 250_000
+    data = _payload(size, 4502)
+    pp = _place_copy(t, tag + 'A', data, 'movie.mkv')
+    members = []
+    for i, vol in enumerate(generators.rar3_store_volumes('movie.mkv', data, 1_000_000), 1):
+        rel = '%sB/rel.part%02d.rar' % (tag, i)
+        t.write_file(os.path.join('data', rel), vol)
+        members.append((rel, 'Rel.part%02d.rar' % i, len(vol), 300_000, set()))
+    api = daemon.wait_ready()
+    daemon.append(api, 'Don' + tag, build_multi_nzb(members), True, tag + '-key', 50)
+    daemon.append(api, 'Rel' + tag, build_nzb(pp, 'movie.mkv', size, seg, {4, 7}), False, tag + '-key', 100)
+    h = daemon.wait_history(api, 'Rel' + tag, timeout=300)
+    repaired = _grep_log(t, 'Repairing') + _grep_log(t, 'repair needed')
+    integ = _verify_output(t, data, '.mkv', dirs=(('main', 'dst'), ('main', 'inter')))
+    return h, integ, repaired
+
+
+def scenario_crcbadonce(daemon, t):
+    """Soak r0075p: a donor article whose only copy fails its CRC check (one
+    byte changed, crc32 as declared; the one news server has it, nothing else
+    does) was asked for again and again: four times per stream-repair pass
+    (the bad body counted as a passing error, retried after 1, 2 and 3 s),
+    and again on every later pass. A body that did not decode is final on its
+    server, and the server is not asked for that article again. The donor is
+    an alt (see _crcbad_bare); the bad article is its second volume's RAR
+    header. One hole lies in that volume, so the repair cannot finish: the
+    release ends FAILURE/HEALTH as it did before the fix, with no
+    post-processing repair (it has no par2 files). The bad article must be
+    asked for exactly once, and the server noted once as not asked again."""
+    h, integ, repaired = _crcbad_bare(daemon, t, 'crcbadonce', 'cb')
+    asked, bad, served, noted = _crcbad_counts(daemon, t, 'crcbadonce')
+    ok = (asked == 1 and served == 1 and bad == 1 and noted == 1
+          and h['Status'] == 'FAILURE/HEALTH' and repaired == 0)
+    return ('crcbadonce', ok,
+            'status=%s asked=%d served_bad=%d nserv_bodies=%d not_asking_again_logs=%d pp_repair_logs=%d '
+            'integrity=%s' % (h['Status'], asked, bad, served, noted, repaired, integ))
+
+
+def scenario_crcbadtwoserver(daemon, t):
+    """crcbadonce with a second news server (level 1, a backup) that has a good
+    copy of the bad article: the repair takes it from there and the movie comes
+    out whole (SUCCESS, no post-processing repair). Only the bad server is
+    skipped: it is asked for the article once, and the backup serves it."""
+    h, integ, repaired = _crcbad_bare(daemon, t, 'crcbadtwoserver', 'c2')
+    asked, bad, served, noted = _crcbad_counts(daemon, t, 'crcbadtwoserver')
+    # nserv sees the bad server's request (through the proxy) and the backup's
+    good_copies = served - asked
+    ok = (asked == 1 and bad == 1 and noted == 1 and good_copies >= 1
+          and integ and h['Status'].startswith('SUCCESS') and repaired == 0)
+    return ('crcbadtwoserver', ok,
+            'status=%s asked_bad_server=%d served_bad=%d backup_bodies=%d not_asking_again_logs=%d '
+            'pp_repair_logs=%d integrity=%s' % (h['Status'], asked, bad, good_copies, noted, repaired, integ))
+
+
+def scenario_crcbadpasses(daemon, t):
+    """A CRC-bad donor article asked for by two repairs, one after the other.
+    Two releases of one movie (bare, each losing articles 2 and 3) are
+    downloaded in turn, each with the same alt on hand (the movie in 1 MB
+    stored RAR volumes: one donor NZB added for each, so the same
+    message-ids). Each repair maps the alt from every volume's first article;
+    the second volume's is CRC-bad on the one server. Both holes lie in the
+    alt's first volume, so both releases are repaired (SUCCESS, no
+    post-processing repair). Before, each repair asked for the bad article
+    four times; now the first asks once and the second skips it (the memo is
+    kept per article, for every download that asks)."""
+    size, seg = 3_000_000, 250_000
+    data = _payload(size, 4503)
+    donor = []
+    for i, vol in enumerate(generators.rar3_store_volumes('movie.mkv', data, 1_000_000), 1):
+        rel = 'cpB/rel.part%02d.rar' % i
+        t.write_file(os.path.join('data', rel), vol)
+        donor.append((rel, 'Rel.part%02d.rar' % i, len(vol), 300_000, set()))
+    api = daemon.wait_ready()
+    results = []
+    for n in (1, 2):
+        pp = _place_copy(t, 'cpA%d' % n, data, 'movie.mkv')
+        key = 'cp%d-key' % n
+        daemon.append(api, 'DonCp%d' % n, build_multi_nzb(donor), True, key, 50)
+        daemon.append(api, 'RelCp%d' % n, build_nzb(pp, 'movie.mkv', size, seg, {2, 3}), False, key, 100)
+        results.append(daemon.wait_history(api, 'RelCp%d' % n, timeout=300)['Status'])
+    asked, bad, served, noted = _crcbad_counts(daemon, t, 'crcbadpasses')
+    runs = _grep_log(t, 'Cross-packing repair of movie.mkv')
+    repaired = _grep_log(t, 'Repairing') + _grep_log(t, 'repair needed')
+    ok = (asked == 1 and served == 1 and bad == 1 and noted == 1 and runs >= 2
+          and all(r.startswith('SUCCESS') for r in results) and repaired == 0)
+    return ('crcbadpasses', ok,
+            'status=%s asked=%d served_bad=%d nserv_bodies=%d not_asking_again_logs=%d xpack_runs=%d '
+            'pp_repair_logs=%d' % ('+'.join(results), asked, bad, served, noted, runs, repaired))
 
 
 def scenario_xpackendhole_nodirect(daemon, t):
@@ -20621,6 +20807,9 @@ SCENARIOS = {
     'xpackextensionless': scenario_xpackextensionless,
     'xpackextensionlessneg': scenario_xpackextensionlessneg,
     'xpackcorrupt': scenario_xpackcorrupt,
+    'crcbadonce': scenario_crcbadonce,
+    'crcbadtwoserver': scenario_crcbadtwoserver,
+    'crcbadpasses': scenario_crcbadpasses,
     'xpackendhole_nodirect': scenario_xpackendhole_nodirect,
     'xpackdeadserver': scenario_xpackdeadserver,
     'wholefileunicode': scenario_wholefileunicode,
@@ -21239,6 +21428,9 @@ SCENARIO_OPTIONS = {
     'xpackextensionless': ['DupeArticleFallback=stream', 'ParCheck=auto'],
     'xpackextensionlessneg': ['DupeArticleFallback=stream', 'ParCheck=auto'],
     'xpackcorrupt': ['DupeArticleFallback=stream', 'ParCheck=auto', 'CrcCheck=no'],
+    'crcbadonce': ['DupeArticleFallback=stream', 'ParCheck=auto'],
+    'crcbadtwoserver': ['DupeArticleFallback=stream', 'ParCheck=auto'],
+    'crcbadpasses': ['DupeArticleFallback=stream', 'ParCheck=auto'],
     'xpackendhole_nodirect': ['DupeArticleFallback=stream', 'ParCheck=auto', 'DirectWrite=no'],
     # Server2 (preferred level 0, behind a FlakyNntpProxy) serves the download
     # and goes down for good at the first duplicate request; Server1 is the
@@ -21413,7 +21605,7 @@ def _promote_fallback(options, mode):
 # finished job is rightly not redone
 FALLBACK_MODE_BOUND = {'livegate', 'streamrestartcredit', 'wholefilerestart', 'wholefilestale'}
 # scenarios that read nserv's request log (nserv.log)
-CAPTURE_REQUESTS = {'repost', 'repairbudget', 'repairbudgettwin', 'repairbudgetsplit', 'repairbudgetsamesize', 'diskfullrestart', 'cachecommitfull', 'interdirbudget', 'interdirbudgetprio', 'altfetchonce', 'wholefileproofcost', 'dropnzbdir', 'fleetstaysqueued', 'fleetprimaryfirst', 'forecastwholefirst', 'mapcostskip'} | {
+CAPTURE_REQUESTS = {'crcbadonce', 'crcbadtwoserver', 'crcbadpasses', 'repost', 'repairbudget', 'repairbudgettwin', 'repairbudgetsplit', 'repairbudgetsamesize', 'diskfullrestart', 'cachecommitfull', 'interdirbudget', 'interdirbudgetprio', 'altfetchonce', 'wholefileproofcost', 'dropnzbdir', 'fleetstaysqueued', 'fleetprimaryfirst', 'forecastwholefirst', 'mapcostskip'} | {
     'failcont_twin25', 'failcont_twin50', 'failcont_twin90', 'failcont_alt25', 'failcont_alt50', 'failcont_altlive', 'failcont_alt90', 'failcont_aes25', 'failcont_aes50', 'failcont_aes90', 'failcont_compressed', 'failcont_othervideo', 'failcont_twinlabel', 'failcont_fleettwin', 'failcont_fleetalt', 'failcont_fleetaes', 'failcont_aestwin', 'failcont_aesalt', 'failcont_rar5m3', 'failcont_rar5m3aes', 'failcont_rar5m3other', 'failcont_lzma2', 'failcont_lzma2aes', 'failcont_norestart', 'weakswitchalt', 'weakswitchtwin', 'weakswitchaes', 'weakswitchm3', 'failcont_aescontainer', 'failcont_alt25busy'} | {'failcont_paesstore', 'failcont_paesm3', 'failcont_paesm3damaged', 'failcont_hpstore', 'failcont_m3store', 'failcont_rar4last', 'failcont_splicetwin', 'failcont_keepverified', 'failcont_keepheads', 'failcont_heldends', 'failcont_heldlive', 'failcont_lentonce', 'failcont_splicepast', 'failcont_splicepastnp'}
 # extra nserv arguments per scenario (-w: response latency in ms)
 SCENARIO_NSERV_ARGS = {'diskfullrestart': ['-w', '300'], 'cachecommitfull': ['-w', '100'], 'interdirbudget': ['-w', '2000'], 'interdirbudgetprio': ['-w', '2000'], 'streamtimeoutwrites': ['-w', '800'], 'fleetslowprobe': ['-x', '2000'], 'fleetprobespeed': ['-w', '300'], 'fleetprobebusy': ['-w', '300'], 'fleetprobehealthfail': ['-w', '800'], 'finaldeletemidway': ['-w', '300'], 'finaldeleterestart': ['-w', '300'], 'restartmidway': ['-w', '300'], 'xpacklatency': ['-w', '1000'], 'xpack7zmanyvols': ['-w', '300'], 'xpackrarmanyvols': ['-w', '300'], 'deadpickprobe': ['-w', '500'], 'deadpickafterreload': ['-w', '500'],
@@ -21435,8 +21627,11 @@ SCENARIO_GROUPED_SERVERS = {'streamgrouped': 2}
 # (server number, message-id trigger, window in s or None for good)
 SCENARIO_FLAKY_PROXY = {'xpackflaky': (1, 'xfB/', 4.0), 'xpackdeadserver': (2, 'xdB/', None)}
 
-# scenarios with a CorruptingNntpProxy in front of Server1: message-id marker
-SCENARIO_CORRUPT_PROXY = {'xpackcorrupt': 'xcB/'}
+# scenarios with a CorruptingNntpProxy in front of Server1: message-id marker, or
+# ('exact', marker) for a OneArticleCrcBadProxy
+SCENARIO_CORRUPT_PROXY = {'xpackcorrupt': 'xcB/', 'crcbadonce': ('exact', 'cbB/rel.part02.rar?1='),
+                          'crcbadtwoserver': ('exact', 'c2B/rel.part02.rar?1='),
+                          'crcbadpasses': ('exact', 'cpB/rel.part02.rar?1=')}
 
 # scenarios with a RewritingNntpProxy in front of Server1: (old, new) reply bytes
 SCENARIO_REWRITE_PROXY = {'notfound451': (b'430 ', b'451 '),
@@ -21632,6 +21827,13 @@ def main():
                                 'Server%d.Port=%d' % (number, nserv_port), 'Server%d.Connections=2' % number,
                                 'Server%d.Priority=2' % number, 'Server%d.Encryption=no' % number,
                                 'Server%d.Backbone=%s' % (number, backbone)]
+            if name == 'crcbadtwoserver':
+                # a backup server (level 1) with a good copy: its own port, through a
+                # plain forwarding proxy to nserv
+                port = free_port()
+                daemon.extra_proxies = [FlakyNntpProxy(port, nserv_port, '\x00never\x00', None)]
+                options += ['Server2.Active=yes', 'Server2.Host=127.0.0.1', 'Server2.Port=%d' % port,
+                            'Server2.Connections=2', 'Server2.Level=1', 'Server2.Encryption=no']
             if name == 'authrejected':
                 daemon.reject_nntp = RejectingNntp()
                 options += ['Server2.Active=yes', 'Server2.Host=127.0.0.1', 'Server2.Port=%d' % daemon.reject_nntp.port,
@@ -21646,6 +21848,8 @@ def main():
                                                 extra_args=SCENARIO_NSERV_ARGS.get(name, ()), port=nserv_port)
             if flaky:
                 daemon.proxy = FlakyNntpProxy(proxy_port, nserv_port, *flaky[1:])
+            elif corrupt and isinstance(corrupt, tuple):
+                daemon.proxy = OneArticleCrcBadProxy(proxy_port, nserv_port, corrupt[1])
             elif corrupt:
                 daemon.proxy = CorruptingNntpProxy(proxy_port, nserv_port, corrupt)
             elif rewrite:

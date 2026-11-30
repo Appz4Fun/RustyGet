@@ -1970,6 +1970,15 @@ fn pooled_donor_exchange(
                 batch[i].message_id.as_bytes(),
             ))
             .into_owned();
+            // this server's copy was bad before (a stream repair's or another
+            // check's fetch): it still is
+            if shared
+                .server(idx)
+                .is_some_and(|s| crate::articlefetcher::bad_body_servers(id.as_bytes()).contains(&s.id))
+            {
+                return Ok(DonorAnswer::BodyBad);
+            }
+            let bad_epoch = crate::articlefetcher::bad_body_epoch();
             let attempts = crate::nntprs_pool::AttemptLog::default();
             let fopts = nntp_rs::FetchOptions {
                 observer: Some(attempts.observer(shared)),
@@ -1977,7 +1986,15 @@ fn pooled_donor_exchange(
                 ..Default::default()
             };
             let got = co.body_shared(&id, &fopts);
-            drop(attempts);
+            crate::articlefetcher::note_bad_bodies(
+                shared,
+                &attempts.take(),
+                id.as_bytes(),
+                bad_epoch,
+                b"Donor check: ",
+                crate::articlefetcher::NOT_ASKING_AGAIN,
+                |l| crate::log::log_active_bytes(crate::log::MK_DETAIL, l),
+            );
             match got {
                 Ok(d) if d.format == nntp_rs::Format::Yenc && !d.data.is_empty() => {
                     Ok(DonorAnswer::Present)

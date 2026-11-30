@@ -515,6 +515,183 @@ pub(crate) fn known_missing_everywhere(message_id: &[u8]) -> bool {
     known_missing_at(&mut set, bare_message_id(message_id), Instant::now())
 }
 
+/// How many message-ids [`note_bad_body_since`] keeps before it starts over.
+const BAD_BODY_CAP: usize = 20_000;
+
+/// How long a server stays recorded as having a bad copy of an article (a
+/// CRC error or a size that does not match its range). A server keeps the
+/// copy it stores, so asking again only fetches the same bad bytes (soak
+/// r0075p asked 12 times); past this it is asked once more.
+const BAD_BODY_TTL: Duration = Duration::from_secs(6 * 60 * 60);
+
+/// Message-id (bare) -> each RustyGet server id whose copy of it was bad, with
+/// when that server's was noted.
+///
+/// Process-wide, not per download: a bad copy is a fact about one server's
+/// copy of one message-id, the same for every download that asks for it (the
+/// same NZB added twice shares its message-ids; twins, re-uploads, have their
+/// own), and [`ArticleFetcher::fetch`] carries no download identity anyway
+/// (one fetcher serves twin checks, dupe searches and batch workers for
+/// several downloads). Only a copy whose bytes are wrong is recorded (a CRC
+/// error, a size that does not match its range); a body cut short or without
+/// yEnc data is final for the fetch but asked again later, since it may be a
+/// passing fault. Each entry lasts [`BAD_BODY_TTL`] (6 h), at most
+/// [`BAD_BODY_CAP`] ids are kept, and the whole memo is forgotten when the
+/// servers change or the shared pool is rebuilt ([`forget_bad_bodies`]): a
+/// server id may then name another server. A pooled fetch records only while
+/// its pool is the current one ([`note_bad_bodies`]).
+type BadBodies = std::collections::HashMap<Vec<u8>, Vec<(i32, Instant)>>;
+
+fn bad_bodies() -> &'static Mutex<BadBodies> {
+    static SET: OnceLock<Mutex<BadBodies>> = OnceLock::new();
+    SET.get_or_init(|| Mutex::new(BadBodies::new()))
+}
+
+/// Held (read) by the tests that rely on the memo: other tests install
+/// server pools, and each install forgets it.
+#[cfg(test)]
+pub(crate) static BAD_BODY_TEST_LOCK: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+/// Moves on at every [`forget_bad_bodies`].
+static BAD_BODY_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+/// The current server epoch for [`note_bad_body_since`].
+pub(crate) fn bad_body_epoch() -> u64 {
+    BAD_BODY_EPOCH.load(Ordering::SeqCst)
+}
+
+fn fresh_bad(at: Instant, now: Instant) -> bool {
+    now.saturating_duration_since(at) < BAD_BODY_TTL
+}
+
+/// Records `id` -> `server_id` at `now`; true when the pair is new (or its
+/// old record had expired).
+fn note_bad_body_at(set: &mut BadBodies, id: &[u8], server_id: i32, now: Instant) -> bool {
+    if let Some(servers) = set.get_mut(id) {
+        servers.retain(|&(_, at)| fresh_bad(at, now));
+        if servers.iter().any(|&(sid, _)| sid == server_id) {
+            return false;
+        }
+        servers.push((server_id, now));
+        return true;
+    }
+    if set.len() >= BAD_BODY_CAP {
+        set.retain(|_, servers| {
+            servers.retain(|&(_, at)| fresh_bad(at, now));
+            !servers.is_empty()
+        });
+        // Still nine tenths full after dropping the expired ones: start over,
+        // so a full set isn't rescanned on every insert.
+        if set.len() >= BAD_BODY_CAP - BAD_BODY_CAP / 10 {
+            set.clear();
+        }
+    }
+    set.insert(id.to_vec(), vec![(server_id, now)]);
+    true
+}
+
+fn bad_body_servers_at(set: &mut BadBodies, id: &[u8], now: Instant) -> Vec<i32> {
+    let Some(servers) = set.get_mut(id) else {
+        return Vec::new();
+    };
+    servers.retain(|&(_, at)| fresh_bad(at, now));
+    if servers.is_empty() {
+        set.remove(id);
+        return Vec::new();
+    }
+    servers.iter().map(|&(sid, _)| sid).collect()
+}
+
+/// Records that server `server_id` returned a body for `message_id` that did
+/// not decode, for a fetch that began at `epoch` ([`bad_body_epoch`]): later
+/// fetches do not ask that server for it again. True when this server was not
+/// recorded for the article yet (the caller logs it once). Dropped when the
+/// servers changed since the fetch began.
+pub(crate) fn note_bad_body_since(message_id: &[u8], server_id: i32, epoch: u64) -> bool {
+    let id = bare_message_id(message_id);
+    if id.is_empty() {
+        return false;
+    }
+    let mut set = bad_bodies().lock().unwrap_or_else(|e| e.into_inner());
+    if BAD_BODY_EPOCH.load(Ordering::SeqCst) != epoch {
+        return false;
+    }
+    note_bad_body_at(&mut set, id, server_id, Instant::now())
+}
+
+/// The RustyGet server ids recorded by [`note_bad_body_since`] for
+/// `message_id` (with or without angle brackets).
+pub(crate) fn bad_body_servers(message_id: &[u8]) -> Vec<i32> {
+    let id = bare_message_id(message_id);
+    if id.is_empty() {
+        return Vec::new();
+    }
+    let mut set = bad_bodies().lock().unwrap_or_else(|e| e.into_inner());
+    bad_body_servers_at(&mut set, id, Instant::now())
+}
+
+/// Forgets every recorded bad body, for when the server configuration
+/// changes (a server id may then name another server).
+pub(crate) fn forget_bad_bodies() {
+    #[cfg(test)]
+    let _quiet = BAD_BODY_TEST_LOCK.write().unwrap_or_else(|e| e.into_inner());
+    let mut set = bad_bodies().lock().unwrap_or_else(|e| e.into_inner());
+    BAD_BODY_EPOCH.fetch_add(1, Ordering::SeqCst);
+    set.clear();
+}
+
+/// What [`bad_body_line`] ends with for a fetch that will not ask again.
+pub(crate) const NOT_ASKING_AGAIN: &[u8] = b"; not asking it again";
+
+/// The DETAIL line for a server's first undecodable body for an article.
+pub(crate) fn bad_body_line(prefix: &[u8], message_id: &[u8], server_name: &[u8], suffix: &[u8]) -> Vec<u8> {
+    let mut l = prefix.to_vec();
+    l.extend_from_slice(server_name);
+    l.extend_from_slice(b" gave an undecodable body for ");
+    l.extend_from_slice(message_id);
+    l.extend_from_slice(suffix);
+    l
+}
+
+/// Records each server of `recs` whose body did not decode (once per article
+/// and server, logged through `log`).
+#[cfg(unix)]
+pub(crate) fn note_bad_bodies(
+    shared: &crate::nntprs_pool::Shared,
+    recs: &[crate::nntprs_pool::Rec],
+    message_id: &[u8],
+    epoch: u64,
+    prefix: &[u8],
+    suffix: &[u8],
+    mut log: impl FnMut(&[u8]),
+) {
+    use nntp_rs::decoder::Status as St;
+    let id = bare_message_id(message_id);
+    if id.is_empty() {
+        return;
+    }
+    for r in recs {
+        if !matches!(r.fail, Some(crate::nntprs_pool::FailKind::Decode(St::CrcError | St::InvalidSize))) {
+            continue;
+        }
+        let Some(srv) = shared.server(r.server) else {
+            continue;
+        };
+        let new = {
+            let mut set = bad_bodies().lock().unwrap_or_else(|e| e.into_inner());
+            // checked under the lock: a rebuild retires the old pool, then
+            // forgets (taking the lock), so a fetch that finished on a retired
+            // pool never records one of its server ids for the new servers
+            BAD_BODY_EPOCH.load(Ordering::SeqCst) == epoch
+                && !shared.is_retired()
+                && note_bad_body_at(&mut set, id, srv.id, Instant::now())
+        };
+        if new {
+            log(&bad_body_line(prefix, message_id, srv.name.to_bytes(), suffix));
+        }
+    }
+}
+
 #[inline]
 pub fn transient_retry_delay(attempt: i32) -> i32 {
     attempt
@@ -534,6 +711,11 @@ pub struct FetchedArticle {
     pub timed_out: bool,
     /// the yEnc file name (`=ybegin name=`) of an article read through the shared pool
     pub filename: Vec<u8>,
+    /// the server's copy was bad (a CRC error, or a size that does not match
+    /// its range): it is not asked for this article again. Set by the
+    /// per-connection path only; a pooled fetch records bad copies from its
+    /// attempts ([`note_bad_bodies`])
+    pub bad_body: bool,
 }
 
 static UNREACHABLE_SERVERS: OnceLock<Mutex<BTreeSet<i32>>> = OnceLock::new();
@@ -879,6 +1061,9 @@ impl ArticleFetcher {
         // a server or backbone change meanwhile voids the backbone 430s
         let epoch = missing_epoch();
         let mut epoch_seen = epoch;
+        let bad_epoch = bad_body_epoch();
+        // servers whose body for this article did not decode (now or before)
+        let bad_ids = bad_body_servers(message_id);
 
         let mut level: i32 = 0;
         while !self.is_stopped() {
@@ -907,6 +1092,14 @@ impl ArticleFetcher {
             for idx in 0..st.server_count {
                 let srv = self.host.server(idx).unwrap_or_default();
                 let s_ptr = srv.handle;
+                if bad_ids.contains(&srv.id) {
+                    // its body did not decode: not asked again, and no 430 proof
+                    only_430 = false;
+                    if !excluded_ptrs.contains(&s_ptr) {
+                        excluded_ptrs.push(s_ptr);
+                    }
+                    continue;
+                }
                 let ruled_out = crate::nntp::backbone_missing(&missing, srv.group, srv.retention);
                 if ruled_out && !excluded_ptrs.contains(&s_ptr) {
                     excluded_ptrs.push(s_ptr);
@@ -1026,6 +1219,11 @@ impl ArticleFetcher {
             if result.success {
                 return result;
             }
+            if result.bad_body && note_bad_body_since(message_id, server_id, bad_epoch) {
+                let end = message_id.iter().position(|&b| b == 0).unwrap_or(message_id.len());
+                self.host
+                    .detail(&bad_body_line(b"Stream repair: ", &message_id[..end], &server_name, NOT_ASKING_AGAIN));
+            }
             if result.retry {
                 while self.host.status().quota_reached && !self.is_stopped() {
                     std::thread::sleep(Duration::from_millis(100));
@@ -1131,11 +1329,33 @@ impl ArticleFetcher {
         // nntp-rs go to the network (the body still lands in the shared cache
         // for later borrows). OPEN ITEM: a follower signal from nntp-rs.
         // A body already cached is taken from the cache (no flight to follow).
-        let skip_servers = if wait.is_some() && shared.pool.cached(&id).is_none() {
-            vec![usize::MAX]
-        } else {
+        let cached = shared.pool.cached(&id).is_some();
+        // before the bad list is read: a server change in between drops what
+        // this fetch would record
+        let bad_epoch = bad_body_epoch();
+        // Servers whose copy of this article was bad are not asked again (a
+        // cached body is a good one: take it). When no server is left to ask,
+        // the article cannot be had here.
+        let bad: Vec<usize> = if cached {
             Vec::new()
+        } else {
+            bad_body_servers(msg_slice)
+                .into_iter()
+                .filter_map(|sid| shared.index_of(sid))
+                .collect()
         };
+        if !bad.is_empty()
+            && (only_server.is_some_and(|o| bad.contains(&o))
+                || crate::nntprs_pool::every_usable_server_in(shared, &bad))
+        {
+            // final: every usable server is a bad one, so no blocked server is left to wait for
+            result.transient = false;
+            return result;
+        }
+        let mut skip_servers = bad.clone();
+        if wait.is_some() && !cached && skip_servers.is_empty() {
+            skip_servers.push(usize::MAX);
+        }
         let epoch = missing_epoch();
         let attempts = crate::nntprs_pool::AttemptLog::default();
         let opts = nntp_rs::FetchOptions {
@@ -1184,6 +1404,9 @@ impl ArticleFetcher {
                 self.host.detail(&l);
             }
         }
+        note_bad_bodies(shared, &recs, msg_slice, bad_epoch, b"Stream repair: ", NOT_ASKING_AGAIN, |l| {
+            self.host.detail(l);
+        });
         match got {
             Ok(d) => {
                 if d.format == nntp_rs::Format::Yenc && d.part_end >= d.part_begin && !d.data.is_empty() {
@@ -1203,12 +1426,17 @@ impl ArticleFetcher {
                 }
             }
             Err(nntp_rs::Error::NotFound) => {
-                result.not_found_430 = recs.iter().any(|r| r.outcome == crate::nntprs_pool::Seen::Missing);
+                // a server skipped for its bad copy was not asked: no 430 proof
+                result.not_found_430 =
+                    bad.is_empty() && recs.iter().any(|r| r.outcome == crate::nntprs_pool::Seen::Missing);
                 // only on the current pool: a fetch that finished on a retired
                 // one must not mark the new servers' articles missing
                 if !self.is_stopped()
                     && only_server.is_none()
                     && crate::nntprs_pool::shared().is_some_and(|now| std::ptr::eq(&*now, shared))
+                    // a server skipped for its bad body was not asked: a 430 of
+                    // its backbone sibling must not stand in for it
+                    && bad.is_empty()
                     && crate::nntprs_pool::missing_everywhere(shared, &recs)
                 {
                     note_missing_everywhere_since(message_id, epoch);
@@ -1216,8 +1444,10 @@ impl ArticleFetcher {
             }
             Err(nntp_rs::Error::Unavailable) if crate::nntprs_pool::missing_on_usable(shared, &recs) => {
                 // every server switched on said 430 (or 451); switched-off ones were
-                // never asked. Only an all-430 answer is 430 proof.
-                result.not_found_430 = recs.iter().all(|r| r.outcome == crate::nntprs_pool::Seen::Missing);
+                // never asked. Only an all-430 answer is 430 proof, and none
+                // when a server was skipped for its bad body.
+                result.not_found_430 =
+                    bad.is_empty() && recs.iter().all(|r| r.outcome == crate::nntprs_pool::Seen::Missing);
             }
             Err(nntp_rs::Error::Timeout(_)) => {
                 result.transient = true;
@@ -1228,6 +1458,17 @@ impl ArticleFetcher {
                 // no server could be asked just now (blocked or paused)
                 result.transient = true;
                 result.retry = true;
+            }
+            Err(nntp_rs::Error::Decode(_)) => {
+                // A body that did not decode is final on its server (asking it
+                // again brings the same bytes); a retry, which skips it, helps
+                // only if another server failed for a passing reason, or was
+                // passed over while blocked.
+                result.transient = crate::nntprs_pool::other_server_failed_passingly(&recs)
+                    || crate::nntprs_pool::unasked_server_may_return(shared, &recs, &bad);
+            }
+            Err(nntp_rs::Error::TooLarge { .. }) => {
+                // larger than this caller takes, on every server
             }
             Err(e) => {
                 result.transient = e.is_retryable();
@@ -1496,7 +1737,8 @@ impl ArticleFetcher {
             return result;
         }
 
-        if decoder.check() != Status::Finished
+        let status = decoder.check();
+        if status != Status::Finished
             || decoder.format != Format::Yenc
             || decoder.begin_pos <= 0
             || decoder.end_pos <= 0
@@ -1508,12 +1750,17 @@ impl ArticleFetcher {
             log.extend_from_slice(server_name);
             log.extend_from_slice(b" failed decoding");
             self.host.detail(&log);
+            // only a copy whose bytes are wrong is remembered: one cut short
+            // or without yEnc data may be a passing fault
+            result.bad_body = matches!(status, Status::CrcError | Status::InvalidSize);
             return result;
         }
 
         result.offset = decoder.begin_pos - 1;
         result.file_size = decoder.size;
         result.success = (result.data.len() as i64) == decoder.end_pos - decoder.begin_pos + 1;
+        // shorter or longer than its =ypart range: the stored copy is bad
+        result.bad_body = !result.success;
         result
     }
 }
@@ -2065,5 +2312,516 @@ mod tests {
         let short = stream_reply_timeout_secs();
         assert!(short > 0 && short <= STREAM_REPLY_TIMEOUT_SECS);
         assert_eq!(timeouts, vec![short, 0, short, 0]);
+    }
+
+    #[test]
+    fn a_bad_body_is_remembered_per_article_and_server_until_it_expires() {
+        let mut set = BadBodies::new();
+        let t0 = Instant::now();
+        assert!(note_bad_body_at(&mut set, b"bb@x", 3, t0));
+        // the same server again: not new (logged once)
+        assert!(!note_bad_body_at(&mut set, b"bb@x", 3, t0));
+        assert!(note_bad_body_at(&mut set, b"bb@x", 5, t0));
+        assert_eq!(bad_body_servers_at(&mut set, b"bb@x", t0 + BAD_BODY_TTL / 2), vec![3, 5]);
+        assert!(bad_body_servers_at(&mut set, b"other@x", t0).is_empty());
+        assert!(bad_body_servers_at(&mut set, b"bb@x", t0 + BAD_BODY_TTL).is_empty());
+        assert!(set.is_empty());
+        // an expired entry starts over when noted again
+        note_bad_body_at(&mut set, b"bb2@x", 3, t0);
+        assert!(note_bad_body_at(&mut set, b"bb2@x", 4, t0 + BAD_BODY_TTL));
+        assert_eq!(bad_body_servers_at(&mut set, b"bb2@x", t0 + BAD_BODY_TTL), vec![4]);
+        // each server keeps its own time: one noted later does not expire with
+        // the first
+        note_bad_body_at(&mut set, b"bb3@x", 3, t0);
+        note_bad_body_at(&mut set, b"bb3@x", 5, t0 + BAD_BODY_TTL / 2);
+        assert_eq!(bad_body_servers_at(&mut set, b"bb3@x", t0 + BAD_BODY_TTL), vec![5]);
+        assert!(bad_body_servers_at(&mut set, b"bb3@x", t0 + BAD_BODY_TTL * 3 / 2).is_empty());
+    }
+
+    #[test]
+    fn the_bad_body_memo_is_bounded() {
+        let mut set = BadBodies::new();
+        let t0 = Instant::now();
+        for i in 0..BAD_BODY_CAP {
+            note_bad_body_at(&mut set, format!("cap{i}@x").as_bytes(), 1, t0);
+        }
+        assert_eq!(set.len(), BAD_BODY_CAP);
+        note_bad_body_at(&mut set, b"one-more@x", 1, t0);
+        assert!(set.len() <= BAD_BODY_CAP);
+        assert_eq!(bad_body_servers_at(&mut set, b"one-more@x", t0), vec![1]);
+    }
+
+    #[test]
+    fn a_bad_body_is_noted_with_or_without_brackets_and_dropped_after_a_server_change() {
+        // no server pool install (another test's) forgets the memo meanwhile
+        let _held = BAD_BODY_TEST_LOCK.read().unwrap_or_else(|e| e.into_inner());
+        let epoch = bad_body_epoch();
+        assert!(note_bad_body_since(b"<bb-global-1@x>", 21, epoch));
+        assert!(!note_bad_body_since(b"bb-global-1@x", 21, epoch));
+        assert_eq!(bad_body_servers(b"bb-global-1@x"), vec![21]);
+        assert_eq!(bad_body_servers(b"<bb-global-1@x>"), vec![21]);
+        // a fetch that began before a server change records nothing
+        assert!(!note_bad_body_since(b"<bb-global-2@x>", 21, epoch.wrapping_sub(1)));
+        assert!(bad_body_servers(b"<bb-global-2@x>").is_empty());
+        assert!(!note_bad_body_since(b"<>", 21, epoch));
+    }
+
+    #[test]
+    fn a_decode_failure_is_not_a_passing_failure() {
+        use crate::nntprs_pool::{FailKind, Rec, Seen};
+        let rec = |outcome: Seen, fail: Option<FailKind>| Rec {
+            server: 0,
+            outcome,
+            fail,
+            reply: None,
+            wire_bytes: 0,
+            fresh: false,
+            connected: true,
+        };
+        let crc = rec(
+            Seen::Failed("article did not decode: CrcError".into()),
+            Some(FailKind::Decode(nntp_rs::decoder::Status::CrcError)),
+        );
+        let missing = rec(Seen::Missing, None);
+        // soak r0075p: one server's body failed its CRC, every other said 430
+        assert!(!crate::nntprs_pool::other_server_failed_passingly(&[
+            crc.clone(),
+            missing.clone(),
+            missing.clone()
+        ]));
+        // a server that timed out may still have it: ask again (without the bad one)
+        let timeout = rec(Seen::Failed("timeout".into()), Some(FailKind::Timeout));
+        assert!(crate::nntprs_pool::other_server_failed_passingly(&[crc, missing, timeout]));
+    }
+
+    static CRCBAD_REQUESTS: AtomicI32 = AtomicI32::new(0);
+    static CRCBAD_POS: AtomicI32 = AtomicI32::new(0);
+    static CRCBAD_WIRE: OnceLock<Vec<u8>> = OnceLock::new();
+    static CRCBAD_DETAILS: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
+
+    fn crcbad_server() -> ServerInfo {
+        ServerInfo {
+            handle: ServerHandle(0x3000),
+            id: 31,
+            name: b"crcbad.nntp".to_vec(),
+            ..mock_server()
+        }
+    }
+
+    /// One server whose only copy of the article fails its CRC check.
+    struct CrcBadHost;
+
+    impl NntpHost for CrcBadHost {
+        fn status(&self) -> HostStatus {
+            MockHost.status()
+        }
+        fn server(&self, _index: usize) -> Option<ServerInfo> {
+            Some(crcbad_server())
+        }
+        fn get_connection(&self, _level: i32, excluded: &[ServerHandle]) -> Option<ConnInfo> {
+            let server = crcbad_server();
+            if excluded.contains(&server.handle) {
+                return None;
+            }
+            Some(ConnInfo {
+                conn: ConnHandle(0x4000),
+                reused: false,
+                server,
+            })
+        }
+        fn release(&self, _conn: ConnHandle, _keep_connected: bool) {}
+        fn conn_server(&self, _conn: ConnHandle) -> Option<ServerInfo> {
+            Some(crcbad_server())
+        }
+        fn connect(&self, _conn: ConnHandle) -> bool {
+            true
+        }
+        fn join_group(&self, _conn: ConnHandle, _group: &[u8]) -> Option<Vec<u8>> {
+            None
+        }
+        fn request(&self, _conn: ConnHandle, _cmd: &[u8]) -> Option<Vec<u8>> {
+            CRCBAD_REQUESTS.fetch_add(1, Ordering::SeqCst);
+            CRCBAD_POS.store(0, Ordering::SeqCst);
+            Some(b"222 0 <crcbad@test> body".to_vec())
+        }
+        fn read(&self, _conn: ConnHandle, buf: &mut [u8]) -> Option<usize> {
+            let wire = CRCBAD_WIRE.get().unwrap();
+            let pos = CRCBAD_POS.load(Ordering::SeqCst) as usize;
+            if pos >= wire.len() {
+                return None;
+            }
+            let take = (wire.len() - pos).min(buf.len());
+            buf[..take].copy_from_slice(&wire[pos..pos + take]);
+            CRCBAD_POS.store((pos + take) as i32, Ordering::SeqCst);
+            Some(take)
+        }
+        fn disconnect(&self, _conn: ConnHandle) {}
+        fn cancel(&self, _conn: ConnHandle) {}
+        fn set_io_timeout(&self, _conn: ConnHandle, _secs: i32) {}
+        fn detail(&self, msg: &[u8]) {
+            CRCBAD_DETAILS.lock().unwrap().push(msg.to_vec());
+        }
+    }
+
+    #[test]
+    fn a_crc_bad_article_is_asked_once_per_server_not_on_every_pass() {
+        let _held = BAD_BODY_TEST_LOCK.read().unwrap_or_else(|e| e.into_inner());
+        let mut wire = yenc_encode_single_part(b"payload whose stored copy has a bad CRC");
+        // flip the declared part CRC: the body decodes, the check fails
+        let at = wire.windows(7).position(|w| w == b"pcrc32=").unwrap() + 7;
+        wire[at] = if wire[at] == b'0' { b'1' } else { b'0' };
+        let _ = CRCBAD_WIRE.set(wire);
+
+        let fetcher = ArticleFetcher::new(&CrcBadHost);
+        let groups = [b"alt.binaries.test".to_vec()];
+        let first = fetcher.fetch(b"<crcbad-pass@test>", &groups);
+        assert!(!first.success);
+        assert!(first.bad_body);
+        // final: no retry with backoff on the same server
+        assert!(!first.transient);
+        // and no 430 proof
+        assert!(!first.not_found_430);
+        assert!(!known_missing_everywhere(b"<crcbad-pass@test>"));
+        assert_eq!(CRCBAD_REQUESTS.load(Ordering::SeqCst), 1);
+
+        // the next stream-repair pass does not ask it again
+        let second = fetcher.fetch(b"<crcbad-pass@test>", &groups);
+        assert!(!second.success);
+        assert!(!second.transient);
+        assert_eq!(CRCBAD_REQUESTS.load(Ordering::SeqCst), 1);
+
+        let details = CRCBAD_DETAILS.lock().unwrap().clone();
+        let once: Vec<_> = details
+            .iter()
+            .filter(|l| l.ends_with(NOT_ASKING_AGAIN))
+            .collect();
+        assert_eq!(once.len(), 1, "{details:?}");
+        assert_eq!(
+            once[0].as_slice(),
+            b"Stream repair: crcbad.nntp gave an undecodable body for <crcbad-pass@test>; not asking it again"
+        );
+    }
+
+    #[test]
+    fn a_body_cut_short_is_final_for_the_pass_but_not_remembered() {
+        use crate::nntprs_pool::{FailKind, Rec, Seen};
+        let _held = BAD_BODY_TEST_LOCK.read().unwrap_or_else(|e| e.into_inner());
+        let shared = crate::nntprs_pool::Shared::for_test(vec![pooled_test_server(9311, 1, 0)]);
+        let rec = |st| Rec {
+            server: 0,
+            outcome: Seen::Failed("article did not decode".into()),
+            fail: Some(FailKind::Decode(st)),
+            reply: None,
+            wire_bytes: 1,
+            fresh: false,
+            connected: true,
+        };
+        let epoch = bad_body_epoch();
+        let mut lines = 0;
+        note_bad_bodies(&shared, &[rec(nntp_rs::decoder::Status::ArticleIncomplete)], b"<cut-9311@x>", epoch, b"", b"", |_| lines += 1);
+        note_bad_bodies(&shared, &[rec(nntp_rs::decoder::Status::NoBinaryData)], b"<cut-9311@x>", epoch, b"", b"", |_| lines += 1);
+        assert!(bad_body_servers(b"<cut-9311@x>").is_empty());
+        note_bad_bodies(&shared, &[rec(nntp_rs::decoder::Status::InvalidSize)], b"<size-9311@x>", epoch, b"", b"", |_| lines += 1);
+        assert_eq!(bad_body_servers(b"<size-9311@x>"), vec![9311]);
+        assert_eq!(lines, 1);
+    }
+
+    #[test]
+    fn a_retired_pool_records_no_bad_body() {
+        use crate::nntprs_pool::{FailKind, Rec, Seen};
+        let _held = BAD_BODY_TEST_LOCK.read().unwrap_or_else(|e| e.into_inner());
+        let shared = crate::nntprs_pool::Shared::for_test(vec![pooled_test_server(9321, 1, 0)]);
+        shared.retire_for_test();
+        let rec = Rec {
+            server: 0,
+            outcome: Seen::Failed("article did not decode: CrcError".into()),
+            fail: Some(FailKind::Decode(nntp_rs::decoder::Status::CrcError)),
+            reply: None,
+            wire_bytes: 1,
+            fresh: false,
+            connected: true,
+        };
+        note_bad_bodies(&shared, &[rec], b"<retired-9321@x>", bad_body_epoch(), b"", b"", |_| {});
+        assert!(bad_body_servers(b"<retired-9321@x>").is_empty());
+    }
+
+    #[test]
+    fn too_large_and_blocked_servers() {
+        use crate::nntprs_pool::{FailKind, Rec, Seen};
+        let too_large = Rec {
+            server: 0,
+            outcome: Seen::Failed("too large".into()),
+            fail: Some(FailKind::TooLarge),
+            reply: None,
+            wire_bytes: 0,
+            fresh: false,
+            connected: true,
+        };
+        // too large is final, like a bad body
+        assert!(!crate::nntprs_pool::other_server_failed_passingly(&[too_large]));
+        // a server blocked for now, never asked, may come back: worth a retry;
+        // one switched off is not waited for
+        let shared = crate::nntprs_pool::Shared::for_test(vec![
+            pooled_test_server(9331, 1, 0),
+            std::sync::Arc::new(crate::net::RsNewsServer::new(
+                9332, false, b"off", b"127.0.0.1", 1, 0, b"", b"", false, false, b"", 2, 0, 0, 0, false, 0,
+            )),
+            pooled_test_server(9333, 1, 0),
+        ]);
+        let asked = Rec {
+            server: 0,
+            outcome: Seen::Failed("article did not decode: CrcError".into()),
+            fail: Some(FailKind::Decode(nntp_rs::decoder::Status::CrcError)),
+            reply: None,
+            wire_bytes: 1,
+            fresh: false,
+            connected: true,
+        };
+        assert!(!crate::nntprs_pool::unasked_server_may_return(&shared, &[asked.clone()], &[2]));
+        crate::nntprs_pool::block_for_test(9333, Duration::from_secs(60));
+        assert!(crate::nntprs_pool::unasked_server_may_return(&shared, &[asked.clone()], &[]));
+        assert!(!crate::nntprs_pool::unasked_server_may_return(&shared, &[asked], &[2]));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_switched_off_server_does_not_make_a_bad_copy_retry() {
+        let _held = BAD_BODY_TEST_LOCK.read().unwrap_or_else(|e| e.into_inner());
+        let (bad_port, bad_bodies) = fake_news_server(FakeCopy::Bad);
+        // the second server is switched off in the config (Active=no)
+        let shared = crate::nntprs_pool::Shared::for_test(vec![
+            pooled_test_server(9371, bad_port, 0),
+            std::sync::Arc::new(crate::net::RsNewsServer::new(
+                9372, false, b"off", b"127.0.0.1", 1, 0, b"", b"", false, false, b"", 2, 0, 0, 0, false, 0,
+            )),
+        ]);
+        let fetcher = ArticleFetcher::new(&PooledTestHost);
+        let id = b"<pooled-crcbad-9371@test>";
+        let pass = || fetcher.fetch_pooled(&shared, nntp_rs::Work::Download, nntp_rs::Priority::Next, id, None);
+        // not transient: fetch() returns it at once, with no retry waits
+        let first = pass();
+        assert!(!first.success && !first.transient, "{first:?}");
+        assert_eq!(bad_bodies.load(Ordering::SeqCst), 1);
+        let started = Instant::now();
+        let again = pass();
+        assert!(!again.success && !again.transient, "{again:?}");
+        assert_eq!(bad_bodies.load(Ordering::SeqCst), 1);
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    /// What a [`fake_news_server`] answers to `BODY`.
+    #[derive(Clone, Copy)]
+    enum FakeCopy {
+        /// a body whose CRC check fails
+        Bad,
+        Good,
+        Missing,
+    }
+
+    /// A news server on a free port answering every `BODY` alike; returns the
+    /// port and the number of `BODY` requests it got.
+    fn fake_news_server(copy: FakeCopy) -> (u16, Arc<AtomicI32>) {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().unwrap().port();
+        let bodies = Arc::new(AtomicI32::new(0));
+        let counted = Arc::clone(&bodies);
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let counted = Arc::clone(&counted);
+                std::thread::spawn(move || {
+                    let Ok(read_half) = stream.try_clone() else { return };
+                    let mut out = stream;
+                    let mut lines = BufReader::new(read_half);
+                    if out.write_all(b"200 fake ready\r\n").is_err() {
+                        return;
+                    }
+                    let mut line = Vec::new();
+                    loop {
+                        line.clear();
+                        if !matches!(lines.read_until(b'\n', &mut line), Ok(n) if n > 0) {
+                            return;
+                        }
+                        let text = String::from_utf8_lossy(&line).trim_end().to_string();
+                        let (verb, arg) = text.split_once(' ').unwrap_or((text.as_str(), ""));
+                        let reply = match verb.to_ascii_uppercase().as_str() {
+                            "BODY" => {
+                                counted.fetch_add(1, Ordering::SeqCst);
+                                match copy {
+                                    FakeCopy::Missing => b"430 no such article\r\n".to_vec(),
+                                    FakeCopy::Good | FakeCopy::Bad => {
+                                        let mut wire = yenc_encode_single_part(&[77u8; 3000]);
+                                        if matches!(copy, FakeCopy::Bad) {
+                                            let at = wire.windows(7).position(|w| w == b"pcrc32=").unwrap() + 7;
+                                            wire[at] = if wire[at] == b'0' { b'1' } else { b'0' };
+                                        }
+                                        let mut r = format!("222 0 {arg}\r\n").into_bytes();
+                                        r.extend_from_slice(&wire);
+                                        r
+                                    }
+                                }
+                            }
+                            "QUIT" => {
+                                let _ = out.write_all(b"205 bye\r\n");
+                                return;
+                            }
+                            _ => b"500 what\r\n".to_vec(),
+                        };
+                        if out.write_all(&reply).is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        (port, bodies)
+    }
+
+    fn pooled_test_server(id: i32, port: u16, level: i32) -> Arc<crate::net::RsNewsServer> {
+        Arc::new(crate::net::RsNewsServer::new(
+            id,
+            true,
+            format!("fake{id}").as_bytes(),
+            b"127.0.0.1",
+            i32::from(port),
+            0,
+            b"",
+            b"",
+            false,
+            false,
+            b"",
+            2,
+            0,
+            level,
+            0,
+            false,
+            0,
+        ))
+    }
+
+    static POOLED_DETAILS: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
+
+    /// A host for direct `fetch_pooled` calls: no quota, its lines kept.
+    struct PooledTestHost;
+
+    impl NntpHost for PooledTestHost {
+        fn status(&self) -> HostStatus {
+            MockHost.status()
+        }
+        fn server(&self, _index: usize) -> Option<ServerInfo> {
+            None
+        }
+        fn get_connection(&self, _level: i32, _excluded: &[ServerHandle]) -> Option<ConnInfo> {
+            None
+        }
+        fn release(&self, _conn: ConnHandle, _keep_connected: bool) {}
+        fn conn_server(&self, _conn: ConnHandle) -> Option<ServerInfo> {
+            None
+        }
+        fn connect(&self, _conn: ConnHandle) -> bool {
+            false
+        }
+        fn join_group(&self, _conn: ConnHandle, _group: &[u8]) -> Option<Vec<u8>> {
+            None
+        }
+        fn request(&self, _conn: ConnHandle, _cmd: &[u8]) -> Option<Vec<u8>> {
+            None
+        }
+        fn read(&self, _conn: ConnHandle, _buf: &mut [u8]) -> Option<usize> {
+            None
+        }
+        fn disconnect(&self, _conn: ConnHandle) {}
+        fn cancel(&self, _conn: ConnHandle) {}
+        fn set_io_timeout(&self, _conn: ConnHandle, _secs: i32) {}
+        fn detail(&self, msg: &[u8]) {
+            POOLED_DETAILS.lock().unwrap().push(msg.to_vec());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_pooled_fetch_asks_a_crc_bad_server_once_and_skips_it_on_the_next_pass() {
+        let _held = BAD_BODY_TEST_LOCK.read().unwrap_or_else(|e| e.into_inner());
+        let (bad_port, bad_bodies) = fake_news_server(FakeCopy::Bad);
+        let (miss_port, miss_bodies) = fake_news_server(FakeCopy::Missing);
+        let shared = crate::nntprs_pool::Shared::for_test(vec![
+            pooled_test_server(9341, bad_port, 0),
+            pooled_test_server(9342, miss_port, 0),
+        ]);
+        let fetcher = ArticleFetcher::new(&PooledTestHost);
+        let id = b"<pooled-crcbad-9341@test>";
+        let pass = || fetcher.fetch_pooled(&shared, nntp_rs::Work::Download, nntp_rs::Priority::Next, id, None);
+
+        // soak r0075p: the only copy fails its CRC check, the other server says 430
+        let first = pass();
+        assert!(!first.success);
+        assert!(!first.transient, "a CRC error is final: no retry with backoff");
+        assert!(!first.not_found_430, "a bad body is no 430 proof");
+        assert_eq!(bad_bodies.load(Ordering::SeqCst), 1);
+        assert_eq!(miss_bodies.load(Ordering::SeqCst), 1);
+        assert_eq!(bad_body_servers(id), vec![9341]);
+        assert!(!known_missing_everywhere(id));
+
+        // the next pass skips the bad server
+        let second = pass();
+        assert!(!second.success);
+        assert!(!second.transient);
+        assert!(!second.not_found_430, "the skipped server is no 430 proof");
+        assert_eq!(bad_bodies.load(Ordering::SeqCst), 1);
+        assert!(!known_missing_everywhere(id), "the skipped server is no 430 proof either");
+
+        let lines = POOLED_DETAILS.lock().unwrap().clone();
+        let noted: Vec<_> = lines
+            .iter()
+            .filter(|l| l.ends_with(NOT_ASKING_AGAIN) && l.windows(id.len()).any(|w| w == id))
+            .collect();
+        assert_eq!(noted.len(), 1, "{lines:?}");
+        assert!(noted[0].starts_with(b"Stream repair: fake9341 gave an undecodable body for "));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_pooled_fetch_skips_the_fetch_when_only_bad_servers_are_left() {
+        let _held = BAD_BODY_TEST_LOCK.read().unwrap_or_else(|e| e.into_inner());
+        let (bad_port, bad_bodies) = fake_news_server(FakeCopy::Bad);
+        let shared = crate::nntprs_pool::Shared::for_test(vec![pooled_test_server(9351, bad_port, 0)]);
+        let fetcher = ArticleFetcher::new(&PooledTestHost);
+        let id = b"<pooled-crcbad-9351@test>";
+        let pass = || fetcher.fetch_pooled(&shared, nntp_rs::Work::Download, nntp_rs::Priority::Next, id, None);
+        assert!(!pass().transient);
+        assert_eq!(bad_bodies.load(Ordering::SeqCst), 1);
+        let started = Instant::now();
+        let again = pass();
+        assert!(!again.success && !again.transient);
+        assert_eq!(bad_bodies.load(Ordering::SeqCst), 1);
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_pooled_fetch_takes_a_good_copy_from_another_server() {
+        let _held = BAD_BODY_TEST_LOCK.read().unwrap_or_else(|e| e.into_inner());
+        let (bad_port, bad_bodies) = fake_news_server(FakeCopy::Bad);
+        let (good_port, good_bodies) = fake_news_server(FakeCopy::Good);
+        // the bad server first (level 0), the good one as the backup (level 1)
+        let shared = crate::nntprs_pool::Shared::for_test(vec![
+            pooled_test_server(9361, bad_port, 0),
+            pooled_test_server(9362, good_port, 1),
+        ]);
+        let fetcher = ArticleFetcher::new(&PooledTestHost);
+        let id = b"<pooled-crcbad-9361@test>";
+        let pass = || fetcher.fetch_pooled(&shared, nntp_rs::Work::Download, nntp_rs::Priority::Next, id, None);
+        let first = pass();
+        assert!(first.success);
+        assert_eq!(first.data, vec![77u8; 3000]);
+        assert_eq!(bad_bodies.load(Ordering::SeqCst), 1);
+        assert_eq!(good_bodies.load(Ordering::SeqCst), 1);
+        // without the cached body the next pass asks the good server alone
+        let _ = shared.pool.take_cached("<pooled-crcbad-9361@test>");
+        let _ = shared.pool.take_cached("pooled-crcbad-9361@test");
+        let second = pass();
+        assert!(second.success);
+        assert_eq!(bad_bodies.load(Ordering::SeqCst), 1);
+        assert_eq!(good_bodies.load(Ordering::SeqCst), 2);
     }
 }

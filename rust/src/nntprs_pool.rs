@@ -340,6 +340,8 @@ pub enum FailKind {
     Timeout,
     /// The connection limit (a refused connection).
     Login,
+    /// The article is larger than the caller takes: final, on every server.
+    TooLarge,
     /// Login refused (credentials rejected): the server is passed over,
     /// never waited for (`authrejected`).
     Auth,
@@ -437,6 +439,7 @@ impl nntp_rs::Observer for LogObserver {
                     nntp_rs::Error::Timeout(_) => FailKind::Timeout,
                     nntp_rs::Error::Auth { .. } => FailKind::Auth,
                     nntp_rs::Error::ConnectionLimit { .. } => FailKind::Login,
+                    nntp_rs::Error::TooLarge { .. } => FailKind::TooLarge,
                     _ => FailKind::Other,
                 };
                 (Seen::Failed(e.to_string()), Some(kind))
@@ -613,6 +616,52 @@ pub fn missing_on_usable(shared: &Shared, recs: &[Rec]) -> bool {
     })
 }
 
+/// Whether every server that is switched on and has connections is among
+/// `idx` (nntp-rs indices): with those ruled out, no server is left to ask.
+#[cfg(unix)]
+pub fn every_usable_server_in(shared: &Shared, idx: &[usize]) -> bool {
+    shared
+        .servers
+        .iter()
+        .enumerate()
+        .all(|(i, s)| !(s.active.load(Ordering::SeqCst) && s.max_connections > 0) || idx.contains(&i))
+}
+
+/// Whether an attempt failed for a reason that may pass (a timeout, a lost
+/// connection, a refused login, an unreachable backend), not because its body
+/// did not decode or was too large, nor with a 430: asking again, without the
+/// servers whose body was bad, may still bring the article.
+pub fn other_server_failed_passingly(recs: &[Rec]) -> bool {
+    recs.iter().any(|r| {
+        matches!(r.outcome, Seen::Failed(_) | Seen::Unreachable(_))
+            && !matches!(r.fail, Some(FailKind::Decode(_) | FailKind::TooLarge))
+    })
+}
+
+/// Whether a server the fetch did not ask (no attempt in `recs`, not in
+/// `skip`) was passed over because it is blocked for now (a refused or failed
+/// connection, for RetryInterval): nntp-rs marks such a server tried without
+/// an attempt, and it may have the article once the block ends. A server
+/// switched off is not waited for (as [`missing_on_usable`] takes it): a
+/// config with one would otherwise retry every bad copy for nothing.
+#[cfg(unix)]
+pub fn unasked_server_may_return(shared: &Shared, recs: &[Rec], skip: &[usize]) -> bool {
+    let pool = crate::net::active_server_pool();
+    shared.servers.iter().enumerate().any(|(i, s)| {
+        s.active.load(Ordering::SeqCst)
+            && s.max_connections > 0
+            && !skip.contains(&i)
+            && !recs.iter().any(|r| r.server == i)
+            && (blocked_unreachable(s.id) || pool.as_ref().is_some_and(|p| p.is_server_blocked(s)))
+    })
+}
+
+/// Blocks server `id` for `for_` as a failed connection would.
+#[cfg(all(test, unix))]
+pub(crate) fn block_for_test(id: i32, for_: Duration) {
+    note_block(id, for_, false);
+}
+
 /// Servers nntp-rs blocked, by RustyGet server id: until when, and whether
 /// a refused login did it. Written in [`EventLog`]'s `server_blocked` (on
 /// nntp-rs's I/O thread, before the failed fetch returns), so a caller sees
@@ -689,6 +738,8 @@ pub struct Shared {
     generation: std::sync::atomic::AtomicI32,
     /// The RustyGet server behind each nntp-rs server index.
     servers: Vec<std::sync::Arc<RsNewsServer>>,
+    /// A rebuild replaced this pool (see [`rebuild`]).
+    retired: std::sync::atomic::AtomicBool,
 }
 
 #[cfg(unix)]
@@ -696,6 +747,29 @@ impl Shared {
     /// The server pool generation this pool serves.
     pub fn generation(&self) -> i32 {
         self.generation.load(Ordering::SeqCst)
+    }
+
+    /// Whether a rebuild replaced this pool: its server indices and ids are
+    /// not the current servers'.
+    pub fn is_retired(&self) -> bool {
+        self.retired.load(Ordering::SeqCst)
+    }
+
+    /// Marks this pool replaced, as a rebuild does.
+    #[cfg(test)]
+    pub(crate) fn retire_for_test(&self) {
+        self.retired.store(true, Ordering::SeqCst);
+    }
+
+    /// A pool over `servers` that is never installed as the process-wide one.
+    #[cfg(test)]
+    pub(crate) fn for_test(servers: Vec<std::sync::Arc<RsNewsServer>>) -> std::sync::Arc<Shared> {
+        std::sync::Arc::new(Shared {
+            pool: nntp_rs::BlockingPool::new(pool_config(&servers, 10), 2).expect("test pool"),
+            generation: std::sync::atomic::AtomicI32::new(0),
+            servers,
+            retired: std::sync::atomic::AtomicBool::new(false),
+        })
     }
 
     /// The nntp-rs index of the RustyGet server `id`.
@@ -900,6 +974,7 @@ pub fn rebuild(pool: &crate::net::NzbgetRsServerPool) {
                 pool: p,
                 generation: std::sync::atomic::AtomicI32::new(generation),
                 servers,
+                retired: std::sync::atomic::AtomicBool::new(false),
             })),
             Err(e) => {
                 crate::log::log_active_bytes(
@@ -917,6 +992,11 @@ pub fn rebuild(pool: &crate::net::NzbgetRsServerPool) {
         // an account never has the old pool's sockets beside the new pool's;
         // requests still running on it finish on their own Arc
         old.pool.retire();
+        // its server ids may name other servers now: a bad body it recorded
+        // goes, and a fetch still on it records none (after this flag, the
+        // forget takes the memo's lock)
+        old.retired.store(true, Ordering::SeqCst);
+        crate::articlefetcher::forget_bad_bodies();
     }
     if ready {
         spawn_identification(generation);
@@ -1301,6 +1381,7 @@ mod tests {
             pool,
             generation: std::sync::atomic::AtomicI32::new(1),
             servers,
+            retired: std::sync::atomic::AtomicBool::new(false),
         }
     }
 

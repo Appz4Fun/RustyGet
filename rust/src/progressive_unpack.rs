@@ -1092,6 +1092,8 @@ where
             encrypted_links: Default::default(),
             hard_link_targets: Default::default(),
             seven_zip_strict: false,
+            rar4_raw_names: false,
+            folder_times: zipfast::extract::FolderTimes::AtEnd,
         },
         first_name,
     );

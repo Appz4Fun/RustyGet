@@ -221,6 +221,16 @@ pub(crate) fn note_live(nzb_id: i32, slices: usize, recovery_used: usize, availa
     });
 }
 
+/// Slices and recovery blocks live PAR has repaired for job `nzb_id` so far (decode-ahead
+/// rebuilds included), as the repair summary will count them.
+#[cfg(unix)]
+pub(crate) fn live_counts(nzb_id: i32) -> (u64, u64) {
+    let st = state();
+    st.jobs
+        .get(&nzb_id)
+        .map_or((0, 0), |p| (p.counts.live_slices, p.counts.live_recovery))
+}
+
 /// Par-repair after the download rebuilt `slices` slices with `available` recovery
 /// blocks at hand (it uses one recovery block per rebuilt slice).
 pub(crate) fn note_post(nzb_id: i32, slices: u64, available: u64) {

@@ -10959,6 +10959,79 @@ def scenario_liveedgehole5auto(daemon, t):
     skipped=0 patched=0 past_damage_before_download_end=True, farm-val-7a94fa5a-1796009165ujxx.)"""
     return scenario_liveedgehole5(daemon, t, live=True)
 
+def scenario_liveparrar2vol(daemon, t):
+    """Modelled on a real 6790 job (e2e 2026-11-30, run 2): a 96 MB RAR5 set in 3 volumes with
+    a readme.txt outside its par2 set, par2 with 1 MiB blocks in 4 recovery volumes (1, 2, 4
+    and 8 blocks), posted under other names than its articles carry (Rel.vol-02.par2 for
+    Rel.mkv.vol00+01.par2), loses 2 articles in each of its first two volumes. Default options
+    (LiveParRepair=auto, DirectUnpack=yes): live PAR hashes every article as it is written and
+    repairs the damage as the download ends; direct unpack patches the extracted movie from
+    the repaired volumes. Asserted: nothing (at most 2 MB) read back from disk (6790 read 546
+    MB back for a 314 MB job: its session planned recovery slots before the volumes' real
+    names were known and back-filled 273 MB twice for the slots added later), no all-zero
+    file id in the log (6790: "Live PAR catch-up deferred: file 000...0 is not part of the
+    recovery set" for the readme), and the live repair line's counts agree with the repair
+    summary's (6790: "repaired 0 block(s) with 0 recovery block(s)" next to "repaired 4
+    slice(s) live (4 of 4 recovery blocks)")."""
+    if not generators.HAVE_RAR:
+        return ('liveparrar2vol', None, 'SKIP: rar not installed')
+    seg = 1_048_576
+    movie = _payload(96_000_000, 9991)
+    with tempfile.TemporaryDirectory(prefix='lr2v-') as workdir:
+        vols = generators.rar5_store_volumes_hp('movie.mkv', movie, 32_000_000, None, workdir)
+    tag = 'LR2V'
+    work = t.path('data', tag)
+    os.makedirs(work, exist_ok=True)
+    # As posted: the nzb's subjects carry other names than the articles (FileNaming=auto takes
+    # the articles' names), so live PAR starts from the index par2 before the recovery
+    # volumes' real names (.volXX+YY.par2, which tell their blocks) are known.
+    names = ['Rel.mkv.part%d.rar' % (i + 1) for i in range(len(vols))]
+    damage = {0: {10, 30}, 1: {5, 25}}
+    members = []
+    for i, (n, d) in enumerate(zip(names, vols)):
+        t.write_file(os.path.join('data', tag, n), d)
+        members.append(('%s/%s' % (tag, n), 'Rel.part%02d.rar' % (i + 1), len(d), seg, damage.get(i, set())))
+    subprocess.run(['par2', 'create', '-q', '-q', '-s1048576', '-c15', '-n4', '-a', 'Rel.mkv', 'Rel.mkv.par2'] +
+                   names, cwd=work, check=True, capture_output=True)
+    pars = sorted((n for n in os.listdir(work) if n.endswith('.par2')), key=lambda n: (n != 'Rel.mkv.par2', n))
+    for k, n in enumerate(pars):
+        members.append(('%s/%s' % (tag, n), 'Rel.vol-%02d.par2' % (k + 1), os.path.getsize(os.path.join(work, n)),
+                        seg, set()))
+    readme = b'Rel: sample release notes, not covered by the par2 set.\n' * 40
+    t.write_file(os.path.join('data', tag, 'readme.txt'), readme)
+    members.insert(0, ('%s/readme.txt' % tag, 'readme.txt', len(readme), seg, set()))
+    api = daemon.wait_ready()
+    daemon.append(api, 'RelLR2V', build_multi_nzb(members), False, 'lr2v-key', 100)
+    h = daemon.wait_history(api, 'RelLR2V', timeout=400)
+    ok = _verify_output(t, movie, '.mkv', dirs=(('main', 'dst'), ('main', 'inter')))
+    io = _livepar_io(t)
+    deadline = time.time() + 30
+    log = t.read_file('nzbget.log').decode(errors='replace')
+    while 'Repair summary for RelLR2V' not in log and time.time() < deadline:
+        time.sleep(0.5)
+        log = t.read_file('nzbget.log').decode(errors='replace')
+    summary = re.findall(r'Repair summary for RelLR2V: repaired (\d+) slice\(s\) live \((\d+) of \d+ recovery '
+                         r'blocks?\)(?:.*?([\d.]+) MB read back from disk)?', log)
+    live_lines = re.findall(r'Live par-repair for RelLR2V: repaired (\d+) block\(s\) with (\d+) recovery '
+                            r'block\(s\)', log)
+    zero_id = log.count('0' * 32)
+    read_back = float(summary[-1][2] or 0) if summary else None
+    summary_counts = (int(summary[-1][0]), int(summary[-1][1])) if summary else None
+    live_counts = [(int(a), int(b)) for a, b in live_lines]
+    # Each live repair line reports the job's total so far: the last one equals the summary,
+    # and none is lower than the one before (a repair while downloading, then one at the end).
+    counts_agree = (summary_counts is not None and summary_counts[0] > 0 and bool(live_counts) and
+                    live_counts[-1] == summary_counts and
+                    all(a <= b for a, b in zip(live_counts, live_counts[1:])))
+    unskipped, verifying, repairing, live = _no_post_par(t, 'RelLR2V')
+    good = (ok and h['Status'].startswith('SUCCESS') and read_back is not None and read_back <= 2.0
+            and zero_id == 0 and counts_agree and unskipped == 0 and verifying == 0 and repairing == 0)
+    return ('liveparrar2vol', good, 'status=%s extracted_ok=%s read_back_mb=%s summary=%s live_lines=%s '
+            'zero_id_lines=%d par_requests_unskipped=%d verifying=%d repairing=%d io=%s'
+            % (h['Status'], ok, read_back, summary_counts, live_counts, zero_id, unskipped, verifying,
+               repairing, io))
+
+
 def _live_reads(t):
     """(MB read as written, MB read back, MB from volumes finished before) summed over the
     direct unpack summary lines of the log, or None without any."""
@@ -17398,20 +17471,24 @@ def scenario_livepardecodeahead(daemon, t):
     solution, and the lost slice is rebuilt, checked and written into its file within the
     call that verifies the last other slice ("rebuilt 1 damaged slice(s) ... ahead while
     downloading"), handed to live extraction at once. So the live repair as the download
-    ends has nothing left to rebuild (repaired 0 block(s)), no batch par-repair runs, and the
-    output is byte-exact. Before: the slice was rebuilt only by that repair."""
+    ends has nothing left to rebuild: its line reports the slices repaired live in all, as the
+    repair summary counts them, every one of them decoded ahead earlier ("repaired N block(s)
+    ... (N of them repaired live earlier)"; it said "repaired 0 block(s)" next to a summary of
+    N), no batch par-repair runs, and the output is byte-exact. Before: the slice was rebuilt
+    only by that repair."""
     h, intact, io = _livepar_run(daemon, t, 'lda', 12570, {0: {3}}, 3)
     log = t.read_file('nzbget.log').decode(errors='replace')
     rebuilt = re.findall(r'Live PAR \(job \d+\): rebuilt (\d+) damaged slice\(s\) \([\d.]+ MB\) ahead '
                          r'while downloading', log)
     ended = re.findall(r'repaired (\d+) block\(s\) with \d+ recovery block\(s\) in [\d.]+ s as the '
-                       r'download ended', log)
+                       r'download ended(?: \((\d+) of them repaired live earlier\))?', log)
     batch = _grep_log(t, 'PAR repair timings for')
     before_end = _log_before(t, 'ahead while downloading', 'as the download ended')
     # Informational: whether the rebuild also came before the last data file finished.
     before_last = _log_before(t, 'ahead while downloading', 'Successfully downloaded Live/data7.bin')
     ok = (h['Status'].startswith('SUCCESS') and intact and sum(int(n) for n in rebuilt) >= 1
-          and before_end and bool(ended) and int(ended[-1]) == 0 and batch == 0)
+          and before_end and bool(ended) and int(ended[-1][0]) == sum(int(n) for n in rebuilt)
+          and int(ended[-1][1] or 0) == int(ended[-1][0]) and batch == 0)
     return ('livepardecodeahead', ok, 'status=%s intact=%s rebuilt_ahead=%s end_repaired=%s '
             'before_end=%s before_last_data=%s batch_repairs=%d io=%s'
             % (h['Status'], intact, rebuilt, ended, before_end, before_last, batch, io))
@@ -21638,6 +21715,7 @@ SCENARIOS = {
     'liveedgehole': scenario_liveedgehole,
     'liveedgehole5': scenario_liveedgehole5,
     'liveedgeholeauto': scenario_liveedgeholeauto,
+    'liveparrar2vol': scenario_liveparrar2vol,
     'liveedgehole5auto': scenario_liveedgehole5auto,
     'livefedrar5store': scenario_livefedrar5store,
     'livefedrar5m3': scenario_livefedrar5m3,
@@ -22300,6 +22378,7 @@ SCENARIO_OPTIONS = {
     'liveedgehole': PROD_OPTIONS + ['DownloadRate=3000', 'LiveParRepair=no'],
     'liveedgehole5': PROD_OPTIONS + ['DownloadRate=3000', 'LiveParRepair=no'],
     'liveedgeholeauto': PROD_OPTIONS + ['DownloadRate=3000'],
+    'liveparrar2vol': PROD_OPTIONS + ['DownloadRate=20000'],
     'liveedgehole5auto': PROD_OPTIONS + ['DownloadRate=3000'],
     # Writer-fed live extraction: a download slower than the decode, as on a real line.
     'livefedrar5store': WRITER_FED_OPTIONS + ['DownloadRate=8000'],

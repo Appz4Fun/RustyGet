@@ -4870,7 +4870,7 @@ pub(crate) fn streaming_session_process_completed_file_with_start(
         // Under the target naming lock, so no direct rename lands between taking the
         // file's current name (resolved under the queue lock, or renamed since) and binding
         // it: the session never binds or reads it under a name it no longer has.
-        let (id, path, stashed) = crate::parlive::with_target_naming(nzb_id, || {
+        let Some((id, path, stashed)) = crate::parlive::with_target_naming(nzb_id, || {
             let (name, path) = queue_id
                 .and_then(|queue_id| {
                     entry
@@ -4882,10 +4882,26 @@ pub(crate) fn streaming_session_process_completed_file_with_start(
                         .cloned()
                 })
                 .unwrap_or_else(|| (file.name.clone(), file.path.clone()));
-            let id = live_source_id(&entry, queue_id, &name, &file.hash16k)?;
+            let id = match live_source_id(&entry, queue_id, &name, &file.hash16k) {
+                Ok(id) => id,
+                Err(RepairError::UnknownFile(FileId(unknown))) if unknown == [0; 16] => {
+                    // Complete, and neither its name, its 16k hash nor a bound article matches a
+                    // file of the par2 set: a file outside it (a readme, a sample). The all-zero
+                    // id only means "no match"; return Ok(None) so catch-up ignores it cleanly.
+                    let message = format!(
+                        "Live PAR (job {nzb_id}): {} is not a file of the par2 set; not checked live",
+                        String::from_utf8_lossy(&name)
+                    );
+                    crate::log::log_active_bytes(crate::queuesubsys_host::MK_DETAIL, message.as_bytes());
+                    return Ok::<_, RepairError>(None);
+                }
+                Err(error) => return Err(error),
+            };
             let stashed = entry.file_completed(id, &path);
-            Ok::<_, RepairError>((id, path, stashed))
-        })?;
+            Ok::<_, RepairError>(Some((id, path, stashed)))
+        })? else {
+            return Ok(false);
+        };
         let length = entry.file_lengths[&id];
         if length > i64::MAX as u64 {
             return Err(live_error(

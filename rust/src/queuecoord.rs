@@ -2767,6 +2767,14 @@ fn rearm_woken_by_release(releases_now: u64) -> bool {
             .any(|r| matches!(r, LiveRefusal::Busy { .. }))
 }
 
+/// How long live PAR's start waits for the names of files whose first article is still
+/// coming ([`NzbgetRsQueueCoordinator::live_start_waits_for_names`]).
+const LIVE_START_NAME_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// When each job's live start began to wait for file names.
+static LIVE_START_NAME_WAITS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<i32, std::time::Instant>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
 /// `Cancelled` for a job whose live start was refused for good under the configured ParBuffer:
 /// checked first by [`NzbgetRsQueueCoordinator::start_checked_live_session`], so a later par2
 /// file of the set does not parse its metadata to be refused again.
@@ -5144,7 +5152,9 @@ impl NzbgetRsQueueCoordinator {
         nzb_id: i32,
         error: &crate::parchecker::RepairError,
     ) {
-        if matches!(error, crate::parchecker::RepairError::Cancelled) {
+        if matches!(error, crate::parchecker::RepairError::Cancelled)
+            || crate::parchecker::streaming_session_capture_busy(error)
+        {
             return;
         }
         host.with_locked_queue(|dq| {
@@ -5207,6 +5217,15 @@ impl NzbgetRsQueueCoordinator {
         // Refused for good earlier (par2 blocks over the configured ParBuffer, or metadata over
         // the live charge): a later par2 file of the set cannot start it either.
         live_start_guard(file.nzb_id)?;
+        if Self::live_start_waits_for_names(host, file) {
+            return Err(crate::parchecker::RepairError::Io {
+                context: "live namespace busy".to_owned(),
+                source: std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    "waiting for the names of files whose first article is coming",
+                ),
+            });
+        }
         // Before the attempt: a session that ends during it wakes the retry (the attempt's own
         // leases are no installed session's and never count).
         let releases = crate::parlive::pool_releases();
@@ -5218,6 +5237,69 @@ impl NzbgetRsQueueCoordinator {
             }
         }
         result
+    }
+
+    /// Whether live PAR's start from the par2 file `file` waits a moment: files of the job
+    /// still carry the nzb's names and their first article, which names them, is coming.
+    /// With DirectRename every file's first article is fetched first, so their names (a
+    /// recovery volume's `.volXX+YY.par2`, which tells its blocks) are known within moments.
+    /// The session plans its recovery slots at the start from the volumes it can name; a
+    /// volume named only later gets slots after slices were verified, and those are back-filled
+    /// by reading every verified slice back from disk (6790, 2026-11-30: the nzb named the
+    /// volumes `.vol-02.par2` ..., the session planned 2 slots, and twice read 273 MB back for
+    /// a 314 MB job). Articles written meanwhile wait in RAM (the pre-session store). Bounded
+    /// by [`LIVE_START_NAME_WAIT`]; without DirectRename it never waits.
+    fn live_start_waits_for_names(
+        host: &crate::queuesubsys_host::QueueSubsysHost,
+        file: &crate::parchecker::LiveCompletedFile,
+    ) -> bool {
+        let nzb_id = file.nzb_id;
+        let pending = if host.opts().direct_rename {
+            host.with_locked_queue(|dq| {
+                let ptr = host.queue_find_by_id(dq, nzb_id);
+                if ptr.is_none() {
+                    return 0;
+                }
+                (0..host.nzb_file_len(ptr).min(4096))
+                    .map(|i| host.file_snap(host.nzb_file_at(ptr, i)))
+                    .filter(|f| {
+                        !f.deleted
+                            && !f.filename_confirmed
+                            && f.success_articles == 0
+                            && f.failed_articles == 0
+                            && file.queued_id != Some(f.id as u64)
+                    })
+                    .count()
+            })
+        } else {
+            0
+        };
+        let mut waits = LIVE_START_NAME_WAITS.lock().unwrap_or_else(|e| e.into_inner());
+        if pending == 0 {
+            waits.remove(&nzb_id);
+            return false;
+        }
+        if waits.len() > 1024 {
+            waits.clear();
+        }
+        let now = std::time::Instant::now();
+        let since = *waits.entry(nzb_id).or_insert_with(|| {
+            let message = format!(
+                "Live PAR (job {nzb_id}): start waits for the names of {pending} file(s) whose first article is coming, so its recovery volumes are planned up front"
+            );
+            crate::log::log_active_bytes(crate::queuesubsys_host::MK_DETAIL, message.as_bytes());
+            now
+        });
+        if now.duration_since(since) < LIVE_START_NAME_WAIT {
+            return true;
+        }
+        waits.remove(&nzb_id);
+        let message = format!(
+            "Live PAR (job {nzb_id}): starts with {pending} file name(s) still unknown after {} s",
+            LIVE_START_NAME_WAIT.as_secs()
+        );
+        crate::log::log_active_bytes(crate::queuesubsys_host::MK_DETAIL, message.as_bytes());
+        false
     }
 
     fn start_live_session_now(

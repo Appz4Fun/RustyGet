@@ -4189,7 +4189,8 @@ pub(crate) fn direct_unpack_try_live_par_repair(
             Ok((report, released)) => {
                 let available = crate::parchecker::streaming_session_status(nzb_id).map_or(0, |s| s.ready_recovery);
                 crate::repairsummary::note_live(nzb_id, report.repaired_slices.len(), report.recovery_used, available.max(report.recovery_used));
-                message.extend_from_slice(format!(": repaired {} block(s) with {} recovery block(s) in {:.1} s while downloading, {} paused volume(s) released", report.repaired_slices.len(), report.recovery_used, started.elapsed().as_secs_f64(), released).as_bytes());
+                let (slices, recovery, note) = live_repair_counts(nzb_id, report.repaired_slices.len(), report.recovery_used);
+                message.extend_from_slice(format!(": repaired {slices} block(s) with {recovery} recovery block(s) in {:.1} s while downloading{note}, {released} paused volume(s) released", started.elapsed().as_secs_f64()).as_bytes());
                 MK_INFO
             }
             Err(error) => {
@@ -4510,7 +4511,8 @@ fn live_par_repair_at_download_end(
                     running.ok = true;
                     let available = crate::parchecker::streaming_session_status(nzb_id).map_or(0, |s| s.ready_recovery);
                     crate::repairsummary::note_live(nzb_id, report.repaired_slices.len(), report.recovery_used, available.max(report.recovery_used));
-                    message.extend_from_slice(format!(": repaired {} block(s) with {} recovery block(s) in {:.1} s as the download ended, {} file(s) verified; no batch repair needed", report.repaired_slices.len(), report.recovery_used, started.elapsed().as_secs_f64(), files).as_bytes());
+                    let (slices, recovery, note) = live_repair_counts(nzb_id, report.repaired_slices.len(), report.recovery_used);
+                    message.extend_from_slice(format!(": repaired {slices} block(s) with {recovery} recovery block(s) in {:.1} s as the download ended{note}, {files} file(s) verified; no batch repair needed", started.elapsed().as_secs_f64()).as_bytes());
                     MK_INFO
                 }
                 Err(error) => {
@@ -4524,6 +4526,20 @@ fn live_par_repair_at_download_end(
     if let Ok(handle) = spawned {
         keep_live_helper(&LIVE_END_HELPERS, nzb_id, handle);
     }
+}
+
+/// What a live par-repair line reports: the slices and recovery blocks live PAR has repaired
+/// for the job in all, as the repair summary counts them, and a note naming those repaired
+/// before this run started: rebuilt by decode-ahead while downloading, or by an earlier live
+/// repair (this run then finds nothing left: 6790 logged "repaired 0 block(s)" next to a
+/// summary of 4 slices decode-ahead had rebuilt).
+#[cfg(unix)]
+fn live_repair_counts(nzb_id: i32, slices: usize, recovery_used: usize) -> (u64, u64, String) {
+    let (total, total_recovery) = crate::repairsummary::live_counts(nzb_id);
+    let (total, total_recovery) = (total.max(slices as u64), total_recovery.max(recovery_used as u64));
+    let ahead = total - slices as u64;
+    let note = if ahead == 0 { String::new() } else { format!(" ({ahead} of them repaired live earlier)") };
+    (total, total_recovery, note)
 }
 
 /// Tells the live session where every completed file of the download is now, so a rename

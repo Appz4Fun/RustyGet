@@ -15947,10 +15947,20 @@ fn repair_whole_file_with_context(
             env.emit_message_bytes(TargetMessageKind::Warning, &msg);
             return M1RepairOutcome::NoCost;
         }
-        let mut msg = b"Recreating ".to_vec();
-        msg.extend_from_slice(&file_path);
-        msg.extend_from_slice(b" again: an earlier recreation was cut short");
-        env.emit_message_bytes(TargetMessageKind::Info, &msg);
+        // A recreation allocates the whole file first, so only a file of the full size is
+        // one cut short. An empty file is a placeholder (live PAR names a missing repair
+        // target with an empty file before it is cancelled): not an earlier recreation.
+        if existing == 0 {
+            let mut msg = b"Replacing empty placeholder ".to_vec();
+            msg.extend_from_slice(&file_path);
+            msg.extend_from_slice(b" with the recreated file");
+            env.emit_message_bytes(TargetMessageKind::Detail, &msg);
+        } else {
+            let mut msg = b"Recreating ".to_vec();
+            msg.extend_from_slice(&file_path);
+            msg.extend_from_slice(b" again: an earlier recreation was cut short");
+            env.emit_message_bytes(TargetMessageKind::Info, &msg);
+        }
         if write_context
             .perform_io(|| std::fs::remove_file(os_path))
             .is_err()

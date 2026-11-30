@@ -5886,6 +5886,14 @@ fn reconcile_live_file(
             offset += count as u64;
         }
     }
+    // Replayed whole slices may wait for a multi-lane MD5 batch; verify them now, so the
+    // file's slice states (and repair readiness) are exact once it is reconciled.
+    let next = entry.session.complete_waiting_slices()?;
+    entry.unpause(next.unpause.as_ref());
+    outcome.events.extend(next.events);
+    if next.unpause.is_some() {
+        outcome.unpause = next.unpause;
+    }
     Ok(outcome)
 }
 

@@ -80,10 +80,28 @@ pub(crate) fn resources(
             // Re-reading verified slices for new slots runs on its own thread
             // (`streaming_session_kick_backfill`), never under the queue lock.
             defer_backfill: true,
+            slice_hash_batch_bytes: hash_batch_bytes(slice_size, syndrome),
             ..SessionOptions::default()
         },
         reservation_bytes,
     })
+}
+
+/// Slices that wait for one multi-lane MD5 batch at most (par-rs hashes 16 slices at once
+/// with AVX2, and NEON needs 16 to keep its pipes busy).
+const HASH_BATCH_SLICES: u64 = 16;
+/// RAM a batch of waiting slices takes at most.
+const HASH_BATCH_MAX: u64 = 32 * MIB;
+
+/// RAM complete slices may wait in for a multi-lane MD5 batch (par-rs
+/// `slice_hash_batch_bytes`), several times faster than hashing each slice alone: up to
+/// [`HASH_BATCH_SLICES`] slices, at most [`HASH_BATCH_MAX`] and at most `syndrome`. The bytes
+/// come from the reservation's second syndrome copy, which holds rebuilt slices only during
+/// a repair, and par-rs verifies the waiting slices before every repair. par-rs ignores a
+/// batch of fewer than four slices.
+fn hash_batch_bytes(slice_size: u64, syndrome: u64) -> u64 {
+    let slices = HASH_BATCH_MAX.min(syndrome) / slice_size.max(1);
+    slices.min(HASH_BATCH_SLICES) * slice_size
 }
 
 #[derive(Default)]
@@ -471,6 +489,21 @@ mod tests {
                 + 2 * r.options.solve_mem_limit_bytes
                 <= r.reservation_bytes
         );
+    }
+
+    #[test]
+    fn hash_batch_fits_the_idle_rebuild_copy() {
+        let r = resources(MIB, 500 * MIB).unwrap();
+        assert_eq!(r.options.slice_hash_batch_bytes, 16 * MIB);
+        assert!(r.options.slice_hash_batch_bytes <= r.options.max_syndrome_bytes);
+        // Four 4 MiB slots: a batch of four.
+        let r = resources(4 * MIB, 500 * MIB).unwrap();
+        assert_eq!(
+            r.options.slice_hash_batch_bytes,
+            r.options.max_syndrome_bytes.min(32 * MIB)
+        );
+        assert_eq!(hash_batch_bytes(64 * 1024, 64 * MIB), 16 * 64 * 1024);
+        assert_eq!(hash_batch_bytes(10 * MIB, 20 * MIB), 2 * 10 * MIB);
     }
 
     #[test]

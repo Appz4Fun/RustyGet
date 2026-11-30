@@ -3648,12 +3648,27 @@ impl NzbgetRsStreamRepairCtrl {
             host.nzb_action(nzb_ptr, NZB_ACT_CLEAR_LIVE_REPAIR_THREAD);
             let ns = host.nzb_snap(nzb_ptr, false);
             // A volume arrived while this pass ran and direct unpack still waits on a dead
-            // volume: one more pass may now place it for the borrow.
-            if ns.post_info_ptr.is_none()
+            // volume: one more pass may now place it for the borrow. Also when that volume was
+            // the download's last and post-processing was queued meanwhile, as long as direct
+            // unpack runs: post-processing waits for this live repair then, and the pass run
+            // with every file arrived is the one that lends the last holes live (decompressing
+            // a held copy that cannot restart). Dropping it left that work to post-processing
+            // (failcont_heldlive soak, arm64 3c5b2966: "recovering from duplicates before
+            // par-check", the copy decompressed after the download).
+            if (ns.post_info_ptr.is_none() || ns.has_unpack_thread)
                 && take_dead_volume_rerun(ns.id)
                 && direct_unpack_waits_on_dead_volume(ns.id)
             {
                 host.stream_repair_start_live(nzb_ptr);
+                // that pass hands post-processing the job when it ends
+                if ns.post_info_ptr.is_some() && host.nzb_snap(nzb_ptr, false).has_live_repair_thread {
+                    let mut msg = b"One more live repair pass for ".to_vec();
+                    msg.extend_from_slice(&ns.name);
+                    msg.extend_from_slice(b": its last file arrived while the previous pass ran");
+                    host.nzb_print_message(nzb_ptr, crate::queuesubsys_host::MK_DETAIL, &msg);
+                    host.dq_save(dq_ptr);
+                    return;
+                }
             }
             // A direct unpack parked on damaged volumes waits for post-processing itself, so
             // it will not release the job: the ending live repair has to.

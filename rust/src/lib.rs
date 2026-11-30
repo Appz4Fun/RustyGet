@@ -29,6 +29,7 @@ pub(crate) mod donorscore;
 pub mod downloadinfo;
 pub mod dupecoord;
 pub mod fleethold;
+pub mod repaircost;
 pub mod fleetprobe;
 pub(crate) mod dupeprobe;
 pub(crate) mod dupesearch_coord;

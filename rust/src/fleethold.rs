@@ -91,6 +91,14 @@ pub struct MemberFacts {
     /// [`Self::fragile`] can apply to; [`par_recovery_of`])
     pub par_recovery: Option<bool>,
     pub size: i64,
+    /// bytes it still has to download, paused files included (0 not known:
+    /// the whole `size`); a copy released before and held again keeps what it
+    /// downloaded ([`crate::repaircost`] does not count those bytes again)
+    pub remaining: i64,
+    /// its par2 file-list fingerprint (`DupeFiles`, hashed by
+    /// [`crate::repaircost::files_fp_of`]; 0 none): two twins with the same
+    /// one are each other's twins
+    pub files_fp: u64,
     pub score: i32,
     pub id: i32,
 }
@@ -234,15 +242,48 @@ pub fn parse_alive_sample(v: Option<&[u8]>) -> (i32, i32) {
 /// extractable one; dead or parked copies last. Weak copies
 /// go by their alive share first: a 90% copy completes where a 40% one can't.
 pub fn failover_order(members: &[MemberFacts]) -> Vec<usize> {
+    failover_order_with(members, &[])
+}
+
+/// [`failover_order`] with the repair cost forecast ([`crate::repaircost`])
+/// taking `extra`, the copies of the fleet not among `members` (the primary,
+/// the copy failing over), as lenders too. Within a health tier (healthy or
+/// weak: the 97.5% line is never crossed) a copy whose holes no known path
+/// covers (unverified) goes after every other copy, and a
+/// [`MemberFacts::fragile`] one after that, and verified copies go by their forecast bytes in steps of a
+/// tenth of the largest copy ([`crate::repaircost::cost_bucket`]) before the
+/// other keys, so only a material difference reorders them; a copy whose
+/// size is not known has no forecast and goes after the verified ones.
+pub fn failover_order_with(members: &[MemberFacts], extra: &[MemberFacts]) -> Vec<usize> {
+    order_by_costs(members, &crate::repaircost::forecast_all(members, extra))
+}
+
+/// [`failover_order_with`] on forecasts already made (`costs[i]` for
+/// `members[i]`).
+fn order_by_costs(members: &[MemberFacts], costs: &[crate::repaircost::CopyCost]) -> Vec<usize> {
     let tiers: Vec<u8> = members.iter().map(MemberFacts::tier).collect();
-    let fragile: Vec<bool> = members.iter().map(MemberFacts::fragile).collect();
+    let largest = members.iter().map(|m| m.size).max().unwrap_or(0);
+    // soak r0038: within a health tier a fragile copy goes last; the forecast
+    // puts every copy without a verified path there
+    // (a fragile copy after an unverified one: its map may not even be built)
+    let unverified: Vec<u8> = members
+        .iter()
+        .zip(costs)
+        .map(|(m, c)| {
+            if m.fragile() {
+                2
+            } else {
+                u8::from(c.path == crate::repaircost::Path::Unverified)
+            }
+        })
+        .collect();
+    let bucket: Vec<i64> = costs.iter().map(|c| crate::repaircost::cost_bucket(c, largest)).collect();
     let mut order: Vec<usize> = (0..members.len()).collect();
     order.sort_by(|&a, &b| {
         let (x, y) = (&members[a], &members[b]);
         let tier = tiers[a].cmp(&tiers[b]);
-        // soak r0038: within a health tier a fragile copy goes last
-        let fragile_last = match tiers[a] {
-            0 | 1 => fragile[a].cmp(&fragile[b]),
+        let forecast = match tiers[a] {
+            0 | 1 => unverified[a].cmp(&unverified[b]).then_with(|| bucket[a].cmp(&bucket[b])),
             _ => std::cmp::Ordering::Equal,
         };
         let rest = match tiers[a] {
@@ -264,7 +305,7 @@ pub fn failover_order(members: &[MemberFacts]) -> Vec<usize> {
                 .then_with(|| x.kind.cmp(&y.kind))
                 .then_with(|| y.alive.cmp(&x.alive)),
         };
-        tier.then(fragile_last)
+        tier.then(forecast)
             .then(rest)
             .then_with(|| y.score.cmp(&x.score))
             .then_with(|| x.id.cmp(&y.id))
@@ -547,9 +588,11 @@ mod host {
                     .any(|i| crate::donorkind::is_7z_name(&host.file_snap(host.nzb_file_at(q.ptr, i)).filename));
         }
         // and the par2 names only for a copy that may be fragile (unknown
-        // packing, measured, missing articles, nothing proving its files)
+        // packing, measured, missing articles, nothing proving its files), or
+        // whose holes its par2 bytes could hold, so listed recovery volumes
+        // would give the repair cost forecast a path
         f.par_recovery = Some(false);
-        if f.fragile() {
+        if f.fragile() || crate::repaircost::par2_could_cover(&f) {
             let names: Vec<Vec<u8>> = (0..host.nzb_file_len(q.ptr))
                 .map(|i| host.file_snap(host.nzb_file_at(q.ptr, i)).filename)
                 .collect();
@@ -597,6 +640,8 @@ mod host {
             par_size: q.par_size,
             par_recovery: None,
             size: q.size,
+            remaining: q.remaining_size,
+            files_fp: crate::repaircost::files_fp_of(host.nzb_get_param(q.ptr, b"DupeFiles").as_deref()),
             score: q.dupe_score,
             id: q.id,
         }
@@ -615,15 +660,58 @@ mod host {
 
     /// [`held_in_order`] among `members`, the fleet's queued copies.
     fn held_in_order_of(host: &QueueSubsysHost, members: &[NzbSnap], exclude: NzbRef) -> Vec<(NzbSnap, MemberFacts)> {
+        held_in_order_costs_of(host, members, exclude)
+            .into_iter()
+            .map(|(q, f, _)| (q, f))
+            .collect()
+    }
+
+    /// [`held_in_order_of`] with each copy's repair cost forecast.
+    fn held_in_order_costs_of(
+        host: &QueueSubsysHost,
+        members: &[NzbSnap],
+        exclude: NzbRef,
+    ) -> Vec<(NzbSnap, MemberFacts, crate::repaircost::CopyCost)> {
         let held: Vec<&NzbSnap> = members
             .iter()
             .filter(|q| q.ptr != exclude && is_held(host, q.ptr))
             .collect();
         let facts: Vec<MemberFacts> = held.iter().map(|q| facts_of(host, q)).collect();
-        failover_order(&facts)
+        // the copies not held lend too (the primary); never the copy failing
+        // over: its parked share is not written yet when failover picks
+        let extra: Vec<MemberFacts> = members
+            .iter()
+            .filter(|q| q.ptr != exclude && !held.iter().any(|h| h.ptr == q.ptr))
+            .map(|q| facts_of_params(host, q))
+            .collect();
+        let costs = crate::repaircost::forecast_all(&facts, &extra);
+        order_by_costs(&facts, &costs)
             .into_iter()
-            .map(|i| (held[i].clone(), facts[i]))
+            .map(|i| (held[i].clone(), facts[i], costs[i]))
             .collect()
+    }
+
+    /// The repair cost forecast line for releasing held copy `q` as its
+    /// fleet's primary: every held copy of the fleet with its forecast
+    /// ([`crate::repaircost::decision_line`]), so the soak can audit each
+    /// choice. None when `q` is not a held copy of a fleet that holds.
+    fn forecast_line(host: &QueueSubsysHost, dq_ptr: usize, q: &NzbSnap, why: &[u8]) -> Option<Vec<u8>> {
+        if !holds_in_queue(host, q) || !is_held(host, q.ptr) {
+            return None;
+        }
+        let ordered = held_in_order_costs_of(host, &queued_members(host, dq_ptr, &q.dupe_key), NzbRef::NONE);
+        let options: Vec<(Vec<u8>, crate::repaircost::CopyCost)> = ordered
+            .iter()
+            .filter(|(o, f, _)| f.pickable() && !is_probing(host, o.ptr))
+            .map(|(o, _, c)| (o.name.clone(), *c))
+            .collect();
+        Some(crate::repaircost::decision_line(
+            &q.dupe_key,
+            &q.name,
+            &String::from_utf8_lossy(why),
+            &options,
+            crate::repaircost::measured_rate(),
+        ))
     }
 
     /// The held copy failover picks next for `nzb`'s fleet: the first live one
@@ -926,6 +1014,9 @@ mod host {
     /// as a fresh copy does (every file, then the extra par2 volumes paused
     /// again unless ParCheck is Force).
     pub(crate) fn release_host(host: &QueueSubsysHost, dq_ptr: usize, q: &NzbSnap, why: &[u8]) {
+        if let Some(line) = forecast_line(host, dq_ptr, q, why) {
+            host.nzb_print_message(q.ptr, crate::queuesubsys_host::MK_INFO, &crate::releasename::log_name(&line));
+        }
         let held_files = host.nzb_get_param(q.ptr, HELD_FILES_PARAM).map(|v| parse_held_files(&v));
         leave_fleet_host(host, q.ptr);
         match held_files {
@@ -1534,8 +1625,9 @@ mod tests {
             copy(4, 940, (47, 50), DonorKind::Borrowable, 1), // RAR4 store
             copy(11, 940, (47, 50), DonorKind::Unknown, 2), // nested RAR5 around 7z
             copy(9, 940, (47, 50), DonorKind::Unknown, 2),  // 7z LZMA2
-            copy(1, 920, (46, 50), DonorKind::Twin, 2),
-            copy(2, 900, (9, 10), DonorKind::Twin, 1),
+            // the twins: the same par2 file-list fingerprint (DupeFiles)
+            MemberFacts { files_fp: 0x175d, ..copy(1, 920, (46, 50), DonorKind::Twin, 2) },
+            MemberFacts { files_fp: 0x175d, ..copy(2, 900, (9, 10), DonorKind::Twin, 1) },
             rerar,
             copy(12, 900, (9, 10), DonorKind::Borrowable, 0), // bare split
             copy(8, 980, (49, 50), DonorKind::Unknown, 2),  // 7z store, healthy tier
@@ -1544,8 +1636,19 @@ mod tests {
         let ids: Vec<i32> = failover_order(&members).into_iter().map(|i| members[i].id).collect();
         // the healthy 7-Zip copy keeps its place: nothing as healthy that is
         // safe to borrow into is held; among the weak copies the fragile ones
-        // go after every other, by alive share among themselves
-        assert_eq!(ids, vec![8, 4, 1, 12, 2, 3, 5, 9, 11]);
+        // go after every other, by alive share among themselves. The repair
+        // cost forecast orders the others by bytes: the twins borrow one for
+        // one from each other (c01 8% and c02 10% of holes at x1) before the
+        // stored RAR4 (6% at x2 by range) and the bare split and re-RAR (10%
+        // at x2)
+        assert_eq!(ids, vec![8, 1, 2, 4, 12, 3, 5, 9, 11]);
+        // twin labels without a shared fingerprint prove nothing between the
+        // two: the compressed twin has no path, goes after the verified copies
+        let mut unproven = members;
+        unproven[4].files_fp = 0;
+        unproven[5].files_fp = 0;
+        let ids: Vec<i32> = failover_order(&unproven).into_iter().map(|i| unproven[i].id).collect();
+        assert_eq!(ids, vec![8, 4, 12, 2, 3, 1, 5, 9, 11]);
 
         // recovery blocks, or par2 not known: lean "repairable", order as before
         let mut with_recovery = members[0];
@@ -1581,12 +1684,66 @@ mod tests {
         // unknown packing went first); a weak stored copy still goes after both
         let healthy_compressed = MemberFacts {
             par_size: 8 << 20,
+            // its recovery volumes are listed (the forecast counts them)
+            par_recovery: Some(true),
             ..copy(6, 980, (49, 50), DonorKind::Unborrowable, 2)
         };
         assert!(!healthy_compressed.unrepairable() && !healthy_compressed.fragile());
         let pair = [members[8], healthy_compressed, members[1]];
         let ids: Vec<i32> = failover_order(&pair).into_iter().map(|i| pair[i].id).collect();
         assert_eq!(ids, vec![6, 8, 4], "the 97.5% line is unchanged");
+    }
+
+    /// The repair cost forecast within a health tier: a copy of unknown
+    /// packing (a 7-Zip or nested set) that misses 4%, its par2 under
+    /// obfuscated names (recovery not known: not fragile, so before this it
+    /// was ordered by ease and kind alone) has no verified path and goes
+    /// after the stored copy a held bare split lends to by range. A lender
+    /// that is not held (the primary) counts too; without any range lender
+    /// the stored copy is unverified as well and the old keys decide. The
+    /// weak lender never jumps the healthy tier.
+    #[test]
+    fn forecast_puts_a_verified_path_first_within_its_tier() {
+        use crate::donorkind::DonorKind;
+        let copy = |id: i32, alive: i32, sample: (i32, i32), kind: DonorKind, ease: u8| MemberFacts {
+            alive,
+            sample,
+            kind: kind as u8,
+            twin: kind == DonorKind::Twin,
+            ease,
+            par_recovery: Some(false),
+            par_size: 40 * 1024,
+            size: 100 << 20,
+            id,
+            ..Default::default()
+        };
+        let hp = MemberFacts { par_recovery: None, ..copy(5, 960, (48, 50), DonorKind::Unknown, 2) };
+        assert!(!hp.fragile());
+        let stored = copy(4, 960, (48, 50), DonorKind::Borrowable, 1);
+        let bare_weak = copy(12, 860, (43, 50), DonorKind::Borrowable, 0);
+        let members = [hp, stored, bare_weak];
+        let ids: Vec<i32> = failover_order(&members).into_iter().map(|i| members[i].id).collect();
+        assert_eq!(ids, vec![4, 5, 12]);
+        let costs = crate::repaircost::forecast_all(&members, &[]);
+        assert_eq!(costs[0].path, crate::repaircost::Path::Unverified);
+        assert_eq!(costs[1].path, crate::repaircost::Path::Range);
+
+        // no range lender held: both unverified, the old keys (ease) decide
+        let packed = copy(6, 1000, (50, 50), DonorKind::Unborrowable, 2);
+        let pair = [hp, stored, packed];
+        let ids: Vec<i32> = failover_order(&pair).into_iter().map(|i| pair[i].id).collect();
+        assert_eq!(ids, vec![6, 4, 5], "a whole copy needs nothing: verified, first");
+        let pair = [hp, stored];
+        let ids: Vec<i32> = failover_order(&pair).into_iter().map(|i| pair[i].id).collect();
+        assert_eq!(ids, vec![4, 5]);
+        // the lender is the primary failing over, not held
+        let ids: Vec<i32> = failover_order_with(&[hp, stored], &[bare_weak])
+            .into_iter()
+            .map(|i| [hp, stored][i].id)
+            .collect();
+        assert_eq!(ids, vec![4, 5]);
+        let costs = crate::repaircost::forecast_all(&[hp, stored], &[bare_weak]);
+        assert_eq!(costs[1].path, crate::repaircost::Path::Range);
     }
 
     #[test]
@@ -1631,7 +1788,16 @@ mod tests {
             copy(13, -1, (0, 0), DonorKind::Unborrowable, 2, 96),
         ];
         let ids: Vec<i32> = failover_order(&members).into_iter().map(|i| members[i].id).collect();
-        assert_eq!(ids, vec![9, 5, 10, 8, 11, 1, 12, 3, 2, 13, 6, 7]);
+        // the repair cost forecast: in the healthy tier the RAR5 -hp copy (5,
+        // its password known: borrowed into, but not its end blocks) has a
+        // path not known and keeps its place, while the 7-Zip of unknown
+        // packing whose recovery is not known (9) has none and goes after it;
+        // the weak stored copies that a copy at
+        // least 80% alive lends to by range (12, 3) go first; the copies of
+        // unknown packing whose par2 recovery is not known (10, 8, 11) and the
+        // compressed twins with no fingerprint tying them (1, 2) have no
+        // verified path and keep the old order after them
+        assert_eq!(ids, vec![5, 9, 12, 3, 10, 8, 11, 1, 2, 13, 6, 7]);
         assert!(members[4].unrepairable() && members[5].unrepairable());
         assert!(!members[11].unrepairable(), "unverified: not known to miss anything");
         assert!(!members[7].unrepairable(), "unknown packing may still borrow");

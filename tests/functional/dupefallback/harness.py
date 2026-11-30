@@ -7419,12 +7419,18 @@ def scenario_fleetleadlender(daemon, t):
     measured with the sample's error now (one-sided 90% Wilson upper bound from 30 answers):
     a stored rar 38 of 40 alive is healthy, as a compressed one 40 of 40, and ease puts the
     stored one first. A stored copy 34 of 40 alive (upper bound 91%) stays weak behind the
-    whole compressed one: health still comes first."""
+    whole compressed one: health still comes first.
+
+    As in r0002 the stored copy has another stored copy to borrow its two lost articles
+    from (the repair cost forecast leads only with a copy whose holes have a known path:
+    a stored copy alone, its par2 an index, would fail its repair, and the whole
+    compressed copy would lead instead, see forecastwholefirst)."""
     daemon.fake_nntp.alive = set()
     api = daemon.wait_ready()
     reply = _fleet(daemon, [
         ('Show.S01E01.compressed', _fleet_copy(daemon, 'lc', 'a.rar', 420_000, _rar4_head(0x33), _payload(420_000, 7901))),
-        ('Show.S01E01.store', _fleet_copy(daemon, 'la', 'b.rar', 410_000, _rar4_head(0x30), _payload(410_000, 7902), 38))],
+        ('Show.S01E01.store', _fleet_copy(daemon, 'la', 'b.rar', 410_000, _rar4_head(0x30), _payload(410_000, 7902), 38)),
+        ('Show.S01E01.store2', _fleet_copy(daemon, 'lb', 'e.rar', 440_000, _rar4_head(0x30), _payload(440_000, 7903), 38))],
         key='fleet:noise')
     chosen = next((m['Name'] for m in reply['Members'] if m['NZBID'] == reply['Chosen']), None)
     reply2 = _fleet(daemon, [
@@ -17733,6 +17739,76 @@ def scenario_fleetunrepairablelead(daemon, t):
                                                      s_dead, s_parts, ever_led))
 
 
+def scenario_forecastwholefirst(daemon, t):
+    """Repair cost forecast (soak r0038 c08, r0046 c05: a copy with holes and
+    nothing known to fill them led, failed its repair, and the fleet then
+    downloaded another copy whole). Two healthy copies of one movie: a bare
+    split (the easiest to borrow into) that lost one article, with a par2
+    index and no recovery volume, and no copy that lends by range (the other
+    is RAR5 -m3, compressed); and that compressed copy, whole. By ease the
+    bare split led, downloaded whole, failed par-repair and failed over to
+    the compressed copy: about twice the movie. The forecast finds no path
+    that fills the split's hole and picks the whole copy, which needs
+    nothing: the movie once (no_overdownload: at most 1.15 times it), the
+    split's data never downloaded beyond its probe reads (at most 8 of its
+    80 articles), and a "Repair forecast"
+    line for the choice. The 97.5% health line is unchanged (both healthy)."""
+    if not generators.HAVE_RAR:
+        return ('forecastwholefirst', None, 'SKIP: rar not installed')
+    movie = _payload(8_000_000, 17611)
+    rel = 'Forecast.Movie.2024.1080p.WEB-DL.x264-GRP'
+    key = 'dupes:forecast.movie.2024.1080p.web.dl.x264.grp'
+    seg = 100_000
+    # the bare split: 2 MB pieces, the fifth article of the second piece lost
+    piece = 2_000_000
+    chunks = [movie[i:i + piece] for i in range(0, len(movie), piece)]
+    names = ['Forecast.Alt.mkv.%03d' % (i + 1) for i in range(len(chunks))]
+    split_members = []
+    for i, (vname, data) in enumerate(zip(names, chunks)):
+        rp = 'fwA/' + vname
+        t.write_file(os.path.join('data', rp), data)
+        split_members.append((rp, vname, len(data), seg, {5} if i == 1 else set()))
+    par = generators.par2_index(list(zip(names, chunks)))
+    t.write_file(os.path.join('data', 'fwA/rel.par2'), par)
+    split_members.append(('fwA/rel.par2', 'Forecast.Alt.par2', len(par), 500_000, set()))
+    # the compressed copy, whole
+    with tempfile.TemporaryDirectory(prefix='fw-') as workdir:
+        vols = generators.rar5_method_volumes('movie.mkv', movie, 1_000_000, 3, workdir)
+    vnames = ['Forecast.Movie.part%02d.rar' % (i + 1) for i in range(len(vols))]
+    packed_members = []
+    for vname, data in zip(vnames, vols):
+        rp = 'fwB/' + vname
+        t.write_file(os.path.join('data', rp), data)
+        packed_members.append((rp, vname, len(data), seg, set()))
+    bpar = generators.par2_index(list(zip(vnames, vols)), pad=0)
+    t.write_file(os.path.join('data', 'fwB/rel.par2'), bpar)
+    packed_members.append(('fwB/rel.par2', 'Forecast.Movie.par2', len(bpar), 500_000, set()))
+    api = daemon.wait_ready()
+    _fleet(daemon, [(rel + '_1.nzb', build_multi_nzb(split_members)), (rel + '.nzb', build_multi_nzb(packed_members))],
+           key=key, timeout=60)
+    deadline = time.time() + 300
+    hist = {}
+    while time.time() < deadline:
+        hist = {h['NZBName']: h['Status'] for h in api.history()}
+        if hist.get(rel, '').startswith('SUCCESS') or hist.get(rel + '_1', '').startswith('SUCCESS'):
+            break
+        time.sleep(1)
+    time.sleep(2)
+    ids = _failcont_requests(t)
+    a_bytes, a_count, _, _ = _failcont_bytes(ids, 'fwA/')
+    b_bytes, b_count, _, _ = _failcont_bytes(ids, 'fwB/')
+    ratio = (a_bytes + b_bytes) / float(len(movie))
+    out_ok = _verify_output(t, movie, '.mkv', dirs=(('main', 'dst'), ('main', 'inter')))
+    forecast_lines = _grep_log(t, 'Repair forecast for ')
+    split_led = _grep_log(t, 'Releasing ' + rel + '_1 from its fleet')
+    no_overdownload = ratio <= 1.15
+    ok = (hist.get(rel, '').startswith('SUCCESS') and out_ok and no_overdownload and
+          a_count <= 8 and split_led == 0 and forecast_lines >= 1)
+    return ('forecastwholefirst', ok, 'history=%s no_overdownload=%s ratio=%.3f split_bytes=%d/%d articles '
+            'packed_bytes=%d/%d articles mkv_identical=%s split_released=%d forecast_lines=%d'
+            % (hist, no_overdownload, ratio, a_bytes, a_count, b_bytes, b_count, out_ok, split_led, forecast_lines))
+
+
 def scenario_fleetprimaryfirst(daemon, t):
     """F2c (6790, 2026-11-25): a fleet's primary downloads before every other
     queued item, whatever their priorities. The released primary used to keep
@@ -18864,6 +18940,7 @@ SCENARIOS = {
     'fleetfragilelast': scenario_fleetfragilelast,
     'fleetencrypted7zobfuscated': scenario_fleetencrypted7zobfuscated,
     'fleetunrepairablelead': scenario_fleetunrepairablelead,
+    'forecastwholefirst': scenario_forecastwholefirst,
     'fleetprimaryfirst': scenario_fleetprimaryfirst,
     'fleetprobespeed': scenario_fleetprobespeed,
     'fleetprobebusy': scenario_fleetprobebusy,
@@ -19463,6 +19540,9 @@ SCENARIO_OPTIONS = {
                          'DupeHealthMax=200'],
     'fleetencrypted7zobfuscated': ['HealthCheck=dupe', 'DupeArticleFallback=article', 'DupeHealthMin=200',
                                    'DupeHealthMax=200'],
+    # every article sampled: the split's one lost article is seen (79/80, healthy)
+    'forecastwholefirst': ['HealthCheck=dupe', 'DupeArticleFallback=article', 'DupeHealthMin=200',
+                           'DupeHealthMax=200', 'ParCheck=auto', 'Unpack=yes'],
     'fleetunrepairablelead': ['HealthCheck=dupe', 'DupeArticleFallback=article', 'DupeHealthMin=200',
                               'DupeHealthMax=200'],
     'fleetprimaryfirst': ['HealthCheck=dupe', 'DupeArticleFallback=article'],
@@ -19993,7 +20073,7 @@ def _promote_fallback(options, mode):
 # finished job is rightly not redone
 FALLBACK_MODE_BOUND = {'livegate', 'streamrestartcredit', 'wholefilerestart', 'wholefilestale'}
 # scenarios that read nserv's request log (nserv.log)
-CAPTURE_REQUESTS = {'repost', 'repairbudget', 'repairbudgettwin', 'repairbudgetsplit', 'repairbudgetsamesize', 'diskfullrestart', 'cachecommitfull', 'interdirbudget', 'interdirbudgetprio', 'altfetchonce', 'wholefileproofcost', 'dropnzbdir', 'fleetstaysqueued', 'fleetprimaryfirst'} | {
+CAPTURE_REQUESTS = {'repost', 'repairbudget', 'repairbudgettwin', 'repairbudgetsplit', 'repairbudgetsamesize', 'diskfullrestart', 'cachecommitfull', 'interdirbudget', 'interdirbudgetprio', 'altfetchonce', 'wholefileproofcost', 'dropnzbdir', 'fleetstaysqueued', 'fleetprimaryfirst', 'forecastwholefirst'} | {
     'failcont_twin25', 'failcont_twin50', 'failcont_twin90', 'failcont_alt25', 'failcont_alt50', 'failcont_altlive', 'failcont_alt90', 'failcont_aes25', 'failcont_aes50', 'failcont_aes90', 'failcont_compressed', 'failcont_othervideo', 'failcont_twinlabel', 'failcont_fleettwin', 'failcont_fleetalt', 'failcont_fleetaes', 'failcont_aestwin', 'failcont_aesalt', 'failcont_rar5m3', 'failcont_rar5m3aes', 'failcont_rar5m3other', 'failcont_lzma2', 'failcont_lzma2aes', 'failcont_norestart', 'weakswitchalt', 'weakswitchtwin', 'weakswitchaes', 'weakswitchm3', 'failcont_aescontainer', 'failcont_alt25busy'} | {'failcont_paesstore', 'failcont_paesm3', 'failcont_paesm3damaged', 'failcont_hpstore', 'failcont_m3store', 'failcont_rar4last', 'failcont_splicetwin', 'failcont_keepverified', 'failcont_keepheads'}
 # extra nserv arguments per scenario (-w: response latency in ms)
 SCENARIO_NSERV_ARGS = {'diskfullrestart': ['-w', '300'], 'cachecommitfull': ['-w', '100'], 'interdirbudget': ['-w', '2000'], 'interdirbudgetprio': ['-w', '2000'], 'streamtimeoutwrites': ['-w', '800'], 'fleetslowprobe': ['-x', '2000'], 'fleetprobespeed': ['-w', '300'], 'fleetprobebusy': ['-w', '300'], 'fleetprobehealthfail': ['-w', '800'], 'finaldeletemidway': ['-w', '300'], 'finaldeleterestart': ['-w', '300'], 'restartmidway': ['-w', '300'], 'xpacklatency': ['-w', '1000'], 'xpack7zmanyvols': ['-w', '300'], 'xpackrarmanyvols': ['-w', '300'], 'deadpickprobe': ['-w', '500'], 'deadpickafterreload': ['-w', '500'],

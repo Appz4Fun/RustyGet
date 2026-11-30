@@ -1110,6 +1110,10 @@ pub struct LeadView {
     /// ([`candidate_unrepairable`]): never the primary while a copy that may
     /// complete is there
     pub unrepairable: bool,
+    /// the repair cost forecast knows no path that covers its holes
+    /// ([`crate::repaircost::early_lead_verified`]): it does not lead early;
+    /// the final ranking, with every copy probed, decides about it
+    pub unverified: bool,
 }
 
 /// Whether a fleet candidate, as its probe measured it, misses more than its
@@ -1127,6 +1131,20 @@ pub fn candidate_unrepairable(
     alive: i32,
     h: &DonorHealthResult,
 ) -> bool {
+    candidate_facts(summary, packing, twin, alive, h).unrepairable()
+}
+
+/// A fleet candidate as failover sees a held copy
+/// ([`crate::fleethold::MemberFacts`]), from its nzb summary, kind probe and
+/// health sample, with whether its par2 files hold recovery blocks by name
+/// ([`crate::fleethold::par_recovery_of`]).
+pub fn candidate_facts(
+    summary: &NzbSummaryData,
+    packing: crate::donorkind::Packing,
+    twin: bool,
+    alive: i32,
+    h: &DonorHealthResult,
+) -> crate::fleethold::MemberFacts {
     let head = summary.heads.iter().max_by_key(|h| h.bytes).map(|h| h.name.as_slice()).unwrap_or(&[]);
     // every file named `.par2`, as failover counts them (the queued copy's
     // par size): their articles' bytes, whatever the data files' geometry
@@ -1143,10 +1161,10 @@ pub fn candidate_unrepairable(
         ease: crate::donorkind::primary_ease(packing, head),
         encrypted_7z: packing == crate::donorkind::Packing::Encrypted7z,
         par_size,
+        par_recovery: crate::fleethold::par_recovery_of(summary.par_files.iter().map(|f| f.name.as_slice())),
         size: summary.total_bytes,
         ..Default::default()
     }
-    .unrepairable()
 }
 
 /// The copy that should download now, among copies whose probe is done: the
@@ -1164,7 +1182,7 @@ pub fn candidate_unrepairable(
 pub fn pick_lead(views: &[LeadView], current: Option<(usize, u8)>) -> Option<usize> {
     let best = views
         .iter()
-        .filter(|v| v.healthy && !v.unrepairable)
+        .filter(|v| v.healthy && !v.unrepairable && !v.unverified)
         .min_by(|a, b| a.ease.cmp(&b.ease).then(b.alive.cmp(&a.alive)).then(a.idx.cmp(&b.idx)))?;
     match current {
         None => Some(best.idx),
@@ -8412,6 +8430,8 @@ pub unsafe fn fleet_append(
                     // the easiest ease among copies whose kind is known and whose
                     // health probe is still out ([`early_lead_waits`])
                     let mut pending_ease: Option<u8> = None;
+                    let mut range_lenders: Vec<usize> = Vec::new();
+                    let mut lead_facts: Vec<crate::fleethold::MemberFacts> = Vec::new();
                     for (k, &i) in usable_ref.iter().enumerate() {
                         let cand = &candidates_ref[i];
                         let id = pre_added[i].load(Ordering::SeqCst);
@@ -8460,7 +8480,14 @@ pub unsafe fn fleet_append(
                             .unwrap_or(&[]);
                         let ease = crate::donorkind::primary_ease(packing, head);
                         let alive = lead_alive_permille(alive);
-                        let unrepairable = candidate_unrepairable(&cand.summary, packing, false, alive, &h);
+                        let member = candidate_facts(&cand.summary, packing, false, alive, &h);
+                        let unrepairable = member.unrepairable();
+                        // the same lender rule as failover's: measured, at least
+                        // 80% alive, bare, split or stored (or -hp with its password)
+                        if !dead && !locked && crate::repaircost::lends_by_range(&member) {
+                            range_lenders.push(i);
+                        }
+                        lead_facts.push(member);
                         views.push(LeadView {
                             idx: i,
                             // a cut check counts only with at least ten answers
@@ -8471,8 +8498,16 @@ pub unsafe fn fleet_append(
                             ease,
                             alive,
                             unrepairable,
+                            unverified: false,
                         });
                         facts.insert(i, (id, packing, h, cut));
+                    }
+                    // the repair cost forecast: a copy whose holes neither its par2
+                    // nor a copy probed so far that lends by range covers does not
+                    // lead early
+                    for (v, member) in views.iter_mut().zip(&lead_facts) {
+                        let lender = range_lenders.iter().any(|&j| j != v.idx);
+                        v.unverified = !crate::repaircost::early_lead_verified(member, lender);
                     }
                     let pick = pick_lead(&views, leader.map(|(i, e, _)| (i, e))).filter(|&pick| {
                         let ease = views.iter().find(|v| v.idx == pick).map_or(0, |v| v.ease);
@@ -8788,7 +8823,60 @@ pub unsafe fn fleet_append(
             })
             .collect();
         let ease = &cand_ease;
-        crate::dupesearch_nzb::lead_easiest_healthy(&mut ranked_idx, &healthy, ease);
+        // the repair cost forecast: the healthy copy easiest to borrow into
+        // among those with a verified path to a repaired release (no holes,
+        // par2 recovery enough, a twin or a range-lending copy for them);
+        // only when no healthy copy has one does the old choice stand
+        let cand_facts: Vec<crate::fleethold::MemberFacts> = (0..candidates.len())
+            .map(|i| {
+                let packing = match (&probed[i], candidates[i].same_as) {
+                    (Some((_, packing)), _) => Some(*packing),
+                    (None, orig) if orig >= 0 => probed[orig as usize].as_ref().map(|(_, p)| *p),
+                    _ => None,
+                };
+                let gone = cand_err[i] != 0 || cand_same_as[i] >= 0 || cand_dead[i] != 0;
+                let alive = if gone { 0 } else { lead_alive_permille(cand_alive[i]) };
+                let twin = candidates[i].kind == crate::donorkind::DonorKind::Twin;
+                match packing {
+                    Some(packing) => crate::fleethold::MemberFacts {
+                        locked: cand_locked[i] != 0,
+                        ease: cand_ease[i],
+                        ..candidate_facts(&candidates[i].summary, packing, twin, alive, &candidates[i].health)
+                    },
+                    None => crate::fleethold::MemberFacts {
+                        alive: if gone { 0 } else { -1 },
+                        kind: crate::donorkind::DonorKind::Unknown as u8,
+                        ease: 2,
+                        size: candidates[i].summary.total_bytes,
+                        ..Default::default()
+                    },
+                }
+            })
+            .collect();
+        let costs = crate::repaircost::forecast_all(&cand_facts, &[]);
+        let verified: Vec<bool> = (0..candidates.len()).map(|i| healthy[i] && costs[i].verified()).collect();
+        let rule = if verified.iter().any(|&v| v) {
+            crate::dupesearch_nzb::lead_easiest_healthy(&mut ranked_idx, &verified, ease);
+            "healthy, a verified path, easiest to borrow into"
+        } else {
+            crate::dupesearch_nzb::lead_easiest_healthy(&mut ranked_idx, &healthy, ease);
+            "no healthy copy has a verified path: healthy, easiest to borrow into"
+        };
+        if let Some(&first) = ranked_idx.first() {
+            let options: Vec<(Vec<u8>, crate::repaircost::CopyCost)> = ranked_idx
+                .iter()
+                .filter(|&&i| cand_err[i] == 0 && cand_same_as[i] < 0 && cand_dead[i] == 0)
+                .map(|&i| (members[candidates[i].index].name.clone(), costs[i]))
+                .collect();
+            let line = crate::repaircost::decision_line(
+                &dupe_key,
+                &members[candidates[first].index].name,
+                rule,
+                &options,
+                crate::repaircost::measured_rate(),
+            );
+            crate::log::log_active_bytes(MK_INFO, &crate::releasename::log_name(&line));
+        }
     }
 
     let mut any_alive = false;
@@ -9364,7 +9452,7 @@ mod tests {
         assert!(!candidate_unrepairable(&m3, Packing::Encrypted7z, false, 980, &sample), "signature");
         assert!(candidate_unrepairable(&m3, Packing::Unborrowable, false, 980, &sample), "a compressed RAR is judged");
 
-        let v = |idx, healthy, ease, alive, unrepairable| LeadView { idx, healthy, ease, alive, unrepairable };
+        let v = |idx, healthy, ease, alive, unrepairable| LeadView { idx, healthy, ease, alive, unrepairable, unverified: false };
         // the only healthy copy so far cannot be repaired: nothing leads yet
         assert_eq!(pick_lead(&[v(1, true, 2, 980, true), v(2, false, 1, 800, false)], None), None);
         assert_eq!(pick_lead(&[v(1, true, 2, 980, true), v(2, true, 1, 990, false)], None), Some(2));
@@ -9372,6 +9460,13 @@ mod tests {
         // pause): gives way to a healthy copy, even one no easier to borrow into
         assert_eq!(pick_lead(&[v(1, true, 2, 980, true), v(3, true, 2, 990, false)], Some((1, 2))), Some(3));
         assert_eq!(pick_lead(&[v(1, true, 2, 980, true)], Some((1, 2))), None);
+
+        // the repair cost forecast (soak r0038 c08, r0046 c05): a healthy copy
+        // with holes no known path covers does not lead early
+        let u = |idx, ease, unverified| LeadView { idx, healthy: true, ease, alive: 980, unrepairable: false, unverified };
+        assert_eq!(pick_lead(&[u(1, 2, true)], None), None);
+        assert_eq!(pick_lead(&[u(1, 2, true), u(2, 2, false)], None), Some(2));
+        assert_eq!(pick_lead(&[u(1, 0, true), u(2, 2, false)], None), Some(2), "verified before easier");
 
         // the final ranking: healthy -m3 (0), weak stored (1), unverified (2)
         let mut ranked = vec![0usize; 3];
@@ -9410,7 +9505,7 @@ mod tests {
     /// downloaded); weak, locked or dead copies never lead early.
     #[test]
     fn the_first_healthy_copy_leads_while_the_others_are_probed() {
-        let v = |idx, healthy, ease, alive| LeadView { idx, healthy, ease, alive, unrepairable: false };
+        let v = |idx, healthy, ease, alive| LeadView { idx, healthy, ease, alive, unrepairable: false, unverified: false };
         assert_eq!(pick_lead(&[], None), None);
         assert_eq!(pick_lead(&[v(0, false, 0, 870)], None), None, "a weak copy waits for the probe");
         assert_eq!(pick_lead(&[v(3, true, 3, 1000)], None), Some(3), "the only healthy copy so far leads");
@@ -9446,7 +9541,7 @@ mod tests {
         assert!(fleet_history_writable(DeleteStatus::Dupe, false) && fleet_history_writable(DeleteStatus::None, true));
         assert!(!fleet_history_writable(DeleteStatus::None, false), "a failure is not written");
         assert!(!fleet_history_writable(DeleteStatus::Manual, false) && !fleet_history_writable(DeleteStatus::Health, false));
-        let v = |idx, healthy, ease, alive| LeadView { idx, healthy, ease, alive, unrepairable: false };
+        let v = |idx, healthy, ease, alive| LeadView { idx, healthy, ease, alive, unrepairable: false, unverified: false };
         // with the failed leader (0) left out, the next healthy copy leads
         assert_eq!(pick_lead(&[v(2, true, 3, 1000)], None), Some(2));
     }
@@ -9491,7 +9586,7 @@ mod tests {
         assert_eq!(kind_probe_class_sampled(96, false, 0, 0), 2, "no sample: the share alone");
         assert_eq!(kind_probe_class_sampled(94, false, 47, 50), 2);
         assert_eq!(wilson_upper(0, 0), 0.0);
-        let v = |idx, ease, alive| LeadView { idx, healthy: true, ease, alive, unrepairable: false };
+        let v = |idx, ease, alive| LeadView { idx, healthy: true, ease, alive, unrepairable: false, unverified: false };
         // c03 re-RAR, c07 -m3 -hp, c08 7z store: health ties, ease decides
         let views = [v(2, 1, 960), v(6, 3, 980), v(7, 1, 960)];
         assert_eq!(pick_lead(&views, None), Some(2));
@@ -9503,7 +9598,7 @@ mod tests {
     /// ease; a healthy leader keeps the lead against an equally easy one.
     #[test]
     fn a_leader_measured_weak_gives_way_to_a_healthy_copy() {
-        let v = |idx, healthy, ease, alive| LeadView { idx, healthy, ease, alive, unrepairable: false };
+        let v = |idx, healthy, ease, alive| LeadView { idx, healthy, ease, alive, unrepairable: false, unverified: false };
         // _1 (idx 3) 103/133 = 774, _12 (idx 1) 200/200: same ease
         assert_eq!(pick_lead(&[v(3, false, 1, 774), v(1, true, 1, 1000)], Some((3, 1))), Some(1));
         // healthy beats weak even when harder to borrow into (health gates first)
@@ -9540,7 +9635,7 @@ mod tests {
         assert_eq!(lead_alive_permille(77), 770);
         let v = |idx, alive_pct| {
             let alive = lead_alive_permille(alive_pct);
-            LeadView { idx, healthy: alive >= crate::dupesearch_nzb::FLEET_HEALTHY_ALIVE_PERMILLE, ease: 1, alive, unrepairable: false }
+            LeadView { idx, healthy: alive >= crate::dupesearch_nzb::FLEET_HEALTHY_ALIVE_PERMILLE, ease: 1, alive, unrepairable: false, unverified: false }
         };
         assert!(!measured_weak(&v(3, 100)));
         assert!(measured_weak(&v(3, 77)));

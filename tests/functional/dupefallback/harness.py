@@ -6080,7 +6080,16 @@ def _failcont(daemon, t, name, backup, die, fleet=False, twin_label='DupeCopyKin
         # past it is spliced into the output; the alt serves at most what lies past the frontier
         # plus its headers and a few articles (a restart: its search region), the primary is
         # never fetched twice and the movie is byte-identical
-        ok = (integ and winner == 'Primary' and a_again == 0 and b_again <= b_again_ok and failed_over == 0
+        a_check_again = a_again
+        if '-x' in SCENARIO_NSERV_ARGS.get(name, ()):
+            # late 430s (-x) trigger #732 straggler retries on dead (!2) articles, which serve
+            # no byte; every article the primary serves must still be fetched only once
+            a_seen, a_check_again = set(), 0
+            for mid in ids:
+                if mid.startswith(tag + 'A/') and not mid.endswith('!2') and '.par2?' not in mid:
+                    a_check_again += mid in a_seen
+                    a_seen.add(mid)
+        ok = (integ and winner == 'Primary' and a_check_again == 0 and b_again <= b_again_ok and failed_over == 0
               and used_direct == 1 and backup_unpacks == 0 and b_bytes + c_bytes <= b_budget
               and _grep_log(t, 'Spliced the video of Backup') >= 1)
         if splice_past:

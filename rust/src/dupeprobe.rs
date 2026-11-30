@@ -200,13 +200,22 @@ pub fn eval_run_outcome(
 }
 
 /// Evaluates the outcome and formats the log message for `DupeProbe::Recheck`.
+/// `confirmed` failed articles had a body that downloaded, of `stat_found`
+/// that some server answered STAT for (`tried` of those were fetched).
 /// Returns `(outcome, message)`:
 /// - `1`: no server reached (`PrintMessage(mkInfo, msg)` + clear `*DupeRecheck`)
 /// - `2`: duplicate queued in place (`PrintMessage(mkInfo, msg)`)
 /// - `3`: retry failed articles (`PrintMessage(mkInfo, msg)` + `eaHistoryRetryFailed`)
 /// - `4`: do not retry (`PrintMessage(mkInfo, msg)`)
+///
+/// Only a body that downloads counts: a STAT answer is no evidence the
+/// download can have the article. For instance, a live run took "8 of 10"
+/// STAT answers for articles every server had just answered BODY with 430,
+/// pulled a 2 GB job back from history, re-read 1.8 GB and failed again.
 pub fn eval_recheck_outcome(
-    existing: i32,
+    confirmed: i32,
+    stat_found: i32,
+    tried: i32,
     sampled: i32,
     reached_servers: i32,
     duplicate_queued_name: &[u8],
@@ -217,7 +226,7 @@ pub fn eval_recheck_outcome(
             b"Failed articles not rechecked: no server connection was free".to_vec(),
         );
     }
-    let retry = existing.saturating_mul(2) >= sampled;
+    let retry = recheck_retries(confirmed, sampled);
     if retry && !duplicate_queued_name.is_empty() {
         let mut out = b"Not retrying failed articles: duplicate ".to_vec();
         out.extend_from_slice(duplicate_queued_name);
@@ -229,9 +238,43 @@ pub fn eval_recheck_outcome(
     } else {
         "; not retrying"
     };
-    let out = format!("{existing} of {sampled} failed articles exist on the servers{suffix}")
+    let detail = if stat_found > confirmed && tried > 0 {
+        format!(" ({stat_found} answered STAT, but the body came for {confirmed} of the {tried} fetched)")
+    } else {
+        String::new()
+    };
+    let out = format!("{confirmed} of {sampled} failed articles exist on the servers{detail}{suffix}")
         .into_bytes();
     (if retry { 3 } else { 4 }, out)
+}
+
+/// Whether `confirmed` downloadable articles of `sampled` failed ones justify
+/// retrying them all: at least half.
+pub fn recheck_retries(confirmed: i32, sampled: i32) -> bool {
+    sampled > 0 && confirmed.saturating_mul(2) >= sampled
+}
+
+/// Fetches the body of each sample STAT found (`found`), in order, through
+/// `fetch` (`Some(true)`: it downloaded and decoded; `None`: stopped), until
+/// the bodies could no longer make [`recheck_retries`] true. Returns
+/// `(confirmed, tried)`.
+pub fn confirm_bodies(found: &[bool], mut fetch: impl FnMut(usize) -> Option<bool>) -> (i32, i32) {
+    let sampled = found.len() as i32;
+    let mut left = found.iter().filter(|&&f| f).count() as i32;
+    let (mut confirmed, mut tried) = (0, 0);
+    for (i, _) in found.iter().enumerate().filter(|(_, &f)| f) {
+        if !recheck_retries(confirmed + left, sampled) {
+            break;
+        }
+        left -= 1;
+        tried += 1;
+        match fetch(i) {
+            Some(true) => confirmed += 1,
+            Some(false) => {}
+            None => break,
+        }
+    }
+    (confirmed, tried)
 }
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -1068,6 +1111,12 @@ impl NzbgetRsDupeProbe {
     pub fn run(&mut self) {
         if self.count_all {
             let verdict = self.measure(RECHECK_LIMIT_SEC);
+            #[cfg(unix)]
+            let (confirmed, tried) = if !self.is_stopped() && verdict.finished && verdict.reached_servers > 0 {
+                self.confirm_found_bodies()
+            } else {
+                (0, 0)
+            };
             if !self.is_stopped() && verdict.finished {
                 #[cfg(unix)]
                 if let Some(qh) = crate::ffi::queue_host() {
@@ -1078,8 +1127,12 @@ impl NzbgetRsDupeProbe {
                             &qh,
                             dq_ptr,
                             nzb_id,
-                            sampled,
-                            verdict.existing,
+                            RecheckCounts {
+                                sampled,
+                                stat_found: verdict.existing,
+                                confirmed,
+                                tried,
+                            },
                             verdict.reached_servers,
                         );
                     });
@@ -1159,6 +1212,52 @@ impl NzbgetRsDupeProbe {
         self.unregister();
     }
 
+    /// The recheck's evidence: the body of each failed article STAT found,
+    /// fetched as the download fetches it (every server, BODY, decoded), until
+    /// enough came or too few can. A server may answer STAT for an article
+    /// whose body it no longer serves (a takedown, an overview that outlived
+    /// the spool, a proxy that answers STAT itself).
+    ///
+    /// Bounded by [`RECHECK_LIMIT_SEC`] of its own, and a probe stop (shutdown)
+    /// cancels a fetch under way: a body still unfetched then counts as not
+    /// confirmed.
+    #[cfg(unix)]
+    fn confirm_found_bodies(&self) -> (i32, i32) {
+        let fetcher = Arc::new(crate::articlefetcher::ArticleFetcher::new(crate::light_pool::light(
+            &crate::articlefetcher::NativeNntpHost,
+        )));
+        let done = Arc::new(AtomicBool::new(false));
+        let deadline = std::time::Instant::now() + Duration::from_secs(RECHECK_LIMIT_SEC as u64);
+        let watcher = {
+            let (fetcher, done, stopped) = (Arc::clone(&fetcher), Arc::clone(&done), Arc::clone(&self.stopped));
+            std::thread::Builder::new().name("recheck-stop".into()).spawn(move || {
+                while !done.load(Ordering::SeqCst) {
+                    if stopped.load(Ordering::SeqCst) || std::time::Instant::now() >= deadline {
+                        fetcher.stop();
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            })
+        };
+        let counts = confirm_bodies(&self.found, |i| {
+            if fetcher.is_stopped() {
+                return None;
+            }
+            let sample = &self.samples[i];
+            let got = fetcher.fetch(&sample.message_id, &sample.groups);
+            if fetcher.is_stopped() {
+                return None;
+            }
+            Some(got.success)
+        });
+        done.store(true, Ordering::SeqCst);
+        if let Ok(handle) = watcher {
+            let _ = handle.join();
+        }
+        counts
+    }
+
     pub fn check(&mut self, limit_sec: i32) -> bool {
         if !self.register() {
             return false;
@@ -1192,15 +1291,26 @@ pub(crate) fn start_recheck_rs(nzb_id: i32, samples: Vec<ProbeSample>) {
     launch_probe_rs(probe);
 }
 
+/// What a failed-article recheck found: of `sampled` failed articles, STAT
+/// found `stat_found`, `tried` of those were fetched and `confirmed` bodies
+/// downloaded.
+#[cfg(unix)]
+struct RecheckCounts {
+    sampled: i32,
+    stat_found: i32,
+    confirmed: i32,
+    tried: i32,
+}
+
 #[cfg(unix)]
 fn probe_recheck_host(
     qh: &crate::queuesubsys_host::QueueSubsysHost,
     dq_ptr: usize,
     nzb_id: i32,
-    sampled: i32,
-    existing: i32,
+    counts: RecheckCounts,
     reached_servers: i32,
 ) {
+    let RecheckCounts { sampled, stat_found, confirmed, tried } = counts;
     let hist_len = qh.history_len(dq_ptr);
     let mut found_hi = None;
     let mut found_nzb = None;
@@ -1219,7 +1329,7 @@ fn probe_recheck_host(
         return;
     };
     let mut dup_name = Vec::new();
-    if reached_servers > 0 && existing.saturating_mul(2) >= sampled {
+    if reached_servers > 0 && recheck_retries(confirmed, sampled) {
         let q_len = qh.queue_len(dq_ptr);
         for idx in 0..q_len {
             let q_ptr = qh.queue_at(dq_ptr, idx);
@@ -1230,7 +1340,7 @@ fn probe_recheck_host(
             }
         }
     }
-    let (action, text) = eval_recheck_outcome(existing, sampled, reached_servers, &dup_name);
+    let (action, text) = eval_recheck_outcome(confirmed, stat_found, tried, sampled, reached_servers, &dup_name);
     qh.nzb_print_message(hi.nzb(), crate::queuesubsys_host::MK_INFO, &text);
     if action == 1 {
         qh.nzb_set_param(hi.nzb(), b"*DupeRecheck", None);
@@ -1641,12 +1751,47 @@ mod tests {
             b"Dupe probe: 0 of 10 sampled articles exist (3 of 3 servers answered definitively, 1 unreachable left out): the posting is dead"
         );
 
-        let (code, msg) = eval_recheck_outcome(6, 10, 2, b"");
+        let (code, msg) = eval_recheck_outcome(6, 6, 6, 10, 2, b"");
         assert_eq!(code, 3);
         assert_eq!(
             msg,
             b"6 of 10 failed articles exist on the servers; retrying them"
         );
+
+        // Regression: STAT answered for 8 of 10, no body came
+        let (code, msg) = eval_recheck_outcome(0, 8, 4, 10, 2, b"");
+        assert_eq!(code, 4);
+        assert_eq!(
+            msg,
+            b"0 of 10 failed articles exist on the servers (8 answered STAT, but the body came for 0 of the 4 fetched); not retrying"
+        );
+        // a duplicate in the queue is named only when a retry is justified
+        let (code, _) = eval_recheck_outcome(0, 8, 4, 10, 2, b"Other");
+        assert_eq!(code, 4);
+        assert_eq!(eval_recheck_outcome(0, 0, 0, 10, 0, b"").0, 1);
+        // too few STAT answers to fetch any body: no body detail
+        assert_eq!(
+            eval_recheck_outcome(0, 3, 0, 10, 2, b"").1,
+            b"0 of 10 failed articles exist on the servers; not retrying"
+        );
+    }
+
+    /// The recheck fetches bodies only while they can still make a retry:
+    /// with 8 of 10 found by STAT and none downloading, it stops after 4.
+    #[test]
+    fn recheck_confirms_bodies_until_the_verdict_is_settled() {
+        let found = [true, true, false, true, true, true, true, true, false, true];
+        let mut asked = Vec::new();
+        assert_eq!(confirm_bodies(&found, |i| { asked.push(i); Some(false) }), (0, 4));
+        assert_eq!(asked, vec![0, 1, 3, 4]);
+        // every body comes: all are fetched and counted
+        assert_eq!(confirm_bodies(&found, |_| Some(true)), (8, 8));
+        // too few found by STAT: nothing is fetched
+        let few = [true, false, false, false, true, false, false, false, false, false];
+        assert_eq!(confirm_bodies(&few, |_| panic!("no fetch")), (0, 0));
+        // stopped: the count so far
+        assert_eq!(confirm_bodies(&found, |i| if i < 3 { Some(true) } else { None }), (2, 3));
+        assert!(recheck_retries(5, 10) && !recheck_retries(4, 10) && !recheck_retries(0, 0));
     }
 
     #[test]

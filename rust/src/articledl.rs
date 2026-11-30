@@ -4600,6 +4600,26 @@ impl NzbgetRsArticleDownloader {
                 }
                 Err(e)
                     if e.is_retryable()
+                        && rejected.is_empty()
+                        && only_server.is_none()
+                        && crate::nntprs_pool::missing_on_all_but_refusing(shared, &recs) =>
+                {
+                    // every server that can deliver said 430 (or 451); the only ones
+                    // left refuse logins: failed now, not after every retry (a
+                    // missing article kept "not downloaded yet" holds live PAR's
+                    // recovery volumes paused)
+                    host.log(
+                        MK_DETAIL,
+                        &join_c_slices(&[
+                            b"Article ",
+                            &self.info_name,
+                            b" @ all servers failed: missing on every server that answered; the rest refuse logins",
+                        ]),
+                    );
+                    return AD_FAILED;
+                }
+                Err(e)
+                    if e.is_retryable()
                         && crate::nntprs_pool::wait_for_required(
                             shared,
                             &recs,

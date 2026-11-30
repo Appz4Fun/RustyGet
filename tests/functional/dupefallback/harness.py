@@ -1226,9 +1226,13 @@ class FirstFailNntpProxy(DelayingNntpProxy):
     it answers every request for them that way: a server out of connections
     for as long as the test looks. ``requests`` keeps when each was asked for."""
 
-    def __init__(self, listen_port, upstream_port, markers, always=False):
+    def __init__(self, listen_port, upstream_port, markers, always=False,
+                 reply=b'503 temporarily unavailable\r\n'):
         self.markers = markers
         self.always = always
+        # what the proxy answers the marked BODY requests with (a 430 makes a
+        # server whose STAT finds articles its BODY no longer serves)
+        self.reply = reply
         self.seen = set()
         self.failed = 0
         self.requests = {}
@@ -1248,7 +1252,7 @@ class FirstFailNntpProxy(DelayingNntpProxy):
                         self.seen.add(first[0])
                         self.failed += 1
                         self.requests.setdefault(first[0], []).append(time.time())
-                        src.sendall(b'503 temporarily unavailable\r\n')
+                        src.sendall(self.reply)
                         continue
                 dst.sendall(data)
         except OSError:
@@ -1840,6 +1844,39 @@ def scenario_recheckfailed(daemon, t):
     ok = rechecked == 1 and daemon.proxy.failed == 3 and 'SUCCESS' in final['Status'] and integ
     return ('recheckfailed', ok, 'first=%s rechecked_logs=%d final=%s integrity=%s failed_requests=%d'
             % (first['Status'], rechecked, final['Status'], integ, daemon.proxy.failed))
+
+
+def scenario_recheckstatbody(daemon, t):
+    """Three articles answer STAT (223) but every BODY request with 430,
+    as a server whose overview outlived its spool, a takedown, or a proxy
+    spool, a takedown, or a proxy that answers STAT itself. The release fails;
+    the failed-article recheck finds all three by STAT, but no body comes, so
+    the release stays in history. It was pulled back ("3 of 3 failed
+    articles exist on the servers; retrying them"), re-read everything it had
+    and failed again."""
+    size, seg = 2_000_000, 100_000
+    data = _payload(size, 9954)
+    pp = _place_copy(t, 'rsA', data, 'file.bin')
+    api = daemon.wait_ready()
+    daemon.append(api, 'RelRs', build_nzb(pp, 'Rs.bin', size, seg, set()), False, 'rs-key', 100)
+    first = daemon.wait_history(api, 'RelRs', timeout=120)
+    verdicts = ('failed articles exist on the servers', 'Failed articles not rechecked')
+    deadline = time.time() + 60
+    while time.time() < deadline and sum(_grep_log(t, v) for v in verdicts) == 0:
+        time.sleep(0.5)
+    # a retry would be under way within moments of the verdict
+    time.sleep(5)
+    with open(t.path('nzbget.log'), errors='replace') as f:
+        log = f.read()
+    verdict = re.findall(r'\d+ of \d+ failed articles exist on the servers[^\n]*', log)
+    retried = log.count('Retrying failed articles for RelRs')
+    back = any(g['NZBName'] == 'RelRs' for g in api.listgroups())
+    final = next((x for x in api.history() if x['NZBName'] == 'RelRs'), {})
+    ok = (len(verdict) == 1 and verdict[0].startswith('0 of 3 ') and 'answered STAT' in verdict[0]
+          and verdict[0].endswith('; not retrying') and retried == 0 and not back
+          and final.get('Status', '').startswith('FAILURE'))
+    return ('recheckstatbody', ok, 'first=%s verdict=%s retried=%d back_in_queue=%s final=%s'
+            % (first['Status'], verdict, retried, back, final.get('Status')))
 
 
 def scenario_transientretry(daemon, t):
@@ -10299,6 +10336,36 @@ def scenario_authrejected(daemon, t):
     logins = daemon.reject_nntp.logins - before
     ok = h is not None and logins >= 1
     return ('authrejected', ok, 'completed=%s status=%s refused_logins=%d' % (h is not None, h and h['Status'], logins))
+
+
+def scenario_authslowmissing(daemon, t):
+    """As authrejected, but with the production retries
+    (ArticleRetries=10, ArticleInterval=1). The one server that answers says 430;
+    server that answers says 430; the other refuses every login. The article
+    fails at once. It waited out every retry first (1+2+4+...+60 s, about four
+    minutes) as "temporary server errors", and live PAR kept its recovery
+    volumes paused meanwhile."""
+    size, seg = 2_000_000, 500_000
+    pp = _place_copy(t, 'asA', _payload(size, 7879), 'f.bin')
+    api = daemon.wait_ready()
+    deadline = time.time() + 60
+    while time.time() < deadline and _grep_log(t, 'Backend of Server2') == 0:
+        time.sleep(0.2)
+    started = time.time()
+    daemon.append(api, 'RelAS', build_nzb(pp, 'as.bin', size, seg, {2}), False, 'as-key', 100)
+    deadline = time.time() + 300
+    h = None
+    while time.time() < deadline:
+        h = next((x for x in api.history() if x['NZBName'] == 'RelAS'), None)
+        if h:
+            break
+        time.sleep(0.5)
+    took = time.time() - started
+    fast = _grep_log(t, 'the rest refuse logins')
+    slow = _grep_log(t, 'outlasted all attempts')
+    ok = h is not None and took < 60 and fast >= 1 and slow == 0
+    return ('authslowmissing', ok, 'completed=%s status=%s took=%.0fs fast_logs=%d exhausted_logs=%d'
+            % (h is not None, h and h['Status'], took, fast, slow))
 
 
 def scenario_staleprogress(daemon, t):
@@ -21469,6 +21536,7 @@ SCENARIOS = {
     'urlhistorylog': scenario_urlhistorylog,
     'redownloadresetsrecovered': scenario_redownloadresetsrecovered,
     'recheckfailed': scenario_recheckfailed,
+    'recheckstatbody': scenario_recheckstatbody,
     'nzbgapborrow': scenario_nzbgapborrow,
     'sidefilenorepair': scenario_sidefilenorepair,
     'finaldeletemidway': scenario_finaldeletemidway,
@@ -21730,6 +21798,7 @@ SCENARIOS = {
     'livestraggler': scenario_livestraggler,
     'staleprogress': scenario_staleprogress,
     'authrejected': scenario_authrejected,
+    'authslowmissing': scenario_authslowmissing,
     'appendlongname': scenario_appendlongname,
     'editscorerange': scenario_editscorerange,
     'appendlarge': scenario_appendlarge,
@@ -22166,6 +22235,7 @@ SCENARIO_OPTIONS = {
     'restartmidway': ['DupeArticleFallback=live', 'DirectRename=yes', 'HealthCheck=dupe'],
     'declaredcountnopair': ['DupeArticleFallback=article'],
     'recheckfailed': ['DupeArticleFallback=article', 'ArticleRetries=0', 'Server1.Connections=2'],
+    'recheckstatbody': ['DupeArticleFallback=article', 'ArticleRetries=0', 'Server1.Connections=2'],
     'streamgrouped': ['DupeArticleFallback=stream', 'ParCheck=auto', 'ArticleTimeout=20', 'Server1.Group=1'],
     # Finish the retained first volume before missing articles trigger parking.
     # Parallel requests can otherwise cancel before any article is retained.
@@ -22777,6 +22847,7 @@ SCENARIO_DELAY_PROXY = {'deletestoprestart': [(b'dsA/', 2.0)],
 # scenarios with a FirstFailNntpProxy in front of Server1: (message-id markers,)
 
 SCENARIO_FIRST_FAIL_PROXY = {'recheckfailed': ((b'?5=', b'?10=', b'?15='),),
+                             'recheckstatbody': ((b'?5=', b'?10=', b'?15='), True, b'430 no such article\r\n'),
                              'transientretry': ((b'?5=', b'?10=', b'?15='),),
                              'transientexhausted': ((b'?5=', b'?10=', b'?15='), True),
                              'transientotherserver': ((b'?5=', b'?10=', b'?15='), True)}
@@ -22930,11 +23001,14 @@ def main():
                 daemon.extra_proxies = [FlakyNntpProxy(port, nserv_port, '\x00never\x00', None)]
                 options += ['Server2.Active=yes', 'Server2.Host=127.0.0.1', 'Server2.Port=%d' % port,
                             'Server2.Connections=2', 'Server2.Level=1', 'Server2.Encryption=no']
-            if name == 'authrejected':
+            if name in ('authrejected', 'authslowmissing'):
                 daemon.reject_nntp = RejectingNntp()
                 options += ['Server2.Active=yes', 'Server2.Host=127.0.0.1', 'Server2.Port=%d' % daemon.reject_nntp.port,
                             'Server2.Username=u', 'Server2.Password=p', 'Server2.Level=0', 'Server2.Connections=2',
-                            'Server2.Encryption=no', 'ArticleRetries=0', 'ArticleInterval=0']
+                            'Server2.Encryption=no']
+                # authslowmissing: production retry backoff settings
+                options += (['ArticleRetries=0', 'ArticleInterval=0'] if name == 'authrejected'
+                            else ['ArticleRetries=10', 'ArticleInterval=1'])
             daemon.write_config(options)
             nserv_proc = None
             if name in SCENARIO_FAKE_NNTP:

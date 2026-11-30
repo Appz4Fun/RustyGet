@@ -704,6 +704,83 @@ fn note_block(id: i32, for_: Duration, auth: bool) {
         b.retain(|e| e.0 != id);
         b.push((id, until, auth));
     }
+    if let Ok(mut r) = AUTH_REFUSALS.lock() {
+        // a block for another reason (the server took the login this time, or
+        // could not be reached at all) ends what the refusal said
+        r.retain(|e| e.0 != id);
+        if auth {
+            r.push((id, std::time::Instant::now()));
+        }
+    }
+}
+
+/// Forgets every recorded login refusal: the servers changed (new
+/// credentials, maybe), so none of them is known to refuse logins.
+#[cfg(unix)]
+fn forget_auth_refusals() {
+    if let Ok(mut r) = AUTH_REFUSALS.lock() {
+        r.clear();
+    }
+}
+
+/// How long a refused login keeps a server counted as refusing logins for
+/// [`missing_on_all_but_refusing`]. Its block lasts only RetryInterval (one
+/// second on the test instance), so the block alone would be over by the time
+/// the fetch's walk is judged.
+#[cfg(unix)]
+const AUTH_REFUSAL_MEMORY: Duration = Duration::from_secs(5 * 60);
+
+/// Servers nntp-rs blocked for a refused login, by RustyGet server id, with
+/// when the newest refusal came.
+#[cfg(unix)]
+static AUTH_REFUSALS: std::sync::Mutex<Vec<(i32, std::time::Instant)>> = std::sync::Mutex::new(Vec::new());
+
+/// Whether server `id` refused a login less than [`AUTH_REFUSAL_MEMORY`] ago,
+/// and was not blocked for any other reason since.
+#[cfg(unix)]
+fn refused_login_lately(id: i32) -> bool {
+    let now = std::time::Instant::now();
+    !blocked_unreachable(id)
+        && AUTH_REFUSALS
+        .lock()
+        .is_ok_and(|r| r.iter().any(|e| e.0 == id && now.saturating_duration_since(e.1) < AUTH_REFUSAL_MEMORY))
+}
+
+/// Whether a fetch that ended in a temporary error has in fact found the
+/// article missing on every server that can deliver one: at least one server
+/// answered 430, every other server that is switched on answered 430 or 451
+/// itself or shares a backbone with one that answered 430
+/// (`crate::nntp::backbone_miss_covers`), or refuses logins (this attempt's
+/// login was refused, or one was within [`AUTH_REFUSAL_MEMORY`]). A server
+/// with a broken account never answers, so waiting for it only kept such an
+/// article "not downloaded yet" for every retry (e.g. when every other server
+/// answered 430 within a second, the one refusing logins held the article four
+/// held the article four minutes, and live PAR kept its recovery volumes
+/// paused meanwhile). Any other failure (a timeout, a full connection limit, a
+/// server blocked because it could not be reached) still holds the article for
+/// the usual retries: that server may have it. Not proof for
+/// [`missing_everywhere`]: the refusing server was never asked.
+#[cfg(unix)]
+pub fn missing_on_all_but_refusing(shared: &Shared, recs: &[Rec]) -> bool {
+    let auth_refused = |r: &Rec| matches!(r.outcome, Seen::Failed(_)) && r.fail == Some(FailKind::Auth);
+    if !recs.iter().any(|r| r.outcome == Seen::Missing)
+        || recs.iter().any(|r| !matches!(r.outcome, Seen::Missing | Seen::Removed) && !auth_refused(r))
+    {
+        return false;
+    }
+    let misses: Vec<crate::nntp::BackboneMiss> = recs
+        .iter()
+        .filter(|r| r.outcome == Seen::Missing)
+        .filter_map(|r| shared.server(r.server))
+        .map(|s| crate::nntp::BackboneMiss { group: s.group(), retention: s.retention })
+        .collect();
+    shared.servers.iter().enumerate().all(|(i, s)| {
+        let usable = s.active.load(Ordering::SeqCst) && s.max_connections > 0;
+        !usable
+            || recs.iter().any(|r| r.server == i)
+            || misses.iter().any(|m| crate::nntp::backbone_miss_covers(m, s.group(), s.retention))
+            || refused_login_lately(s.id)
+    })
 }
 
 /// Whether nntp-rs holds the server `id` blocked now because it could not
@@ -993,6 +1070,7 @@ pub fn rebuild(pool: &crate::net::NzbgetRsServerPool) {
             return;
         }
     }
+    forget_auth_refusals();
     let next = if servers.is_empty() {
         None
     } else {
@@ -1444,6 +1522,35 @@ mod tests {
             waited: std::time::Duration::ZERO,
             took: std::time::Duration::ZERO,
         }
+    }
+
+    /// Every server but one answered 430, while the remaining one refused
+    /// logins. The article is missing on every server that can deliver it;
+    /// a server that timed out or could not be reached still holds it.
+    #[test]
+    fn a_server_refusing_logins_does_not_hold_a_missing_article() {
+        // ids -9201..-9203 (no other test blocks them); 0 and 1 share a backbone
+        let sh = shared_of(vec![srv(-9201, true, 2, 7), srv(-9202, true, 2, 7), srv(-9203, true, 2, 0)]);
+        let refused = |server| Rec { fail: Some(FailKind::Auth), connected: false, ..rec(server, Seen::Failed("auth".into())) };
+        // this attempt's login was refused
+        assert!(missing_on_all_but_refusing(&sh, &[rec(0, Seen::Missing), refused(2)]));
+        // not asked at all: only a recent refusal lets it go
+        assert!(!missing_on_all_but_refusing(&sh, &[rec(0, Seen::Missing)]));
+        note_block(-9203, Duration::from_secs(1), true);
+        assert!(missing_on_all_but_refusing(&sh, &[rec(0, Seen::Missing)]));
+        // a timeout or any other failure still holds the article
+        assert!(!missing_on_all_but_refusing(&sh, &[rec(0, Seen::Missing), rec(2, Seen::Failed("timeout".into()))]));
+        // refused, then blocked because it could not be reached: it may have it now
+        note_block(-9203, Duration::from_secs(30), false);
+        assert!(!missing_on_all_but_refusing(&sh, &[rec(0, Seen::Missing)]));
+        // a server blocked because it could not be reached may have it
+        let sh2 = shared_of(vec![srv(-9204, true, 2, 0), srv(-9205, true, 2, 0)]);
+        note_block(-9205, Duration::from_secs(30), false);
+        assert!(!missing_on_all_but_refusing(&sh2, &[rec(0, Seen::Missing)]));
+        // a 451 alone is no 430: someone must have said 430
+        assert!(!missing_on_all_but_refusing(&sh, &[rec(0, Seen::Removed), refused(2)]));
+        assert!(!missing_on_all_but_refusing(&sh, &[]));
+        assert!(!missing_on_all_but_refusing(&sh, &[rec(0, Seen::Have), refused(2)]));
     }
 
     #[test]

@@ -5144,6 +5144,12 @@ impl NzbgetRsQueueCoordinator {
                 "Live PAR start deferred: another download's live session holds the ParBuffer ({error}); retrying when it is released. Ordinary repair remains available."
             );
         }
+        if matches!(
+            error,
+            crate::parchecker::RepairError::UnknownFile(crate::parchecker::FileId(id)) if *id == [0; 16]
+        ) {
+            return "Live PAR catch-up deferred: queue file not matched to a par2 file yet. Ordinary repair remains available.".to_owned();
+        }
         format!("Live PAR catch-up deferred: {error}. Ordinary repair remains available.")
     }
 
@@ -5245,31 +5251,50 @@ impl NzbgetRsQueueCoordinator {
     /// recovery volume's `.volXX+YY.par2`, which tells its blocks) are known within moments.
     /// The session plans its recovery slots at the start from the volumes it can name; a
     /// volume named only later gets slots after slices were verified, and those are back-filled
-    /// by reading every verified slice back from disk (6790, 2026-11-30: the nzb named the
-    /// volumes `.vol-02.par2` ..., the session planned 2 slots, and twice read 273 MB back for
-    /// a 314 MB job). Articles written meanwhile wait in RAM (the pre-session store). Bounded
-    /// by [`LIVE_START_NAME_WAIT`]; without DirectRename it never waits.
+    /// by reading every verified slice back from disk (e.g., when an nzb named the volumes
+    /// `.vol-02.par2` ..., an unwaited session planned only 2 slots and read hundreds of MB
+    /// back). Articles written meanwhile wait in RAM (the pre-session store). Bounded
+    /// by [`LIVE_START_NAME_WAIT`]; without DirectRename or active downloading it never waits.
     fn live_start_waits_for_names(
         host: &crate::queuesubsys_host::QueueSubsysHost,
         file: &crate::parchecker::LiveCompletedFile,
     ) -> bool {
         let nzb_id = file.nzb_id;
-        let pending = if host.opts().direct_rename {
+        let opts = host.opts();
+        let downloads_enabled =
+            !opts.pause_download && !opts.temp_pause_download && !opts.quota_reached;
+        let pending = if opts.direct_rename && downloads_enabled {
             host.with_locked_queue(|dq| {
                 let ptr = host.queue_find_by_id(dq, nzb_id);
                 if ptr.is_none() {
                     return 0;
                 }
-                (0..host.nzb_file_len(ptr).min(4096))
-                    .map(|i| host.file_snap(host.nzb_file_at(ptr, i)))
-                    .filter(|f| {
-                        !f.deleted
-                            && !f.filename_confirmed
-                            && f.success_articles == 0
-                            && f.failed_articles == 0
-                            && file.queued_id != Some(f.id as u64)
-                    })
-                    .count()
+                let nzb = host.nzb_snap(ptr, false);
+                if nzb.deleting || nzb.direct_rename_status > DirectRenameStatus::Running {
+                    return 0;
+                }
+                let mut any_runnable = false;
+                let mut pending = 0usize;
+                for i in 0..host.nzb_file_len(ptr).min(4096) {
+                    let f = host.file_snap(host.nzb_file_at(ptr, i));
+                    if f.deleted {
+                        continue;
+                    }
+                    if !f.paused || f.active_downloads > 0 {
+                        any_runnable = true;
+                    }
+                    // DirectRename also fetches the first article of paused par2 volumes;
+                    // `all_first` is set when those first articles are assigned, before they finish.
+                    if (!f.paused || f.active_downloads > 0 || !nzb.all_first)
+                        && !f.filename_confirmed
+                        && f.success_articles == 0
+                        && f.failed_articles == 0
+                        && file.queued_id != Some(f.id as u64)
+                    {
+                        pending += 1;
+                    }
+                }
+                if any_runnable { pending } else { 0 }
             })
         } else {
             0
@@ -5361,6 +5386,7 @@ impl NzbgetRsQueueCoordinator {
         }
         let installed = host.with_locked_queue(|dq| {
             let ptr = check_stamp(dq)?;
+            crate::repairsummary::seed_live_totals(host, ptr);
             prepared.check_and_install(file.nzb_id, |proof| {
                 host.live_namespace_visit(ptr, |row| {
                     proof.recheck_row(row.queue_id, row.flags, row.fields)

@@ -1277,6 +1277,8 @@ impl ActiveStreamingSession {
         // bytes; then what is still missing is lost, as at completion.
         let mut replayed = 0;
         reconcile_live_file(nzb_id, self, id, path, &accepted, &mut replayed)?;
+        let next = self.session.complete_waiting_slices()?;
+        self.unpause(next.unpause.as_ref());
         let mut covered = 0i64;
         for range in accepted.iter().chain(std::iter::once(&ByteRange::new(length as i64, 0))) {
             if range.offset > covered {
@@ -4884,10 +4886,14 @@ pub(crate) fn streaming_session_process_completed_file_with_start(
                 .unwrap_or_else(|| (file.name.clone(), file.path.clone()));
             let id = match live_source_id(&entry, queue_id, &name, &file.hash16k) {
                 Ok(id) => id,
-                Err(RepairError::UnknownFile(FileId(unknown))) if unknown == [0; 16] => {
-                    // Complete, and neither its name, its 16k hash nor a bound article matches a
-                    // file of the par2 set: a file outside it (a readme, a sample). The all-zero
-                    // id only means "no match"; return Ok(None) so catch-up ignores it cleanly.
+                Err(RepairError::UnknownFile(FileId(unknown)))
+                    if unknown == [0; 16] && file.successful && !file.hash16k.is_empty() =>
+                {
+                    // Complete with a known 16k hash, and neither its name, its 16k hash nor
+                    // a bound article matches a file of the par2 set: a file outside it (a
+                    // readme, a sample). An incomplete or hashless obfuscated file must still
+                    // fall through to `unbound_completed` so later repair of its first 16 KiB
+                    // can adopt it (`adopt_unbound`).
                     let message = format!(
                         "Live PAR (job {nzb_id}): {} is not a file of the par2 set; not checked live",
                         String::from_utf8_lossy(&name)
@@ -4963,6 +4969,12 @@ pub(crate) fn streaming_session_process_completed_file_with_start(
         // their capture) are queued first: the drain below folds them, and the replay
         // skips the slices they complete instead of reading them back.
         entry.queue_kept_bytes(nzb_id, id, queue_id, stashed);
+        with_live_entry(nzb_id, &entry, |held| {
+            drain_live_articles_locked(nzb_id, &entry)?;
+            let next = held.session.complete_waiting_slices()?;
+            held.unpause(next.unpause.as_ref());
+            Ok(())
+        })?;
         // Replay one slice at a time and prioritize incoming snapshots between
         // slices, so a late index's prefix cannot monopolize the operation gate.
         let mut replayed = 0u64;
@@ -5012,7 +5024,11 @@ pub(crate) fn streaming_session_process_completed_file_with_start(
             );
             crate::log::log_active_bytes(crate::queuesubsys_host::MK_DETAIL, message.as_bytes());
         }
-        with_live_entry(nzb_id, &entry, |entry| entry.recheck_rebuilt(nzb_id, id))?;
+        with_live_entry(nzb_id, &entry, |held| {
+            let next = held.session.complete_waiting_slices()?;
+            held.unpause(next.unpause.as_ref());
+            held.recheck_rebuilt(nzb_id, id)
+        })?;
         Ok(false)
     })();
     if result
@@ -5736,9 +5752,21 @@ pub fn streaming_session_reconcile_file(
     source_path: &Path,
     accepted: &[ByteRange],
 ) -> Option<Result<ArticleOutcome, RepairError>> {
-    with_live_session(nzb_id, |entry| {
-        reconcile_live_file(nzb_id, entry, file_id, source_path, accepted, &mut 0)
-    })
+    let entry = active_streaming_session(nzb_id)?;
+    Some(with_live_entry(nzb_id, &entry, |held| {
+        drain_live_articles_locked(nzb_id, &entry)?;
+        let flush = held.session.complete_waiting_slices()?;
+        held.unpause(flush.unpause.as_ref());
+        let mut outcome = reconcile_live_file(nzb_id, held, file_id, source_path, accepted, &mut 0)?;
+        let next = held.session.complete_waiting_slices()?;
+        held.unpause(next.unpause.as_ref());
+        let mut events = flush.events;
+        events.extend(outcome.events);
+        events.extend(next.events);
+        outcome.events = events;
+        outcome.unpause = next.unpause.or(outcome.unpause).or(flush.unpause);
+        Ok(outcome)
+    }))
 }
 
 struct CallerPayloadCharge<'a> {
@@ -5885,14 +5913,6 @@ fn reconcile_live_file(
             }
             offset += count as u64;
         }
-    }
-    // Replayed whole slices may wait for a multi-lane MD5 batch; verify them now, so the
-    // file's slice states (and repair readiness) are exact once it is reconciled.
-    let next = entry.session.complete_waiting_slices()?;
-    entry.unpause(next.unpause.as_ref());
-    outcome.events.extend(next.events);
-    if next.unpause.is_some() {
-        outcome.unpause = next.unpause;
     }
     Ok(outcome)
 }

@@ -4531,7 +4531,7 @@ fn live_par_repair_at_download_end(
 /// What a live par-repair line reports: the slices and recovery blocks live PAR has repaired
 /// for the job in all, as the repair summary counts them, and a note naming those repaired
 /// before this run started: rebuilt by decode-ahead while downloading, or by an earlier live
-/// repair (this run then finds nothing left: 6790 logged "repaired 0 block(s)" next to a
+/// repair (this run then finds nothing left: e.g. logging "repaired 0 block(s)" next to a
 /// summary of 4 slices decode-ahead had rebuilt).
 #[cfg(unix)]
 fn live_repair_counts(nzb_id: i32, slices: usize, recovery_used: usize) -> (u64, u64, String) {
@@ -4907,6 +4907,8 @@ pub(crate) fn live_par_time_settle(
     // live PAR's session (still open here; it is forgotten later) read back from disk
     let read_back = crate::parchecker::streaming_session_take_read_back(nzb.id);
     crate::repairsummary::settle(host, nzb_ptr, keep, read_back);
+    #[cfg(unix)]
+    crate::parchecker::streaming_checkpoint_discard(nzb.id);
 }
 
 /// Queue checkpoint: moves the whole seconds of a queued job's live PAR time into its
@@ -4936,6 +4938,8 @@ pub(crate) fn live_par_time_checkpoint(
 pub(crate) fn live_par_time_discard(nzb_id: i32) {
     let _ = crate::parchecker::streaming_session_take_par_secs(nzb_id);
     crate::repairsummary::discard(nzb_id);
+    #[cfg(unix)]
+    crate::parchecker::streaming_checkpoint_discard(nzb_id);
 }
 
 /// Borrowed dead volumes of downloads whose direct unpack ended without success, by full

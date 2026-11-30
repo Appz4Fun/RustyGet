@@ -1182,3 +1182,49 @@ fn a_borrowed_first_article_binds_a_file_whose_completion_still_waits() {
         .iter()
         .any(|item| item.file.nzb_id == f.nzb_id));
 }
+
+/// An incomplete obfuscated file whose first article failed (no 16k hash yet) is kept in
+/// `unbound_completed` after completion processing (never misclassified as non-par2), so a
+/// later borrowed write of its first article binds and verifies it.
+#[test]
+fn processed_incomplete_obfuscated_file_keeps_unbound_until_first_article_is_repaired() {
+    let f = fixture(0x7a75_0104, 6, 2, 2);
+    let path = f.dir.join("obfuscated-partial");
+    let mut disk = f.data.clone();
+    disk[..SLICE].fill(0);
+    std::fs::write(&path, &disk).unwrap();
+    let accepted = vec![ByteRange::new(SLICE as i64, (f.data.len() - SLICE) as i64)];
+    streaming_session_queue_completed_file(f.nzb_id, 4096, || {
+        Ok(LiveCompletedFile {
+            nzb_id: f.nzb_id,
+            base_dir: f.dir.clone(),
+            path: path.clone(),
+            name: b"obfuscated-partial".to_vec(),
+            hash16k: Vec::new(),
+            par_file: false,
+            successful: false,
+            accepted,
+            queued_id: Some(10),
+        })
+    })
+    .unwrap();
+    let res = streaming_session_process_completed_file_with_start(
+        f.nzb_id,
+        |_| Ok(()),
+        |_, _| Ok(()),
+    );
+    assert!(matches!(
+        res,
+        Some(Err(RepairError::UnknownFile(FileId(id)))) if id == [0; 16]
+    ));
+    let entry = active_streaming_session(f.nzb_id).unwrap();
+    assert_eq!(entry.unbound_completed.lock().unwrap().len(), 1);
+    std::fs::write(&path, &f.data).unwrap();
+    assert_eq!(
+        streaming_session_on_range_replaced_at(f.nzb_id, &path, 0, SLICE as u64),
+        Some(true)
+    );
+    let status = entry.session.status();
+    assert_eq!(status.verified, status.total);
+    assert!(entry.unbound_completed.lock().unwrap().is_empty());
+}

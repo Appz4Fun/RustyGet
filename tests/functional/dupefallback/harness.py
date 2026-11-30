@@ -10960,18 +10960,18 @@ def scenario_liveedgehole5auto(daemon, t):
     return scenario_liveedgehole5(daemon, t, live=True)
 
 def scenario_liveparrar2vol(daemon, t):
-    """Modelled on a real 6790 job (e2e 2026-11-30, run 2): a 96 MB RAR5 set in 3 volumes with
+    """Modelled on a real live job: a 96 MB RAR5 set in 3 volumes with
     a readme.txt outside its par2 set, par2 with 1 MiB blocks in 4 recovery volumes (1, 2, 4
     and 8 blocks), posted under other names than its articles carry (Rel.vol-02.par2 for
     Rel.mkv.vol00+01.par2), loses 2 articles in each of its first two volumes. Default options
     (LiveParRepair=auto, DirectUnpack=yes): live PAR hashes every article as it is written and
     repairs the damage as the download ends; direct unpack patches the extracted movie from
-    the repaired volumes. Asserted: nothing (at most 2 MB) read back from disk (6790 read 546
-    MB back for a 314 MB job: its session planned recovery slots before the volumes' real
-    names were known and back-filled 273 MB twice for the slots added later), no all-zero
-    file id in the log (6790: "Live PAR catch-up deferred: file 000...0 is not part of the
-    recovery set" for the readme), and the live repair line's counts agree with the repair
-    summary's (6790: "repaired 0 block(s) with 0 recovery block(s)" next to "repaired 4
+    the repaired volumes. Asserted: nothing (at most 2 MB) read back from disk (earlier an
+    unwaited session read 546 MB back for a 314 MB job: it planned recovery slots before the
+    volumes' real names were known and back-filled 273 MB twice for slots added later), no
+    all-zero file id in the log (e.g. "Live PAR catch-up deferred: file 000...0 is not part
+    of the recovery set" for the readme), and the live repair line's counts agree with the
+    repair summary's (e.g. "repaired 0 block(s) with 0 recovery block(s)" next to "repaired 4
     slice(s) live (4 of 4 recovery blocks)")."""
     if not generators.HAVE_RAR:
         return ('liveparrar2vol', None, 'SKIP: rar not installed')

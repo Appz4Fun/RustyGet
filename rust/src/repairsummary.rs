@@ -158,6 +158,10 @@ impl Counts {
 #[derive(Default)]
 struct Pending {
     counts: Counts,
+    /// Cumulative live PAR slice/recovery totals across checkpoints (until settled/discarded).
+    total_live_slices: u64,
+    total_live_recovery: u64,
+    seeded_live: bool,
     /// Donor labels seen when an article was borrowed (kept across checkpoints).
     donors: HashMap<i32, Donor>,
     /// Borrowed articles taken back whose donor label was not at hand: resolved
@@ -218,6 +222,22 @@ pub(crate) fn note_live(nzb_id: i32, slices: usize, recovery_used: usize, availa
         p.counts.live_slices = p.counts.live_slices.saturating_add(slices as u64);
         p.counts.live_recovery = p.counts.live_recovery.saturating_add(recovery_used as u64);
         p.counts.live_available = p.counts.live_available.max(available as u64);
+        p.total_live_slices = p.total_live_slices.saturating_add(slices as u64);
+        p.total_live_recovery = p.total_live_recovery.saturating_add(recovery_used as u64);
+    });
+}
+
+/// Seeds cumulative live counts from saved `RepairStats` after a restart so
+/// [`live_counts`] includes repairs flushed to disk before the restart.
+pub(crate) fn seed_live_totals(host: &QueueSubsysHost, nzb_ptr: NzbRef) {
+    let id = host.nzb_snap(nzb_ptr, false).id;
+    let r = saved(host, nzb_ptr);
+    with(id, |p| {
+        if !p.seeded_live {
+            p.seeded_live = true;
+            p.total_live_slices = p.total_live_slices.saturating_add(r.counts.live_slices);
+            p.total_live_recovery = p.total_live_recovery.saturating_add(r.counts.live_recovery);
+        }
     });
 }
 
@@ -228,7 +248,7 @@ pub(crate) fn live_counts(nzb_id: i32) -> (u64, u64) {
     let st = state();
     st.jobs
         .get(&nzb_id)
-        .map_or((0, 0), |p| (p.counts.live_slices, p.counts.live_recovery))
+        .map_or((0, 0), |p| (p.total_live_slices, p.total_live_recovery))
 }
 
 /// Par-repair after the download rebuilt `slices` slices with `available` recovery
@@ -373,6 +393,7 @@ fn take(nzb_id: i32, close: bool) -> (Counts, HashMap<i32, Donor>, Vec<i32>) {
     st.jobs
         .get_mut(&nzb_id)
         .map(|p| {
+            p.seeded_live = true;
             (
                 std::mem::take(&mut p.counts),
                 p.donors.clone(),
@@ -917,5 +938,20 @@ mod tests {
         };
         assert!(summary_line(&par2)
             .starts_with("nothing to repair: failed articles only in par2 files (3.0 MB)"));
+    }
+
+    #[test]
+    fn live_counts_persist_across_checkpoint_take() {
+        let id = 987_657;
+        note_live(id, 4, 3, 10);
+        let (flushed, _, _) = take(id, false);
+        assert_eq!((flushed.live_slices, flushed.live_recovery), (4, 3));
+        assert_eq!(live_counts(id), (4, 3));
+        note_live(id, 1, 1, 10);
+        assert_eq!(live_counts(id), (5, 4));
+        let (next, _, _) = take(id, true);
+        assert_eq!((next.live_slices, next.live_recovery), (1, 1));
+        assert_eq!(live_counts(id), (0, 0));
+        discard(id);
     }
 }

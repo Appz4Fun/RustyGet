@@ -205,6 +205,8 @@ pub(crate) fn streaming_sessions_checkpoint_all() {
         };
         let result = with_live_entry(nzb_id, &entry, |held| {
             drain_live_articles_locked(nzb_id, &entry)?;
+            let next = held.session.complete_waiting_slices()?;
+            held.unpause(next.unpause.as_ref());
             held.session.checkpoint()
         })
         .and_then(|blob| {

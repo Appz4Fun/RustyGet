@@ -6095,8 +6095,10 @@ def _failcont(daemon, t, name, backup, die, fleet=False, twin_label='DupeCopyKin
         if livepar_quiet:
             # soak r0103 (c06): the splice's output (movie.rgsplice.mkv beside the volumes) is
             # RustyGet's own file, no file of the par2 set: writing the alt's bytes into it never
-            # stops live PAR. (OPEN ITEM: the splice itself runs once the download ended, after
-            # the repairs gave up: post-processing work, reported, not asserted here)
+            # stops live PAR. The splice itself is live work: the live repair starts it once no
+            # copy can lend the dead volumes of the compressed set and par2 cannot cover them,
+            # so nothing is left for post-processing (no stream repair or par2 run after the
+            # download, no splice taken up by it)
             # (while the job runs: the one its move to history makes is the session's end)
             log = _log_text(t)
             ended = log.find('Collection Primary added to history')
@@ -6109,8 +6111,11 @@ def _failcont(daemon, t, name, backup, die, fleet=False, twin_label='DupeCopyKin
             started = re.search(r'Live PAR for Show\.par2: hashing on', log)
             spliced = log.find('Splicing another copy')
             live_before = started is not None and 0 <= started.start() < spliced
-            name = '%s (live_par_stops=%d live_par_before_splice=%s pp_work=%d)' % (name, stops, live_before, pp_work)
-            ok = ok and stops == 0 and live_before
+            pp_splice = _grep_log(t, 'post-processing completes it from another copy')
+            live_splice = _grep_log(t, 'to complete it from another copy\'s video while the download goes on')
+            name = ('%s (live_par_stops=%d live_par_before_splice=%s pp_work=%d pp_splice=%d live_splice=%d)'
+                    % (name, stops, live_before, pp_work, pp_splice, live_splice))
+            ok = ok and stops == 0 and live_before and pp_work == 0 and pp_splice == 0 and live_splice >= 1
         if primary == 'rar4':
             # the volume in front of the dead one lost its end block with its data: once the
             # borrow made the data whole, zipfast rebuilt the block (its data CRC from the

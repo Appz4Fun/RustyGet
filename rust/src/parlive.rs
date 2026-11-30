@@ -96,6 +96,9 @@ pub(crate) struct BudgetPool {
 pub(crate) struct SessionBudgetLease {
     pool: Arc<BudgetPool>,
     bytes: u64,
+    /// The lease of an installed session ([`SessionBudgetLease::mark_installed`]): only its
+    /// releases count in [`POOL_RELEASES`].
+    installed: bool,
 }
 
 impl BudgetPool {
@@ -131,15 +134,16 @@ impl BudgetPool {
         Some(SessionBudgetLease {
             pool: Arc::clone(self),
             bytes,
+            installed: false,
         })
     }
 }
 
-/// Counts releases of more than [`RELEASE_WAKE_BYTES`] back to a budget pool (a session that
-/// ended, or one that gave back a large part of its reservation): a live start the shared pool
-/// refused for now is tried again when this moves (`queuecoord::rearm_live_par_sessions`).
-/// Smaller releases (a refused start's own metadata lease) do not count, so a refused start
-/// does not wake itself.
+/// Counts releases of more than [`RELEASE_WAKE_BYTES`] back to a budget pool by an installed
+/// session (one that ended, or gave back a large part of its reservation): a live start the
+/// shared pool refused for now is tried again when this moves
+/// (`queuecoord::rearm_live_par_sessions`). A failed start's leases never count, however far
+/// they grew, so refused starts cannot wake themselves or each other.
 static POOL_RELEASES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 const RELEASE_WAKE_BYTES: u64 = 8 * MIB;
 
@@ -159,7 +163,9 @@ impl Drop for SessionBudgetLease {
         let mut used = self.pool.reserved.lock().unwrap_or_else(|e| e.into_inner());
         *used -= self.bytes;
         drop(used);
-        note_release(self.bytes);
+        if self.installed {
+            note_release(self.bytes);
+        }
     }
 }
 
@@ -200,7 +206,14 @@ impl SessionBudgetLease {
         *used -= bytes;
         self.bytes -= bytes;
         drop(used);
-        note_release(bytes);
+        if self.installed {
+            note_release(bytes);
+        }
+    }
+
+    /// Marks this lease as an installed session's: its releases now wake refused starts.
+    pub fn mark_installed(&mut self) {
+        self.installed = true;
     }
 
     pub fn resize(&mut self, bytes: u64, limit: u64) -> bool {
@@ -398,10 +411,12 @@ mod tests {
     fn large_releases_count_for_the_rearm_wake() {
         let pool = Arc::new(BudgetPool::with_size(64 * MIB));
         let before = pool_releases();
-        let big = pool.acquire(9 * MIB, 64 * MIB).unwrap();
+        let mut big = pool.acquire(9 * MIB, 64 * MIB).unwrap();
+        big.mark_installed();
         drop(big);
         assert!(pool_releases() > before, "a session's reservation given back wakes the re-arm");
         let mut lease = pool.acquire(20 * MIB, 64 * MIB).unwrap();
+        lease.mark_installed();
         let before = pool_releases();
         lease.shrink_by(10 * MIB);
         assert!(pool_releases() > before, "a large shrink counts too");

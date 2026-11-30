@@ -41,6 +41,9 @@ pub struct ParDamageState {
     /// Merged with what the queue kept ([`seed_after_restart`]): after a restart a file can
     /// complete (and create this record) before the queue's completed files are read back.
     pub seeded: bool,
+    /// Data files (base names) that completed in this process before the seed: one whose stream
+    /// repair job kept no size is left to that job by [`seed_after_restart`].
+    pub completed_here: std::collections::HashSet<Vec<u8>>,
 }
 
 impl ParDamageState {
@@ -57,6 +60,7 @@ impl ParDamageState {
             live_armed: false,
             unknown_damage: Vec::new(),
             seeded: false,
+            completed_here: std::collections::HashSet::new(),
         }
     }
 }
@@ -133,11 +137,15 @@ pub fn file_completed(
     }
 
     state.done_bytes = state.done_bytes.wrapping_add(file_size);
+    let name = base_file_name(filename).to_vec();
+    // Only [`seed_after_restart`] reads it, once: not kept up after the seed.
+    if !state.seeded && state.completed_here.len() < 65536 {
+        state.completed_here.insert(name.clone());
+    }
     if failed_plus_missed == 0 {
         return;
     }
 
-    let name = base_file_name(filename).to_vec();
     let damage = if decoded_size > 0 {
         FileDamage {
             name,
@@ -294,6 +302,7 @@ pub fn seed_after_restart(
     done_bytes: i64,
     files: Vec<FileDamage>,
     unknown: Vec<Vec<u8>>,
+    sizeless: Vec<Vec<u8>>,
 ) {
     let mut guard = STATES.lock().unwrap_or_else(|e| e.into_inner());
     let state = guard.entry(nzb_id).or_insert_with(ParDamageState::new);
@@ -309,7 +318,14 @@ pub fn seed_after_restart(
             state.files.push(file);
         }
     }
-    for name in unknown {
+    // A file whose stream repair job kept no size yet that completed in this process is left
+    // to that job and to what its completion recorded (the job may still be setting up); one
+    // with no job at all is damaged with unknown holes either way.
+    let completed_here = std::mem::take(&mut state.completed_here);
+    let sizeless = sizeless
+        .into_iter()
+        .filter(|name| !completed_here.contains(base_file_name(name)));
+    for name in unknown.into_iter().chain(sizeless) {
         if !state.unknown_damage.contains(&name) && !state.files.iter().any(|f| f.name == name) {
             state.unknown_damage.push(name);
         }
@@ -958,6 +974,40 @@ mod tests {
     }
 
     #[test]
+    fn seed_leaves_files_completed_here_to_their_completion() {
+        let id = 999_203;
+        forget(id);
+        // completed in this process with articles but no decoded size yet: nothing recorded
+        file_completed(id, false, 1, 0, 3, 4000, b"dir/x.part05.rar", &[]);
+        file_completed(id, false, 1, 0, 3, 4000, b"dir/x.part07.rar", &[]);
+        seed_after_restart(
+            id,
+            1,
+            1,
+            0,
+            vec![],
+            // no stream repair job (erased before the seed): damaged with unknown holes,
+            // completed here or not
+            vec![b"x.part07.rar".to_vec(), b"x.part08.rar".to_vec()],
+            // a stream repair job without a size: left to it when completed here
+            vec![b"x.part05.rar".to_vec(), b"x.part06.rar".to_vec()],
+        );
+        {
+            let guard = STATES.lock().unwrap();
+            let state = guard.get(&id).unwrap();
+            assert_eq!(
+                state.unknown_damage,
+                vec![b"x.part07.rar".to_vec(), b"x.part08.rar".to_vec(), b"x.part06.rar".to_vec()]
+            );
+            assert!(state.completed_here.is_empty(), "read once, by the seed");
+        }
+        // after the seed nothing more is recorded for it
+        file_completed(id, false, 0, 4000, 8, 4000, b"dir/x.part09.rar", &[]);
+        assert!(STATES.lock().unwrap().get(&id).unwrap().completed_here.is_empty());
+        forget(id);
+    }
+
+    #[test]
     fn seed_after_restart_merges_once() {
         let id = 999_202;
         forget(id);
@@ -978,6 +1028,7 @@ mod tests {
                 FileDamage { name: b"x.part01.rar".to_vec(), size: 4000, holes: vec![] },
             ],
             vec![b"x.part03.rar".to_vec(), b"x.part02.rar".to_vec()],
+            vec![],
         );
         assert!(seeded(id));
         assert!(has_par_file(id), "the queue's whole index par2 counts");
@@ -993,7 +1044,7 @@ mod tests {
             assert_eq!(state.unknown_damage, vec![b"x.part03.rar".to_vec()]);
         }
         // once: a second seed changes nothing
-        seed_after_restart(id, 5, 5, 1, vec![], vec![b"x.part09.rar".to_vec()]);
+        seed_after_restart(id, 5, 5, 1, vec![], vec![b"x.part09.rar".to_vec()], vec![]);
         {
             let guard = STATES.lock().unwrap();
             let state = guard.get(&id).unwrap();

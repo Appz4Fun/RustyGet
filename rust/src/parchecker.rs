@@ -999,6 +999,8 @@ fn install_streaming_session(
         old.session.cancel();
         old.writers.cancel_generation(old.generation);
     }
+    // Installed: its reservation given back wakes starts refused for now (`parlive::pool_releases`).
+    entry.budget.lock().unwrap_or_else(|e| e.into_inner()).mark_installed();
     entry.observe_count_readiness();
     entry.emit_live_metrics(nzb_id, "started");
     Ok(())
@@ -3399,6 +3401,12 @@ pub(crate) fn presession_keep(nzb_id: i32, file_id: i32, items: &[(u64, &[u8])])
     let now = std::time::Instant::now();
     let limit = presession_limit();
     let mut kept = PRESESSION.lock().unwrap_or_else(|e| e.into_inner());
+    // Checked under the store's lock: a permanent refusal marks the job before it forgets the
+    // job's kept bytes under this lock (`queuecoord::note_live_start_refusal`), so a write
+    // racing it is either forgotten with them or not kept.
+    if live_refused_for_good(nzb_id) {
+        return 0;
+    }
     let mut freed = 0u64;
     let mut expired = Vec::new();
     kept.jobs.retain(|id, job| {
@@ -4991,6 +4999,9 @@ impl PreparedLiveSession {
             Some(startup) => startup.admitted(install)?,
             None => install()?,
         };
+        // Installed: its reservation given back wakes starts refused for now
+        // (`parlive::pool_releases`).
+        self.entry.budget.lock().unwrap_or_else(|e| e.into_inner()).mark_installed();
         Ok(InstalledLiveSession {
             entry: Arc::clone(&self.entry),
             old,

@@ -463,6 +463,16 @@ impl PackedSource for Volumes<'_> {
         }
         let (len, holes) = match self.view(i) {
             View::Ready { len, holes } => {
+                if self.live[i].is_some() {
+                    // The writer reports a volume's last articles just before it renames the
+                    // volume into place: they may have arrived since the read above, while
+                    // the extraction waited for them. Read them as written, not read back
+                    // (livefed7z soak, arm64 87b2fba1: read_back_mb=0.2, one volume's last
+                    // article).
+                    if let Some(PackedRead::Data(n)) = self.read_growing(i, offset, buf) {
+                        return PackedRead::Data(n);
+                    }
+                }
                 // Finished: read from the volume now, not waiting for its writes.
                 if let Some((live, _)) = self.live[i].as_ref() {
                     live.stop_waiting();

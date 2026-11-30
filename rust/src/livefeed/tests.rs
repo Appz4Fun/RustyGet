@@ -926,3 +926,97 @@ fn feed_threads_follows_the_option_and_the_core_count() {
     assert_eq!(feed_threads(8, 4), FeedThreads::Count(8));
     assert_eq!(feed_threads(500, 4), FeedThreads::Count(64));
 }
+
+/// A feed whose volume finishes while the extraction asks for it: the next `volume` call
+/// first does what the article writer does at a file's completion (writes the volume's last
+/// bytes into its output, reports them written, renames the output into place).
+struct FinishingFeed {
+    nzb_id: i32,
+    out: PathBuf,
+    target: PathBuf,
+    tail: Arc<std::sync::Mutex<Option<(u64, Vec<u8>)>>>,
+}
+
+impl VolumeFeed for FinishingFeed {
+    fn volume(&mut self, path: &Path) -> VolumeView {
+        use std::os::unix::fs::FileExt;
+        if path != self.target {
+            return VolumeView::NotYet;
+        }
+        if let Some((at, bytes)) = self.tail.lock().unwrap().take() {
+            let f = std::fs::OpenOptions::new().write(true).open(&self.out).unwrap();
+            f.write_all_at(&bytes, at).unwrap();
+            drop(f);
+            crate::livewrite::written(self.nzb_id, 0, at, bytes.len() as u64);
+            std::fs::rename(&self.out, &self.target).unwrap();
+        }
+        if path.is_file() {
+            VolumeView::Ready { holes: Vec::new() }
+        } else {
+            VolumeView::NotYet
+        }
+    }
+    fn growing(&mut self, path: &Path) -> Option<Arc<crate::livewrite::LiveVolume>> {
+        if path.is_file() {
+            return None;
+        }
+        crate::livewrite::lookup(self.nzb_id, crate::fsops::path_to_bytes(path))
+    }
+}
+
+/// livefed7z soak (arm64, 87b2fba1): `read_back_mb=0.2`, one volume's last article read
+/// from the finished volume. The extraction asked for bytes not written yet, and before it
+/// looked whether the volume had finished the writer reported them and renamed the volume:
+/// they were written as the reader waited, so they are read as written, not read back.
+#[test]
+fn bytes_written_as_the_volume_finishes_are_read_as_written() {
+    use std::os::unix::fs::FileExt;
+    let dir = scratch("finishing");
+    let dl = dir.join("dl");
+    let names = names(&["Movie.7z.001", "Movie.7z.002"]);
+    let set = live_set(b"Movie.7z.001", &names).unwrap();
+    let data = payload(300_000, 31);
+    let half = 200_000usize;
+    let nzb_id = -7_330_003;
+    let target = dl.join("Movie.7z.002");
+    let out = dl.join("1.out.tmp");
+    let f = std::fs::File::create(&out).unwrap();
+    f.set_len(data.len() as u64).unwrap();
+    f.write_all_at(&data[..half], 0).unwrap();
+    drop(f);
+    crate::livewrite::register(
+        nzb_id,
+        0,
+        crate::fsops::path_to_bytes(&target),
+        crate::fsops::path_to_bytes(&out),
+        data.len() as u64,
+        true,
+    );
+    crate::livewrite::written(nzb_id, 0, 0, half as u64);
+    let tail = Arc::new(std::sync::Mutex::new(None));
+    let mut feed = FinishingFeed {
+        nzb_id,
+        out,
+        target,
+        tail: tail.clone(),
+    };
+    let mut vols = Volumes::new(&dl, &set, &mut feed);
+    vols.expect[1] = Some(data.len() as u64);
+    let mut buf = vec![0u8; 100_000];
+    // Read as written while the volume downloads.
+    assert!(matches!(vols.read_packed(1, 0, &mut buf), PackedRead::Data(n) if n > 0));
+    let live = vols.live[1].as_ref().map(|(l, _)| l.clone()).unwrap();
+    let before = live.read_live();
+    // The writer completes the volume between the read of the unwritten offset and the look
+    // at whether the volume finished.
+    *tail.lock().unwrap() = Some((half as u64, data[half..].to_vec()));
+    let n = match vols.read_packed(1, half as u64, &mut buf) {
+        PackedRead::Data(n) => n,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(&buf[..n], &data[half..half + n]);
+    assert_eq!(live.read_live() - before, n as u64, "the volume's last bytes were read back");
+    drop(vols);
+    crate::livewrite::forget(nzb_id);
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -3185,7 +3185,7 @@ impl NzbgetRsStreamRepairCtrl {
             session.set_map_alternative(if opts.alternative_bytes > 0 {
                 Some(opts.alternative_bytes)
             } else if counters.par_covers
-                && crate::options::live_par_for_damage()
+                && crate::options::live_par_repair()
                 && crate::parchecker::streaming_session_has_session(self.nzb_id)
             {
                 Some(0)

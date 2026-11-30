@@ -461,6 +461,37 @@ pub(crate) fn effective_live_pool_bytes() -> u64 {
     crate::articledl::memory_monitor_effective_par_buffer_mb(configured).max(0) as u64 * 1024 * 1024
 }
 
+/// The configured ParBuffer in bytes: what [`effective_live_pool_bytes`] is lowered from under
+/// memory pressure (`articledl::memory_monitor_effective_par_buffer_mb`).
+pub(crate) fn configured_live_pool_bytes() -> u64 {
+    let configured = crate::options::active_options().map_or(500, |o| o.scalars().par_buffer);
+    configured.max(0) as u64 * 1024 * 1024
+}
+
+/// A live start refused because par2 blocks of `slice_size` need more than the whole ParBuffer:
+/// no retry in this process can start it, and raising ParBuffer is the remedy.
+pub(crate) const LIVE_STARTUP_TOO_BIG: &str = "bounded live PAR startup";
+/// A live start refused because memory pressure lowered the effective ParBuffer below what
+/// the par2 blocks need, while the configured ParBuffer holds them: it clears with the pressure.
+pub(crate) const LIVE_STARTUP_PRESSURE: &str = "live PAR startup under memory pressure";
+
+/// The refusal for par2 blocks of `slice_size` that do not fit the effective pool `pool`
+/// ([`resources`] returned `None`): [`LIVE_STARTUP_TOO_BIG`] only when they would not fit the
+/// configured ParBuffer either (a pool at least as large as the configured one, as tests'
+/// own pools are, is taken as is), else [`LIVE_STARTUP_PRESSURE`].
+pub(crate) fn live_startup_refusal(slice_size: u64, pool: u64, configured: u64) -> RepairError {
+    let context = if pool < configured && resources(slice_size, configured).is_some() {
+        LIVE_STARTUP_PRESSURE
+    } else {
+        LIVE_STARTUP_TOO_BIG
+    };
+    RepairError::StreamingMemoryLimit {
+        context,
+        required_bytes: crate::parlive::min_reservation(slice_size),
+        limit_bytes: pool,
+    }
+}
+
 /// The size of the pool a session's lease draws from: the effective ParBuffer for the
 /// daemon's shared pool.
 fn lease_pool_bytes(lease: &SessionBudgetLease) -> u64 {
@@ -473,6 +504,34 @@ thread_local! {
     /// the daemon's shared pool is one process-wide 500 MB that parallel tests would exhaust.
     pub(crate) static TEST_BUDGET_POOL: std::cell::RefCell<Option<Arc<crate::parlive::BudgetPool>>> =
         const { std::cell::RefCell::new(None) };
+}
+
+/// The first lease of a live start, for its par2 metadata ([`LIVE_METADATA_BYTES`]) from the
+/// effective pool `pool`. A configured ParBuffer that cannot hold even that (0 included) is
+/// refused for good ([`LIVE_STARTUP_TOO_BIG`], with the smallest ParBuffer a session takes as
+/// the hint), an effective pool lowered below it by memory pressure for now
+/// ([`LIVE_STARTUP_PRESSURE`]); otherwise a full pool is busy ("shared live PAR reservation").
+fn acquire_metadata_budget(pool: u64) -> Result<SessionBudgetLease, RepairError> {
+    if let Some(refusal) = metadata_admission_refusal(pool, configured_live_pool_bytes()) {
+        return Err(refusal);
+    }
+    acquire_session_budget(LIVE_METADATA_BYTES, pool)
+}
+
+/// The refusal of [`acquire_metadata_budget`] before it tries the pool, if any.
+fn metadata_admission_refusal(pool: u64, configured: u64) -> Option<RepairError> {
+    if configured < LIVE_METADATA_BYTES && pool <= configured {
+        return Some(RepairError::StreamingMemoryLimit {
+            context: LIVE_STARTUP_TOO_BIG,
+            required_bytes: crate::parlive::min_reservation(0),
+            limit_bytes: configured,
+        });
+    }
+    (pool < LIVE_METADATA_BYTES).then_some(RepairError::StreamingMemoryLimit {
+        context: LIVE_STARTUP_PRESSURE,
+        required_bytes: LIVE_METADATA_BYTES,
+        limit_bytes: pool,
+    })
 }
 
 fn acquire_session_budget(bytes: u64, limit: u64) -> Result<SessionBudgetLease, RepairError> {
@@ -3164,8 +3223,8 @@ pub(crate) fn streaming_session_articles_completed(
 }
 
 /// Bytes RustyGet wrote for a job before its live session could take them: articles written
-/// before the session started (the par2 index has to arrive and be parsed first, and under
-/// `LiveParRepair=auto` a file must complete damaged), and recovery volume articles written
+/// before the session started (the par2 index has to arrive and be parsed first, and the
+/// start runs after that), and recovery volume articles written
 /// before the volume's size was known. Kept, within [`presession_limit`] for all jobs (a job
 /// past its fair share gives copies back to one that needs room), for the capture (data files, `presession_take`) or the
 /// recovery volume's tee (`presession_take_file`), so par-rs never reads them back. Every item
@@ -3289,14 +3348,49 @@ static PRESESSION: LazyLock<Mutex<PresessionKept>> =
     LazyLock::new(|| Mutex::new(PresessionKept::default()));
 
 /// Whether a job's written bytes are worth keeping for a live session not running (or not
-/// sized) yet: live PAR is on (`LiveParRepair=yes`, or `auto`, whose session starts only once
-/// a file of the set completed damaged) and the job has par2 files. Under `auto` the damaged
-/// file's good bytes, and those of the files before it, are written before its session
-/// starts: kept, the session takes them from RAM instead of reading them back from disk
-/// (soak r0100: a split piece's slices around a lost article were never covered, and its
-/// replay read every piece back).
+/// sized) yet: live PAR is on (`LiveParRepair=auto` or `yes`) and the job has par2 files.
+/// Every such job hashes inline from its index par2 on; what this store bridges is only the
+/// short window before that session runs (the index downloading and being parsed, the start
+/// queued, a restart's start), and recovery volume articles written before the volume's size
+/// is known. Kept, the session takes them from RAM instead of reading them back from disk.
 pub(crate) fn presession_wanted(par_size: i64) -> bool {
-    par_size > 0 && crate::options::live_par_for_damage()
+    par_size > 0 && crate::options::live_par_repair()
+}
+
+/// Jobs whose live start was refused for good (par2 blocks or metadata over the configured
+/// ParBuffer; see `queuecoord::LiveRefusal::Permanent`), with the configured ParBuffer bytes it
+/// was refused under: no session can start for them while that holds, so nothing is kept
+/// for one before it (`presession_wanted_for`). A reload with another ParBuffer makes the
+/// entry stale.
+static REFUSED_FOR_GOOD: LazyLock<Mutex<HashMap<i32, u64>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Records (`Some(configured bytes)`) or clears (`None`) a permanent live start refusal of
+/// `nzb_id`.
+pub(crate) fn set_live_refused_for_good(nzb_id: i32, configured: Option<u64>) {
+    let mut map = REFUSED_FOR_GOOD.lock().unwrap_or_else(|e| e.into_inner());
+    match configured {
+        Some(bytes) if map.len() < 4096 || map.contains_key(&nzb_id) => {
+            map.insert(nzb_id, bytes);
+        }
+        Some(_) => {}
+        None => {
+            map.remove(&nzb_id);
+        }
+    }
+}
+
+/// Whether a live start of `nzb_id` was refused for good under the ParBuffer configured now.
+pub(crate) fn live_refused_for_good(nzb_id: i32) -> bool {
+    REFUSED_FOR_GOOD
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&nzb_id)
+        .is_some_and(|&bytes| bytes == configured_live_pool_bytes())
+}
+
+/// [`presession_wanted`] for job `nzb_id`: not for a job refused for good.
+pub(crate) fn presession_wanted_for(nzb_id: i32, par_size: i64) -> bool {
+    presession_wanted(par_size) && !live_refused_for_good(nzb_id)
 }
 
 /// Keeps copies of `items` (offset, bytes written) of queue file `file_id` of job `nzb_id`
@@ -4450,6 +4544,7 @@ pub(crate) fn streaming_session_process_completed_file_with_start(
         entry.queue_kept_bytes(nzb_id, id, queue_id);
         // Replay one slice at a time and prioritize incoming snapshots between
         // slices, so a late index's prefix cannot monopolize the operation gate.
+        let mut replayed = 0u64;
         for range in accepted {
             let size = entry.session.slice_size();
             let mut offset = (range.offset as u64).div_ceil(size) * size;
@@ -4477,10 +4572,23 @@ pub(crate) fn streaming_session_process_completed_file_with_start(
                         id,
                         &file.path,
                         &[ByteRange::new(offset as i64, (end - offset) as i64)],
+                        &mut replayed,
                     )
                 })?;
                 offset = end;
             }
+        }
+        // Seeding: bytes written before the session started that RAM no longer held (a
+        // restart, or a start past the pre-session store's limit) are read back once.
+        // Legitimate, but never silent: counted as "RustyGet replay" in the I/O line and
+        // logged here, once per file.
+        if replayed > 0 {
+            let message = format!(
+                "Live PAR (job {nzb_id}): seeding read {:.1} MB of {} back from disk (written before the session started)",
+                replayed as f64 / (1024.0 * 1024.0),
+                String::from_utf8_lossy(&file.name),
+            );
+            crate::log::log_active_bytes(crate::queuesubsys_host::MK_DETAIL, message.as_bytes());
         }
         with_live_entry(nzb_id, &entry, |entry| entry.recheck_rebuilt(nzb_id, id))?;
         Ok(false)
@@ -4595,19 +4703,16 @@ fn streaming_session_start_bounded_with_context(
     effective_pool_bytes: u64,
     writers: Arc<WriteCoordinator>,
 ) -> Result<(), RepairError> {
-    let mut budget = acquire_session_budget(LIVE_METADATA_BYTES, effective_pool_bytes)?;
+    let mut budget = acquire_metadata_budget(effective_pool_bytes)?;
     let set = load_bounded_live_metadata(par2_path)?;
     let slice_size = set
         .main
         .as_ref()
         .ok_or(RepairError::NoMainPacket)?
         .slice_size;
-    let limits =
-        resources(slice_size, effective_pool_bytes).ok_or(RepairError::StreamingMemoryLimit {
-            context: "bounded live PAR startup",
-            required_bytes: crate::parlive::min_reservation(slice_size),
-            limit_bytes: effective_pool_bytes,
-        })?;
+    let limits = resources(slice_size, effective_pool_bytes).ok_or_else(|| {
+        live_startup_refusal(slice_size, effective_pool_bytes, configured_live_pool_bytes())
+    })?;
     if !budget.resize(limits.reservation_bytes, effective_pool_bytes) {
         return Err(RepairError::StreamingMemoryLimit {
             context: "shared live PAR reservation",
@@ -4768,18 +4873,15 @@ pub(crate) fn prepare_live_start(
     pool: u64,
     writers: Arc<WriteCoordinator>,
 ) -> Result<PreparedLiveMetadata, RepairError> {
-    let mut budget = acquire_session_budget(LIVE_METADATA_BYTES, pool)?;
+    let mut budget = acquire_metadata_budget(pool)?;
     let set = load_bounded_live_metadata(par2_path)?;
     let size = set
         .main
         .as_ref()
         .ok_or(RepairError::NoMainPacket)?
         .slice_size;
-    let limits = resources(size, pool).ok_or(RepairError::StreamingMemoryLimit {
-        context: "bounded live PAR startup",
-        required_bytes: crate::parlive::min_reservation(size),
-        limit_bytes: pool,
-    })?;
+    let limits = resources(size, pool)
+        .ok_or_else(|| live_startup_refusal(size, pool, configured_live_pool_bytes()))?;
     if !budget.resize(limits.reservation_bytes, pool) {
         return Err(RepairError::StreamingMemoryLimit {
             context: "shared live PAR reservation",
@@ -5148,7 +5250,7 @@ pub fn streaming_session_reconcile_file(
     accepted: &[ByteRange],
 ) -> Option<Result<ArticleOutcome, RepairError>> {
     with_live_session(nzb_id, |entry| {
-        reconcile_live_file(nzb_id, entry, file_id, source_path, accepted)
+        reconcile_live_file(nzb_id, entry, file_id, source_path, accepted, &mut 0)
     })
 }
 
@@ -5187,12 +5289,15 @@ impl Drop for CallerPayloadCharge<'_> {
     }
 }
 
+/// `replayed` grows by the bytes read back from `source_path` (the caller logs them once per
+/// file: a completed file is replayed one slice per call).
 fn reconcile_live_file(
     nzb_id: i32,
     entry: &ActiveStreamingSession,
     file_id: FileId,
     source_path: &Path,
     accepted: &[ByteRange],
+    replayed: &mut u64,
 ) -> Result<ArticleOutcome, RepairError> {
     let length = *entry
         .file_lengths
@@ -5270,6 +5375,7 @@ fn reconcile_live_file(
                 entry
                     .catchup_source_bytes
                     .fetch_add(n as u64, Ordering::Relaxed);
+                *replayed += n as u64;
                 read += n;
             }
             let next = entry.session.on_article_finished_memory_only(
@@ -7582,6 +7688,45 @@ mod tests {
         // in-place list is empty before any repair.
         assert!(repairer.repairer.in_place_repairs().is_empty());
         assert_eq!(repairer.repairer.repair_timings().total, std::time::Duration::ZERO);
+    }
+
+    #[test]
+    fn par_buffer_below_the_metadata_charge_is_refused_for_good() {
+        const MB: u64 = 1024 * 1024;
+        let context = |e: Option<RepairError>| match e {
+            Some(RepairError::StreamingMemoryLimit { context, .. }) => Some(context),
+            None => None,
+            Some(other) => panic!("{other:?}"),
+        };
+        assert_eq!(context(metadata_admission_refusal(0, 0)), Some(LIVE_STARTUP_TOO_BIG));
+        assert_eq!(context(metadata_admission_refusal(4 * MB, 4 * MB)), Some(LIVE_STARTUP_TOO_BIG));
+        // memory pressure lowered a 500 MB ParBuffer below the charge: for now
+        assert_eq!(context(metadata_admission_refusal(4 * MB, 500 * MB)), Some(LIVE_STARTUP_PRESSURE));
+        assert_eq!(context(metadata_admission_refusal(500 * MB, 500 * MB)), None);
+        // the hint names a ParBuffer a session can take
+        let Some(RepairError::StreamingMemoryLimit { required_bytes, .. }) = metadata_admission_refusal(0, 0) else {
+            panic!()
+        };
+        assert!(required_bytes > LIVE_METADATA_BYTES);
+    }
+
+    #[test]
+    fn live_startup_refusal_blames_par_buffer_only_when_configured_is_short() {
+        const MB: u64 = 1024 * 1024;
+        let context = |e: RepairError| match e {
+            RepairError::StreamingMemoryLimit { context, limit_bytes, .. } => (context, limit_bytes),
+            other => panic!("{other:?}"),
+        };
+        // memory pressure lowered a 500 MB ParBuffer to 16 MB: temporary
+        assert_eq!(context(live_startup_refusal(MB, 16 * MB, 500 * MB)), (LIVE_STARTUP_PRESSURE, 16 * MB));
+        // the configured ParBuffer itself is too small: raise it
+        assert_eq!(context(live_startup_refusal(MB, 16 * MB, 16 * MB)).0, LIVE_STARTUP_TOO_BIG);
+        // blocks too big for the configured ParBuffer as well
+        assert_eq!(context(live_startup_refusal(256 * MB, 16 * MB, 500 * MB)).0, LIVE_STARTUP_TOO_BIG);
+        // a block size live PAR cannot take at all
+        assert_eq!(context(live_startup_refusal(MB + 2, 16 * MB, 500 * MB)).0, LIVE_STARTUP_TOO_BIG);
+        // a pool larger than the configured one (tests' own pools) is taken as is
+        assert_eq!(context(live_startup_refusal(256 * MB, 600 * MB, 500 * MB)).0, LIVE_STARTUP_TOO_BIG);
     }
 
     #[test]

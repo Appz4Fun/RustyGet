@@ -41,14 +41,23 @@ rustyget (unreleased)
       disk yet download into the new InterDir, and those already started
       finish in the old one and are still unpacked and moved to their final
       folder (before, they stayed in the old InterDir as if finished there).
-    - LiveParRepair has a new default, "auto": a download gets live par2
-      repair once a file of its par2 set is known to be damaged, so the
-      repair runs while the rest arrives and direct unpack completes without
-      a par-check in post-processing. The data downloaded before the damage
-      is read back once; a clean download holds no par2 memory. Damage found
-      in the last data file is repaired while the recovery volumes download,
-      or as the download ends. "yes" (every download) and "no" (repair in
-      post-processing) are unchanged.
+    - LiveParRepair has a new default, "auto": every download with par2
+      files gets live par2 repair from its index par2 on (the index is
+      fetched first when its name is a recognisable par2 name), damaged
+      or not. Each article is checked against its
+      par2 slice (CRC32 and MD5) and folded into the recovery memory as it
+      is written, so a clean download is verified without a par-check in
+      post-processing, damage (even late in a large release) is repaired
+      while the rest arrives, normally with nothing read back from disk.
+      Exceptions: after a restart the bytes already written are read once
+      (and logged); damage beyond the recovery blocks prepared up front (up to 16)
+      reads the verified data once more; a download whose session waits
+      for ParBuffer (held by another job's session, or lowered by memory
+      pressure) reads back what it wrote past the pre-session store; a
+      release whose par2 blocks need
+      more than ParBuffer is repaired in post-processing. "yes" is
+      now the same as "auto"; "no" hashes nothing and repairs in
+      post-processing.
     - Existing installations keep repairing in post-processing: the
       configuration template of earlier versions wrote "LiveParRepair=no"
       into rustyget.conf, and an explicit "no" is kept. Change it to "auto"

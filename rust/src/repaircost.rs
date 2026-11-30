@@ -227,7 +227,7 @@ pub fn missing_permille(f: &MemberFacts) -> Option<i64> {
 /// a restart in between, more than 4096 pieces in one file), so a copy that ends up repaired
 /// after its download is forecast as one without post-processing work (a known limit).
 pub fn forecast(f: &MemberFacts, lenders: Lenders) -> CopyCost {
-    forecast_live(f, lenders, crate::options::live_par_for_damage())
+    forecast_live(f, lenders, crate::options::live_par_repair())
 }
 
 /// [`forecast`] with `live_par` (`LiveParRepair` yes or auto) given.
@@ -372,7 +372,7 @@ fn forecast_path(f: &MemberFacts, lenders: Lenders, live_par: bool) -> CopyCost 
 /// the fleet that are not among them: the primary, a copy failing over), as
 /// lenders.
 pub fn forecast_all(members: &[MemberFacts], extra: &[MemberFacts]) -> Vec<CopyCost> {
-    forecast_all_with(members, extra, crate::options::live_par_for_damage())
+    forecast_all_with(members, extra, crate::options::live_par_repair())
 }
 
 /// [`forecast_all`] with `live_par` given instead of read from the loaded options (tests: the

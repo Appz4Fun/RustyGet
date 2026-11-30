@@ -135,10 +135,31 @@ impl BudgetPool {
     }
 }
 
+/// Counts releases of more than [`RELEASE_WAKE_BYTES`] back to a budget pool (a session that
+/// ended, or one that gave back a large part of its reservation): a live start the shared pool
+/// refused for now is tried again when this moves (`queuecoord::rearm_live_par_sessions`).
+/// Smaller releases (a refused start's own metadata lease) do not count, so a refused start
+/// does not wake itself.
+static POOL_RELEASES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+const RELEASE_WAKE_BYTES: u64 = 8 * MIB;
+
+/// The number of large releases back to a budget pool so far (see [`POOL_RELEASES`]).
+pub(crate) fn pool_releases() -> u64 {
+    POOL_RELEASES.load(std::sync::atomic::Ordering::Acquire)
+}
+
+fn note_release(bytes: u64) {
+    if bytes > RELEASE_WAKE_BYTES {
+        POOL_RELEASES.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
 impl Drop for SessionBudgetLease {
     fn drop(&mut self) {
         let mut used = self.pool.reserved.lock().unwrap_or_else(|e| e.into_inner());
         *used -= self.bytes;
+        drop(used);
+        note_release(self.bytes);
     }
 }
 
@@ -178,6 +199,8 @@ impl SessionBudgetLease {
         let mut used = self.pool.reserved.lock().unwrap_or_else(|e| e.into_inner());
         *used -= bytes;
         self.bytes -= bytes;
+        drop(used);
+        note_release(bytes);
     }
 
     pub fn resize(&mut self, bytes: u64, limit: u64) -> bool {
@@ -370,6 +393,21 @@ mod tests {
     use std::sync::Arc;
 
     const MIB: u64 = 1024 * 1024;
+
+    #[test]
+    fn large_releases_count_for_the_rearm_wake() {
+        let pool = Arc::new(BudgetPool::with_size(64 * MIB));
+        let before = pool_releases();
+        let big = pool.acquire(9 * MIB, 64 * MIB).unwrap();
+        drop(big);
+        assert!(pool_releases() > before, "a session's reservation given back wakes the re-arm");
+        let mut lease = pool.acquire(20 * MIB, 64 * MIB).unwrap();
+        let before = pool_releases();
+        lease.shrink_by(10 * MIB);
+        assert!(pool_releases() > before, "a large shrink counts too");
+        drop(lease);
+        assert_eq!(*pool.reserved_for_test(), 0);
+    }
 
     #[test]
     fn four_slots_fit_the_common_100gb_slice_with_bounded_reservation() {

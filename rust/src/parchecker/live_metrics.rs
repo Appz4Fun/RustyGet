@@ -215,6 +215,17 @@ impl Drop for ActiveStreamingSession {
             }
             let message = self.io_stats_line(nzb_id);
             crate::log::log_active_bytes(crate::queuesubsys_host::MK_DETAIL, message.as_bytes());
+            // What inline hashing covered: a download that ended whole shows every slice
+            // verified (no post-processing verify needed), a repaired one its damage gone.
+            let status = self.session.status();
+            let message = format!(
+                "Live PAR (job {nzb_id}) slices: {} of {} verified, {} damaged, {} not downloaded",
+                status.verified,
+                status.total,
+                status.damaged,
+                status.unarrived + status.partially_arrived
+            );
+            crate::log::log_active_bytes(crate::queuesubsys_host::MK_DETAIL, message.as_bytes());
         }
     }
 }

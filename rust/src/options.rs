@@ -1653,7 +1653,7 @@ const BOOL_NAMES: [&CStr; 12] = [
 ];
 const BOOL_VALUES: [i32; 12] = [1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0];
 
-/// `LiveParRepair`: the yes/no words, and "auto" (a session once the download is damaged).
+/// `LiveParRepair`: the yes/no words, and "auto" (the default; the same as "yes").
 const LIVE_PAR_NAMES: [&CStr; 13] = [
     c"yes",
     c"no",
@@ -2060,8 +2060,12 @@ pub fn par_preset() -> i32 {
     PAR_PRESET.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// `LiveParRepair=yes`: fold par2 syndromes while downloading every download with a
-/// par2 set, damaged or not.
+/// `LiveParRepair=auto` (the default) or `yes`: every download with a par2 set gets a live
+/// par2 session from its index par2 on, damaged or not. Each article is hashed (slice CRC32 +
+/// MD5) and folded into the recovery slots planned up front as it is written, from the first
+/// one, so a download that ends whole is verified slice by slice, and damage found late is
+/// repaired from syndromes already folded: no byte is read back from disk for either.
+/// (Off until a configuration loads; `no` turns it off: no hashing.)
 pub static LIVE_PAR_REPAIR: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
@@ -2074,26 +2078,9 @@ pub fn direct_unpack() -> bool {
     DIRECT_UNPACK.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// `LiveParRepair=auto` (the default): a download gets a live par2 session once it is known
-/// to be damaged, so the repair finishes as the download ends instead of in
-/// post-processing; a clean download holds no syndromes. (Off until a configuration loads.)
-pub static LIVE_PAR_ON_DAMAGE: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-
-/// `LiveParRepair=yes` of the loaded configuration.
+/// `LiveParRepair=auto` or `yes` of the loaded configuration (see [`LIVE_PAR_REPAIR`]).
 pub fn live_par_repair() -> bool {
     LIVE_PAR_REPAIR.load(std::sync::atomic::Ordering::Relaxed)
-}
-
-/// `LiveParRepair=auto` of the loaded configuration.
-pub fn live_par_on_damage() -> bool {
-    LIVE_PAR_ON_DAMAGE.load(std::sync::atomic::Ordering::Relaxed)
-}
-
-/// Whether a damaged download with par2 files repairs live (`LiveParRepair=yes` or `auto`):
-/// what the repair cost forecast counts as no post-processing work.
-pub fn live_par_for_damage() -> bool {
-    live_par_repair() || live_par_on_damage()
 }
 
 /// Option `DupeWatch`: look after the queued and history backups of a download
@@ -2711,8 +2698,8 @@ pub fn init_scalar_options_host<H: OptionsHost>(
     s.crash_dump = i32::from(host.parse_bool_value(c"CrashDump"));
     s.par_pause_queue = i32::from(host.parse_bool_value(c"ParPauseQueue"));
     let live_par = host.parse_enum_value(c"LiveParRepair", &LIVE_PAR_NAMES, &LIVE_PAR_VALUES);
-    LIVE_PAR_REPAIR.store(live_par == 1, std::sync::atomic::Ordering::Relaxed);
-    LIVE_PAR_ON_DAMAGE.store(live_par == 2, std::sync::atomic::Ordering::Relaxed);
+    // "auto" and "yes" are one mode since inline hashing (see LIVE_PAR_REPAIR); both words stay.
+    LIVE_PAR_REPAIR.store(live_par != 0, std::sync::atomic::Ordering::Relaxed);
     let par_preset = host.parse_enum_value(
         c"ParPreset",
         &crate::parpreset::PRESET_NAMES,

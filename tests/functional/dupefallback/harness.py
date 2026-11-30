@@ -16437,8 +16437,8 @@ def scenario_promotedbackupdeadvol(daemon, t):
     return _promoted_backup(daemon, t, 'promotedbackupdeadvol', 'pbd', {}, 0.5, seg=2_000_000)
 
 
-def _livepar_release(t, tag, seed, missing, recovery, size=2_000_000, block=524288, volumes=1):
-    """8 data files of <size> (50 KB articles) with a par2 set of <block> blocks and
+def _livepar_release(t, tag, seed, missing, recovery, size=2_000_000, block=524288, volumes=1, seg=50_000):
+    """8 data files of <size> (<seg>-byte articles, 50 KB by default) with a par2 set of <block> blocks and
     <recovery> recovery blocks in <volumes> volumes; <missing> maps a data file number to the
     part numbers it loses. Returns the NZB members and the payloads by name."""
     import subprocess as _sp
@@ -16454,9 +16454,9 @@ def _livepar_release(t, tag, seed, missing, recovery, size=2_000_000, block=5242
              'rel.par2'] + names, cwd=work, check=True, capture_output=True)
     members = []
     for name in sorted(n for n in os.listdir(work) if n.endswith('.par2')):
-        members.append(('%s/%s' % (tag, name), name, os.path.getsize(os.path.join(work, name)), 50_000, set()))
+        members.append(('%s/%s' % (tag, name), name, os.path.getsize(os.path.join(work, name)), seg, set()))
     for i, name in enumerate(names):
-        members.append(('%s/%s' % (tag, name), name, size, 50_000, set(missing.get(i, ()))))
+        members.append(('%s/%s' % (tag, name), name, size, seg, set(missing.get(i, ()))))
     return members, payloads
 
 
@@ -16728,6 +16728,252 @@ def scenario_liveparzeroreads(daemon, t):
             % (h['Status'], intact, live, batch, io))
 
 
+def _livepar_replays(t):
+    """Every "RustyGet replay N MB" of the live PAR I/O lines, in MB."""
+    log = t.read_file('nzbget.log').decode(errors='replace')
+    return [float(x) for x in re.findall(r'Live PAR \(job \d+\) I/O: .*?RustyGet replay ([\d.]+) MB', log)]
+
+
+def _livepar_slices(t):
+    """The last "Live PAR (job N) slices:" line as (verified, total, damaged, not downloaded),
+    or None."""
+    found = re.findall(r'Live PAR \(job \d+\) slices: (\d+) of (\d+) verified, (\d+) damaged, (\d+) not '
+                       r'downloaded', t.read_file('nzbget.log').decode(errors='replace'))
+    return tuple(int(x) for x in found[-1]) if found else None
+
+
+def scenario_liveparlargelate(daemon, t):
+    """Inline hashing from the first article (LiveParRepair=auto, the default): a 320 MB
+    release (8 x 40 MB, 1 MB par2 blocks, 500 KB articles, 16 recovery blocks in 4 volumes)
+    loses one article near the end of its last file. The live session runs from the index par2
+    on (fetched first), so every article was hashed and folded as it was written; the damage
+    found late is repaired from syndromes already folded, as the download ends: nothing read
+    back from disk ("RustyGet replay 0.0 MB", no par-rs source read, no back-fill, no target
+    re-read), no par-check or repair in post-processing, byte-exact. Main: the session started
+    only when the last file completed damaged and its catch-up read back everything past the
+    64 MB pre-session store (about 250 MB)."""
+    members, payloads = _livepar_release(t, 'llt', 12580, {7: {76}}, 16, size=40_000_000, block=1048576,
+                                         volumes=4, seg=500_000)
+    api = daemon.wait_ready()
+    daemon.append(api, 'Live', build_multi_nzb(members), False, 'llt-key', 100)
+    h = daemon.wait_history(api, 'Live', timeout=400)
+    intact = all(_verify_output(t, data, name, dirs=(('main', 'dst'), ('main', 'inter')))
+                 for name, data in payloads.items())
+    io = _livepar_io(t)
+    replays = _livepar_replays(t)
+    unskipped, verifying, repairing, live = _no_post_par(t, 'Live')
+    batch = _grep_log(t, 'PAR repair timings for')
+    live_end = _grep_log(t, 'as the download ended')
+    ok = (h['Status'].startswith('SUCCESS') and intact and bool(io) and bool(replays)
+          and max(replays) == 0.0 and io['source_mb'] == 0.0 and io['backfill_mb'] == 0.0
+          and io.get('verify_mb', 99) == 0.0 and unskipped == 0 and verifying == 0 and repairing == 0
+          and batch == 0 and (live >= 1 or live_end >= 1))
+    return ('liveparlargelate', ok, 'status=%s intact=%s replay_mb=%s par_requests_unskipped=%d verifying=%d '
+            'repairing=%d batch=%d live_repairs=%d/%d io=%s'
+            % (h['Status'], intact, replays, unskipped, verifying, repairing, batch, live, live_end, io))
+
+
+def scenario_liveparhealthy(daemon, t):
+    """A clean 96 MB par2 download (8 x 12 MB, past the 64 MB pre-session store) on the
+    default LiveParRepair=auto: the live session runs from the index par2 on and hashes every
+    article as it is written, so the download ends with every slice verified ("slices: N of
+    N verified, 0 damaged"), nothing read back from disk (no replay, no par-rs read, no
+    back-fill, no target re-read), and no par-check verify in post-processing. Main: a clean
+    download had no live session (auto waited for damage), so nothing was verified live."""
+    members, payloads = _livepar_release(t, 'lhy', 12590, {}, 8, size=12_000_000, block=1048576,
+                                         volumes=2, seg=500_000)
+    api = daemon.wait_ready()
+    daemon.append(api, 'Live', build_multi_nzb(members), False, 'lhy-key', 100)
+    h = daemon.wait_history(api, 'Live', timeout=300)
+    intact = all(_verify_output(t, data, name, dirs=(('main', 'dst'), ('main', 'inter')))
+                 for name, data in payloads.items())
+    io = _livepar_io(t)
+    replays = _livepar_replays(t)
+    # The slices line follows the I/O line as the session drops: poll for it.
+    deadline = time.time() + 30
+    slices = _livepar_slices(t)
+    while slices is None and time.time() < deadline:
+        time.sleep(0.2)
+        slices = _livepar_slices(t)
+    unskipped, verifying, repairing, _ = _no_post_par(t, 'Live')
+    ok = (h['Status'].startswith('SUCCESS') and intact and bool(io) and bool(replays)
+          and max(replays) == 0.0 and io['source_mb'] == 0.0 and io['backfill_mb'] == 0.0
+          and io.get('verify_mb', 99) == 0.0 and slices is not None and slices[1] > 0
+          and slices[0] == slices[1] and slices[2] == 0 and slices[3] == 0
+          and unskipped == 0 and verifying == 0 and repairing == 0)
+    return ('liveparhealthy', ok, 'status=%s intact=%s slices=%s replay_mb=%s par_requests_unskipped=%d '
+            'verifying=%d repairing=%d io=%s'
+            % (h['Status'], intact, slices, replays, unskipped, verifying, repairing, io))
+
+
+def scenario_liveparnohash(daemon, t):
+    """LiveParRepair=no hashes nothing: a par2 download with one lost article gets no live
+    session (no "Live par2 for", no live PAR I/O or slices line) and is repaired in
+    post-processing, byte-exact."""
+    members, payloads = _livepar_release(t, 'lnh', 12600, {3: {5}}, 8, size=4_000_000, block=524288,
+                                         volumes=2)
+    api = daemon.wait_ready()
+    daemon.append(api, 'Live', build_multi_nzb(members), False, 'lnh-key', 100)
+    h = daemon.wait_history(api, 'Live', timeout=300)
+    intact = all(_verify_output(t, data, name, dirs=(('main', 'dst'), ('main', 'inter')))
+                 for name, data in payloads.items())
+    live_lines = _grep_log(t, 'Live PAR (job') + _grep_log(t, 'Live par2 for') + _grep_log(t, 'Live par-repair for')
+    _, _, repairing, _ = _no_post_par(t, 'Live')
+    ok = h['Status'].startswith('SUCCESS') and intact and live_lines == 0 and repairing >= 1
+    return ('liveparnohash', ok, 'status=%s intact=%s live_lines=%d pp_repair_lines=%d'
+            % (h['Status'], intact, live_lines, repairing))
+
+
+def _livepar_io_by_job(t):
+    """Every live PAR I/O line by job id: {id: (source_mb, replay_mb, backfill_mb, verify_mb)}."""
+    found = re.findall(r'Live PAR \(job (\d+)\) I/O: source_bytes_read ([\d.]+) MB \(par-rs [\d.]+ MB, RustyGet '
+                       r'replay ([\d.]+) MB\), backfill_bytes_read ([\d.]+) MB.*?target_verification_bytes_read '
+                       r'([\d.]+) MB', t.read_file('nzbget.log').decode(errors='replace'))
+    return {int(j): tuple(float(x) for x in rest) for j, *rest in found}
+
+
+def scenario_liveparbacktoback(daemon, t):
+    """Two par2 jobs back to back, the second damaged late, on a ParBuffer (200 MB) that holds
+    one session (1 MB blocks take JOB_CEILING, 128 MB, each): clean jobs hold a live session
+    too now, so B's start from its index finds the shared ParBuffer held by A's session. A is
+    paused once its session runs (its session stays, as one held by a long unpack or move
+    does) and B is appended: B's start is refused ("Live PAR start deferred", told once).
+    B keeps downloading unpaused at 0.5 MB/s for 32 s while it waits (what it writes is kept
+    in RAM, the pre-session store, within its 50 MB, ParBuffer/4; at 1 MB/s B outgrew it and
+    read the oldest 12-18 MB back, farm-val-9f903401): its re-armed retries (every 30 s while nothing is released)
+    are told at most once ("queued a session start from"). Then the rate goes back up and A
+    resumes, first in the queue; as A goes to history its reservation released wakes B's
+    start at once (not a fixed number of tries). B's damage is repaired live; nothing is read
+    back for A. B reads back the articles of its file in progress that the article cache
+    flushed while its session's start walked them (an open item, not fixed; the walk's own
+    comment names the race): 1.9, 2.4 and 4.4 MB par-rs reads (farm-val-ce40c71b,
+    farm-val-6ab4fd45 x86 under load, the pre-session store not overflowed; with B paused
+    while it waited, 0-0.4 MB), so at most 8 MB here, a fraction of the ~30 MB B wrote
+    before its session;
+    no replay, back-fill or target re-read for either, and neither has a par-check or repair
+    in post-processing."""
+    ma, pa = _livepar_release(t, 'bba', 12620, {}, 8, size=12_000_000, block=1048576, volumes=2,
+                              seg=500_000)
+    mb, pb = _livepar_release(t, 'bbb', 12630, {7: {22}}, 8, size=12_000_000, block=1048576, volumes=2,
+                              seg=500_000)
+    api = daemon.wait_ready()
+
+    def gid(name):
+        return next((g['NZBID'] for g in api.listgroups() if g['NZBName'] == name), None)
+
+    def wait_log(text, timeout):
+        deadline = time.time() + timeout
+        while time.time() < deadline and _grep_log(t, text) == 0:
+            time.sleep(0.1)
+        return _grep_log(t, text)
+
+    daemon.append(api, 'JobA', build_multi_nzb(ma), False, 'bba-key', 100)
+    started_a = wait_log('Live par2 for JobA', 60)
+    ida = gid('JobA')
+    api.editqueue('GroupPause', 0, '', [ida])
+    api.rate(500)
+    daemon.append(api, 'JobB', build_multi_nzb(mb), False, 'bbb-key', 100)
+    idb = gid('JobB')
+    refused_seen = wait_log('Live PAR start deferred', 60)
+    time.sleep(32)
+    g = next((g for g in api.listgroups() if g['NZBName'] == 'JobB'), None)
+    b_left_mb = g.get('RemainingSizeMB', 0) if g else 0
+    b_no_session_while_refused = _grep_log(t, 'Live par2 for JobB') == 0
+    told_while_waiting = _grep_log(t, 'queued a session start from')
+    api.rate(8000)
+    api.editqueue('GroupResume', 0, '', [ida])
+    ha = daemon.wait_history(api, 'JobA', timeout=300)
+    hb = daemon.wait_history(api, 'JobB', timeout=300)
+    ids = {'JobA': ida, 'JobB': idb}
+    intact_a = all(_verify_output(t, d, n, dirs=(('main', 'dst'), ('main', 'inter'))) for n, d in pa.items())
+    intact_b = all(_verify_output(t, d, n, dirs=(('main', 'dst'), ('main', 'inter'))) for n, d in pb.items())
+    deadline = time.time() + 30
+    io = _livepar_io_by_job(t)
+    while time.time() < deadline and not (ida in io and idb in io):
+        time.sleep(0.5)
+        io = _livepar_io_by_job(t)
+    a, b = io.get(ida), io.get(idb)
+    refused = _grep_log(t, 'Live PAR start deferred')
+    told = _grep_log(t, 'queued a session start from')
+    started_b = _grep_log(t, 'Live par2 for JobB')
+    unskipped_a, verifying, repairing_a, _ = _no_post_par(t, 'JobA')
+    unskipped_b, _, repairing_b, live_b = _no_post_par(t, 'JobB')
+    ok = (ha['Status'].startswith('SUCCESS') and hb['Status'].startswith('SUCCESS') and intact_a and intact_b
+          and started_a >= 1 and refused_seen >= 1 and refused == 1 and b_no_session_while_refused
+          and b_left_mb > 0 and told_while_waiting <= 1 and told <= 2
+          and started_b >= 1 and a is not None and b is not None and sum(a) == 0.0 and sum(b) <= 8.0
+          and repairing_a == 0 and repairing_b == 0 and verifying == 0
+          and unskipped_a == 0 and unskipped_b == 0 and live_b >= 1)
+    return ('liveparbacktoback', ok, 'A=%s B=%s intact=%s/%s ids=%s io_by_job=%s started=%d/%d refusals=%d '
+            'b_no_session_while_refused=%s b_left_mb=%s told=%d/%d pp_repair=%d/%d pp_verify=%d '
+            'unskipped=%d/%d live_b=%d'
+            % (ha['Status'], hb['Status'], intact_a, intact_b, ids, io, started_a, started_b, refused,
+               b_no_session_while_refused, b_left_mb, told_while_waiting, told, repairing_a, repairing_b,
+               verifying, unskipped_a, unskipped_b, live_b))
+
+
+def scenario_liveparrestartseed(daemon, t):
+    """liveparrestart on the default LiveParRepair=auto (inline hashing): the session runs
+    from the index par2 on, the daemon restarts mid-download, and the completed index is
+    queued as the start again ("queued a session start from"). Its seeding reads the bytes
+    written before the restart back once: allowed, but counted (source_bytes_read above 0 in
+    the I/O line) and logged: a completed file's replay per file ("seeding read ... back from
+    disk"), an unfinished file's articles as "read from their file by par-rs" (which path
+    takes them depends on where the restart falls). The session comes
+    back while data is left, and the damage in the last two files is repaired live as the
+    download ends: no batch par-repair, byte-exact."""
+    members, payloads = _livepar_release(t, 'lrd', 12610, {6: {60}, 7: {70}}, 8, size=4_000_000,
+                                         volumes=4)
+    api = daemon.wait_ready()
+    daemon.append(api, 'Live', build_multi_nzb(members), False, 'lrd-key', 100)
+    deadline = time.time() + 60
+    while time.time() < deadline and _grep_log(t, 'Live par2 for Live') == 0:
+        time.sleep(0.2)
+    started = _grep_log(t, 'Live par2 for Live')
+    time.sleep(1.5)
+    g = next((g for g in api.listgroups() if g['NZBName'] == 'Live'), None)
+    left_mb = g.get('RemainingSizeMB', 0) if g else 0
+    try:
+        api.shutdown()
+    except Exception:
+        pass
+    t.procs[-1].wait(timeout=60)
+    live_before = _grep_log(t, 'as the download ended')
+    sessions_before = _grep_log(t, 'Live par2 for Live')
+    seeding_before = _grep_log(t, 'back from disk (written before the session started)')
+    daemon.start()
+    api = daemon.wait_ready()
+    left_at_resume = None
+    deadline = time.time() + 120
+    while time.time() < deadline and left_at_resume is None:
+        g = next((g for g in api.listgroups() if g['NZBName'] == 'Live'), None)
+        if g is None:
+            break
+        if _grep_log(t, 'Live par2 for Live') > sessions_before:
+            left_at_resume = g.get('RemainingSizeMB', 0)
+        time.sleep(0.2)
+    h = daemon.wait_history(api, 'Live', timeout=300)
+    intact = all(_verify_output(t, data, name, dirs=(('main', 'dst'), ('main', 'inter')))
+                 for name, data in payloads.items())
+    io = _livepar_io(t)
+    replays = _livepar_replays(t)
+    rearmed = _grep_log(t, 'queued a session start from')
+    seeding = _grep_log(t, 'back from disk (written before the session started)') - seeding_before
+    # Once per replayed file, never once per slice.
+    seeded_files = re.findall(r'seeding read [\d.]+ MB of (\S+) back from disk',
+                              t.read_file('nzbget.log').decode(errors='replace'))
+    per_file_once = len(seeded_files) == len(set(seeded_files))
+    live = _grep_log(t, 'as the download ended') - live_before
+    batch = _grep_log(t, 'PAR repair timings for')
+    ok = (h['Status'].startswith('SUCCESS') and intact and started > 0 and left_mb > 0
+          and rearmed >= 1 and bool(left_at_resume) and bool(io) and io['source_mb'] > 0
+          and (seeding >= 1 or io['read_by_parrs'] > 0) and per_file_once and live >= 1 and batch == 0)
+    return ('liveparrestartseed', ok, 'status=%s intact=%s started=%d left_mb=%s left_at_resume=%s rearmed=%d '
+            'seeding_logs=%d seeded_files=%s replay_mb=%s live_repairs=%d batch_repairs=%d io=%s'
+            % (h['Status'], intact, started, left_mb, left_at_resume, rearmed, seeding, seeded_files, replays, live,
+               batch, io))
+
+
 def scenario_liveparflushrace(daemon, t):
     """liveparzeroreads at line speed with the cache flushing the files being downloaded:
     a 4 MB article cache (it flushes everything, files with downloads running included,
@@ -16825,23 +17071,24 @@ def scenario_liveparrestart(daemon, t):
 
 
 def scenario_liveparrestartauto(daemon, t, no_job=False):
-    """liveparrestart on the default LiveParRepair=auto: a file of the par2 set completes
-    damaged early, the session starts, and the daemon restarts while data is still left.
+    """liveparrestart on the default LiveParRepair=auto: the session runs from the index par2
+    on (inline hashing; it no longer waits for damage), a file of the par2 set completes
+    damaged early, and the daemon restarts while data is still left.
     The damage record (pardamage) is memory only; after the restart it is rebuilt from the
     queue (the completed par2 files, the damaged file's holes from its stream repair job), so
-    auto arms again, the completed index is queued as the start ("queued a session start
-    from ... LiveParRepair=auto"), the session comes back while data is left and the live
-    repair finishes the job as the download ends: no par-check or repair in
-    post-processing, byte-exact. Before, auto never armed after a restart and the job was
-    repaired in post-processing.
+    the completed index is queued as the start again ("queued a session start from"; the
+    re-arm seeds the damage record for every job and retries a damaged one at every check),
+    the session comes back while data is left and the live repair finishes the job as the
+    download ends: no par-check or repair in post-processing, byte-exact. Before, auto never
+    armed after a restart and the job was repaired in post-processing.
 
     With <no_job> (liveparrestartnojob, DupeArticleFallback=no) the damaged file has no stream
     repair job when the daemon restarts, so no holes are kept for it. The same happens when a
     stream repair ends before the restart (given up, or without a donor): it erases the
     download's jobs. The harness cannot end the live stream repair early, because it keeps its
     job until the download ends (farm-val-76c9078a-1796015804n44k), so the variant turns the
-    fallback off. The file is rebuilt as damaged with unknown holes, which still arms auto, and
-    the same holds.
+    fallback off. The file is rebuilt as damaged with unknown holes (its catch-up reads it
+    whole), which still counts as damage for the fast retries, and the same holds.
 
     Both require no post-processing repair line and the job done within 5 s of the
     download's end."""
@@ -16860,7 +17107,7 @@ def scenario_liveparrestartauto(daemon, t, no_job=False):
         pass
     t.procs[-1].wait(timeout=60)
     sessions_before = _grep_log(t, 'Live par2 for Live')
-    starts_before = _grep_log(t, '(LiveParRepair=auto: a file of its par2 set is damaged)')
+    starts_before = _grep_log(t, 'queued a session start from')
     daemon.start()
     api = daemon.wait_ready()
     clock = _LogClock(t, ['Collection Live completely downloaded'])
@@ -16880,7 +17127,7 @@ def scenario_liveparrestartauto(daemon, t, no_job=False):
     done_after_end = round(done_at - end_at, 2) if end_at is not None else None
     intact = all(_verify_output(t, data, name, dirs=(('main', 'dst'), ('main', 'inter')))
                  for name, data in payloads.items())
-    rearmed = _grep_log(t, '(LiveParRepair=auto: a file of its par2 set is damaged)') - starts_before
+    rearmed = _grep_log(t, 'queued a session start from') - starts_before
     unskipped, verifying, repairing, live = _no_post_par(t, 'Live')
     batch = _grep_log(t, 'PAR repair timings for')
     stream = _grep_log(t, 'Starting live stream repair for Live')
@@ -17298,7 +17545,10 @@ def scenario_liveparsplitborrow(daemon, t):
     log = t.read_file('nzbget.log').decode(errors='replace')
     intact = _verify_output(t, movie, '.mkv', dirs=(('main', 'dst'), ('main', 'inter')))
     requested, verifying, repairing, live = _no_post_par(t, 'RelLSB')
-    started = log.count('Live PAR: queued a session start from movie')
+    # The session ran: with inline hashing it starts from the index par2 as it completes (no
+    # queued start needed); a start queued after damage counts too.
+    started = (log.count('Live PAR: queued a session start from movie')
+               + len(re.findall(r'Live PAR \(job \d+\) I/O: ', log)))
     lent = log.count('from duplicate StoredAlt (cross-packing)')
     covered = log.count('Skipping par-check for RelLSB: live PAR verified every file')
     refused = re.findall(r'Live PAR does not cover RelLSB \(([^)]*)\)', log)
@@ -21057,6 +21307,11 @@ SCENARIOS = {
     'liveparflushrace': scenario_liveparflushrace,
     'liveparrestart': scenario_liveparrestart,
     'liveparrestartauto': scenario_liveparrestartauto,
+    'liveparlargelate': scenario_liveparlargelate,
+    'liveparhealthy': scenario_liveparhealthy,
+    'liveparnohash': scenario_liveparnohash,
+    'liveparrestartseed': scenario_liveparrestartseed,
+    'liveparbacktoback': scenario_liveparbacktoback,
     'liveparrestartnojob': scenario_liveparrestartnojob,
     'liveparheldvolume': scenario_liveparheldvolume,
     'livepardecodeahead': scenario_livepardecodeahead,
@@ -21672,6 +21927,12 @@ SCENARIO_OPTIONS = {
                        'DownloadRate=3000'],
     'liveparrestartauto': ['ParCheck=auto', 'ArticleCache=256', 'DirectWrite=yes', 'DupeArticleFallback=live',
                            'DownloadRate=3000'],
+    'liveparlargelate': ['ParCheck=auto', 'ParRepair=yes', 'ArticleCache=256', 'DirectWrite=yes'],
+    'liveparhealthy': ['ParCheck=auto', 'ParRepair=yes', 'ArticleCache=256', 'DirectWrite=yes'],
+    'liveparnohash': ['ParCheck=auto', 'ParRepair=yes', 'LiveParRepair=no', 'ArticleCache=256', 'DirectWrite=yes'],
+    'liveparrestartseed': ['ParCheck=auto', 'ArticleCache=256', 'DirectWrite=yes', 'DownloadRate=3000'],
+    'liveparbacktoback': ['ParCheck=auto', 'ParRepair=yes', 'ArticleCache=256', 'DirectWrite=yes',
+                          'PostStrategy=rocket', 'ParBuffer=200', 'DownloadRate=8000'],
     'liveparrestartnojob': ['ParCheck=auto', 'ArticleCache=256', 'DirectWrite=yes', 'DupeArticleFallback=no',
                             'DownloadRate=3000'],
     'liveparflushrace': ['ParCheck=auto', 'LiveParRepair=yes', 'ArticleCache=4', 'DirectWrite=yes',

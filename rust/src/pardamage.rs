@@ -38,6 +38,9 @@ pub struct ParDamageState {
     /// does not count them, and a live session's catch-up verifies them whole
     /// ([`unknown_holes`]).
     pub unknown_damage: Vec<Vec<u8>>,
+    /// Merged with what the queue kept ([`seed_after_restart`]): after a restart a file can
+    /// complete (and create this record) before the queue's completed files are read back.
+    pub seeded: bool,
 }
 
 impl ParDamageState {
@@ -53,6 +56,7 @@ impl ParDamageState {
             par_files_ok: 0,
             live_armed: false,
             unknown_damage: Vec::new(),
+            seeded: false,
         }
     }
 }
@@ -202,7 +206,7 @@ pub fn has_damage(nzb_id: i32) -> bool {
 }
 
 /// Damage recorded for `nzb_id` in a file its par2 set describes, and at least one of its par2
-/// files completed whole: a download a live par2 session can repair (`LiveParRepair=auto`).
+/// files completed whole: a download a live par2 session can repair.
 /// Damage to a file outside the set (a side file such as an .nfo) does not count, nor does a
 /// failed par2 file. The par2 listing is read again (as [`judge`] does) when a par2 file
 /// completed since it was last read. Once true it stays true for the job.
@@ -248,6 +252,16 @@ pub(crate) fn unknown_holes(nzb_id: i32, name: &[u8]) -> bool {
         .is_some_and(|s| s.unknown_damage.iter().any(|n| base_file_name(n) == name))
 }
 
+/// Whether a par2 file of `nzb_id` completed whole (recorded as files complete, rebuilt after a
+/// restart): the download has a par2 set a live session can start from.
+pub fn has_par_file(nzb_id: i32) -> bool {
+    STATES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&nzb_id)
+        .is_some_and(|s| s.par_files_ok > 0)
+}
+
 /// What [`has_damage_with_par`] last found for `nzb_id` (no I/O, no listing refresh).
 pub fn live_armed(nzb_id: i32) -> bool {
     STATES
@@ -257,17 +271,22 @@ pub fn live_armed(nzb_id: i32) -> bool {
         .is_some_and(|s| s.live_armed)
 }
 
-/// Whether anything is recorded for `nzb_id` (a file of it completed in this process).
-pub fn has_state(nzb_id: i32) -> bool {
-    STATES.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&nzb_id)
+/// Whether the record of `nzb_id` was merged with what the queue kept ([`seed_after_restart`]).
+pub fn seeded(nzb_id: i32) -> bool {
+    STATES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&nzb_id)
+        .is_some_and(|s| s.seeded)
 }
 
-/// After a restart (nothing recorded for `nzb_id`): rebuilds the damage record from what the
-/// queue kept, `par_ok` par2 files completed whole, `done_bytes` of data downloaded and the
-/// damaged files with their holes (decoded size and holes as the file's completion recorded
-/// them, or size 0 for a file of which nothing arrived) and `unknown`, the files that arrived
-/// in part with no holes kept (see [`ParDamageState::unknown_damage`]). Does nothing when a
-/// record exists.
+/// Merges the damage record of `nzb_id` with what the queue kept, once (after a restart the
+/// record is memory only): `par_ok` par2 files completed whole, `done_bytes` of data downloaded
+/// and the damaged files with their holes (decoded size and holes as the file's completion
+/// recorded them, or size 0 for a file of which nothing arrived) and `unknown`, the files that
+/// arrived in part with no holes kept (see [`ParDamageState::unknown_damage`]). A record that a
+/// completion created first (before the re-arm read the queue) keeps what it recorded and
+/// gains what the queue knew: counts take the larger value, files not recorded are added.
 pub fn seed_after_restart(
     nzb_id: i32,
     par_ok: i32,
@@ -277,16 +296,24 @@ pub fn seed_after_restart(
     unknown: Vec<Vec<u8>>,
 ) {
     let mut guard = STATES.lock().unwrap_or_else(|e| e.into_inner());
-    if guard.contains_key(&nzb_id) {
+    let state = guard.entry(nzb_id).or_insert_with(ParDamageState::new);
+    if state.seeded {
         return;
     }
-    let mut state = ParDamageState::new();
-    state.par_files_ok = par_ok;
-    state.par_files_done = par_done;
-    state.done_bytes = done_bytes;
-    state.files = files.into_iter().filter(|f| !f.holes.is_empty()).collect();
-    state.unknown_damage = unknown;
-    guard.insert(nzb_id, state);
+    state.seeded = true;
+    state.par_files_ok = state.par_files_ok.max(par_ok);
+    state.par_files_done = state.par_files_done.max(par_done);
+    state.done_bytes = state.done_bytes.max(done_bytes);
+    for file in files.into_iter().filter(|f| !f.holes.is_empty()) {
+        if !state.files.iter().any(|f| f.name == file.name) {
+            state.files.push(file);
+        }
+    }
+    for name in unknown {
+        if !state.unknown_damage.contains(&name) && !state.files.iter().any(|f| f.name == name) {
+            state.unknown_damage.push(name);
+        }
+    }
 }
 
 /// Evaluates `ParDamage::Judge` for download `nzb_id`.
@@ -912,6 +939,69 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn has_par_file_needs_a_whole_par2_file() {
+        let id = 999_201;
+        forget(id);
+        assert!(!has_par_file(id));
+        // a failed par2 file is no start for a session
+        file_completed(id, true, 2, 0, 0, 1000, b"x.vol00+01.par2", &[]);
+        assert!(!has_par_file(id));
+        // data files are none either
+        file_completed(id, false, 0, 1000, 1, 1000, b"x.part01.rar", &[]);
+        assert!(!has_par_file(id));
+        file_completed(id, true, 0, 1000, 1, 1000, b"x.par2", &[]);
+        assert!(has_par_file(id));
+        forget(id);
+        assert!(!has_par_file(id));
+    }
+
+    #[test]
+    fn seed_after_restart_merges_once() {
+        let id = 999_202;
+        forget(id);
+        let hole = |offset, size| NzbgetRsByteRange { offset, size };
+        // a file completes right after the restart, before the re-arm reads the queue
+        file_completed(id, false, 1, 4000, 3, 4000, b"x.part04.rar", &[hole(1000, 500)]);
+        assert!(!seeded(id) && !has_par_file(id));
+        seed_after_restart(
+            id,
+            1,
+            1,
+            9000,
+            vec![
+                FileDamage { name: b"x.part02.rar".to_vec(), size: 4000, holes: vec![hole(0, 100)] },
+                // recorded by the completion already: its holes stay
+                FileDamage { name: b"x.part04.rar".to_vec(), size: 4000, holes: vec![hole(0, 1)] },
+                // no holes: no damage
+                FileDamage { name: b"x.part01.rar".to_vec(), size: 4000, holes: vec![] },
+            ],
+            vec![b"x.part03.rar".to_vec(), b"x.part02.rar".to_vec()],
+        );
+        assert!(seeded(id));
+        assert!(has_par_file(id), "the queue's whole index par2 counts");
+        {
+            let guard = STATES.lock().unwrap();
+            let state = guard.get(&id).unwrap();
+            assert_eq!(state.par_files_ok, 1);
+            assert_eq!(state.par_files_done, 1);
+            assert_eq!(state.done_bytes, 9000, "the larger of the two");
+            let names: Vec<_> = state.files.iter().map(|f| f.name.clone()).collect();
+            assert_eq!(names, vec![b"x.part04.rar".to_vec(), b"x.part02.rar".to_vec()]);
+            assert_eq!(state.files[0].holes[0].offset, 1000);
+            assert_eq!(state.unknown_damage, vec![b"x.part03.rar".to_vec()]);
+        }
+        // once: a second seed changes nothing
+        seed_after_restart(id, 5, 5, 1, vec![], vec![b"x.part09.rar".to_vec()]);
+        {
+            let guard = STATES.lock().unwrap();
+            let state = guard.get(&id).unwrap();
+            assert_eq!(state.par_files_ok, 1);
+            assert_eq!(state.unknown_damage.len(), 1);
+        }
+        forget(id);
+    }
 
     #[test]
     fn test_par_damage_end_to_end() {

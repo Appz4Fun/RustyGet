@@ -44,10 +44,19 @@ const LIVE_REARM_CHECK_MS: u64 = 5_000;
 /// and at most this many times.
 const LIVE_REARM_RETRY_MS: u64 = 120_000;
 const LIVE_REARM_ATTEMPTS: u32 = 5;
-/// With `LiveParRepair=auto`: a damaged download's start is retried at every re-arm check
+/// A damaged download's start is retried at every re-arm check
 /// (`LIVE_REARM_CHECK_MS`), at most this many times.
-const LIVE_REARM_AUTO_ATTEMPTS: u32 = 24;
+const LIVE_REARM_DAMAGED_ATTEMPTS: u32 = 24;
+/// A start the memory refused for now is tried again when the pool gives a reservation back,
+/// and at least this often (memory pressure easing frees nothing in the pool).
+const LIVE_REARM_BUSY_MS: u64 = 30_000;
 static NEXT_LIVE_REARM_CHECK_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Queued jobs by id whose re-armed start was told in the log, with the kind of refusal
+/// ([`LiveRefusal::kind`], 0 for none) it was told under.
+static LIVE_REARM_TOLD: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<i32, u8>>> =
+    std::sync::LazyLock::new(Default::default);
+/// [`crate::parlive::pool_releases`] as the last re-arm check saw it.
+static LIVE_REARM_RELEASES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Queued jobs by id: when their live session start was last re-armed
 /// (`liveorder::now_ms`) and how often. A job seen with a session, or re-armed from a
 /// recovery volume (parsing it reads the whole volume), is done (`u32::MAX` attempts):
@@ -2499,28 +2508,203 @@ fn live_written_file(file: &crate::queuesubsys_host::FileSnap) -> Option<std::pa
         .then(|| crate::fsops::path(&file.output_filename).to_path_buf())
 }
 
-/// Live par2 syndromes while downloading for any download: automatic repair plus
-/// `LiveParRepair=yes` or `auto`. Without either no live session starts and repair runs
-/// after the download; damage tracking and recovery-volume unpausing (`pardamage`) still
-/// follow [`automatic_live_par_repair`] alone.
+/// Live par2 hashing and syndromes while downloading: automatic repair plus
+/// `LiveParRepair=auto` (the default) or `yes`, the same mode. Without them (`no`) no live
+/// session starts, nothing is hashed, and repair runs after the download; damage tracking and
+/// recovery-volume unpausing (`pardamage`) still follow [`automatic_live_par_repair`] alone.
 #[cfg(unix)]
 fn live_par_syndromes(opts: &crate::queuesubsys_host::GlobalOptsSnap) -> bool {
-    automatic_live_par_repair(opts)
-        && (crate::options::live_par_repair() || crate::options::live_par_on_damage())
+    automatic_live_par_repair(opts) && crate::options::live_par_repair()
 }
 
-/// Live par2 syndromes for download `nzb_id`: with `LiveParRepair=yes` always; with `auto`
-/// once a file of its par2 set is known to be damaged and a par2 file of it completed whole
-/// (`pardamage::live_armed`; soak r0071p: a lost volume head only par2 could restore waited
-/// for post-processing because no live session ran), and for as long as a session of it runs
-/// or a completion of it waits for one, so it is never dropped midway.
+/// Live par2 for download `nzb_id`: every download with a par2 set, from its index par2 on
+/// (a par2 file of it completed whole, `pardamage::has_par_file`), damaged or not, so each
+/// article is hashed and folded as it is written, from the first one (inline hashing; before,
+/// `auto` waited for a damaged file and read everything written before back from disk, past
+/// the 64 MB pre-session store), and for as long as a session of it runs or a completion of it
+/// waits for one. A download without par2 files gets nothing queued for a session it can
+/// never have; what a download writes before its index arrives is kept by the pre-session
+/// store (`parchecker::presession_wanted`).
 #[cfg(unix)]
 fn live_par_for(opts: &crate::queuesubsys_host::GlobalOptsSnap, nzb_id: i32) -> bool {
     live_par_syndromes(opts)
-        && (crate::options::live_par_repair()
+        && (crate::pardamage::has_par_file(nzb_id)
             || crate::parchecker::streaming_session_has_session(nzb_id)
-            || crate::pardamage::live_armed(nzb_id)
             || crate::parchecker::streaming_session_pending_completed_jobs().contains(&nzb_id))
+        && (crate::parchecker::streaming_session_has_session(nzb_id)
+            || !crate::parchecker::live_refused_for_good(nzb_id))
+}
+
+/// Why a job's live session could not start, for the re-arm. Cleared once a session of the
+/// job runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LiveRefusal {
+    /// No retry can start it while ParBuffer stays as configured (`configured` bytes when
+    /// refused): its par2 blocks need more ([`crate::parchecker::LIVE_STARTUP_TOO_BIG`]), or its
+    /// par2 metadata is over the fixed live metadata charge ("live PAR metadata"). A reload
+    /// with another ParBuffer makes it stale: the start is tried again.
+    Permanent { configured: u64 },
+    /// The memory is taken for now: another job's session holds the shared ParBuffer ("shared
+    /// live PAR reservation", typically the job before, still in post-processing), or memory
+    /// pressure lowered the effective ParBuffer ([`crate::parchecker::LIVE_STARTUP_PRESSURE`]).
+    /// `releases` is [`crate::parlive::pool_releases`] taken before the refused attempt: the
+    /// start is tried again once the pool gives a reservation back, without an attempt cap.
+    Busy { releases: u64 },
+}
+
+impl LiveRefusal {
+    /// The kind, for telling a refusal once ([`note_live_start_refusal`]).
+    fn kind(self) -> u8 {
+        match self {
+            LiveRefusal::Permanent { .. } => 1,
+            LiveRefusal::Busy { .. } => 2,
+        }
+    }
+}
+
+static LIVE_START_REFUSALS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<i32, LiveRefusal>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+/// The kind of a live start refusal, or `None` for an error that is not a memory refusal.
+/// `releases` is [`crate::parlive::pool_releases`] before the attempt, `configured` the
+/// configured ParBuffer bytes.
+fn classify_live_start_refusal(
+    error: &crate::parchecker::RepairError,
+    releases: u64,
+    configured: u64,
+) -> Option<LiveRefusal> {
+    let crate::parchecker::RepairError::StreamingMemoryLimit { context, .. } = error else {
+        return None;
+    };
+    Some(match *context {
+        crate::parchecker::LIVE_STARTUP_TOO_BIG | "live PAR metadata" => LiveRefusal::Permanent { configured },
+        _ => LiveRefusal::Busy { releases },
+    })
+}
+
+/// Records refusal `refusal` of a live start of `nzb_id`. Returns whether it is news (none, or
+/// one of another kind, was recorded before), so a refusal repeated by retries is told once.
+fn note_live_start_refusal(nzb_id: i32, refusal: LiveRefusal) -> bool {
+    let mut refusals = LIVE_START_REFUSALS.lock().unwrap_or_else(|e| e.into_inner());
+    let before = refusals.get(&nzb_id).copied();
+    if refusals.len() < 4096 || before.is_some() {
+        refusals.insert(nzb_id, refusal);
+        crate::parchecker::set_live_refused_for_good(
+            nzb_id,
+            match refusal {
+                LiveRefusal::Permanent { configured } => Some(configured),
+                LiveRefusal::Busy { .. } => None,
+            },
+        );
+    }
+    before.is_none_or(|b| b.kind() != refusal.kind())
+}
+
+/// Forgets the refusals of `nzb_id` (a session of it runs, or it left the queue).
+fn clear_live_start_refusal(nzb_id: i32) {
+    LIVE_START_REFUSALS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&nzb_id);
+    crate::parchecker::set_live_refused_for_good(nzb_id, None);
+}
+
+/// The last memory refusal of a live start of `nzb_id` (see [`LIVE_START_REFUSALS`]); a
+/// permanent one made under another ParBuffer than the configured one is stale and forgotten.
+fn live_start_refusal(nzb_id: i32) -> Option<LiveRefusal> {
+    let refusal = LIVE_START_REFUSALS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&nzb_id)
+        .copied();
+    match refusal {
+        Some(LiveRefusal::Permanent { configured })
+            if configured != crate::parchecker::configured_live_pool_bytes() =>
+        {
+            clear_live_start_refusal(nzb_id);
+            None
+        }
+        other => other,
+    }
+}
+
+/// A job's first re-armed starts come at every check (`LIVE_REARM_CHECK_MS`), this many: a
+/// start cancelled because the job's files changed between its capture and its install is
+/// common while a download runs, and two minutes later most of it is written.
+const LIVE_REARM_FAST_ATTEMPTS: u32 = 6;
+
+/// How long after its last re-armed start a job without a live session waits for the next, and
+/// how many re-armed starts it gets (`attempts` made so far): a start refused for now
+/// ([`LiveRefusal::Busy`]) is tried at the next check once the pool gave a reservation back
+/// since (`releases_now` moved past the refusal's), else every `LIVE_REARM_BUSY_MS`, with no
+/// cap; a damaged job every check, `LIVE_REARM_DAMAGED_ATTEMPTS` times; any other every check
+/// for its first `LIVE_REARM_FAST_ATTEMPTS`, then every `LIVE_REARM_RETRY_MS`, up to
+/// `LIVE_REARM_ATTEMPTS` more. (A permanent refusal is not re-armed at all.)
+fn live_rearm_policy(refusal: Option<LiveRefusal>, damaged: bool, releases_now: u64, attempts: u32) -> (u64, u32) {
+    match refusal {
+        Some(LiveRefusal::Busy { releases }) if releases != releases_now => (LIVE_REARM_CHECK_MS, u32::MAX - 1),
+        Some(LiveRefusal::Busy { .. }) => (LIVE_REARM_BUSY_MS, u32::MAX - 1),
+        _ if damaged => (LIVE_REARM_CHECK_MS, LIVE_REARM_DAMAGED_ATTEMPTS),
+        _ if attempts < LIVE_REARM_FAST_ATTEMPTS => {
+            (LIVE_REARM_CHECK_MS, LIVE_REARM_FAST_ATTEMPTS + LIVE_REARM_ATTEMPTS)
+        }
+        _ => (LIVE_REARM_RETRY_MS, LIVE_REARM_FAST_ATTEMPTS + LIVE_REARM_ATTEMPTS),
+    }
+}
+
+/// Whether the re-arm check runs now, before its next tick: the pool gave a reservation back
+/// since the last check saw `releases_now` and a start waits on a busy pool.
+fn rearm_woken_by_release(releases_now: u64) -> bool {
+    use std::sync::atomic::Ordering;
+    LIVE_REARM_RELEASES.swap(releases_now, Ordering::Relaxed) != releases_now
+        && LIVE_START_REFUSALS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .any(|r| matches!(r, LiveRefusal::Busy { .. }))
+}
+
+/// `Cancelled` for a job whose live start was refused for good under the configured ParBuffer:
+/// checked first by [`NzbgetRsQueueCoordinator::start_checked_live_session`], so a later par2
+/// file of the set does not parse its metadata to be refused again.
+fn live_start_guard(nzb_id: i32) -> Result<(), crate::parchecker::RepairError> {
+    if live_start_refused_for_good(nzb_id) {
+        return Err(crate::parchecker::RepairError::Cancelled);
+    }
+    Ok(())
+}
+
+/// Whether no retry can start a live session of `nzb_id` under the configured ParBuffer.
+fn live_start_refused_for_good(nzb_id: i32) -> bool {
+    matches!(live_start_refusal(nzb_id), Some(LiveRefusal::Permanent { .. }))
+}
+
+/// Whether file `f` of a download goes before `best`, the file picked so far of the same
+/// download: with live PAR on, its index par2 (no recovery blocks) is fetched first, so the
+/// session hashes inline from the first data article on instead of the pre-session store
+/// holding what arrives before the index (a large release outgrew its 64 MB, and the rest was
+/// read back from disk). An index is a few articles.
+fn live_index_first(
+    opts: &crate::queuesubsys_host::GlobalOptsSnap,
+    f: &crate::queuesubsys_host::FileSnap,
+    best: &crate::queuesubsys_host::FileSnap,
+) -> bool {
+    let index = |file: &crate::queuesubsys_host::FileSnap| {
+        file.par_file
+            && crate::parparser::parse_par_filename(&file.filename, true).is_some_and(|(_, blocks)| blocks == 0)
+    };
+    // The cheap file checks first: this runs for every file the pick compares.
+    if !index(f) || index(best) {
+        return false;
+    }
+    #[cfg(unix)]
+    let live = live_par_syndromes(opts);
+    #[cfg(not(unix))]
+    let live = {
+        let _ = opts;
+        false
+    };
+    live
 }
 
 /// The par2 file a live session of download `ptr` starts from: its index (no recovery
@@ -2574,31 +2758,34 @@ fn queue_live_start(
     .ok()?;
     let mut message = b"Live PAR: queued a session start from ".to_vec();
     message.extend_from_slice(&file.filename);
-    if crate::options::live_par_repair() {
-        message.extend_from_slice(b", which completed before (a restart, or a start that did not happen then)");
-    } else {
-        message.extend_from_slice(b" (LiveParRepair=auto: a file of its par2 set is damaged)");
-    }
+    message.extend_from_slice(
+        b", which completed before (after a restart, a start refused or not yet run, or damage found without a session)",
+    );
     Some(message)
 }
 
 /// After a restart nothing of download `ptr` is recorded in `pardamage` (memory only, filled
-/// as files complete): rebuilds it from what the queue kept, so `LiveParRepair=auto` can arm
-/// and a live session's catch-up knows each damaged file's holes. The par2 files completed
+/// as files complete): rebuilds it from what the queue kept, so the damage-driven start retries
+/// apply and a live session's catch-up knows each damaged file's holes. The par2 files completed
 /// whole are counted from the completed files; a damaged file's holes come from its stream
 /// repair job (kept across restarts), a file of which nothing arrived counts as lost whole.
 /// A file that arrived in part without a stream repair job (its stream repair ended before the
 /// restart, given up or without a donor, which erases the download's jobs) is recorded as
-/// damaged with unknown holes: enough to arm `LiveParRepair=auto`, while the damage judge
+/// damaged with unknown holes: enough for the damage-driven retries, while the damage judge
 /// leaves it out and a live session's catch-up reads it whole (`pardamage::unknown_holes`).
-/// The caller holds the queue lock.
+/// A file whose stream repair job has no size yet is left to that job. It also runs once for a
+/// job that never restarted (the re-arm runs it first for every job), where it merges into
+/// what completions recorded. The caller holds the queue lock.
 #[cfg(unix)]
 fn seed_damage_after_restart(
     host: &crate::queuesubsys_host::QueueSubsysHost,
     ptr: NzbRef,
     nzb: &crate::queuesubsys_host::NzbSnap,
 ) {
-    if crate::pardamage::has_state(nzb.id) {
+    // Once a job: a record a completion created before this ran is merged, not taken as
+    // seeded (a file completing right after a restart left par_files_ok 0 and the job
+    // without live PAR).
+    if crate::pardamage::seeded(nzb.id) {
         return;
     }
     let completed = host.nzb_completed_files(ptr);
@@ -2617,16 +2804,20 @@ fn seed_damage_after_restart(
     let mut unknown = Vec::new();
     for cf in completed.iter().filter(|cf| !is_par(cf)) {
         if cf.status == crate::queuesubsys_host::CF_PARTIAL {
-            if let Some(job) = jobs.iter().find(|j| {
-                !j.par_file && j.decoded_file_size > 0 && (j.filename == cf.filename || j.filename == cf.origname)
-            }) {
-                files.push(crate::pardamage::FileDamage {
+            let job = jobs
+                .iter()
+                .find(|j| !j.par_file && (j.filename == cf.filename || j.filename == cf.origname));
+            match job {
+                Some(job) if job.decoded_file_size > 0 => files.push(crate::pardamage::FileDamage {
                     name: cf.filename.clone(),
                     size: job.decoded_file_size,
                     holes: job.holes.clone(),
-                });
-            } else {
-                unknown.push(cf.filename.clone());
+                }),
+                // Its stream repair job does not know the file's size yet (it is still being
+                // set up, not a restart's leftover): that job records the holes, and taking the
+                // file as damaged with unknown holes would read it back whole.
+                Some(_) => {}
+                None => unknown.push(cf.filename.clone()),
             }
         } else if cf.status == crate::queuesubsys_host::CF_FAILURE {
             files.push(crate::pardamage::FileDamage {
@@ -4014,6 +4205,9 @@ impl NzbgetRsQueueCoordinator {
                                             && best_nzb.ptr == nzb.ptr
                                             && !par_before
                                             && rank.is_some_and(|r| best_rank.is_none_or(|b| r < b)))
+                                        || (f.extra_priority == bf.extra_priority
+                                            && best_nzb.ptr == nzb.ptr
+                                            && live_index_first(opts, &f, bf))
                                 }
                             };
                             if higher {
@@ -4319,13 +4513,18 @@ impl NzbgetRsQueueCoordinator {
     /// without one until its next par2 file completed, a recovery volume at the very end, and
     /// that session read every byte downloaded meanwhile back from disk (6790 job 2466: 86 GB).
     /// Such a job, still downloading data (an unpaused data file queued), gets its completed
-    /// index queued as the start again (the same path as its completion), retried every two
-    /// minutes (5 times at most) while it has no session. A job seen with a session is not
+    /// index queued as the start again (the same path as its completion), retried while it has
+    /// no session as [`live_rearm_policy`] says (a start the memory refused for now waits for
+    /// the pool to give a reservation back, without a cap). A job seen with a session is not
     /// re-armed when that session ends (within this run of the daemon).
     fn rearm_live_par_sessions(host: &crate::queuesubsys_host::QueueSubsysHost) {
         use std::sync::atomic::Ordering;
         let now = crate::liveorder::now_ms();
-        if now < NEXT_LIVE_REARM_CHECK_MS.load(Ordering::Relaxed) {
+        // A reservation given back to the pool wakes the check at once: a start refused for
+        // now runs before the waiting download writes much more (each byte written before its
+        // session starts is kept or read back later).
+        let woken = rearm_woken_by_release(crate::parlive::pool_releases());
+        if now < NEXT_LIVE_REARM_CHECK_MS.load(Ordering::Relaxed) && !woken {
             return;
         }
         NEXT_LIVE_REARM_CHECK_MS.store(now + LIVE_REARM_CHECK_MS, Ordering::Relaxed);
@@ -4347,6 +4546,15 @@ impl NzbgetRsQueueCoordinator {
                 queued_ids.insert(nzb.id);
                 if crate::parchecker::streaming_session_has_session(nzb.id) {
                     rearmed.insert(nzb.id, (now, u32::MAX));
+                    if live_start_refusal(nzb.id).is_some() {
+                        clear_live_start_refusal(nzb.id);
+                    }
+                    continue;
+                }
+                // Its par2 blocks need more than the configured ParBuffer: no retry can start
+                // it (each would parse the index and log the refusal again).
+                let refusal = live_start_refusal(nzb.id);
+                if matches!(refusal, Some(LiveRefusal::Permanent { .. })) {
                     continue;
                 }
                 if pending.contains(&nzb.id) {
@@ -4358,24 +4566,25 @@ impl NzbgetRsQueueCoordinator {
                     }
                     continue;
                 }
-                // `LiveParRepair=auto`: only a download with a damaged file of its par2 set
-                // (after a restart, the damage record is rebuilt from the queue first).
-                if !crate::options::live_par_repair() {
-                    seed_damage_after_restart(host, ptr, &nzb);
-                    if !crate::pardamage::has_damage_with_par(nzb.id, crate::fsops::path(&nzb.dest_dir)) {
-                        continue;
-                    }
-                }
-                // A damaged download (`auto`) is tried again at every check, up to
-                // LIVE_REARM_AUTO_ATTEMPTS times: a start is refused (silently, as cancelled)
+                // After a restart the damage record is rebuilt from the queue first, so the
+                // session's catch-up knows each damaged file's holes.
+                seed_damage_after_restart(host, ptr, &nzb);
+                let damaged =
+                    crate::pardamage::has_damage_with_par(nzb.id, crate::fsops::path(&nzb.dest_dir));
+                // A damaged download is tried again at every check, up to
+                // LIVE_REARM_DAMAGED_ATTEMPTS times: a start is refused (silently, as cancelled)
                 // when the job's files change between its capture and its install, which is
                 // common right as damage is found (recovery volumes unpaused, headers rebuilt,
                 // stream repair starting), and a retry two minutes later comes after the end.
-                let (retry, cap) = if crate::options::live_par_repair() {
-                    (LIVE_REARM_RETRY_MS, LIVE_REARM_ATTEMPTS)
-                } else {
-                    (LIVE_REARM_CHECK_MS, LIVE_REARM_AUTO_ATTEMPTS)
-                };
+                // A start the memory refused for now (the job before still holds its session
+                // in post-processing, maybe for a long unpack or a move; or memory pressure
+                // lowered the effective ParBuffer) waits for the pool to give a reservation
+                // back, then is tried at the next check, with no attempt cap: until the
+                // session starts every write is kept or read back later. Memory pressure
+                // easing is no pool release, so such a start is also tried every
+                // LIVE_REARM_BUSY_MS.
+                let made = rearmed.get(&nzb.id).map_or(0, |&(_, n)| n);
+                let (retry, cap) = live_rearm_policy(refusal, damaged, crate::parlive::pool_releases(), made);
                 if rearmed.get(&nzb.id).is_some_and(|&(at, attempts)| {
                     attempts >= cap || now < at.saturating_add(retry)
                 }) || !live_start_context_matches(&nzb, crate::fsops::path(&nzb.dest_dir), true)
@@ -4383,13 +4592,12 @@ impl NzbgetRsQueueCoordinator {
                     continue;
                 }
                 // Only while something is still to come: what is on disk already is read once
-                // either way, the point is to capture the rest from RAM. With `yes` that is
-                // data; a damaged download (`auto`) also starts while its recovery volumes
-                // download, so its repair still finishes live (damage in its last data file).
-                let auto = !crate::options::live_par_repair();
+                // either way (a restart's seeding replay, counted and logged), the point is to
+                // hash the rest from RAM. Recovery volumes count: a damaged download's repair
+                // still finishes live while they download (damage in its last data file).
                 let downloading = (0..host.nzb_file_len(ptr)).any(|j| {
                     let file = host.file_snap(host.nzb_file_at(ptr, j));
-                    !file.deleted && !file.paused && (auto || !file.par_file)
+                    !file.deleted && !file.paused
                 });
                 if !downloading {
                     continue;
@@ -4400,14 +4608,39 @@ impl NzbgetRsQueueCoordinator {
             }
         });
         rearmed.retain(|id, _| queued_ids.contains(id));
+        let gone: Vec<i32> = LIVE_START_REFUSALS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .keys()
+            .copied()
+            .filter(|id| !queued_ids.contains(id))
+            .collect();
+        for id in gone {
+            clear_live_start_refusal(id);
+        }
+        let mut told = LIVE_REARM_TOLD.lock().unwrap_or_else(|e| e.into_inner());
+        told.retain(|id, _| queued_ids.contains(id));
         for (nzb, file, volume) in starts {
+            // A retry of a start refused for now waits for the next release again, also when
+            // it fails for another reason (cancelled as the job's files changed).
+            let kind = {
+                let mut refusals = LIVE_START_REFUSALS.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(LiveRefusal::Busy { releases }) = refusals.get_mut(&nzb.id) {
+                    *releases = crate::parlive::pool_releases();
+                }
+                refusals.get(&nzb.id).map_or(0, |r| r.kind())
+            };
             let attempts = rearmed.get(&nzb.id).map_or(0, |&(_, n)| n) + 1;
             rearmed.insert(nzb.id, (now, if volume { u32::MAX } else { attempts }));
             if let Some(message) = queue_live_start(&nzb, &file) {
-                host.with_locked_queue(|dq| {
-                    let ptr = host.queue_find_by_id(dq, nzb.id);
-                    host.nzb_print_message(ptr, crate::queuesubsys_host::MK_DETAIL, &message);
-                });
+                // Told on the first re-armed start and when the refusal it waits on changes
+                // kind, not on every retry of a long wait.
+                if told.insert(nzb.id, kind) != Some(kind) {
+                    host.with_locked_queue(|dq| {
+                        let ptr = host.queue_find_by_id(dq, nzb.id);
+                        host.nzb_print_message(ptr, crate::queuesubsys_host::MK_DETAIL, &message);
+                    });
+                }
             }
         }
     }
@@ -4646,17 +4879,39 @@ impl NzbgetRsQueueCoordinator {
     /// refusal is told in MB with the ParBuffer it would take.
     fn live_par_deferred_message(error: &crate::parchecker::RepairError) -> String {
         if let crate::parchecker::RepairError::StreamingMemoryLimit {
-            context: "bounded live PAR startup",
+            context: crate::parchecker::LIVE_STARTUP_TOO_BIG,
             required_bytes,
             limit_bytes,
         } = error
         {
             let mb = |b: u64| b.div_ceil(1024 * 1024);
             return format!(
-                "Live PAR catch-up deferred: this release's par2 blocks need {} MB of ParBuffer to repair during the download, {} MB is available; set ParBuffer to {} MB or more for live repair. Ordinary repair remains available.",
+                "Live PAR start deferred: this release's par2 blocks need {} MB of ParBuffer to repair during the download, {} MB is available; set ParBuffer to {} MB or more for live repair. Ordinary repair remains available.",
                 mb(*required_bytes),
                 mb(*limit_bytes),
                 mb(*required_bytes)
+            );
+        }
+        if let crate::parchecker::RepairError::StreamingMemoryLimit {
+            context: crate::parchecker::LIVE_STARTUP_PRESSURE,
+            required_bytes,
+            limit_bytes,
+        } = error
+        {
+            let mb = |b: u64| b.div_ceil(1024 * 1024);
+            return format!(
+                "Live PAR start deferred: memory pressure has lowered ParBuffer to {} MB, this release's par2 blocks need {} MB; retrying as memory frees. Ordinary repair remains available.",
+                mb(*limit_bytes),
+                mb(*required_bytes)
+            );
+        }
+        if let crate::parchecker::RepairError::StreamingMemoryLimit {
+            context: "shared live PAR reservation",
+            ..
+        } = error
+        {
+            return format!(
+                "Live PAR start deferred: another download's live session holds the ParBuffer ({error}); retrying when it is released. Ordinary repair remains available."
             );
         }
         format!("Live PAR catch-up deferred: {error}. Ordinary repair remains available.")
@@ -4716,7 +4971,34 @@ impl NzbgetRsQueueCoordinator {
         result
     }
 
+    /// Starts the live session of `file`'s job from its par2 file, unless a refusal under the
+    /// configured ParBuffer holds for it. A memory refusal of the start is recorded for the
+    /// re-arm ([`LiveRefusal`]), with the pool's releases taken before the attempt (a release
+    /// during it then wakes the retry); one repeated from a retry returns `Cancelled`, which is
+    /// not told again.
     fn start_checked_live_session(
+        &self,
+        host: &crate::queuesubsys_host::QueueSubsysHost,
+        file: &crate::parchecker::LiveCompletedFile,
+        writers: std::sync::Arc<crate::parlive::WriteCoordinator>,
+    ) -> Result<(), crate::parchecker::RepairError> {
+        // Refused for good earlier (par2 blocks over the configured ParBuffer, or metadata over
+        // the live charge): a later par2 file of the set cannot start it either.
+        live_start_guard(file.nzb_id)?;
+        let releases = crate::parlive::pool_releases();
+        let result = self.start_live_session_now(host, file, writers);
+        if let Err(error) = &result {
+            let configured = crate::parchecker::configured_live_pool_bytes();
+            if let Some(refusal) = classify_live_start_refusal(error, releases, configured) {
+                if !note_live_start_refusal(file.nzb_id, refusal) {
+                    return Err(crate::parchecker::RepairError::Cancelled);
+                }
+            }
+        }
+        result
+    }
+
+    fn start_live_session_now(
         &self,
         host: &crate::queuesubsys_host::QueueSubsysHost,
         file: &crate::parchecker::LiveCompletedFile,
@@ -5980,15 +6262,16 @@ impl NzbgetRsQueueCoordinator {
                 crate::dupefallback::par_damage_file_completed_host(
                     host, &fresh_nzb, &file, &articles, &filename,
                 );
-                // `LiveParRepair=auto`: the first damage to a file of the par2 set (or the first
-                // par2 file completing after such damage) starts the download's live session
-                // at once, from its par2 file completed before: whatever is still to come is
-                // folded from RAM, and a start is queued even when this was the last data file
-                // (the recovery volumes still download, or the download-end repair waits for
-                // the session), so post-processing never takes the repair.
+                // The session normally runs from the index par2 on. If none runs (its start
+                // was refused or never came), the first damage to a file of the par2 set (or
+                // the first par2 file completing after such damage) starts it at once, from
+                // its par2 file completed before: whatever is still to come is folded from
+                // RAM, and a start is queued even when this was the last data file (the
+                // recovery volumes still download, or the download-end repair waits for the
+                // session), so post-processing never takes the repair.
                 if live_par_syndromes(&opts)
-                    && !crate::options::live_par_repair()
                     && !crate::pardamage::live_armed(fresh_nzb.id)
+                    && !live_start_refused_for_good(fresh_nzb.id)
                     && crate::pardamage::has_damage_with_par(fresh_nzb.id, crate::fsops::path(&fresh_nzb.dest_dir))
                     && !crate::parchecker::streaming_session_has_session(fresh_nzb.id)
                     && !crate::parchecker::streaming_session_pending_completed_jobs().contains(&fresh_nzb.id)
@@ -8387,7 +8670,6 @@ fn discard_direct_rename_host(
     let mut discarded_size = 0i64;
     let mut discarded_count = 0i32;
     let flen = host.nzb_file_len(nzb_ptr);
-    let nzb_id = host.nzb_snap(nzb_ptr, false).id;
 
     for i in 0..flen {
         let fp = host.nzb_file_at(nzb_ptr, i);
@@ -8405,8 +8687,11 @@ fn discard_direct_rename_host(
 
         // Live PAR unpauses recovery volumes while the download runs: one unpaused would
         // fetch its probed first article a second time. A paused volume keeps the article
-        // until the download ends (`discard_par_probes_at_download_end`).
-        let keep_probe = f.paused && live_par_for(opts, nzb_id);
+        // until the download ends (`discard_par_probes_at_download_end`). Direct rename
+        // finishes before the index par2 often enough, so this does not wait for the job's
+        // session (`live_par_for`): every job with par2 gets one (as `LiveParRepair=yes` kept
+        // them before; `auto` dropped them until damage armed the session).
+        let keep_probe = f.paused && live_par_syndromes(opts);
         if discard_par && !keep_probe && host.file_try_acquire_flush_lock(fp) {
             discarded_size += f.success_size;
             discarded_count += 1;
@@ -9632,6 +9917,128 @@ mod tests {
         assert_eq!(format_par_files(&f), Some(b"12:2".to_vec()));
         bump_par_file(&mut f, 12, -2);
         assert_eq!(format_par_files(&f), None);
+    }
+
+    #[test]
+    fn live_start_refusals_are_classified() {
+        use super::{classify_live_start_refusal, live_rearm_policy, LiveRefusal};
+        use crate::parchecker::{RepairError, LIVE_STARTUP_PRESSURE, LIVE_STARTUP_TOO_BIG};
+        let limit = |context| RepairError::StreamingMemoryLimit {
+            context,
+            required_bytes: 1,
+            limit_bytes: 1,
+        };
+        let permanent = Some(LiveRefusal::Permanent { configured: 500 });
+        assert_eq!(classify_live_start_refusal(&limit(LIVE_STARTUP_TOO_BIG), 3, 500), permanent);
+        assert_eq!(classify_live_start_refusal(&limit("live PAR metadata"), 3, 500), permanent);
+        assert_eq!(
+            classify_live_start_refusal(&limit(LIVE_STARTUP_PRESSURE), 3, 500),
+            Some(LiveRefusal::Busy { releases: 3 })
+        );
+        assert_eq!(
+            classify_live_start_refusal(&limit("shared live PAR reservation"), 7, 500),
+            Some(LiveRefusal::Busy { releases: 7 })
+        );
+        assert_eq!(classify_live_start_refusal(&RepairError::Cancelled, 0, 500), None);
+        assert_eq!(classify_live_start_refusal(&RepairError::NoMainPacket, 0, 500), None);
+        // a pool-busy refusal: no attempt cap; at the next check once the pool gave a
+        // reservation back since the attempt (the wake on release), else every 30 s
+        let busy = Some(LiveRefusal::Busy { releases: 4 });
+        assert_eq!(live_rearm_policy(busy, false, 5, 100), (super::LIVE_REARM_CHECK_MS, u32::MAX - 1));
+        assert_eq!(live_rearm_policy(busy, true, 4, 100), (super::LIVE_REARM_BUSY_MS, u32::MAX - 1));
+        assert_eq!(
+            live_rearm_policy(None, true, 0, 0),
+            (super::LIVE_REARM_CHECK_MS, super::LIVE_REARM_DAMAGED_ATTEMPTS)
+        );
+        // a clean job's start cancelled (its files changed): fast first, then slower
+        let cap = super::LIVE_REARM_FAST_ATTEMPTS + super::LIVE_REARM_ATTEMPTS;
+        assert_eq!(live_rearm_policy(None, false, 0, 0), (super::LIVE_REARM_CHECK_MS, cap));
+        assert_eq!(
+            live_rearm_policy(None, false, 0, super::LIVE_REARM_FAST_ATTEMPTS - 1),
+            (super::LIVE_REARM_CHECK_MS, cap)
+        );
+        assert_eq!(
+            live_rearm_policy(None, false, 0, super::LIVE_REARM_FAST_ATTEMPTS),
+            (super::LIVE_REARM_RETRY_MS, cap)
+        );
+    }
+
+    #[test]
+    fn repeated_live_start_refusal_is_told_once() {
+        use super::LiveRefusal;
+        let id = -40_001;
+        let configured = crate::parchecker::configured_live_pool_bytes();
+        assert!(super::note_live_start_refusal(id, LiveRefusal::Busy { releases: 1 }));
+        assert!(!super::note_live_start_refusal(id, LiveRefusal::Busy { releases: 2 }));
+        assert!(!super::live_start_refused_for_good(id));
+        assert!(!crate::parchecker::live_refused_for_good(id));
+        assert!(super::note_live_start_refusal(id, LiveRefusal::Permanent { configured }));
+        assert!(!super::note_live_start_refusal(id, LiveRefusal::Permanent { configured }));
+        assert!(super::live_start_refused_for_good(id));
+        // the pre-session store and the queue's live PAR leave it alone too
+        assert!(crate::parchecker::live_refused_for_good(id));
+        assert!(!crate::parchecker::presession_wanted_for(id, 1000));
+        super::clear_live_start_refusal(id);
+        assert!(!crate::parchecker::live_refused_for_good(id));
+    }
+
+    #[test]
+    fn permanent_refusal_is_stale_after_par_buffer_changes() {
+        use super::LiveRefusal;
+        let id = -40_002;
+        let configured = crate::parchecker::configured_live_pool_bytes();
+        // refused under another ParBuffer (the user raised it and the config reloaded)
+        assert!(super::note_live_start_refusal(id, LiveRefusal::Permanent { configured: configured / 4 }));
+        assert!(!crate::parchecker::live_refused_for_good(id));
+        assert!(!super::live_start_refused_for_good(id));
+        assert_eq!(super::live_start_refusal(id), None, "a stale refusal is forgotten");
+        assert!(super::LIVE_START_REFUSALS.lock().unwrap().get(&id).is_none());
+        super::clear_live_start_refusal(id);
+    }
+
+    #[test]
+    fn honoured_permanent_refusal_does_not_start() {
+        // start_checked_live_session returns Cancelled before any I/O for a job refused for
+        // good under the configured ParBuffer (a later par2 file of the set): the guard it
+        // checks first (live_start_guard).
+        use super::LiveRefusal;
+        let id = -40_003;
+        let configured = crate::parchecker::configured_live_pool_bytes();
+        assert!(super::live_start_guard(id).is_ok());
+        super::note_live_start_refusal(id, LiveRefusal::Permanent { configured });
+        assert!(matches!(super::live_start_guard(id), Err(crate::parchecker::RepairError::Cancelled)));
+        // under another ParBuffer it is stale: the start runs again
+        super::note_live_start_refusal(id, LiveRefusal::Permanent { configured: configured + 1 });
+        assert!(super::live_start_guard(id).is_ok());
+        super::clear_live_start_refusal(id);
+    }
+
+    #[test]
+    fn pool_release_wakes_a_busy_start() {
+        use super::LiveRefusal;
+        let id = -40_004;
+        // (other tests may hold busy refusals of their own: only the wake is asserted)
+        let base = crate::parlive::pool_releases() + 1_000_000;
+        super::note_live_start_refusal(id, LiveRefusal::Busy { releases: base });
+        super::rearm_woken_by_release(base);
+        // the same releases as last seen: no wake; one more: wake, once
+        assert!(!super::rearm_woken_by_release(base));
+        assert!(super::rearm_woken_by_release(base + 1));
+        assert!(!super::rearm_woken_by_release(base + 1));
+        super::clear_live_start_refusal(id);
+    }
+
+    #[test]
+    fn live_par_pressure_refusal_does_not_ask_for_more_par_buffer() {
+        let err = crate::parchecker::RepairError::StreamingMemoryLimit {
+            context: crate::parchecker::LIVE_STARTUP_PRESSURE,
+            required_bytes: 40 * 1024 * 1024,
+            limit_bytes: 16 * 1024 * 1024,
+        };
+        let msg = super::NzbgetRsQueueCoordinator::live_par_deferred_message(&err);
+        assert!(msg.contains("memory pressure has lowered ParBuffer to 16 MB"), "{msg}");
+        assert!(msg.contains("need 40 MB"), "{msg}");
+        assert!(!msg.contains("set ParBuffer"), "{msg}");
     }
 
     #[test]

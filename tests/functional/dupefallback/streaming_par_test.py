@@ -475,8 +475,8 @@ def run_case(binary, par2, case):
                    'Server1.Connections=3', 'DirectWrite=yes', 'DirectRename=no',
                    'InterDir=', 'Unpack=yes', 'DirectUnpack=yes',
                    'UnpackCleanupDisk=no', 'DupeArticleFallback=no']
-        # The live session runs only with LiveParRepair=yes (off by default);
-        # 'live_off' checks the default: repair right after the download.
+        # The live session runs with LiveParRepair=auto (the default) or yes, the same
+        # mode; 'live_off' checks LiveParRepair=no: repair right after the download.
         options.append('LiveParRepair=' + ('no' if case == 'live_off' else 'yes'))
         if case == 'late_par_hole_zero_pool':
             options += ['ParPreset=custom', 'ParBuffer=0']

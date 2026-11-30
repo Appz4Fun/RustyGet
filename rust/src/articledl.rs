@@ -775,7 +775,7 @@ fn daemon_article_cache_check_flush(allocated: usize, flush_everything: bool) ->
                         && recovery.is_none()
                         && (!session || f.par_file)
                         && memory_monitor_tier() != PRESSURE_CRITICAL
-                        && crate::parchecker::presession_wanted(nzb.par_size))
+                        && crate::parchecker::presession_wanted_for(nzb.id, nzb.par_size))
                     .then(|| (nzb.id, f.id, f.par_file, f.filename.clone(), f.hash16k.clone()));
                     return Some((fp, info_name, write_context, live, recovery, early, (nzb.id, f.id)));
                 }
@@ -2054,7 +2054,7 @@ impl RsArticleWriter {
                     self.live_tee = crate::parchecker::streaming_session_reserve_tee(nzb.id, size);
                 } else if self.live_tee.is_none()
                     && !session_now
-                    && crate::parchecker::presession_wanted(nzb.par_size)
+                    && crate::parchecker::presession_wanted_for(nzb.id, nzb.par_size)
                     && crate::parchecker::presession_room(
                         nzb.id,
                         u64::try_from(self.article_size).unwrap_or(0),
@@ -2084,7 +2084,7 @@ impl RsArticleWriter {
                 && !is_dupe_fallback
                 && fsnap.par_file
                 && memory_monitor_tier() != PRESSURE_CRITICAL
-                && crate::parchecker::presession_wanted(nzb.par_size)
+                && crate::parchecker::presession_wanted_for(nzb.id, nzb.par_size)
             {
                 // A recovery volume article before the session or the volume's size: kept
                 // until the volume's tee takes it.
@@ -2603,8 +2603,8 @@ impl RsArticleWriter {
             .clone()
             .filter(|live| !live.par_file && !self.proc_raw_article && !self.proc_skip_disk_write)
             .filter(|live| crate::parchecker::streaming_session_has_session(live.nzb_id));
-        // No session yet (`LiveParRepair=auto` starts one when a file completes damaged,
-        // this one maybe): the cached articles written here are kept for it, as a direct
+        // No session yet (the index par2 has not arrived or been parsed, or its start is
+        // still queued): the cached articles written here are kept for it, as a direct
         // write's are (`presession_keep`), so its catch-up of this file reads nothing back.
         let unsessioned = self
             .proc_live
@@ -2882,7 +2882,7 @@ impl RsArticleWriter {
                 nzb_id: nzb.id,
                 file_id: file.id,
                 par_file: file.par_file,
-                presession: !file.par_file && crate::parchecker::presession_wanted(nzb.par_size),
+                presession: !file.par_file && crate::parchecker::presession_wanted_for(nzb.id, nzb.par_size),
                 decoded_size: u64::try_from(file.decoded_file_size).unwrap_or(0),
                 filename: file.filename.clone(),
                 hash16k: file.hash16k.clone(),

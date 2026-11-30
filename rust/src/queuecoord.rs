@@ -4620,11 +4620,20 @@ impl NzbgetRsQueueCoordinator {
                     }
                 }
             };
+            let mut held = false;
             for i in candidates {
                 let a = host.article_at(fp, i);
                 if a.status == crate::queuesubsys_host::AI_UNDEFINED {
+                    // held for a twin proof: still wanted, handed out once released
+                    if host.article_proof_held(a.ptr) {
+                        held = true;
+                        continue;
+                    }
                     return Some((f, a));
                 }
+            }
+            if held {
+                continue;
             }
             // Handed out already: asked again if the extraction still waits once it is written.
             crate::liveorder::done_urgent(nzb.id, &u);
@@ -5004,7 +5013,9 @@ impl NzbgetRsQueueCoordinator {
                 f = self.ensure_articles_loaded(host, opts, nzb, fp);
                 if f.articles_len > 0 {
                     let a0 = host.article_at(fp, 0);
-                    if a0.status == crate::queuesubsys_host::AI_UNDEFINED {
+                    if a0.status == crate::queuesubsys_host::AI_UNDEFINED
+                        && !host.article_proof_held(a0.ptr)
+                    {
                         host.nzb_set_direct_rename_status(nzb.ptr, DirectRenameStatus::Running);
                         return Some((f, a0));
                     }

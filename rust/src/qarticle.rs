@@ -46,6 +46,10 @@ struct Data {
     dupe_next_lead: i32,
     dupe_donor_count: i32,
     dupe_proactive: bool,
+    // held for a twin proof (`dupefallback::hold_active`): the monotonic second (`dupefallback::mono_now_sec`) the hold ends
+    // (0: never held) and the proof generation it waits to change (not persisted)
+    proof_hold_deadline: i64,
+    proof_hold_gen: u64,
 }
 
 impl Default for Data {
@@ -69,6 +73,8 @@ impl Default for Data {
             dupe_next_lead: 0,
             dupe_donor_count: 0,
             dupe_proactive: false,
+            proof_hold_deadline: 0,
+            proof_hold_gen: 0,
         }
     }
 }
@@ -131,6 +137,9 @@ pub(crate) enum ArticleEdit<'a> {
     /// Back to undefined with no segment, crc or expected range, for a new
     /// attempt.
     ResetForRetry,
+    /// Held until `deadline` (monotonic seconds) or until the proof generation moves on from
+    /// `gen` (`dupefallback::hold_active`): no picker hands the article out meanwhile.
+    ProofHold { deadline: i64, gen: u64 },
 }
 
 fn cstring_from(bytes: &[u8]) -> CString {
@@ -178,6 +187,10 @@ impl Article {
             }
             ArticleEdit::MessageId(v) => d.message_id = cstring_from(v),
             ArticleEdit::OriginalMessageId(v) => d.dupe_original_message_id = cstring_from(v),
+            ArticleEdit::ProofHold { deadline, gen } => {
+                d.proof_hold_deadline = deadline;
+                d.proof_hold_gen = gen;
+            }
             ArticleEdit::ResetForRetry => {
                 d.status = AI_UNDEFINED;
                 self.crc.store(0, Ordering::SeqCst);
@@ -186,6 +199,18 @@ impl Article {
                 d.dupe_expected_end = -1;
             }
         }
+    }
+
+    /// The hold for a twin proof: (deadline, generation); (0, 0) when never held.
+    pub(crate) fn proof_hold(&self) -> (i64, u64) {
+        let d = self.lock();
+        (d.proof_hold_deadline, d.proof_hold_gen)
+    }
+
+    /// Whether the article is held for a twin proof now: no picker hands it out.
+    pub(crate) fn proof_held(&self) -> bool {
+        let (deadline, gen) = self.proof_hold();
+        crate::dupefallback::hold_active(deadline, gen)
     }
 
     fn lock(&self) -> MutexGuard<'_, Data> {
@@ -426,7 +451,11 @@ pub unsafe extern "C" fn nzbget_rs_article_host(
         (1, _, Some(a)) => unsafe { a.fill(true, ints, i64s, strs) },
         (7, Some(l), _) | (8, Some(l), _) => {
             let found = if op == 7 {
-                l.items.iter().position(|a| a.lock().status == AI_UNDEFINED)
+                l.items.iter().position(|a| {
+                    let d = a.lock();
+                    d.status == AI_UNDEFINED
+                        && !crate::dupefallback::hold_active(d.proof_hold_deadline, d.proof_hold_gen)
+                })
             } else {
                 l.index_of(article as usize)
             };

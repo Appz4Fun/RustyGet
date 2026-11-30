@@ -16543,6 +16543,71 @@ def scenario_allheadstwin(daemon, t):
     return ('allheadstwin', not good, detail)
 
 
+def scenario_rerarproofswap(daemon, t):
+    """Soak r0002 (c03): a re-RAR (the same movie packed again with another modification
+    time) lost the first article of its last volume, a header article. An alt (the original
+    set) is posted under the same volume names in the same article layout. The article failed
+    before the re-RAR's own par2 list was in (its par2-file is slow here), and was lent one
+    for one from that alt, matched only by name and layout: its header bytes differ,
+    par2 found the volume damaged and could not repair it. A copy is never assumed a twin:
+    without proof (par2 lists agreeing, or sampled articles) nothing is lent one for one, and
+    the volume is repaired from the alt's video bytes instead."""
+    if not generators.HAVE_RAR:
+        return ('rerarproofswap', None, 'SKIP: rar not installed')
+    import subprocess as _sp
+    seg = 400_000
+    movie = _payload(2_300_000, 25310)
+
+    def rar_set(sub, mtime):
+        work = t.path('data', sub)
+        os.makedirs(work, exist_ok=True)
+        t.write_file(os.path.join('data', sub, 'movie.mkv'), movie)
+        os.utime(os.path.join(work, 'movie.mkv'), (mtime, mtime))
+        _sp.run([generators.RAR_PATH, 'a', '-idq', '-m0', '-ma5', '-v600000b', 'Rel.rar', 'movie.mkv'],
+                cwd=work, check=True, capture_output=True)
+        os.remove(os.path.join(work, 'movie.mkv'))
+        names = sorted((n for n in os.listdir(work) if n.endswith('.rar')),
+                       key=lambda n: int(''.join(c for c in n if c.isdigit()) or 0))
+        vols = [open(os.path.join(work, n), 'rb').read() for n in names]
+        par = generators.par2_index(list(zip(names, vols)))
+        t.write_file(os.path.join('data', sub, 'Rel.par2'), par)
+        return names, vols, par
+    names, orig, opar = rar_set('rpA', 1_700_000_000)
+    rnames, rerar, rpar = rar_set('rpB', 1_700_086_400)
+    last = len(names) - 1
+    if (names != rnames or [len(v) for v in orig] != [len(v) for v in rerar]
+            or orig[last][:seg] == rerar[last][:seg] or len(rerar[last]) <= seg):
+        return ('rerarproofswap', False, 'precondition: not a re-RAR with a 2-article last volume (sizes %s / %s)'
+                % ([len(v) for v in orig], [len(v) for v in rerar]))
+    # the last volume first, its first article lost; the par2-file last (and slow)
+    order = [last] + list(range(last))
+    members = [('rpB/%s' % names[i], names[i], len(rerar[i]), seg, {1} if i == last else set()) for i in order]
+    members.append(('rpB/Rel.par2', 'Rel.par2', len(rpar), seg, set()))
+    donor = [('rpA/%s' % n, n, len(v), seg, set()) for n, v in zip(names, orig)]
+    donor.append(('rpA/Rel.par2', 'Rel.par2', len(opar), seg, set()))
+    api = daemon.wait_ready()
+    daemon.append(api, 'Primary', build_multi_nzb(members), True, 'rp-key', 100)
+    _ds_append(api, 'Backup', build_multi_nzb(donor), 'rp-key', 90, paused=False,
+               params=[{'Name': k, 'Value': v} for k, v in
+                       [('DupeCopyKind', 'borrowable'), ('DupeVideo', 'same'), ('DupeKind', 'alt')]])
+    daemon.wait_history(api, 'Backup', timeout=60)
+    api.editqueue('GroupResume', 0, '', [g['NZBID'] for g in api.listgroups() if g['NZBName'] == 'Primary'])
+    hp = daemon.wait_history(api, 'Primary', timeout=300)
+    hb = daemon.wait_history(api, 'Backup')
+    swapped = _grep_log(t, 'missing article(s) of %s from duplicate collections' % names[last])
+    unproven = _grep_log(t, '1 matching by name and layout but not proven twins')
+    failed_over = _grep_log(t, 'Failing over Primary')
+    # the volume's headers come back from its quick-open record, its video bytes from the alt
+    lent = _grep_log(t, 'from duplicate Backup (cross-packing)')
+    integ = _verify_output(t, movie, '.mkv', dirs=(('main', 'dst'), ('main', 'inter')))
+    ok = (swapped == 0 and lent >= 1 and unproven >= 1 and failed_over == 0 and integ and
+          hp['Status'].startswith('SUCCESS') and not hb['Status'].startswith('SUCCESS'))
+    return ('rerarproofswap', ok,
+            'status=%s par=%s backup=%s swapped_logs=%d lent_logs=%d unproven_logs=%d failover_logs=%d '
+            'extracted_ok=%s vols=%d' % (hp['Status'], hp.get('ParStatus'), hb['Status'], swapped, lent,
+                                         unproven, failed_over, integ, len(names)))
+
+
 def scenario_lostindexpar(daemon, t):
     """The index par2-file (rel.par2) is lost entirely and the data file has
     holes; the recovery volumes are held back (ParCheck=auto). Post-processing
@@ -21923,6 +21988,7 @@ SCENARIOS = {
     'lostindexpar': scenario_lostindexpar,
     'allheadspar': scenario_allheadspar,
     'allheadsalt': scenario_allheadsalt,
+    'rerarproofswap': scenario_rerarproofswap,
     'allheadsaltall': scenario_allheadsaltall,
     'allheadstwin': scenario_allheadstwin,
     'obfuscatedparnoborrow': scenario_obfuscatedparnoborrow,
@@ -22251,6 +22317,7 @@ SCENARIO_OPTIONS = {
     'fleetendkeephistory0': ['HealthCheck=dupe', 'DupeArticleFallback=no', 'ParCheck=always', 'KeepHistory=0'],
     'allheadspar': PROD_OPTIONS,
     'allheadsalt': PROD_OPTIONS,
+    'rerarproofswap': PROD_OPTIONS,
     'allheadsaltall': PROD_OPTIONS,
     'allheadstwin': PROD_OPTIONS,
     'watchforcepick': ['DupeArticleFallback=no', 'DupeWatch=yes', 'DupeBodyChecks=0', 'DupeHealthMin=40', 'DupeHealthMax=40'],
@@ -22868,6 +22935,7 @@ SCENARIO_DELAY_PROXY = {'deletestoprestart': [(b'dsA/', 2.0)],
                                                for v in range(1, 16) for k in range(2, 15)],
                         'failcont_splicepastnp': [(b'fcahjB/Other.part%02d.rar?%d=' % (v, k), _FC_SPLICEPAST_GATE)
                                                  for v in range(1, 16) for k in range(2, 15)],
+                        'rerarproofswap': [(b'rpB/Rel.par2', 20.0)],
                         'prodwholefileearly': [(b'PEA/v3', 3.0)], 'keepnolender': [(b'knlA/Show.part%02d' % n, 1.0) for n in range(7, 20)], 'fleetbigqueue': [(b'-0-', 600.0)], 'dupausedunpack': [(b'dpuA/testfile3.part03', 200.0)], 'dupausedlive': [(b'dplA/testfile3.part03', 900.0)], 'slotpreemptpaused': [(b'sppA/v07', 900.0)], 'slotfinishedlive': [(b'sflA/v29', 900.0)], 'failcont_alt25busy': [(b'fcBlk/Blk.part03.rar?2=', 900.0)], 'livestraggler': LIVE_STRAGGLERS, 'lightburst': [(b'lbLoad', 0.25)], 'clientthreads': [(b'ctA/', 3.0)], 'xdecomp_slow': [(b'xdzB/', 0.7)], 'damagedfilestate': [(b'?6=500000:', 20.0, True)], 'articledecoyparrestart': [(b'?9=4000000:', 15.0, True), (b'?10=4500000:', 15.0, True)], 'directrenamesubdir': [(b'drA/obf', 0.4)], 'directrenamesubdirjoin': [(b'drA/obf', 0.4)], 'slowprobe': [(b'STAT ', 5.0), (b'spA/', 0.2)],
                         'directunpackkeep': [(b'rel.part03', 2.0)],
                         'directunpackparslow': [(b'druA/Show.par2?', _DRU_PAR_GATE)],

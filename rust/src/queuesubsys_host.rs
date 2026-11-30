@@ -3228,6 +3228,20 @@ impl QueueSubsysHost {
         );
     }
 
+    /// The article's hold for a twin proof: (deadline, generation), (0, 0) when never held.
+    pub fn article_proof_hold(&self, article_ptr: usize) -> (i64, u64) {
+        if !self.use_active {
+            return (0, 0);
+        }
+        unsafe { crate::qarticle::Article::from_addr(article_ptr) }.map_or((0, 0), |a| a.proof_hold())
+    }
+
+    /// Whether the article is held for a twin proof now (see `dupefallback::hold_active`).
+    pub fn article_proof_held(&self, article_ptr: usize) -> bool {
+        self.use_active
+            && unsafe { crate::qarticle::Article::from_addr(article_ptr) }.is_some_and(|a| a.proof_held())
+    }
+
     pub fn article_edit(&self, article_ptr: usize, edit: crate::qarticle::ArticleEdit<'_>) {
         if !self.use_active {
             return;

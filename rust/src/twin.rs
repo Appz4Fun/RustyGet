@@ -1673,6 +1673,7 @@ fn run_service_work_locked(
     if changed {
         qh.dq_history_changed(dq_ptr);
         qh.dq_save(dq_ptr);
+        crate::dupefallback::bump_proof_gen();
     }
 }
 
@@ -1898,6 +1899,11 @@ fn run_twin_job(token: usize, qdir: &[u8]) {
             };
             if wake {
                 crate::scheduler::wake_active_service_coord();
+            }
+            // a stored list may prove (or rule out) a twin an article is held for; a sample's
+            // verdict reaches it through the label it changes (`run_service_work_locked`)
+            if self.stored {
+                crate::dupefallback::bump_proof_gen();
             }
         }
     }

@@ -696,6 +696,18 @@ or in history and is never downloaded as a whole:
 - a twin (proven: its par2 file list agrees, or sampled articles at the same
   positions are byte-identical) lends its articles one for one through the
   article fallback;
+- a copy that only shares the file names and article layout is never taken
+  for a twin for a header article (the first and last articles of a file, and
+  the last eighth of one of 8 or more): a re-RAR has the same names and
+  layout, and other header bytes. Such an article, failed while TwinCheck may
+  still prove the copy, is held up to 20 s for the proof instead of failed
+  (TwinCheck is nudged at once), then lent by a proven twin or left to stream
+  repair, the dead volume path and par2. OPEN ITEM (an exception to the twin
+  rule, for the spec owner): a middle article of such a copy is still lent
+  while TwinCheck has no verdict either way, checked by par2 afterwards;
+  holding those too lost every borrow from duplicates without par2, which
+  TwinCheck cannot sample. A copy TwinCheck found not to be a twin lends
+  nothing one for one;
 - an alt (another stored container, RAR 1.5-4 or RAR5, other volume and
   article sizes, or AES with the password from its nzb) lends the bytes of the
   video inside through the payload map (`ContentMapper::build_map_with_tls`):

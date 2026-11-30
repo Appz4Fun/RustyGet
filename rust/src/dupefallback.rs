@@ -1440,6 +1440,103 @@ where
     }
 }
 
+/// Whether a donor in a lending relation must be a proven twin to lend article `part_number`
+/// (1-based) of a file of `total` articles one for one (`Some(true)`), may lend it without that
+/// proof (`Some(false)`), or must not lend it (`None`: a re-RAR's header article).
+///
+/// TwinCheck sampled the same bytes at the same places: it lends like a twin. With no relation
+/// a copy that only shares the file's name and article layout is never assumed a twin for a
+/// header article (the first, or one of the last, where a recovery record sits): a re-RAR (the
+/// same files packed again) has the same names and layout, and its header articles hold other
+/// bytes. Those need proof: the par2 file lists agreeing (`twin::store_kind_dir`) with this
+/// file's par2 entry matched (`twin::store_match_dir`); until then they are left to the repair
+/// paths (stream repair, dead volume, par2), which read the bytes they lend. A middle article
+/// may still come from such a copy while TwinCheck has no verdict either way (no par2 verdict,
+/// no sample; the caller refuses a copy found not to be a twin, `ruled_out`): a re-RAR's middle
+/// articles are the same bytes, and par2 (required for any borrowing) checks what was lent.
+/// Known limit: the header range is a heuristic for an unsampled copy. A re-RAR with a
+/// recovery record on volumes under 8 articles, or a set of several members (each member
+/// header is rewritten), can differ in an article counted as middle; par2 then repairs it.
+///
+/// `twin_only`: only proven twins lend at all now (borrowing waits for par-check).
+pub(crate) fn proof_required(
+    lend: crate::twinfields::Lend,
+    twin_only: bool,
+    part_number: i32,
+    total: i32,
+) -> Option<bool> {
+    match lend {
+        crate::twinfields::Lend::Never => None,
+        crate::twinfields::Lend::LikeTwin => Some(false),
+        crate::twinfields::Lend::Default => {
+            Some(twin_only || unproven_header_part(part_number, total))
+        }
+    }
+}
+
+/// Whether article `part_number` (1-based) of a file of `total` articles may hold archive
+/// headers or a recovery record: the first, the last, and in a file of 8 or more the last
+/// eighth (`twinfields::middle_end`), the articles a re-RAR rewrites.
+fn unproven_header_part(part_number: i32, total: i32) -> bool {
+    let n = usize::try_from(total).unwrap_or(0);
+    let idx = usize::try_from(part_number - 1).unwrap_or(0);
+    part_number <= 1 || n == 0 || idx >= crate::twinfields::middle_end(n)
+}
+
+/// How long a failed article whose only donors match it by name and layout, unproven, is held
+/// for TwinCheck's proof before it fails to stream repair, the dead-volume path and par2.
+/// TwinCheck runs a second after a copy joins (`twin::nudge_and_wake_active`, nudged again by
+/// the hold): its proof is a par2-file per copy, or six sampled articles of a copy without
+/// par2, read on light connections. On the fixtures the proof lands 1 to 3 s after the first
+/// failure (soak r0002: 3 s); at half a second per request on a slow provider the par2 index
+/// and a six-article sample take under 10 s. 20 s leaves that twice over while bounding how
+/// long a file whose donors never get proven waits: the queue goes on with other articles
+/// meanwhile, and a held article is all a file can be waiting for.
+pub(crate) const PROOF_HOLD_SEC: i64 = 20;
+
+/// Moves on whenever TwinCheck may have proven or ruled out a twin (a job ended, a label
+/// changed): every held article is handed out again and checked against what is known now.
+static PROOF_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// The current proof generation (see [`PROOF_GEN`]).
+pub(crate) fn proof_gen() -> u64 {
+    PROOF_GEN.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// TwinCheck learned something: release every held article and wake the queue to hand them out.
+pub(crate) fn bump_proof_gen() {
+    PROOF_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    #[cfg(unix)]
+    if let Some(qc) = crate::ffi::active_queue_coord() {
+        qc.wakeup();
+    }
+}
+
+/// Seconds on a monotonic clock (from the first call, starting at 1): a hold's deadline must
+/// not move with the wall clock.
+pub(crate) fn mono_now_sec() -> i64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START.get_or_init(std::time::Instant::now).elapsed().as_secs() as i64 + 1
+}
+
+/// Whether a hold ending at `deadline` (monotonic seconds, `mono_now_sec`; 0 never held) and waiting for the proof
+/// generation to move on from `gen` still holds the article.
+pub(crate) fn hold_active(deadline: i64, gen: u64) -> bool {
+    hold_active_at(deadline, gen, mono_now_sec(), proof_gen())
+}
+
+fn hold_active_at(deadline: i64, gen: u64, now: i64, current_gen: u64) -> bool {
+    deadline > 0 && now < deadline && gen == current_gen
+}
+
+/// The deadline of a (new or renewed) hold at `now` for an article last held until
+/// `deadline` (0: never), or `None` once its time is up: a hold is renewed after a release
+/// by the proof generation, never extended.
+fn hold_deadline(deadline: i64, now: i64) -> Option<i64> {
+    let deadline = if deadline > 0 { deadline } else { now + PROOF_HOLD_SEC };
+    (now < deadline).then_some(deadline)
+}
+
 pub(crate) const CUTOVER_THRESHOLD: i32 = 3;
 const MAX_CACHED_DONORS: usize = 16;
 const BAD_DONOR_RETRY_SEC: i64 = 600;
@@ -2484,6 +2581,40 @@ fn match_donor_file_parsed<'a>(
     parsed_donor.files.get(idx)
 }
 
+/// TwinCheck's par2 verdict between `nzb` and `donor` (`twin::store_kind_dir`): empty while
+/// it has not compared their par2 lists (a list missing, or no par2 on one side, where only a
+/// sample can prove a twin), so it may still prove one.
+#[cfg(unix)]
+fn par2_kind_of(
+    host: &crate::queuesubsys_host::QueueSubsysHost,
+    qdir: &[u8],
+    nzb: &crate::queuesubsys_host::NzbSnap,
+    donor: &crate::queuesubsys_host::NzbSnap,
+) -> Vec<u8> {
+    let own = twin_identity_of(host, nzb);
+    let theirs = twin_identity_of(host, donor);
+    if own.is_empty() || theirs.is_empty() {
+        return Vec::new();
+    }
+    crate::twin::store_kind_dir(qdir, nzb.id, &own, donor.id, &theirs)
+}
+
+/// Whether a donor is known not to be a twin: a sample with other bytes (or the same files cut
+/// into other articles), a par2 verdict that is not a twin, or a TwinCheck label (`DupeKind`)
+/// of another container (`alt`, `container`, `other`: from par2, a sample, the fleet intake's
+/// read of the video, or a live borrow). A label set against an earlier primary may hide a
+/// twin of this copy; that only costs a borrow, never lends wrong bytes.
+fn ruled_out(
+    relation: Option<crate::twinfields::SampleVerdict>,
+    par2_kind: &[u8],
+    label: &[u8],
+) -> bool {
+    use crate::twinfields::SampleVerdict;
+    matches!(relation, Some(SampleVerdict::Alt | SampleVerdict::SameFiles))
+        || (!par2_kind.is_empty() && !par2_kind.starts_with(b"twin"))
+        || matches!(label.trim_ascii(), b"alt" | b"container" | b"other")
+}
+
 #[cfg(unix)]
 #[allow(clippy::too_many_arguments)]
 fn pin_sources_host(
@@ -2495,7 +2626,7 @@ fn pin_sources_host(
     file: &mut crate::queuesubsys_host::FileSnap,
     art: &mut crate::queuesubsys_host::ArticleSnap,
     twin_only: bool,
-) {
+) -> i32 {
     let mut donors = collect_donors_host(host, dq_ptr, nzb, &opts.queue_dir);
 
     // VacateGhostLead
@@ -2600,6 +2731,9 @@ fn pin_sources_host(
     let mut contributors: Vec<i32> = Vec::new();
     let mut same_posting = 0i32;
     let mut unparsed = 0i32;
+    let mut unproven = 0i32;
+    // unproven donors TwinCheck may still prove: no par2 verdict and no sample yet
+    let mut pending = 0i32;
     // what TwinCheck sampled between this copy and each donor without par2:
     // a sampled twin lends like a twin, a re-RAR (the same files packed
     // again) lends its middle articles like a twin and never the first or
@@ -2699,34 +2833,55 @@ fn pin_sources_host(
         } else {
             crate::twinfields::sampled_relation(&own_sample, &donor_sample, &twins)
         };
-        let donor_twin_only = match crate::twinfields::donor_lend(
-            relation,
-            &donor_sample,
-            part_number,
-            total_parts,
-        ) {
-            crate::twinfields::Lend::Never => continue,
-            crate::twinfields::Lend::LikeTwin => false,
-            crate::twinfields::Lend::Default => twin_only,
+        let lend = crate::twinfields::donor_lend(relation, &donor_sample, part_number, total_parts);
+        let Some(donor_twin_only) = proof_required(lend, twin_only, part_number, total_parts)
+        else {
+            continue;
         };
+        // a copy TwinCheck found not to be a twin (a sample with other bytes, or complete par2
+        // lists that disagree) lends nothing one for one, not even a middle article
+        let par2_kind = if lend == crate::twinfields::Lend::Default {
+            par2_kind_of(host, &opts.queue_dir, nzb, donor)
+        } else {
+            Vec::new()
+        };
+        let ruled = lend == crate::twinfields::Lend::Default
+            && ruled_out(
+                relation,
+                &par2_kind,
+                &host.nzb_get_param(donor.ptr, b"DupeKind").unwrap_or_default(),
+            );
+        let donor_twin_only = donor_twin_only || ruled;
         if let Some(parsed_donor) = cache.get_parsed_donor(host, donor, opts) {
             let donor_identity = twin_identity_of(host, donor);
-            if let Some(df) = match_donor_file_parsed(
-                host,
-                &opts.queue_dir,
-                nzb,
-                file,
-                &target_parts,
-                &target_sizes,
-                &parsed_donor,
-                &target_nzb_filename,
-                donor.id,
-                &donor_identity,
-                &host
-                    .nzb_get_param(donor.ptr, crate::twin::PAR_SET_PARAM)
-                    .unwrap_or_default(),
-                donor_twin_only,
-            ) {
+            let donor_par_set = host
+                .nzb_get_param(donor.ptr, crate::twin::PAR_SET_PARAM)
+                .unwrap_or_default();
+            let matched = |twin_only: bool| {
+                match_donor_file_parsed(
+                    host,
+                    &opts.queue_dir,
+                    nzb,
+                    file,
+                    &target_parts,
+                    &target_sizes,
+                    &parsed_donor,
+                    &target_nzb_filename,
+                    donor.id,
+                    &donor_identity,
+                    &donor_par_set,
+                    twin_only,
+                )
+            };
+            let found = matched(donor_twin_only);
+            if found.is_none() && donor_twin_only && !twin_only && matched(false).is_some() {
+                // the same name and article layout, but not proven the same post (yet)
+                unproven += 1;
+                if !ruled && relation.is_none() && par2_kind.is_empty() {
+                    pending += 1;
+                }
+            }
+            if let Some(df) = found {
                 let mut found_msg: Option<&[u8]> = None;
                 for (j, &part) in df.article_parts.iter().enumerate() {
                     if part == part_number {
@@ -2766,11 +2921,12 @@ fn pin_sources_host(
         msg.extend_from_slice(&file.filename);
         msg.extend_from_slice(
             format!(
-                " [{}]: {} duplicate(s), {} same posting, {} without readable nzb-file, none with a matching file (nzb name: ",
+                " [{}]: {} duplicate(s), {} same posting, {} without readable nzb-file, {} matching by name and layout but not proven twins, none with a matching file (nzb name: ",
                 part_number,
                 donors.len(),
                 same_posting,
-                unparsed
+                unparsed,
+                unproven
             )
             .as_bytes(),
         );
@@ -2789,6 +2945,7 @@ fn pin_sources_host(
         new_file_lead,
     );
 
+    let sources_empty = candidates.is_empty();
     let append_primary = file.dupe_cutover && !candidates.is_empty();
     let mut sources = candidates;
     if append_primary {
@@ -2805,6 +2962,48 @@ fn pin_sources_host(
         &sources,
         &contributors,
     );
+    if sources_empty { pending } else { 0 }
+}
+
+/// Holds a failed article whose only donors match it by name and layout without proof, while
+/// TwinCheck may still prove them (`pending` of them), instead of failing it: no picker hands it
+/// out until TwinCheck learns something or [`PROOF_HOLD_SEC`] after its first failure. It is
+/// then fetched again and, failing again, borrowed from a donor proven by then or left to the
+/// repair paths. TwinCheck is nudged to run now. False once the hold's time is up.
+#[cfg(unix)]
+fn hold_for_proof_host(
+    host: &crate::queuesubsys_host::QueueSubsysHost,
+    nzb: &crate::queuesubsys_host::NzbSnap,
+    file: &crate::queuesubsys_host::FileSnap,
+    art: &crate::queuesubsys_host::ArticleSnap,
+    pending: i32,
+    gen: u64,
+) -> bool {
+    let (deadline, _) = host.article_proof_hold(art.ptr);
+    let now = mono_now_sec();
+    let Some(until) = hold_deadline(deadline, now) else {
+        return false;
+    };
+    host.article_edit(
+        art.ptr,
+        crate::qarticle::ArticleEdit::ProofHold { deadline: until, gen },
+    );
+    if deadline == 0 {
+        let mut msg = b"Holding ".to_vec();
+        msg.extend_from_slice(&file.filename);
+        msg.extend_from_slice(
+            format!(
+                " [{}] for up to {} s: {} duplicate(s) match it by name and layout but are not proven twins yet; TwinCheck is asked to prove them",
+                art.part_number,
+                until - now,
+                pending
+            )
+            .as_bytes(),
+        );
+        host.nzb_print_message(nzb.ptr, crate::queuesubsys_host::MK_DETAIL, &msg);
+    }
+    crate::twin::nudge_and_wake_active();
+    true
 }
 
 #[cfg(unix)]
@@ -2931,8 +3130,12 @@ pub(crate) fn try_fallback_host(
         );
     }
 
+    let mut proof_pending_donors = 0;
+    // read before the donors are judged: a proof stored meanwhile releases the hold at once
+    let gen_at_pin = proof_gen();
     if round == 0 {
-        pin_sources_host(cache, host, opts, dq_ptr, nzb, file, art, defer || twin_par);
+        proof_pending_donors =
+            pin_sources_host(cache, host, opts, dq_ptr, nzb, file, art, defer || twin_par);
     } else if round == 1 && register_lead_failure_host(host, file, art) {
         let mut msg = b"Switching lead duplicate collection for ".to_vec();
         msg.extend_from_slice(&file.filename);
@@ -2951,6 +3154,15 @@ pub(crate) fn try_fallback_host(
     }
 
     if round < 0 || (round as usize) >= sources.len() {
+        if !defer
+            && !twin_par
+            && pinned_round == 0
+            && !art.dupe_proactive
+            && proof_pending_donors > 0
+            && hold_for_proof_host(host, nzb, file, art, proof_pending_donors, gen_at_pin)
+        {
+            return true;
+        }
         if defer {
             if !art.dupe_proactive
                 && nzb.dupe_par_defer_state == crate::queuesubsys_host::DP_NONE
@@ -3038,6 +3250,81 @@ pub(crate) fn try_fallback_host(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_copy_twincheck_found_no_twin_lends_no_article() {
+        use crate::twinfields::SampleVerdict;
+        assert!(!ruled_out(None, b"", b""));
+        assert!(!ruled_out(None, b"twin", b""));
+        assert!(!ruled_out(None, b"twin:5/6", b"twin"));
+        assert!(ruled_out(None, b"alt", b""));
+        assert!(ruled_out(Some(SampleVerdict::Alt), b"", b""));
+        assert!(ruled_out(Some(SampleVerdict::SameFiles), b"", b""));
+        assert!(!ruled_out(Some(SampleVerdict::Twin), b"", b""));
+        // TwinCheck's label of another container rules a copy out too
+        assert!(ruled_out(None, b"", b"alt"));
+        assert!(ruled_out(None, b"", b"container"));
+        assert!(ruled_out(None, b"", b"other "));
+        assert!(!ruled_out(None, b"", b"twin:3/4"));
+    }
+
+    #[test]
+    fn a_hold_ends_at_its_deadline_or_when_twincheck_learns_something() {
+        assert!(!hold_active_at(0, 1, 100, 1));
+        assert!(hold_active_at(120, 1, 100, 1));
+        assert!(!hold_active_at(120, 1, 120, 1));
+        assert!(!hold_active_at(120, 1, 100, 2));
+        // a first hold runs PROOF_HOLD_SEC; a renewed one keeps its deadline; then it is over
+        assert_eq!(hold_deadline(0, 100), Some(100 + PROOF_HOLD_SEC));
+        assert_eq!(hold_deadline(115, 105), Some(115));
+        assert_eq!(hold_deadline(115, 115), None);
+    }
+
+    /// Soak r0002 (c03, a re-RAR): the last volume's first article was lent one for one by a
+    /// copy that only shared its name and article layout, before c03's par2 list was in, and
+    /// held other header bytes. Without a sampled relation a header article comes only from a
+    /// proven twin (par2 lists agree, this file matched in them); a re-RAR never lends one.
+    #[test]
+    fn a_donor_lends_one_for_one_only_when_proven() {
+        use crate::twinfields::{lend_rule, Lend, SampleVerdict};
+        // no relation: proof is needed for the header articles (first, last, last eighth)
+        assert_eq!(proof_required(Lend::Default, false, 1, 2), Some(true));
+        assert_eq!(proof_required(Lend::Default, false, 2, 2), Some(true));
+        assert_eq!(proof_required(Lend::Default, false, 2, 3), Some(false));
+        assert_eq!(proof_required(Lend::Default, false, 7, 16), Some(false));
+        assert_eq!(proof_required(Lend::Default, false, 13, 16), Some(false));
+        assert_eq!(proof_required(Lend::Default, false, 14, 16), Some(true));
+        assert_eq!(proof_required(Lend::Default, false, 3, 0), Some(true));
+        assert_eq!(proof_required(Lend::LikeTwin, false, 1, 2), Some(false));
+        assert_eq!(proof_required(Lend::Never, false, 2, 3), None);
+        assert_eq!(proof_required(lend_rule(None, 1, 2), false, 1, 2), Some(true));
+        let rerar = Some(SampleVerdict::Rerar { tail: 1 });
+        assert_eq!(proof_required(lend_rule(rerar, 1, 2), false, 1, 2), None);
+        assert_eq!(proof_required(lend_rule(rerar, 2, 2), false, 2, 2), None);
+        assert_eq!(proof_required(lend_rule(rerar, 2, 3), false, 2, 3), Some(false));
+        // while borrowing waits for par-check only proven twins lend, middle articles too
+        assert_eq!(proof_required(Lend::Default, true, 2, 3), Some(true));
+        assert_eq!(proof_required(Lend::LikeTwin, true, 2, 3), Some(false));
+        // name and layout alone match, but as a proven-twin match nothing is lent without
+        // this file's par2 entry
+        let sizes = [400_000, 120_000];
+        let parts = [1, 2];
+        let spec = |name: &'static [u8]| DonorFileSpec {
+            filename: name,
+            subject: b"",
+            total_articles: 2,
+            size: 520_000,
+            is_par_file: false,
+            parts: &parts,
+            sizes: &sizes,
+        };
+        let target = spec(b"Rel.part05.rar");
+        let donors = [spec(b"Rel.part05.rar")];
+        assert_eq!(match_donor_file(&target, b"", b"", false, false, &donors), Some(0));
+        assert_eq!(match_donor_file(&target, b"", b"", true, true, &donors), None);
+        assert_eq!(match_donor_file(&target, b"", b"-", true, true, &donors), None);
+        assert_eq!(match_donor_file(&target, b"", b"Rel.part05.rar", true, true, &donors), Some(0));
+    }
 
     /// prybar m0-dmg (#774): recovery volumes paused after their first article stay on disk
     /// as `<id>.out.tmp`, as long as the whole volume and zeros past that article. The damage

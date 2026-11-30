@@ -12587,14 +12587,19 @@ impl CrossPackRepairSession {
                         let firsts: Vec<i64> = donor_set.members.iter().map(|&m| article(m, false)).collect();
                         let n = donor_set.members.len();
                         let alike = n >= 3 && donor_sources.posted_alike(&donor_set.members[..n - 1]);
-                        // (a last volume of one article: that article is its first, counted once)
-                        let last_of_last = donor_set
+                        let last_of_last = donor_set.members.last().map_or(0, |&m| article(m, true));
+                        // (a last volume of one article: its last article is its first)
+                        let last_single = donor_set
                             .members
                             .last()
-                            .filter(|&&m| donor_article_sizes.get(m as usize).is_some_and(|a| a.len() > 1))
-                            .map_or(0, |&m| article(m, true));
-                        let estimate =
-                            crate::repaircost::map_read_estimate(donor_set.format, alike, &firsts, last_of_last);
+                            .is_some_and(|&m| donor_article_sizes.get(m as usize).is_some_and(|a| a.len() <= 1));
+                        let estimate = crate::repaircost::map_read_estimate(
+                            donor_set.format,
+                            alike,
+                            &firsts,
+                            last_of_last,
+                            last_single,
+                        );
                         let stopped_at = memo_key.as_ref().and_then(remembered_costly_map);
                         if estimate > savings || stopped_at.is_some_and(|at| savings <= at) {
                             set_tried[set_index] = true;
@@ -23670,7 +23675,7 @@ mod dead_volume_fill_tests {
             holes: vec![NzbgetRsByteRange { offset: 50_000, size: 768 }],
             all_articles_failed: false,
         }];
-        // the alt: a stored RAR5 set of ten volumes, two articles each
+        // the alt: a stored RAR5 set of 800 KB volumes, two articles each
         let vols = rar5_set("Movie.2160p.mkv", &data, 800_000);
         let names: Vec<Vec<u8>> = (0..vols.len()).map(|i| format!("alt.part{:02}.rar", i + 1).into_bytes()).collect();
         let name_refs: Vec<&[u8]> = names.iter().map(Vec::as_slice).collect();
@@ -23678,7 +23683,7 @@ mod dead_volume_fill_tests {
         let articles: Vec<Vec<i32>> = vols.iter().map(|v| vec![(v.len() / 2) as i32, (v.len() - v.len() / 2) as i32]).collect();
         let first_article = i64::from(articles[0][0]);
         assert!(
-            crate::repaircost::map_read_estimate(MemberFormat::Rar, true, &[first_article; 10], first_article)
+            crate::repaircost::map_read_estimate(MemberFormat::Rar, true, &[first_article; 10], first_article, false)
                 > crate::repaircost::map_savings(Some(0), 768).unwrap()
         );
         for (alternative, read) in [(Some(0), false), (None, true), (Some(50_000_000), true)] {

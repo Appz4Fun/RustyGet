@@ -500,8 +500,8 @@ pub fn map_savings(alternative: Option<i64>, lendable: i64) -> Option<i64> {
 /// fetch, from what is known before any read: its format, whether its
 /// volumes are posted alike (`posted_alike`, from their article sizes), the
 /// first article of each volume (`firsts`) and the last article of the last
-/// one (`last_of_last`, 0 when that volume is a single article: it is its
-/// first). Meant as a lower bound: a nested archive or a lost
+/// one (`last_of_last`; `last_single`: that volume is one article, so for a
+/// RAR set it is the first article already counted). Meant as a lower bound: a nested archive or a lost
 /// volume header costs more (the read itself is capped for those); a header
 /// article already cached (TwinCheck read it) costs nothing, which this does
 /// not see (a known limit):
@@ -517,6 +517,7 @@ pub fn map_read_estimate(
     posted_alike: bool,
     firsts: &[i64],
     last_of_last: i64,
+    last_single: bool,
 ) -> i64 {
     use crate::streamrepair::MemberFormat;
     let n = firsts.len();
@@ -528,7 +529,7 @@ pub fn map_read_estimate(
         MemberFormat::Zip => last,
         MemberFormat::SevenZip => first.max(last).saturating_add(if n > 1 { first.min(last) } else { 0 }),
         MemberFormat::Rar if n >= 3 && posted_alike => {
-            first.saturating_add(firsts[n - 1].max(0)).saturating_add(last)
+            first.saturating_add(firsts[n - 1].max(0)).saturating_add(if last_single { 0 } else { last })
         }
         MemberFormat::Rar => firsts.iter().fold(0i64, |sum, b| sum.saturating_add((*b).max(0))),
     }
@@ -929,17 +930,20 @@ mod tests {
         use crate::streamrepair::MemberFormat;
         let firsts = [750_000i64; 22];
         // r0047 c01: 22 volumes posted alike, zipfast derives the middle ones
-        assert_eq!(map_read_estimate(MemberFormat::Rar, true, &firsts, 400_000), 1_900_000);
+        assert_eq!(map_read_estimate(MemberFormat::Rar, true, &firsts, 400_000, false), 1_900_000);
         // not posted alike: every volume's first article
-        assert_eq!(map_read_estimate(MemberFormat::Rar, false, &firsts, 400_000), 16_500_000);
+        assert_eq!(map_read_estimate(MemberFormat::Rar, false, &firsts, 400_000, false), 16_500_000);
         // two volumes: no middle to derive
-        assert_eq!(map_read_estimate(MemberFormat::Rar, true, &firsts[..2], 400_000), 1_500_000);
-        assert_eq!(map_read_estimate(MemberFormat::Bare, false, &firsts, 400_000), 0);
-        assert_eq!(map_read_estimate(MemberFormat::Split, true, &firsts, 400_000), 0);
-        assert_eq!(map_read_estimate(MemberFormat::Zip, true, &firsts, 400_000), 400_000);
-        assert_eq!(map_read_estimate(MemberFormat::SevenZip, true, &firsts, 400_000), 1_150_000);
-        assert_eq!(map_read_estimate(MemberFormat::SevenZip, false, &firsts[..1], 400_000), 750_000);
-        assert_eq!(map_read_estimate(MemberFormat::Rar, true, &[], 0), 0);
+        assert_eq!(map_read_estimate(MemberFormat::Rar, true, &firsts[..2], 400_000, false), 1_500_000);
+        assert_eq!(map_read_estimate(MemberFormat::Bare, false, &firsts, 400_000, false), 0);
+        assert_eq!(map_read_estimate(MemberFormat::Split, true, &firsts, 400_000, false), 0);
+        assert_eq!(map_read_estimate(MemberFormat::Zip, true, &firsts, 400_000, false), 400_000);
+        assert_eq!(map_read_estimate(MemberFormat::SevenZip, true, &firsts, 400_000, false), 1_150_000);
+        assert_eq!(map_read_estimate(MemberFormat::SevenZip, false, &firsts[..1], 400_000, false), 750_000);
+        assert_eq!(map_read_estimate(MemberFormat::Rar, true, &[], 0, false), 0);
+        // a last volume of one article: counted once for RAR, still read as a zip's end record
+        assert_eq!(map_read_estimate(MemberFormat::Rar, true, &firsts, 750_000, true), 1_500_000);
+        assert_eq!(map_read_estimate(MemberFormat::Zip, true, &firsts, 750_000, true), 750_000);
     }
 
     #[test]

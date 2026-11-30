@@ -2534,8 +2534,73 @@ fn pin_sources_host(
     } else {
         file.articles_len as i32
     };
-
+    // a merged copy holds files that were never sampled: no relation
+    let own_merged = nzb.queued_filename.contains(&b'|');
+    let donor_samples: Vec<(Vec<u8>, Vec<u8>)> = donors
+        .iter()
+        .map(|d| {
+            if own_merged || d.queued_filename.contains(&b'|') {
+                return (Vec::new(), Vec::new());
+            }
+            (
+                host.nzb_get_param(d.ptr, b"DupeSampled")
+                    .unwrap_or_default(),
+                host.nzb_get_param(d.ptr, b"DupeSampledOf")
+                    .unwrap_or_default(),
+            )
+        })
+        .collect();
+    let own_sample = crate::twinfields::Sampled {
+        id: nzb.id,
+        sampled: if own_merged { b"" } else { &own_sampled },
+        of: if own_merged { b"" } else { &own_sampled_of },
+    };
+    // TwinCheck samples against the fleet primary, which may be a proven twin
+    // of this copy rather than this copy: twins share one identity here. A
+    // merged copy proves nothing: a sample taken against it before the merge
+    // saw only some of its files
+    let merged_ids: BTreeSet<i32> = donors
+        .iter()
+        .filter(|d| d.queued_filename.contains(&b'|'))
+        .map(|d| d.id)
+        .chain(own_merged.then_some(nzb.id))
+        .collect();
+    let samples: Vec<crate::twinfields::Sampled<'_>> = std::iter::once(own_sample)
+        .chain(donors.iter().zip(&donor_samples).map(|(donor, (sampled, of))| {
+            crate::twinfields::Sampled {
+                id: donor.id,
+                sampled,
+                of,
+            }
+        }))
+        .collect();
+    let mut twins = crate::twinfields::TwinClasses::from_samples(&samples, &merged_ids);
+    let own_identity = twin_identity_of(host, nzb);
     for donor in &donors {
+        if own_merged
+            || donor.queued_filename.contains(&b'|')
+            || own_identity.is_empty()
+            || (nzb.full_content_hash > 0 && nzb.full_content_hash == donor.full_content_hash)
+        {
+            continue;
+        }
+        let donor_identity = twin_identity_of(host, donor);
+        if !donor_identity.is_empty()
+            && crate::twin::store_kind_dir(
+                &opts.queue_dir,
+                nzb.id,
+                &own_identity,
+                donor.id,
+                &donor_identity,
+            ) == b"twin"
+        {
+            // every file of both par2 sets the same; a near twin
+            // ("twin:k/n") is no proof
+            twins.join(nzb.id, donor.id);
+        }
+    }
+
+    for (donor, (donor_sampled, donor_sampled_of)) in donors.iter().zip(&donor_samples) {
         if host.nzb_donor_blocked(nzb.ptr, donor.id) {
             continue;
         }
@@ -2543,26 +2608,22 @@ fn pin_sources_host(
             same_posting += 1;
             continue;
         }
-        // a merged copy holds files that were never sampled: no relation
-        let merged = nzb.queued_filename.contains(&b'|') || donor.queued_filename.contains(&b'|');
-        let relation = if merged {
+        let donor_sample = crate::twinfields::Sampled {
+            id: donor.id,
+            sampled: donor_sampled,
+            of: donor_sampled_of,
+        };
+        let relation = if merged_ids.contains(&nzb.id) || merged_ids.contains(&donor.id) {
             None
         } else {
-            crate::twinfields::sampled_relation(
-                nzb.id,
-                &own_sampled,
-                &own_sampled_of,
-                donor.id,
-                &host
-                    .nzb_get_param(donor.ptr, b"DupeSampled")
-                    .unwrap_or_default(),
-                &host
-                    .nzb_get_param(donor.ptr, b"DupeSampledOf")
-                    .unwrap_or_default(),
-            )
+            crate::twinfields::sampled_relation(&own_sample, &donor_sample, &twins)
         };
-        let donor_twin_only = match crate::twinfields::lend_rule(relation, part_number, total_parts)
-        {
+        let donor_twin_only = match crate::twinfields::donor_lend(
+            relation,
+            &donor_sample,
+            part_number,
+            total_parts,
+        ) {
             crate::twinfields::Lend::Never => continue,
             crate::twinfields::Lend::LikeTwin => false,
             crate::twinfields::Lend::Default => twin_only,

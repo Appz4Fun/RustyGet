@@ -380,31 +380,107 @@ fn judge_bytes(t: &Tally, stopped: bool) -> SampleVerdict {
     SampleVerdict::Twin
 }
 
-/// The relation between a downloading copy and a donor that TwinCheck
-/// sampled: the donor's `DupeSampled` when it was sampled against the
-/// downloading copy, else the downloading copy's when it was sampled against
-/// the donor.
-pub fn sampled_relation(
-    own_id: i32,
-    own_sampled: &[u8],
-    own_of: &[u8],
-    donor_id: i32,
-    donor_sampled: &[u8],
-    donor_of: &[u8],
-) -> Option<SampleVerdict> {
-    let of = |v: &[u8], id: i32| {
-        std::str::from_utf8(v)
+/// What TwinCheck sampled for one copy: its id, its `DupeSampled` and its
+/// `DupeSampledOf` (the id of the copy it was sampled against).
+#[derive(Clone, Copy, Debug)]
+pub struct Sampled<'a> {
+    pub id: i32,
+    pub sampled: &'a [u8],
+    pub of: &'a [u8],
+}
+
+impl Sampled<'_> {
+    /// The sampled verdict, if any.
+    pub fn verdict(&self) -> Option<SampleVerdict> {
+        SampleVerdict::from_param(self.sampled)
+    }
+
+    /// The id of the copy it was sampled against, if any.
+    pub fn of_id(&self) -> Option<i32> {
+        std::str::from_utf8(self.of)
             .ok()?
             .trim()
             .parse::<i32>()
             .ok()
-            .filter(|&x| x == id)
-    };
-    if of(donor_of, own_id).is_some() {
-        return SampleVerdict::from_param(donor_sampled);
     }
-    if of(own_of, donor_id).is_some() {
-        return SampleVerdict::from_param(own_sampled);
+}
+
+/// Copies proven to be twins of one another: the same post uploaded again,
+/// byte for byte. A twin of a twin is a twin, so a relation sampled against
+/// one copy holds for each of its proven twins. Only proofs join copies: a
+/// `twin:hdr` sample (header articles included) or a par2 twin; never a
+/// matching size or name.
+#[derive(Clone, Debug, Default)]
+pub struct TwinClasses {
+    parent: std::collections::BTreeMap<i32, i32>,
+}
+
+impl TwinClasses {
+    fn root(&self, mut id: i32) -> i32 {
+        // each join points a root at another root, so this ends
+        while let Some(&p) = self.parent.get(&id) {
+            id = p;
+        }
+        id
+    }
+
+    /// Records that `a` and `b` are proven twins.
+    pub fn join(&mut self, a: i32, b: i32) {
+        let (ra, rb) = (self.root(a), self.root(b));
+        if ra != rb {
+            self.parent.insert(ra, rb);
+        }
+    }
+
+    /// Records the twin a copy's sample proves (`twin:hdr` against its
+    /// `DupeSampledOf`), if it proves one.
+    pub fn add_sampled(&mut self, s: &Sampled<'_>) {
+        if s.verdict() == Some(SampleVerdict::Twin) {
+            if let Some(of) = s.of_id().filter(|&of| of != s.id) {
+                self.join(s.id, of);
+            }
+        }
+    }
+
+    /// The twins the samples prove, leaving out the `merged` copies: a
+    /// merged copy holds files a sample taken against it never saw.
+    pub fn from_samples(samples: &[Sampled<'_>], merged: &std::collections::BTreeSet<i32>) -> Self {
+        let mut classes = Self::default();
+        for s in samples {
+            if !merged.contains(&s.id) && !s.of_id().is_some_and(|of| merged.contains(&of)) {
+                classes.add_sampled(s);
+            }
+        }
+        classes
+    }
+
+    /// Whether `a` and `b` are the same copy or proven twins.
+    pub fn same(&self, a: i32, b: i32) -> bool {
+        a == b || self.root(a) == self.root(b)
+    }
+}
+
+/// The relation between a downloading copy and a donor that TwinCheck
+/// sampled: the donor's `DupeSampled` when it was sampled against the
+/// downloading copy or one of its proven twins, else the downloading copy's
+/// when it was sampled against the donor or one of the donor's proven twins.
+/// A donor that is itself a proven twin is a twin. TwinCheck samples against
+/// the fleet primary, which need not be the copy downloading: when that copy
+/// is the primary's twin, a re-RAR sampled against the primary is a re-RAR
+/// of the download too.
+pub fn sampled_relation(
+    own: &Sampled<'_>,
+    donor: &Sampled<'_>,
+    twins: &TwinClasses,
+) -> Option<SampleVerdict> {
+    if own.id != donor.id && twins.same(own.id, donor.id) {
+        return Some(SampleVerdict::Twin);
+    }
+    if donor.of_id().is_some_and(|x| twins.same(x, own.id)) {
+        return donor.verdict();
+    }
+    if own.of_id().is_some_and(|y| twins.same(y, donor.id)) {
+        return own.verdict();
     }
     None
 }
@@ -520,7 +596,8 @@ pub enum Lend {
 /// article `part_number` of a file of `total` articles. A sampled twin lends
 /// like a twin; a re-RAR lends its middle articles like a twin and never a
 /// header article (its first, or one of its measured tail), whose bytes
-/// differ.
+/// differ. An alt, or the same files cut into other article sizes, lends
+/// nothing one for one: its container bytes do not match.
 pub fn lend_rule(relation: Option<SampleVerdict>, part_number: i32, total: i32) -> Lend {
     match relation {
         Some(SampleVerdict::Twin) => Lend::LikeTwin,
@@ -528,8 +605,30 @@ pub fn lend_rule(relation: Option<SampleVerdict>, part_number: i32, total: i32) 
             Lend::Never
         }
         Some(SampleVerdict::Rerar { .. }) => Lend::LikeTwin,
-        _ => Lend::Default,
+        Some(SampleVerdict::Alt | SampleVerdict::SameFiles) => Lend::Never,
+        Some(SampleVerdict::Retry) | None => Lend::Default,
     }
+}
+
+/// The lending rule for `donor` given its sampled `relation` with the
+/// downloading copy (see [`sampled_relation`]). A donor sampled as anything
+/// but a twin against a copy the download is not proven to be (another
+/// container of some other copy) has no relation with the download to go
+/// by, and lends nothing one for one: only a proven twin swaps articles.
+pub fn donor_lend(
+    relation: Option<SampleVerdict>,
+    donor: &Sampled<'_>,
+    part_number: i32,
+    total: i32,
+) -> Lend {
+    if relation.is_none()
+        && donor
+            .verdict()
+            .is_some_and(|v| v != SampleVerdict::Twin && v != SampleVerdict::Retry)
+    {
+        return Lend::Never;
+    }
+    lend_rule(relation, part_number, total)
 }
 
 /// A per-creation random value of an archive, read from its first bytes.
@@ -1393,30 +1492,30 @@ mod tests {
 
     #[test]
     fn sampled_relation_and_lending() {
+        let none = TwinClasses::default();
+        let s = |id, sampled: &'static [u8], of: &'static [u8]| Sampled { id, sampled, of };
+        let rel = |own: Sampled<'_>, donor: Sampled<'_>| sampled_relation(&own, &donor, &none);
         assert_eq!(
-            sampled_relation(7, b"", b"", 9, b"rerar:2", b"7"),
+            rel(s(7, b"", b""), s(9, b"rerar:2", b"7")),
             Some(SampleVerdict::Rerar { tail: 2 })
         );
-        assert_eq!(sampled_relation(7, b"", b"", 9, b"rerar:0", b"7"), None);
+        assert_eq!(rel(s(7, b"", b""), s(9, b"rerar:0", b"7")), None);
         assert_eq!(
-            sampled_relation(7, b"", b"", 9, b"samefiles", b"7"),
+            rel(s(7, b"", b""), s(9, b"samefiles", b"7")),
             Some(SampleVerdict::SameFiles)
         );
         assert_eq!(
-            sampled_relation(7, b"twin:hdr", b"9", 9, b"", b""),
+            rel(s(7, b"twin:hdr", b"9"), s(9, b"", b"")),
             Some(SampleVerdict::Twin)
         );
         // the older middle-only sampler's bare "twin" is not trusted
-        assert_eq!(sampled_relation(7, b"twin", b"9", 9, b"", b""), None);
+        assert_eq!(rel(s(7, b"twin", b"9"), s(9, b"", b"")), None);
         assert_eq!(
-            lend_rule(sampled_relation(7, b"twin", b"9", 9, b"", b""), 1, 30),
+            lend_rule(rel(s(7, b"twin", b"9"), s(9, b"", b"")), 1, 30),
             Lend::Default
         );
-        assert_eq!(
-            sampled_relation(7, b"twin:hdr", b"8", 9, b"rerar", b"6"),
-            None
-        );
-        assert_eq!(sampled_relation(7, b"none", b"9", 9, b"", b""), None);
+        assert_eq!(rel(s(7, b"twin:hdr", b"8"), s(9, b"rerar", b"6")), None);
+        assert_eq!(rel(s(7, b"none", b"9"), s(9, b"", b"")), None);
         let rerar = Some(SampleVerdict::Rerar { tail: 1 });
         assert_eq!(lend_rule(rerar, 1, 30), Lend::Never);
         assert_eq!(lend_rule(rerar, 30, 30), Lend::Never);
@@ -1428,7 +1527,7 @@ mod tests {
         assert_eq!(lend_rule(rr, 28, 30), Lend::LikeTwin);
         assert_eq!(
             lend_rule(Some(SampleVerdict::SameFiles), 2, 30),
-            Lend::Default
+            Lend::Never
         );
         for v in [
             SampleVerdict::Twin,
@@ -1439,8 +1538,99 @@ mod tests {
             assert_eq!(SampleVerdict::from_param(&v.param()), Some(v));
         }
         assert_eq!(lend_rule(Some(SampleVerdict::Twin), 1, 30), Lend::LikeTwin);
-        assert_eq!(lend_rule(Some(SampleVerdict::Alt), 2, 30), Lend::Default);
+        assert_eq!(lend_rule(Some(SampleVerdict::Alt), 2, 30), Lend::Never);
         assert_eq!(lend_rule(None, 2, 30), Lend::Default);
+    }
+
+    /// Soak r0078p: TwinCheck sampled the re-RAR c03 against the fleet
+    /// primary c01, but c01's proven twin c02 was downloading. Matching only
+    /// the exact id found no relation and lent c03's header article one for
+    /// one; it failed par2 and barred c03.
+    #[test]
+    fn rerar_sampled_against_the_downloads_twin() {
+        let c02 = Sampled {
+            id: 927,
+            sampled: b"twin:hdr",
+            of: b"926",
+        };
+        let c03 = Sampled {
+            id: 928,
+            sampled: b"rerar:1",
+            of: b"926",
+        };
+        let c01 = Sampled {
+            id: 926,
+            sampled: b"",
+            of: b"",
+        };
+        let mut twins = TwinClasses::default();
+        for c in [&c01, &c02, &c03] {
+            twins.add_sampled(c);
+        }
+        assert!(twins.same(926, 927) && !twins.same(926, 928));
+        let rel = sampled_relation(&c02, &c03, &twins);
+        assert_eq!(rel, Some(SampleVerdict::Rerar { tail: 1 }));
+        assert_eq!(donor_lend(rel, &c03, 1, 30), Lend::Never);
+        assert_eq!(donor_lend(rel, &c03, 30, 30), Lend::Never);
+        assert_eq!(donor_lend(rel, &c03, 15, 30), Lend::LikeTwin);
+        // the primary is the download's twin
+        assert_eq!(
+            sampled_relation(&c02, &c01, &twins),
+            Some(SampleVerdict::Twin)
+        );
+        // the other way round: the download is the re-RAR, the donor the
+        // primary's twin
+        let rel = sampled_relation(&c03, &c02, &twins);
+        assert_eq!(rel, Some(SampleVerdict::Rerar { tail: 1 }));
+        assert_eq!(donor_lend(rel, &c02, 1, 30), Lend::Never);
+        // a twin of a twin is a twin
+        let c05 = Sampled {
+            id: 930,
+            sampled: b"twin:hdr",
+            of: b"927",
+        };
+        twins.add_sampled(&c05);
+        assert_eq!(
+            sampled_relation(&c05, &c01, &twins),
+            Some(SampleVerdict::Twin)
+        );
+        assert_eq!(
+            sampled_relation(&c05, &c03, &twins),
+            Some(SampleVerdict::Rerar { tail: 1 })
+        );
+        // without the twin proof nothing relates c03 to c02, and a re-RAR
+        // of some other copy lends nothing one for one
+        let none = TwinClasses::default();
+        let rel = sampled_relation(&c02, &c03, &none);
+        assert_eq!(rel, None);
+        for part in [1, 15, 30] {
+            assert_eq!(donor_lend(rel, &c03, part, 30), Lend::Never);
+        }
+        let alt = Sampled {
+            id: 931,
+            sampled: b"alt",
+            of: b"926",
+        };
+        assert_eq!(donor_lend(None, &alt, 15, 30), Lend::Never);
+        // a donor never sampled, or a twin of a copy unrelated to the
+        // download, keeps the ordinary rules
+        let plain = Sampled {
+            id: 932,
+            sampled: b"",
+            of: b"",
+        };
+        assert_eq!(donor_lend(None, &plain, 1, 30), Lend::Default);
+        let twin_of_other = Sampled {
+            id: 933,
+            sampled: b"twin:hdr",
+            of: b"999",
+        };
+        assert_eq!(donor_lend(None, &twin_of_other, 1, 30), Lend::Default);
+        // a twin sample taken against a copy merged since proves nothing
+        let merged: std::collections::BTreeSet<i32> = [926].into_iter().collect();
+        let classes = TwinClasses::from_samples(&[c01, c02, c03], &merged);
+        assert!(!classes.same(926, 927));
+        assert_eq!(sampled_relation(&c02, &c03, &classes), None);
     }
 
     fn key_of(vols: &[Vec<u8>], name: &str) -> Result<InnerKey, String> {

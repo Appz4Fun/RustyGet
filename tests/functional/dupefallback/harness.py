@@ -15264,6 +15264,135 @@ def scenario_twinaltsampled(daemon, t):
     return ('twinaltsampled', ok, 'kinds=%s sampled=%s' % (kinds, sampled))
 
 
+def _rerar_sets(t, data, mtimes, vol='1000k'):
+    """``data`` as movie.mkv packed into stored RAR5 volumes once per
+    modification time in ``mtimes``: the same files packed again (a re-RAR)
+    differ only in their header articles. Returns one {name: bytes} per
+    mtime, or None without the rar tool."""
+    if not shutil.which('rar'):
+        return None
+    work = tempfile.mkdtemp(prefix='rerar-')
+    try:
+        sets = []
+        for i, mtime in enumerate(mtimes):
+            d = os.path.join(work, str(i))
+            os.makedirs(d)
+            path = os.path.join(d, 'movie.mkv')
+            with open(path, 'wb') as f:
+                f.write(data)
+            os.utime(path, (mtime, mtime))
+            subprocess.run(['rar', 'a', '-ma5', '-m0', '-v' + vol, '-idq', 'rel.rar', 'movie.mkv'],
+                           cwd=d, check=True, stdout=subprocess.DEVNULL)
+            vols = {}
+            for name in sorted(os.listdir(d)):
+                if name.endswith('.rar'):
+                    with open(os.path.join(d, name), 'rb') as f:
+                        vols[name] = f.read()
+            sets.append(vols)
+        return sets
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def scenario_rerartwinprimary(daemon, t):
+    """Soak r0078p (S4). TwinCheck samples every copy against the fleet
+    primary, but the copy downloading can be the primary's proven twin. A
+    re-RAR (the same movie.mkv packed again with another modification time,
+    no par2) sampled against the primary is a re-RAR of that twin too: it
+    lends its middle articles one for one and never a header article, whose
+    bytes differ. Matching only the exact id of DupeSampledOf found no
+    relation and lent the header: it failed par2 and the re-RAR was barred.
+
+    Primary and Twin are the same post (Twin also carries a par2 set),
+    sampled twins (twin:hdr); both miss the first article of part2 (a volume
+    header) and Twin also a middle article. Primary stays queued (paused,
+    the primary) while Twin downloads; Rerar ranks first among the donors. The header article must not be borrowed
+    from Rerar (no par2 mismatch, Rerar never barred); Twin's own recovery
+    blocks repair it. Needs the rar tool; skipped (passes) without it."""
+    data = b'\x1a\x45\xdf\xa3' + _payload(3_000_000, 13150)
+    sets = _rerar_sets(t, data, (1_600_000_000, 1_700_000_000))
+    if sets is None:
+        return ('rerartwinprimary', True, 'skipped: no rar tool')
+    set_a, set_b = sets
+    seg = 50_000
+    work = t.path('data', 'rtPar')
+    os.makedirs(work, exist_ok=True)
+    for name, vol in set_a.items():
+        t.write_file(os.path.join('data', 'rtPar', name), vol)
+    subprocess.run(['par2', 'create', '-q', '-q', '-s65536', '-c8', '-n1', '-a', 'rel', 'rel.par2']
+                   + sorted(set_a), cwd=work, check=True, capture_output=True)
+    pars = {}
+    for name in sorted(os.listdir(work)):
+        if name.endswith('.par2'):
+            with open(os.path.join(work, name), 'rb') as f:
+                pars[name] = f.read()
+    vols = sorted(set_a)
+    part2 = vols[1]
+
+    def copy(tag, files, missing):
+        members = []
+        for name in sorted(files):
+            body = files[name]
+            members.append((_place_copy(t, tag, body, name), name, len(body), seg,
+                            missing.get(name, set())))
+        return build_multi_nzb(members)
+    primary = copy('rtP', set_a, {part2: {1}})
+    twin = copy('rtT', dict(set_a, **pars), {part2: {1, 10}})
+    rerar = copy('rtR', set_b, {})
+    api = daemon.wait_ready()
+    daemon.append(api, 'Primary', primary, True, 'rt-key', 100)
+    daemon.append(api, 'Twin', twin, False, 'rt-key', 90)
+    daemon.append(api, 'Rerar', rerar, False, 'rt-key', 80)
+    daemon.wait_history(api, 'Rerar', timeout=60)
+    daemon.wait_history(api, 'Twin', timeout=60)
+
+    def param(h, name):
+        return next((p['Value'] for p in h.get('Parameters', []) if p['Name'] == name), '')
+    deadline = time.time() + 120
+    hist = {}
+    while time.time() < deadline:
+        hist = {h['Name']: h for h in api.history()}
+        if (param(hist.get('Rerar', {}), 'DupeSampled').startswith('rerar:')
+                and param(hist.get('Twin', {}), 'DupeSampled') == 'twin:hdr'
+                and param(hist.get('Twin', {}), 'DupeKind') == 'twin'):
+            break
+        time.sleep(1)
+    sampled = param(hist.get('Rerar', {}), 'DupeSampled')
+    twin_kind = param(hist.get('Twin', {}), 'DupeKind')
+    primary_id = next(g['NZBID'] for g in api.listgroups() if g['NZBName'] == 'Primary')
+    sampled_of = param(hist.get('Rerar', {}), 'DupeSampledOf')
+    twin_id = hist['Twin']['NZBID']
+    twin_sampled = param(hist.get('Twin', {}), 'DupeSampled')
+    # Rerar ranks first among the donors: the first source tried
+    api.editqueue('HistorySetDupeScore', 0, '200', [hist['Rerar']['NZBID']])
+    # a duplicate in history has no files left: download it again
+    api.editqueue('HistoryRedownload', 0, '', [twin_id])
+    deadline = time.time() + 30
+    while time.time() < deadline and not any(g['NZBID'] == twin_id for g in api.listgroups()):
+        time.sleep(0.5)
+    api.editqueue('GroupResume', 0, '', [twin_id])
+    deadline = time.time() + 300
+    while time.time() < deadline and any(g['NZBID'] == twin_id for g in api.listgroups()):
+        time.sleep(1)
+    ht = next((h for h in api.history() if h['NZBID'] == twin_id), {})
+    mismatch = _grep_log(t, "borrowed from duplicates don't match its par2 checksums")
+    barred = _grep_log(t, 'duplicate(s) %d lend this download no more' % hist['Rerar']['NZBID'])
+    out = {os.path.basename(rel): rel for rel in t.find_files('main') if rel.endswith('.rar')}
+    intact = all(name in out and t.read_file(out[name]) == vol for name, vol in set_a.items())
+    live = _grep_log(t, 'as the download ended')
+    batch = _grep_log(t, 'PAR repair timings for')
+    ok = (sampled.startswith('rerar:') and sampled_of == str(primary_id) and twin_kind == 'twin'
+          and twin_sampled == 'twin:hdr'
+          and ht.get('Status', '').startswith('SUCCESS') and mismatch == 0 and barred == 0
+          and intact and live >= 1 and batch == 0)
+    return ('rerartwinprimary', ok,
+            'sampled=%s of=%s(primary %s) twin=%s/%s status=%s par2_mismatch=%d rerar_barred=%d '
+            'intact=%s live_repairs=%d batch_repairs=%d'
+            % (sampled, sampled_of, primary_id, twin_kind, twin_sampled, ht.get('Status'), mismatch,
+               barred, intact,
+               live, batch))
+
+
 def scenario_obfuscatedparnoborrow(daemon, t):
     """A par2-file with a random name (no .par2 anywhere) loses articles, and a
     duplicate posts a file of the same layout under another random name holding
@@ -20382,6 +20511,7 @@ SCENARIOS = {
     'allheadstwin': scenario_allheadstwin,
     'obfuscatedparnoborrow': scenario_obfuscatedparnoborrow,
     'twinaltsampled': scenario_twinaltsampled,
+    'rerartwinprimary': scenario_rerartwinprimary,
     'twinparrepair': scenario_twinparrepair,
     'pardamagerepairable': scenario_pardamagerepairable,
     'promotedbackupholes': scenario_promotedbackupholes,
@@ -20990,6 +21120,7 @@ SCENARIO_OPTIONS = {
     'twinparrepair': ['HealthCheck=none', 'DupeArticleFallback=no', 'ParCheck=force', 'Unpack=no'],
     'pardamagerepairable': ['ParCheck=auto', 'HealthCheck=dupe', 'DupeArticleFallback=no'],
     'liveparnocache': ['ParCheck=auto', 'LiveParRepair=yes', 'ArticleCache=0', 'DirectWrite=yes'],
+    'rerartwinprimary': ['DupeArticleFallback=yes', 'ParCheck=auto', 'ParRepair=yes', 'LiveParRepair=yes'],
     'liveparobfuscated': ['ParCheck=auto', 'LiveParRepair=yes', 'ArticleCache=256', 'DirectWrite=yes',
                           'ParRename=yes', 'DirectRename=no'],
     'liveparplanned': ['ParCheck=auto', 'LiveParRepair=yes', 'ArticleCache=256', 'DirectWrite=yes'],

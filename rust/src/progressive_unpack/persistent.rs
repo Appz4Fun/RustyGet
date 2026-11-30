@@ -333,10 +333,11 @@ fn first_volume_qualifies(first: &Path, password: &str) -> Result<usize, String>
     let pw = (!password.is_empty()).then_some(password);
     // A first volume still being written is read as far as it is written: its headers past
     // that are not there yet (members starting later are checked by zipfast when reached).
-    let source = super::header_source(first);
+    let (source, opened) = super::open_header_source(first, |p| {
+        Volume::open_damaged(p, pw, zipfast::extract::DamagedInput::Refuse)
+    });
     let live = source.as_path() != first;
-    let mut vol = Volume::open_damaged(&source, pw, zipfast::extract::DamagedInput::Refuse)
-        .map_err(|e| format!("headers: {e}"))?;
+    let mut vol = opened.map_err(|e| format!("headers: {e}"))?;
     let mut members = 0;
     for _ in 0..100_000 {
         match vol.next_block() {

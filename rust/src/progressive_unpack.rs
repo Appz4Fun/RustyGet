@@ -1769,6 +1769,24 @@ pub(crate) fn header_source(volume: &Path) -> PathBuf {
         .unwrap_or_else(|| volume.to_path_buf())
 }
 
+/// Runs `open` on the [`header_source`] of `volume`. When that fails on the download's output
+/// and the volume is there now, the download renamed its output to the final name between the
+/// look and the open (a file completing as direct unpack starts on it): `open` runs again on
+/// the volume. Returns the path read with what `open` gave.
+pub(crate) fn open_header_source<T, E>(
+    volume: &Path,
+    mut open: impl FnMut(&Path) -> Result<T, E>,
+) -> (PathBuf, Result<T, E>) {
+    let source = header_source(volume);
+    match open(&source) {
+        Err(_) if source.as_path() != volume && volume.is_file() => {
+            let again = open(volume);
+            (volume.to_path_buf(), again)
+        }
+        r => (source, r),
+    }
+}
+
 /// The headers of members that start in `volume` (not continuations), in order, for the
 /// metadata zipfast restores only on the outputs it publishes itself.
 fn volume_metadata(
@@ -1781,8 +1799,9 @@ fn volume_metadata(
     let pw = (!password.is_empty()).then_some(password);
     // A volume still being written is read from the download's output, as far as it is
     // written: the walk ends at the first header not there yet.
-    let volume = &header_source(volume);
-    if let Ok(mut vol) = Volume::open_with_password(volume, pw) {
+    let (source, opened) = open_header_source(volume, |p| Volume::open_with_password(p, pw));
+    let volume = &source;
+    if let Ok(mut vol) = opened {
         for _ in 0..1_000_000 {
             match vol.next_block() {
                 Ok(Some(Block::File(h))) if !h.split_before() => {

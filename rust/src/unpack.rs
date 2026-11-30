@@ -1085,8 +1085,9 @@ where
 
     // Check magic header on disk for native 7z or RAR 1.5–4.x. A first volume direct unpack
     // starts from while it downloads is read where it is being written.
-    if let Ok(mut f) =
-        std::fs::File::open(crate::progressive_unpack::header_source(archive_path))
+    // (a first volume completing meanwhile is renamed from the download's output: read there)
+    if let (_, Ok(mut f)) =
+        crate::progressive_unpack::open_header_source(archive_path, |p| std::fs::File::open(p))
     {
         use std::io::Read;
         let mut sig = [0u8; 8];

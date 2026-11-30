@@ -7567,3 +7567,49 @@ fn a_splice_output_is_told_from_the_downloads_files() {
     // `SourceWriteContext::names_scratch_file`)
     assert!(is_splice_output(std::path::Path::new("/dl/Show.rgsplice.par2")));
 }
+
+/// Soak 249f2b56 (directunpacktwoarchives): direct unpack started on a first volume as the
+/// download completed it. Its headers were looked up in the download's output, which the
+/// download renamed to the volume's final name before the open: the signature check found
+/// nothing to open and the set was extracted as "not a supported archive". The open reads the
+/// renamed volume instead.
+#[test]
+fn a_first_volume_renamed_between_the_look_and_the_open_is_read_at_its_final_name() {
+    let t = TestDir::new("head_rename_race");
+    let nzb_id = -7_340_001;
+    let volume = t.dl().join("Set.part01.rar");
+    let out = t.dl().join("1.out.tmp");
+    std::fs::write(&out, b"Rar!\x1a\x07\x01\x00 rest").unwrap();
+    crate::livewrite::register(
+        nzb_id,
+        1,
+        crate::fsops::path_to_bytes(&volume),
+        crate::fsops::path_to_bytes(&out),
+        16,
+        true,
+    );
+    crate::livewrite::written(nzb_id, 1, 0, 16);
+    assert_eq!(super::header_source(&volume), out);
+    let mut calls = Vec::new();
+    let (read_at, opened) = super::open_header_source(&volume, |p| {
+        calls.push(p.to_path_buf());
+        if calls.len() == 1 {
+            // the download completes the volume between the look and the open
+            std::fs::rename(&out, &volume).unwrap();
+        }
+        std::fs::read(p)
+    });
+    crate::livewrite::forget(nzb_id);
+    assert_eq!(calls, vec![out.clone(), volume.clone()]);
+    assert_eq!(read_at, volume);
+    assert_eq!(&opened.unwrap()[..8], b"Rar!\x1a\x07\x01\x00");
+    // a volume that is not there at all fails as before, opened once
+    let gone = t.dl().join("Other.part01.rar");
+    let mut tries = 0;
+    let (_, r) = super::open_header_source(&gone, |p| {
+        tries += 1;
+        std::fs::read(p)
+    });
+    assert!(r.is_err());
+    assert_eq!(tries, 1);
+}

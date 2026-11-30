@@ -198,26 +198,32 @@ impl SpliceLedger {
         }
     }
 
+    /// Returns `(crc, offset)` at the nearest checkpoint `<= from` along the contiguous prefix.
+    pub(crate) fn prefix_checkpoint(&self, from: u64) -> Option<(u32, u64)> {
+        if self.invalidated || from > self.contiguous_prefix {
+            return None;
+        }
+        if from == 0 {
+            return Some((0, 0));
+        }
+        let cp_idx = usize::try_from(from / CHECKPOINT_STRIDE).ok()?;
+        if cp_idx > 0 {
+            let c = *self.checkpoints.get(cp_idx - 1)?;
+            Some((c, (cp_idx as u64) * CHECKPOINT_STRIDE))
+        } else {
+            Some((0u32, 0u64))
+        }
+    }
+
     /// Computes the CRC32 of `[0 .. from)` using the nearest `<= from` checkpoint plus at most
     /// `< 1 MiB` of tail/disk reads.
+    #[cfg(test)]
     pub(crate) fn prefix_crc(
         &self,
         from: u64,
         read_slice: &mut dyn FnMut(u64, &mut [u8]) -> bool,
     ) -> Option<u32> {
-        if self.invalidated || from > self.contiguous_prefix {
-            return None;
-        }
-        if from == 0 {
-            return Some(0);
-        }
-        let cp_idx = usize::try_from(from / CHECKPOINT_STRIDE).ok()?;
-        let (mut crc, mut at) = if cp_idx > 0 {
-            let c = *self.checkpoints.get(cp_idx - 1)?;
-            (c, (cp_idx as u64) * CHECKPOINT_STRIDE)
-        } else {
-            (0u32, 0u64)
-        };
+        let (mut crc, mut at) = self.prefix_checkpoint(from)?;
         if at == from {
             return Some(crc);
         }
@@ -226,6 +232,39 @@ impl SpliceLedger {
             let chunk = ((from - at) as usize).min(buf.len());
             let dst = &mut buf[..chunk];
             if !self.read_tail(at, dst) && !read_slice(at, dst) {
+                return None;
+            }
+            let mut h = zipfast::crc32::Hasher::new();
+            h.update(dst);
+            crc = zipfast::crc32::combine(crc, h.finalize(), chunk as u64);
+            at += chunk as u64;
+        }
+        Some(crc)
+    }
+
+    /// Like [`Self::prefix_crc`], releasing `ledger` before calling `read_slice` so a callback
+    /// that inspects the same [`SpliceLedger`] cannot self-deadlock.
+    pub(crate) fn prefix_crc_locked(
+        ledger: &Mutex<Self>,
+        from: u64,
+        read_slice: &mut dyn FnMut(u64, &mut [u8]) -> bool,
+    ) -> Option<u32> {
+        let (mut crc, mut at) = ledger
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .prefix_checkpoint(from)?;
+        if at == from {
+            return Some(crc);
+        }
+        let mut buf = vec![0u8; (from - at).min(256 << 10) as usize];
+        while at < from {
+            let chunk = ((from - at) as usize).min(buf.len());
+            let dst = &mut buf[..chunk];
+            let in_tail = ledger
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .read_tail(at, dst);
+            if !in_tail && !read_slice(at, dst) {
                 return None;
             }
             let mut h = zipfast::crc32::Hasher::new();
@@ -556,5 +595,28 @@ mod tests {
         // Overlapping donor write invalidates the ledger safely rather than combining twice.
         l2.record_write(0, &payload[..16]);
         assert!(l2.whole_crc().is_none());
+    }
+
+    #[test]
+    fn prefix_crc_locked_allows_reentrant_ledger_lock_in_read_slice() {
+        let total = (3 << 20) + 64_000usize;
+        let payload: Vec<u8> = (0..total).map(|i| ((i * 17) ^ (i >> 5)) as u8).collect();
+        let frontier = (2 << 20) + 500_000usize;
+        let mut b = SpliceLedgerBuilder::new(total as u64);
+        b.record_filled(0, &payload[..frontier]);
+        let ledger = Mutex::new(b.finish());
+
+        // `restart_at` is inside [2 MiB .. frontier), outside the last 256 KiB tail ring,
+        // forcing a `read_slice` fallback that locks the same Mutex<SpliceLedger>.
+        let restart_at = (2 << 20) + 120_000usize;
+        let crc = SpliceLedger::prefix_crc_locked(&ledger, restart_at as u64, &mut |off, out| {
+            let g = ledger.lock().unwrap();
+            assert!(!g.read_tail(off, out));
+            let s = off as usize;
+            out.copy_from_slice(&payload[s..s + out.len()]);
+            true
+        })
+        .unwrap();
+        assert_eq!(crc, crc_of(&payload[..restart_at]));
     }
 }

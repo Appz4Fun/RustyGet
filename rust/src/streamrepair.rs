@@ -14231,10 +14231,7 @@ impl CrossPackRepairSession {
         };
         let mut prefix_crc_fn = |from: u64, read_slice: &mut dyn FnMut(u64, &mut [u8]) -> bool| -> Option<u32> {
             let ledger = splice_ledger.as_ref()?;
-            ledger
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .prefix_crc(from, read_slice)
+            crate::spliceio::SpliceLedger::prefix_crc_locked(ledger, from, read_slice)
         };
         crate::restartlend::restart_with_prefix_crc(
             &mut backup,

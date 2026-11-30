@@ -1011,7 +1011,7 @@ pub struct ArticleFetcher {
     bypass_known_missing: AtomicBool,
     conn_ptr: Mutex<ConnHandle>,
     /// Cancels a fetch in flight through the shared pool ([`Self::stop`]).
-    cancel: nntp_rs::CancelHandle,
+    cancel: Mutex<nntp_rs::CancelHandle>,
 }
 
 impl ArticleFetcher {
@@ -1023,7 +1023,7 @@ impl ArticleFetcher {
             unthrottled: AtomicBool::new(false),
             bypass_known_missing: AtomicBool::new(false),
             conn_ptr: Mutex::new(ConnHandle::default()),
-            cancel: nntp_rs::CancelHandle::new(),
+            cancel: Mutex::new(nntp_rs::CancelHandle::new()),
         }
     }
 
@@ -1054,13 +1054,20 @@ impl ArticleFetcher {
 
     pub fn stop(&self) {
         self.stopped.store(true, Ordering::SeqCst);
-        self.cancel.cancel();
+        if let Ok(c) = self.cancel.lock() {
+            c.cancel();
+        }
         if let Ok(guard) = self.conn_ptr.lock() {
             let conn = *guard;
             if !conn.is_none() {
                 self.host.cancel(conn);
             }
         }
+    }
+
+    pub fn reset(&self) {
+        *self.cancel.lock().unwrap_or_else(|e| e.into_inner()) = nntp_rs::CancelHandle::new();
+        self.stopped.store(false, Ordering::SeqCst);
     }
 
     fn wait_before_retry(&self, seconds: i32) -> bool {
@@ -1453,7 +1460,7 @@ impl ArticleFetcher {
         let attempts = crate::nntprs_pool::AttemptLog::default();
         let opts = nntp_rs::FetchOptions {
             skip_servers,
-            cancel: Some(self.cancel.clone()),
+            cancel: Some(self.cancel.lock().unwrap_or_else(|e| e.into_inner()).clone()),
             // no deadline for the whole fetch (a slot wait plus a paced body can
             // be long under a speed limit); each read waits at most ArticleTimeout
             work,
@@ -2025,6 +2032,16 @@ impl BatchFetcherPool {
 
     pub fn stop(&self) {
         self.batch.stop();
+    }
+
+    pub fn reset(&self) {
+        self.batch.reset();
+        if let Ok(guard) = self.state.lock() {
+            guard.inline_fetcher.reset();
+            for wf in &guard.worker_fetchers {
+                wf.reset();
+            }
+        }
     }
 }
 

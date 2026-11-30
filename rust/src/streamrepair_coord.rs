@@ -4115,7 +4115,7 @@ impl NzbgetRsStreamRepairCtrl {
         }
         if ran {
             #[cfg(unix)]
-            if !self.host_is_stopped(q) {
+            if !self.interrupted(q) {
                 self.splice_live(q);
             }
             self.release_live_job(q);
@@ -4182,6 +4182,12 @@ impl NzbgetRsStreamRepairCtrl {
         // may still be lent by a twin.
         if !all_held_tried_and_unfilled(&held, &targets) {
             return;
+        }
+        if self.timed_out.swap(false, Ordering::SeqCst) {
+            self.prefetch_plan.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            self.fetcher.reset();
+            self.batch_fetcher.reset();
+            q.host.thread_resume(q.thread_ptr());
         }
         if !cannot_rebuild {
             let hole_wait = std::time::Instant::now();

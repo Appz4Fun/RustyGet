@@ -1192,6 +1192,26 @@ impl ArticleBatchFetcher {
             hook();
         }
     }
+
+    pub fn reset(&self) {
+        use std::sync::atomic::Ordering;
+        self.stop();
+        let old: Vec<_> = lock(&self.workers).drain(..).collect();
+        for w in old {
+            let _ = w.join();
+        }
+        {
+            let mut guard = lock(&self.inner);
+            guard.batch_id = guard.batch_id.wrapping_add(1);
+            guard.requests.clear();
+            guard.slots.clear();
+            guard.next_claim = 0;
+            guard.next_deliver = 0;
+            guard.buffered_bytes = 0;
+            guard.cancelled = false;
+        }
+        self.stopped.store(false, Ordering::SeqCst);
+    }
 }
 
 impl Drop for ArticleBatchFetcher {

@@ -1660,12 +1660,12 @@ impl<'a> Run<'a> {
                         summary.files += 1;
                         current = None;
                     }
-                    Ok(Some(ProgressiveEvent::SessionTerminated { failure, .. })) => {
+                    Ok(Some(ProgressiveEvent::SessionTerminated { failure, .. }))
+                    | Err(failure) => {
                         terminated = Some((failure, current.clone()));
                         break;
                     }
                     Ok(Some(_)) => {}
-                    Err(e) => return Err(self.stop(&e, current.as_deref())),
                 }
             }
         }

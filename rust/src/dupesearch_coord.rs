@@ -1110,8 +1110,9 @@ pub struct LeadView {
     /// ([`candidate_unrepairable`]): never the primary while a copy that may
     /// complete is there
     pub unrepairable: bool,
-    /// the repair cost forecast knows no path that covers its holes
-    /// ([`crate::repaircost::early_lead_verified`]): it does not lead early;
+    /// the repair cost forecast knows no path that covers its holes live (one
+    /// that only a par2 repair after the download covers counts too;
+    /// [`crate::repaircost::early_lead_verified`]): it does not lead early;
     /// the final ranking, with every copy probed, decides about it
     pub unverified: bool,
 }
@@ -1205,6 +1206,67 @@ pub fn pick_lead(views: &[LeadView], current: Option<(usize, u8)>) -> Option<usi
 /// led, r0013: the -m3 one; a stored copy took over only after each failed).
 pub fn early_lead_waits(ease: u8, pending_ease: Option<u8>) -> bool {
     ease >= 2 && pending_ease.is_some_and(|p| p < 2)
+}
+
+/// The end-of-probe primary by the repair cost forecast; returns the rule for the audit line.
+/// The copy easiest to borrow into (among `healthy` ones, by `ease`) leads while the forecast
+/// covers its holes live ([`crate::repaircost::CopyCost::holes_covered_live`]: none, a twin
+/// or a range-lending copy lends them, or live par2 repairs them) and it ends with no
+/// post-processing work. When its holes would not be covered live, a healthy copy with no
+/// holes that ends as its download ends leads, and the rule names the copy passed over and
+/// why. Otherwise: the easiest healthy copy with a verified path and no post-processing, then
+/// with a verified path, then the easiest healthy copy.
+pub(crate) fn lead_by_forecast(
+    ranked: &mut Vec<usize>,
+    healthy: &[bool],
+    ease: &[u8],
+    costs: &[crate::repaircost::CopyCost],
+    names: &[&[u8]],
+) -> String {
+    let n = healthy.len().min(costs.len());
+    let verified: Vec<bool> = (0..n).map(|i| healthy[i] && costs[i].verified()).collect();
+    // a copy that ends extracted and repaired as its download ends before one that needs
+    // post-processing work (a par2 repair or an unpack after the download)
+    let live: Vec<bool> = (0..n).map(|i| verified[i] && costs[i].post.is_none()).collect();
+    let whole_live: Vec<bool> = (0..n).map(|i| live[i] && costs[i].path == crate::repaircost::Path::Whole).collect();
+    let easiest = ranked
+        .iter()
+        .enumerate()
+        .filter(|(_, &i)| healthy.get(i).copied().unwrap_or(false))
+        .min_by_key(|(pos, &i)| (ease.get(i).copied().unwrap_or(u8::MAX), *pos))
+        .map(|(_, &i)| i)
+        .filter(|&i| i < n);
+    let lead = |ranked: &mut Vec<usize>, mask: &[bool]| crate::dupesearch_nzb::lead_easiest_healthy(ranked, mask, ease);
+    match easiest {
+        Some(e) if live[e] && costs[e].holes_covered_live() => {
+            lead(ranked, healthy);
+            if costs[e].holes == 0 {
+                "healthy, easiest to borrow into, no holes".to_string()
+            } else {
+                "healthy, easiest to borrow into, its holes covered live".to_string()
+            }
+        }
+        Some(e) if !costs[e].holes_covered_live() && whole_live.iter().any(|&v| v) => {
+            lead(ranked, &whole_live);
+            format!(
+                "healthy and no holes, ending as its download ends: {}, first by ease, has holes the forecast \
+                 does not cover live (no twin or range borrow, no live par2)",
+                String::from_utf8_lossy(names.get(e).copied().unwrap_or_default())
+            )
+        }
+        _ if live.iter().any(|&v| v) => {
+            lead(ranked, &live);
+            "healthy, a verified path with no post-processing, easiest to borrow into".to_string()
+        }
+        _ if verified.iter().any(|&v| v) => {
+            lead(ranked, &verified);
+            "healthy, a verified path (every one needs post-processing), easiest to borrow into".to_string()
+        }
+        _ => {
+            lead(ranked, healthy);
+            "no healthy copy has a verified path: healthy, easiest to borrow into".to_string()
+        }
+    }
 }
 
 /// A leader whose own probe measured at most this share alive (permille) is
@@ -8868,20 +8930,9 @@ pub unsafe fn fleet_append(
             })
             .collect();
         let costs = crate::repaircost::forecast_all(&cand_facts, &[]);
-        let verified: Vec<bool> = (0..candidates.len()).map(|i| healthy[i] && costs[i].verified()).collect();
-        // a copy that ends extracted and repaired as its download ends before one that needs
-        // post-processing work (a par2 repair or an unpack after the download)
-        let live: Vec<bool> = (0..candidates.len()).map(|i| verified[i] && costs[i].post.is_none()).collect();
-        let rule = if live.iter().any(|&v| v) {
-            crate::dupesearch_nzb::lead_easiest_healthy(&mut ranked_idx, &live, ease);
-            "healthy, a verified path with no post-processing, easiest to borrow into"
-        } else if verified.iter().any(|&v| v) {
-            crate::dupesearch_nzb::lead_easiest_healthy(&mut ranked_idx, &verified, ease);
-            "healthy, a verified path (every one needs post-processing), easiest to borrow into"
-        } else {
-            crate::dupesearch_nzb::lead_easiest_healthy(&mut ranked_idx, &healthy, ease);
-            "no healthy copy has a verified path: healthy, easiest to borrow into"
-        };
+        let names: Vec<&[u8]> = candidates.iter().map(|c| members[c.index].name.as_slice()).collect();
+        let rule = lead_by_forecast(&mut ranked_idx, &healthy, ease, &costs, &names);
+        let rule = rule.as_str();
         if let Some(&first) = ranked_idx.first() {
             let options: Vec<(Vec<u8>, crate::repaircost::CopyCost)> = ranked_idx
                 .iter()
@@ -9859,6 +9910,66 @@ mod tests {
     }
 
     use super::*;
+
+    /// The coordinator's rule, both kept: the copy easiest to borrow into leads unless the
+    /// forecast says its holes won't be covered live; then a live copy of the same tier with
+    /// no holes leads and the audit line says why.
+    #[test]
+    fn the_easiest_copy_leads_unless_its_holes_are_not_covered_live() {
+        use crate::repaircost::{CopyCost, Path, PAR2_AFTER_DOWNLOAD};
+        let c = |path: Path, holes: i64, post: Option<&'static str>| CopyCost {
+            own: 100,
+            holes,
+            repair: holes,
+            path,
+            borrow: None,
+            post,
+        };
+        let names: [&[u8]; 3] = [b"Easy", b"Stored", b"Packed"];
+        let healthy = [true, true, true];
+        let ease = [0u8, 1, 2];
+        let run = |costs: &[CopyCost]| {
+            let mut ranked = vec![2, 1, 0];
+            let rule = lead_by_forecast(&mut ranked, &healthy, &ease, costs, &names);
+            (ranked[0], rule)
+        };
+        // holes a range-lending copy covers: the easiest leads
+        let (first, rule) = run(&[c(Path::Range, 5, None), c(Path::Whole, 0, None), c(Path::Whole, 0, None)]);
+        assert_eq!((first, rule.as_str()), (0, "healthy, easiest to borrow into, its holes covered live"));
+        // no holes
+        let (first, rule) = run(&[c(Path::Whole, 0, None), c(Path::Whole, 0, None), c(Path::Range, 5, None)]);
+        assert_eq!((first, rule.as_str()), (0, "healthy, easiest to borrow into, no holes"));
+        // holes only a par2 repair after the download covers: the live copy with no holes leads
+        let (first, rule) = run(&[
+            c(Path::Par2, 5, Some(PAR2_AFTER_DOWNLOAD)),
+            c(Path::Range, 5, None),
+            c(Path::Whole, 0, None),
+        ]);
+        assert_eq!(first, 2);
+        assert!(
+            rule.contains("Easy, first by ease, has holes the forecast does not cover live"),
+            "{rule}"
+        );
+        // holes nothing covers, no copy without holes: the easiest with a live path leads
+        let (first, rule) = run(&[c(Path::Unverified, 5, None), c(Path::Range, 5, None), c(Path::Range, 9, None)]);
+        assert_eq!((first, rule.as_str()), (1, "healthy, a verified path with no post-processing, easiest to borrow into"));
+        // live par2 covers them: the easiest leads
+        let (first, _) = run(&[c(Path::Par2, 5, None), c(Path::Whole, 0, None), c(Path::Whole, 0, None)]);
+        assert_eq!(first, 0);
+        // no holes but an unpack after the download (a 7-Zip): a copy ending live leads
+        let (first, rule) = run(&[
+            c(Path::Whole, 0, Some("7-Zip unpack after the download")),
+            c(Path::Range, 5, None),
+            c(Path::Whole, 0, None),
+        ]);
+        assert_eq!((first, rule.as_str()), (1, "healthy, a verified path with no post-processing, easiest to borrow into"));
+        // only a weak copy is easier: it never leads over a healthy one
+        let weak_healthy = [false, true, true];
+        let mut ranked = vec![0, 1, 2];
+        let costs = [c(Path::Whole, 0, None), c(Path::Range, 5, None), c(Path::Whole, 0, None)];
+        lead_by_forecast(&mut ranked, &weak_healthy, &ease, &costs, &names);
+        assert_eq!(ranked[0], 1);
+    }
 
     #[test]
     fn earlier_copy_kind_only_gets_better_informed() {

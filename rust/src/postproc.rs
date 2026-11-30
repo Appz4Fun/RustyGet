@@ -6841,7 +6841,10 @@ impl NzbgetRsPostJob {
                 }
             }
 
-            let do_req_par = parcheck_enabled && req_par_check;
+            let do_req_par = parcheck_enabled
+                && req_par_check
+                && !(ns.par_status <= NzbParStatus::Skipped
+                    && crate::prepost::direct_unpack_verified_everything(host, &ns, ns.par_status));
             if do_req_par {
                 self.add_message(
                     host,

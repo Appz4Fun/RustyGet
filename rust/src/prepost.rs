@@ -578,6 +578,32 @@ fn damage_is_borrowed_volumes(
     absent_unnamed <= borrowed
 }
 
+/// Par-check would do no work for `nzb`: par2 has not run, direct unpack extracted every
+/// archive and verified each file against the archive checksums, reading what duplicates lent
+/// and any volume rebuilt ([`direct_unpack_read_all_damage`]), so par2 would only rebuild
+/// volumes nothing reads again. The par-check is skipped then, and no step requests one (soak
+/// r0070p: the par-rename step found an extracted volume missing and logged a par-check request
+/// to restore it, which the par-check stage skipped at once: no work, but a request the soak
+/// counted as post-processing). `par_status`: the status par2 is at, `None` or `Skipped` (every
+/// download entering post-processing in auto mode is `Skipped` until a par-check is requested).
+pub(crate) fn direct_unpack_verified_everything(
+    host: &crate::queuesubsys_host::QueueSubsysHost,
+    nzb: &crate::queuesubsys_host::NzbSnap,
+    par_status: NzbParStatus,
+) -> bool {
+    nzb.par_status == par_status
+        && nzb.delete_status == DeleteStatus::None
+        && host.opts().par_check == crate::queuesubsys_host::PC_AUTO
+        && nzb.direct_unpack_status == DirectUnpackStatus::Success
+        && direct_unpack_read_all_damage(
+            &host.nzb_completed_files(nzb.ptr),
+            &host.nzb_extracted_archives(nzb.ptr),
+            &nzb.dest_dir,
+            crate::postproc::dead_volumes_borrowed_count(nzb.id),
+            crate::postproc::volume_end_was_rebuilt(nzb.id) || nzb.dupe_recovered_bytes > 0,
+        )
+}
+
 /// True when par-check would only rebuild volumes that direct unpack already read borrowed,
 /// or only flag bytes put back into them: every data file that never reached the disk is one
 /// of the `borrowed` dead volumes, every damaged file on disk is an archive volume direct
@@ -2510,17 +2536,8 @@ impl NzbgetRsPrePostProcessor {
                 }
             }
 
-            if nzb.par_status == NzbParStatus::None
-                && nzb.delete_status == DeleteStatus::None
-                && opts.par_check == PC_AUTO
-                && nzb.direct_unpack_status == DirectUnpackStatus::Success
-                && direct_unpack_read_all_damage(
-                    &host.nzb_completed_files(nzb.ptr),
-                    &host.nzb_extracted_archives(nzb.ptr),
-                    &nzb.dest_dir,
-                    crate::postproc::dead_volumes_borrowed_count(nzb.id),
-                    crate::postproc::volume_end_was_rebuilt(nzb.id) || nzb.dupe_recovered_bytes > 0,
-                )
+            if nzb.par_status <= NzbParStatus::Skipped
+                && direct_unpack_verified_everything(host, &nzb, nzb.par_status)
             {
                 // Every extracted file already passed the archive checksums: par2 would only
                 // rebuild volumes nothing reads again.

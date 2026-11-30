@@ -114,7 +114,23 @@ impl CopyCost {
     pub fn verified(&self) -> bool {
         self.path.verified()
     }
+
+    /// Whether its holes are covered live, so it ends repaired as its download ends: it has
+    /// none, or a proven twin or a range-lending copy lends them (their payload map read
+    /// within the cost limit: against a failover, whose bytes the borrow saves, a map read
+    /// costs less), or par2 repairs them while downloading (`LiveParRepair`). A par2 repair
+    /// after the download, or holes nothing covers, are not.
+    pub fn holes_covered_live(&self) -> bool {
+        match self.path {
+            Path::Whole | Path::Twin | Path::Range => true,
+            Path::Par2 => self.post != Some(PAR2_AFTER_DOWNLOAD),
+            Path::Unverified | Path::Unknown => false,
+        }
+    }
 }
+
+/// [`CopyCost::post`] of a par2 repair that runs after the download.
+pub const PAR2_AFTER_DOWNLOAD: &str = "par2 repair after the download";
 
 /// A copy lends only when its probe measured at least this share alive
 /// (permille): a copy not measured, or mostly gone, is no known source.
@@ -224,7 +240,7 @@ pub fn forecast(f: &MemberFacts, lenders: Lenders) -> CopyCost {
 /// as its download ends.
 pub fn post_work_with(f: &MemberFacts, c: &CopyCost, live_par: bool, direct_unpack: bool) -> Option<&'static str> {
     if c.path == Path::Par2 && !live_par {
-        Some("par2 repair after the download")
+        Some(PAR2_AFTER_DOWNLOAD)
     } else if f.encrypted_7z {
         Some("7-Zip unpack after the download")
     } else if !direct_unpack && f.ease >= 1 {
@@ -377,9 +393,10 @@ pub fn cost_bucket(c: &CopyCost, largest: i64) -> i64 {
 }
 
 /// Whether the early primary may be this copy while its fleet is still
-/// probed: no holes, or its recovery volumes cover them, or it takes borrowed
-/// bytes by range and a copy already probed lends by range (`range_lender`).
-/// Twins are not known yet then.
+/// probed: its holes are covered live ([`CopyCost::holes_covered_live`]): none,
+/// or par2 recovers them while downloading, or it takes borrowed bytes by
+/// range and a copy already probed lends by range (`range_lender`). Twins are
+/// not known yet then.
 pub fn early_lead_verified(f: &MemberFacts, range_lender: bool) -> bool {
     forecast(
         f,
@@ -388,7 +405,7 @@ pub fn early_lead_verified(f: &MemberFacts, range_lender: bool) -> bool {
             range: range_lender,
         },
     )
-    .verified()
+    .holes_covered_live()
 }
 
 fn mb(bytes: i64) -> String {

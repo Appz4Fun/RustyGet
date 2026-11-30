@@ -462,11 +462,32 @@ for copies grouped by name (a `dupes:` key, DupeMode SCORE, DupeCheck on):
   path implies post-processing work (that par2 repair, a known 7-Zip, which
   direct unpack does not read, or any archive without `DirectUnpack`) goes
   after the copies that end live within tiers 0 and 1 (before unverified
-  ones), the first primary is a healthy verified copy with no
-  post-processing when there is one (the easiest to borrow into among
-  them), and the audit line says `implies
+  ones), and the audit line says `implies
   post-processing: <work>` for such a choice and `then <work>
-  (post-processing)` for such an option. A known 7-Zip is known only when
+  (post-processing)` for such an option. The first primary
+  (`dupesearch_coord::lead_by_forecast`) is the healthy copy easiest to
+  borrow into while the forecast covers its holes live (none, a proven twin
+  or a range-lending copy lends them, or live par2 recovers them; the
+  payload map's cost bound against a failover is the failover's bytes, which
+  the forecast does not price per donor) and it
+  ends with no post-processing work. When its holes would not be covered
+  live, a healthy copy with no holes that ends as its download ends leads,
+  and the audit line names the copy passed over: `<copy>, first by ease, has
+  holes the forecast does not cover live (no twin or range borrow, no live
+  par2)`. A copy with no holes leads then, not another copy whose holes
+  are covered: a borrow can still fail live (r0071p). Otherwise the
+  easiest healthy copy with a live path leads, then one with a verified
+  path. An early primary (while the fleet is still probed) needs its holes
+  covered live too. A byte-identical duplicate (a proven twin, or one whose
+  file stream repair already proved byte-identical) lends a damaged file
+  only from its counterpart (the file with its par2 hash, or its name): its other files
+  hold other bytes and are not probed for it (soak r0071p: a twin that lost
+  the same article had its other volumes probed, a dead first volume's lost
+  articles first, until the pass's wait ran out, and the stored alts behind
+  it were never asked; functional `twincounterpart`, Rust
+  `streamrepair::tests::a_byte_identical_duplicate_lends_only_from_its_counterpart`).
+  No step requests a par-check that would be skipped because direct unpack
+  verified every file (soak r0070p; functional `deadvolumenoparcheck`). A known 7-Zip is known only when
   it is judged unrepairable (tier 3, ordered by its own keys), so for
   failover order that shows only in the audit line; a 7-Zip not known as
   one (no password) is not seen.
@@ -1069,7 +1090,7 @@ restart: its search region).
 | Re-review nits: shared folders keep their files; UnpackPassFile counts as a password in the web UI. | Rust `fleethold::tests::shared_folders_are_found`; Playwright `fleet-downloads.js` ("next" with UnpackPassFile) |
 | F2b: a lost index par2 is salvaged from a volume's tail. | Rust `twinfields::tests::a_lost_index_is_salvaged_from_a_volume_tail`; functional `fleetsalvage` (two copies with dead indexes: twins, the same salvaged fingerprint, never dead) |
 | F11a: keyed checks compare only with keyed ones (zipfast last_volume_identity). | Rust `twinfields::tests::keyed_checks_compare_only_with_keyed`, `twinfields::tests` RAR fixtures |
-| F10: the primary is the healthy copy easiest to borrow into. | Rust `donorkind::tests::primary_ease_orders_bare_stored_compressed_encrypted`, `dupesearch_nzb::tests::the_primary_is_the_healthy_copy_easiest_to_borrow_into`; functional `fleetprimaryease`; functional `dropdune` (the Dune drop in small: stored RAR primary over a healthy header-encrypted RAR5 with the nzb password, twins, repacked and shorter copies as unverified containers, dead copies kept with their nzb, the 1080p release apart) |
+| F10: the primary is the healthy copy easiest to borrow into. | Rust `dupesearch_coord::tests::the_easiest_copy_leads_unless_its_holes_are_not_covered_live` (unless its holes are not covered live: then a live copy with no holes), `donorkind::tests::primary_ease_orders_bare_stored_compressed_encrypted`, `dupesearch_nzb::tests::the_primary_is_the_healthy_copy_easiest_to_borrow_into`; functional `fleetprimaryease`; functional `dropdune` (the Dune drop in small: stored RAR primary over a healthy header-encrypted RAR5 with the nzb password, twins, repacked and shorter copies as unverified containers, dead copies kept with their nzb, the 1080p release apart) |
 | Review 1-2: plain keys keep FAILURE; the last copy standing fails visibly. | functional `dupefailover`, `dupehopeless` (FAILURE/HEALTH again), `dropallfail` |
 | Review 3-5: strict joins, no reorder after a restart. | functional `dropjoinstrict`, `dropjoinrestart`; Rust `releasename::tests::copy_suffixes_strip_only_after_a_group_tag`; web UI `dupe-group.js` |
 | Review 6-7: the dialog honours paused, auto-category, password, DupeScore; archives are not grouped. | Playwright `drop-fleet.js` ("Add paused", "archives are not grouped"); web UI `dupe-group.js` ("only nzb-files are grouped") |

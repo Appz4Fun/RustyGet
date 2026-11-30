@@ -5370,7 +5370,7 @@ def _nested_donor(t, sub, movie, volumes):
 
 
 def _dead_volume_nested(daemon, t, tag, labels, donor_seed=None, donor_volumes=3, donor_size=None,
-                        extra_backups=()):
+                        extra_backups=(), par_index=False):
     """A plain stored rar set without par2 (articles of 20 KB, so direct rename
     hashes each volume's first article) loses three middle volumes entirely;
     its backup in history holds the same movie nested in another container (a
@@ -5380,8 +5380,8 @@ def _dead_volume_nested(daemon, t, tag, labels, donor_seed=None, donor_volumes=3
     video (of ``donor_size`` bytes, the same size by default). ``donor_volumes``: how many volumes the backup's
     outer rar has (as many as the primary's lets TwinCheck sample the two
     posts against each other). ``extra_backups``: (name, members, score,
-    params) of more backups, added to history before it. Returns (primary,
-    backup, movie)."""
+    params) of more backups, added to history before it. ``par_index``: the set
+    carries a par2 index (checksums, no recovery). Returns (primary, backup, movie)."""
     seg = 20_000
     movie = _payload(15_000_000, 23070)
     vols = generators.rar3_store_volumes_valid('movie.mkv', movie, 1_000_000)
@@ -5394,6 +5394,10 @@ def _dead_volume_nested(daemon, t, tag, labels, donor_seed=None, donor_volumes=3
         parts = (len(data) + seg - 1) // seg
         members.append((rel, name, len(data), seg,
                         set(range(1, parts + 1)) if i in dead else set()))
+    if par_index:
+        par = generators.par2_index([('Show.part%02d.rar' % (i + 1), d) for i, d in enumerate(vols)])
+        t.write_file(os.path.join('data', '%sA/Show.par2' % tag), par)
+        members.append(('%sA/Show.par2' % tag, 'Show.par2', len(par), seg, set()))
     donor_movie = movie if donor_seed is None else _payload(donor_size or len(movie), donor_seed)
     donor_members = _nested_donor(t, tag + 'B', donor_movie, donor_volumes)
     api = daemon.wait_ready()
@@ -18089,6 +18093,95 @@ def scenario_mapcostskip(daemon, t):
             'map_skipped=%d' % (h['Status'], h['ParStatus'], live, ok, len(alt), alt_served, skipped))
 
 
+def scenario_twincounterpart(daemon, t):
+    """Soak r0071p: a proven twin that lost the same article as the download
+    had its other volumes probed for the damaged one, its dead first volume's
+    lost articles first, until the pass's wait ran out; the stored alt behind
+    it was never asked and the hole went to a par2 repair after the download.
+    Production options with direct unpack: a 4-volume stored rar set of
+    movie.mkv with a par2 index (checksums, no recovery) loses one middle
+    article of its third volume. A twin in history (labelled `twin`, marked
+    dead so only stream repair reads it) lost the same article and every
+    article of its first volume; an alt in history holds the same movie in 13
+    stored rar volumes. The twin lends Rel.part03.rar only from its own
+    Rel.part03.rar: none of its other volumes is probed for it (no "Skipping
+    file Rel.part0N.rar of duplicate TwinTCP" line), the alt fills the hole
+    live, no par-check is requested and the extracted movie is byte-identical.
+    Before, the twin's Rel.part01.rar and Rel.part02.rar were probed for it."""
+    tag = 'TCP'
+    seg = 300_000
+    movie = _payload(5_000_000, 17951)
+    vols = generators.rar3_store_volumes_valid('movie.mkv', movie, 1_400_000)
+    names = ['Rel.part%02d.rar' % (i + 1) for i in range(len(vols))]
+    members = []
+    twin_members = []
+    for i, (name, data) in enumerate(zip(names, vols)):
+        t.write_file(os.path.join('data', tag + 'A', name), data)
+        members.append(('%sA/%s' % (tag, name), name, len(data), seg, {3} if i == 2 else set()))
+        parts = (len(data) + seg - 1) // seg
+        t.write_file(os.path.join('data', tag + 'T', name), data)
+        twin_members.append(('%sT/%s' % (tag, name), name, len(data), seg,
+                             set(range(1, parts + 1)) if i == 0 else ({3} if i == 2 else set())))
+    par = generators.par2_index(list(zip(names, vols)))
+    for sub, lst in ((tag + 'A', members), (tag + 'T', twin_members)):
+        t.write_file(os.path.join('data', sub, 'Rel.par2'), par)
+        lst.append(('%s/Rel.par2' % sub, 'Rel.par2', len(par), seg, set()))
+    alt = generators.rar3_store_volumes_valid('movie.mkv', movie, 400_000)
+    alt_members = []
+    for i, data in enumerate(alt):
+        rel = '%sB/v%d' % (tag, i)
+        t.write_file(os.path.join('data', rel), data)
+        alt_members.append((rel, 'Other.part%02d.rar' % (i + 1), len(data), 100_000, set()))
+    api = daemon.wait_ready()
+    _ds_append(api, 'Alt' + tag, build_multi_nzb(alt_members), tag + '-key', 40,
+               params=[{'Name': 'DupeAlive', 'Value': '0'}])
+    _ds_append(api, 'Twin' + tag, build_multi_nzb(twin_members), tag + '-key', 50,
+               params=[{'Name': 'DupeAlive', 'Value': '0'}, {'Name': 'DupeKind', 'Value': 'twin'}])
+    daemon.append(api, 'Rel' + tag, build_multi_nzb(members), False, tag + '-key', 100)
+    h = daemon.wait_history(api, 'Rel' + tag, timeout=300)
+    time.sleep(2)
+    ok = _verify_output(t, movie, '.mkv', dirs=(('main', 'dst'), ('main', 'inter')))
+    others = sum(_grep_log(t, 'Skipping file Rel.part%02d.rar of duplicate Twin%s for' % (i + 1, tag))
+                 for i in range(len(vols)) if i != 2)
+    requested = _grep_log(t, 'Requesting par-check/repair for Rel' + tag)
+    repaired = _grep_log(t, 'Repairing ')
+    lent = _grep_log(t, 'from duplicate Alt' + tag)
+    verifying = _grep_log(t, 'Verifying file ')
+    # (on main the twin's Rel.part01.rar and Rel.part02.rar were probed: other_twin_files_probed=2)
+    good = (ok and h['Status'].startswith('SUCCESS') and others == 0 and requested == 0 and repaired == 0 and
+            lent >= 1 and verifying == 0)
+    return ('twincounterpart', good, 'status=%s par=%s extracted_ok=%s other_twin_files_probed=%d '
+            'parcheck_requested=%d par_repairing=%d par_verifying=%d alt_lent_logs=%d' % (
+                h['Status'], h['ParStatus'], ok, others, requested, repaired, verifying, lent))
+
+
+def scenario_deadvolumenoparcheck(daemon, t):
+    """Soak r0070p: direct unpack extracted every volume, a dead one read as
+    borrowed, and verified each file against the archive checksums; the
+    par-rename step then found the dead volume missing on disk and logged
+    "Requesting par-check/repair ... to restore missing files", which the
+    par-check stage skipped at once ("direct unpack verified every file"): no
+    work, but a request for post-processing work. deadvolumetwolenders'
+    primary with a par2 index, its backup labelled the same video: no
+    par-check is requested, the par-check is skipped as verified, and the
+    extracted movie is byte-identical."""
+    hp, hb, movie = _dead_volume_nested(
+        daemon, t, 'dnp', [('DupeCopyKind', 'unknown'), ('DupeVideo', 'same')], par_index=True)
+    du_ok = _grep_log(t, 'Direct unpack for Primary successful')
+    requested = _grep_log(t, 'Requesting par-check/repair for Primary')
+    skipped = _grep_log(t, 'Skipping par-check for Primary: direct unpack verified every file')
+    verifying = _grep_log(t, 'Verifying file ')
+    # the par-rename step did find the dead volumes missing on disk (what it used to request a par-check for)
+    missing = _grep_log(t, 'File Show.part07.rar is missing')
+    integ = _verify_output(t, movie, '.mkv', dirs=(('main', 'dst'), ('main', 'inter')))
+    ok = (hp['Status'].startswith('SUCCESS') and hp['ParStatus'] == 'SUCCESS' and du_ok == 1 and integ and
+          requested == 0 and skipped >= 1 and verifying == 0 and missing >= 1)
+    return ('deadvolumenoparcheck', ok,
+            'status=%s par=%s backup=%s du_ok=%d parcheck_requested=%d parcheck_skipped=%d verifying=%d '
+            'missing_found=%d extracted_ok=%s' % (hp['Status'], hp['ParStatus'], hb['Status'], du_ok, requested,
+                                                 skipped, verifying, missing, integ))
+
+
 def scenario_fleetprimaryfirst(daemon, t):
     """F2c (6790, 2026-11-25): a fleet's primary downloads before every other
     queued item, whatever their priorities. The released primary used to keep
@@ -19713,6 +19806,8 @@ SCENARIOS = {
     'rar4lzdirect': scenario_rar4lzdirect,
     'skipholepar': scenario_skipholepar,
     'mapcostskip': scenario_mapcostskip,
+    'twincounterpart': scenario_twincounterpart,
+    'deadvolumenoparcheck': scenario_deadvolumenoparcheck,
     'wholefileonly': scenario_wholefileonly,
     'wholefilewrongdonor': scenario_wholefilewrongdonor,
     'wholefilenofirst': scenario_wholefilenofirst,
@@ -20328,6 +20423,8 @@ SCENARIO_OPTIONS = {
     'deadlastvolume': PROD_OPTIONS + ['DownloadRate=1000'],
     'skipholepar': PROD_OPTIONS + ['DownloadRate=1500'],
     'mapcostskip': PROD_OPTIONS + ['DownloadRate=1500', 'LiveParRepair=yes', 'ArticleCache=256', 'DirectWrite=yes'],
+    'twincounterpart': PROD_OPTIONS + ['DownloadRate=1500'],
+    'deadvolumenoparcheck': PROD_OPTIONS + ['DownloadRate=1000'],
     'persistdeadprimary': PROD_OPTIONS + ['DownloadRate=1500'],
     'persistrestart': PROD_OPTIONS + ['DownloadRate=1500'],
     'persistrestartdamaged': PROD_OPTIONS + ['DownloadRate=1500'],

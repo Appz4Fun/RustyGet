@@ -2785,6 +2785,46 @@ pub fn select_whole_file_donor(
     -1
 }
 
+/// The one file of a byte-identical duplicate (a proven twin: the same par2 file list, or one
+/// whose file was already proven byte-identical) that holds `target_filename`'s bytes: the only
+/// non-par2 file with its par2 16 KB hash, else the only one of its name. A twin is the same
+/// files under the same names, so its other files hold other bytes and are not probed (soak
+/// r0071p: a twin that lost the same article of part12.rar had every other volume probed for it,
+/// part01.rar's lost articles first, until the pass's wait ran out; the stored alts behind it
+/// were never asked and the hole went to a par2 repair after the download). None when no file
+/// is singled out (names that say nothing and no hash), so the twin is probed as before.
+pub fn byte_identical_counterpart(
+    target_filename: &[u8],
+    target_steps_hash: u64,
+    donor_filenames: &[&[u8]],
+    donor_is_par: &[u8],
+    donor_steps_hashes: &[u64],
+) -> Option<usize> {
+    let n = donor_filenames.len().min(donor_is_par.len()).min(donor_steps_hashes.len());
+    let pool = (0..n).filter(|&i| donor_is_par[i] == 0 && !ends_with_par2_ci(donor_filenames[i]));
+    let unique = |pred: &dyn Fn(usize) -> bool| -> Option<usize> {
+        let mut found = None;
+        for idx in pool.clone() {
+            if pred(idx) {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some(idx);
+            }
+        }
+        found
+    };
+    if target_steps_hash != 0 {
+        if let Some(idx) = unique(&|i| donor_steps_hashes[i] == target_steps_hash) {
+            return Some(idx);
+        }
+    }
+    if target_filename.is_empty() {
+        return None;
+    }
+    unique(&|i| locale_casecmp(donor_filenames[i], target_filename) == std::cmp::Ordering::Equal)
+}
+
 /// `DupeStreamRepair::SelectDonorCandidates`: returns ordered candidate donor indices.
 #[allow(clippy::too_many_arguments)]
 pub fn select_donor_candidates(
@@ -15456,6 +15496,26 @@ fn repair_file_with_context(
             donor_steps_hashes,
         )
     };
+    // A byte-identical duplicate lends a damaged file only from its counterpart.
+    let candidates = match (!cap_on_other_size)
+        .then(|| {
+            let target = &targets[target_idx];
+            byte_identical_counterpart(
+                base_file_name(&target.filename),
+                target.steps_hash,
+                donor_file_names,
+                donor_file_is_par,
+                donor_steps_hashes,
+            )
+        })
+        .flatten()
+    {
+        Some(counterpart) => candidates
+            .into_iter()
+            .filter(|&c| c as usize == counterpart)
+            .collect(),
+        None => candidates,
+    };
 
     let mut patched = false;
     let mut spent_fetches = false;
@@ -21471,6 +21531,25 @@ mod tests {
             probes.push(candidates[candidates.len() * (2 * k + 1) / (2 * wanted)]);
         }
         probes
+    }
+
+    #[test]
+    fn a_byte_identical_duplicate_lends_only_from_its_counterpart() {
+        let names: [&[u8]; 4] = [b"Rel.part01.rar", b"Rel.part02.rar", b"Rel.part03.rar", b"Rel.par2"];
+        let is_par = [0u8, 0, 0, 1];
+        // by name when no hash is known
+        assert_eq!(byte_identical_counterpart(b"rel.PART02.rar", 0, &names, &is_par, &[0; 4]), Some(1));
+        // by the par2 16 KB hash first, whatever the name says (an obfuscated twin)
+        let hashes = [11u64, 22, 33, 33];
+        assert_eq!(byte_identical_counterpart(b"x7f3a9", 22, &names, &is_par, &hashes), Some(1));
+        assert_eq!(byte_identical_counterpart(b"Rel.part01.rar", 33, &names, &is_par, &hashes), Some(2));
+        // nothing singled out: no file of the name and an unknown hash, or a hash two files share
+        assert_eq!(byte_identical_counterpart(b"x7f3a9", 44, &names, &is_par, &hashes), None);
+        let shared = [5u64, 5, 7, 0];
+        assert_eq!(byte_identical_counterpart(b"x7f3a9", 5, &names, &is_par, &shared), None);
+        assert_eq!(byte_identical_counterpart(b"Rel.part03.rar", 5, &names, &is_par, &shared), Some(2));
+        // a par2 file is never the counterpart
+        assert_eq!(byte_identical_counterpart(b"Rel.par2", 0, &names, &is_par, &[0; 4]), None);
     }
 
     /// Full pure-Rust port of `tests/queue/DupeStreamRepair.cpp` (all `BOOST_AUTO_TEST_CASE` tests).

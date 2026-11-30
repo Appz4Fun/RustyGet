@@ -194,6 +194,40 @@ fn repeats_recent_dead_volume_line(key: i32, text: &[u8]) -> bool {
 }
 
 /// True when DirectUnpack is on: only direct unpack reads a rebuilt dead volume.
+/// The files the par2 index in `dest_dir` describes, with their exact lengths: the smallest
+/// `.par2` file there (the index, read for its descriptions only), none when there is none or
+/// it cannot be read. Live, a queued split volume none of whose articles arrived yet takes
+/// its exact size from it.
+fn par2_file_lengths(dest_dir: &[u8]) -> Vec<(Vec<u8>, i64)> {
+    // an index holds descriptions and checksums only: a larger file is a recovery volume
+    const MAX_INDEX: u64 = 16 * 1024 * 1024;
+    let Ok(entries) = std::fs::read_dir(crate::fsops::path(dest_dir)) else {
+        return Vec::new();
+    };
+    let index = entries
+        .filter_map(Result::ok)
+        .filter(|e| {
+            let name = e.file_name();
+            let name = name.as_encoded_bytes();
+            name.len() > 5 && name[name.len() - 5..].eq_ignore_ascii_case(b".par2")
+        })
+        .filter_map(|e| {
+            let meta = e.metadata().ok()?;
+            (meta.is_file() && meta.len() > 0 && meta.len() <= MAX_INDEX).then(|| (meta.len(), e.path()))
+        })
+        .min();
+    let Some((_, path)) = index else {
+        return Vec::new();
+    };
+    let Ok(set) = par_rs::packet::load_par2_file(&path, par_rs::packet::ScanOptions::METADATA) else {
+        return Vec::new();
+    };
+    set.file_descs
+        .values()
+        .filter_map(|d| Some((d.local_name().into_bytes(), i64::try_from(d.file_length).ok()?)))
+        .collect()
+}
+
 fn direct_unpack_on() -> bool {
     crate::options::active_options().is_some_and(|o| o.scalars().direct_unpack != 0)
 }
@@ -1751,7 +1785,7 @@ impl NzbgetRsStreamRepairCtrl {
         // else their listed one): a volume's rank among the finished files alone is not its
         // rank in the post, so a twin under other names would be probed file by file.
         let queued = self.queued_data_files(q);
-        for (name, size) in &queued {
+        for (name, size, _) in &queued {
             if !member_names.iter().any(|m| m == name) {
                 sizes.push(*size);
                 name_refs.push(name.as_slice());
@@ -1770,8 +1804,9 @@ impl NzbgetRsStreamRepairCtrl {
     }
 
     /// The download's data files still in the queue, with their decoded size (their listed
-    /// size before an article arrived); none after the download (all files finished).
-    fn queued_data_files(&self, q: JobQueue<'_>) -> Vec<(Vec<u8>, i64)> {
+    /// size before an article arrived) and whether that size is exact (an arrived article's
+    /// yEnc header); none after the download (all files finished).
+    fn queued_data_files(&self, q: JobQueue<'_>) -> Vec<(Vec<u8>, i64, bool)> {
         if !self.live_mode {
             return Vec::new();
         }
@@ -1785,8 +1820,9 @@ impl NzbgetRsStreamRepairCtrl {
                 .map(|i| host.file_snap(host.nzb_file_at(nzb, i)))
                 .filter(|f| !f.ptr.is_none() && !f.par_file && !f.deleted)
                 .map(|f| {
-                    let size = if f.decoded_file_size > 0 { f.decoded_file_size } else { f.size };
-                    (cstr::until_nul(&f.filename).to_vec(), size)
+                    let exact = f.decoded_file_size > 0;
+                    let size = if exact { f.decoded_file_size } else { f.size };
+                    (cstr::until_nul(&f.filename).to_vec(), size, exact)
                 })
                 .collect()
         })
@@ -2699,7 +2735,24 @@ impl NzbgetRsStreamRepairCtrl {
             materialize,
             live: self.live_mode,
         };
-        let Some(mut session) = CrossPackRepairSession::new_with_dead(
+        // The queued data files with their exact sizes where known: an arrived article's yEnc
+        // header, else the par2 index on disk (a split's queued volumes then map with it).
+        let queued = self.queued_data_files(q);
+        let queued_names: Vec<Vec<u8>> = queued.iter().map(|(n, _, _)| n.clone()).collect();
+        let par2_sizes =
+            if queued.iter().any(|(_, _, exact)| !exact) { par2_file_lengths(dest_dir) } else { Vec::new() };
+        let queued_sizes: Vec<(Vec<u8>, Option<i64>)> = queued
+            .into_iter()
+            .map(|(name, size, exact)| {
+                let size = if exact {
+                    Some(size)
+                } else {
+                    par2_sizes.iter().find(|(n, _)| n.eq_ignore_ascii_case(&name)).map(|&(_, len)| len)
+                };
+                (name, size)
+            })
+            .collect();
+        let Some(mut session) = CrossPackRepairSession::new_with_queued(
             dest_dir,
             &member_name_refs,
             &target_inputs,
@@ -2709,12 +2762,13 @@ impl NzbgetRsStreamRepairCtrl {
             &mut emit_msg,
             rar_vol_ref,
             dead_context,
+            &queued_sizes,
         ) else {
             return None;
         };
-        // Live: a split whose other volumes are still downloading has no video size yet.
-        let queued: Vec<Vec<u8>> = self.queued_data_files(q).into_iter().map(|(n, _)| n).collect();
-        session.set_queued_members(&queued, &mut emit_msg);
+        // Live: a split whose other volumes are still downloading has no video size yet,
+        // unless each of them has its exact size (they joined its set above).
+        session.set_queued_members(&queued_names, &mut emit_msg);
         session.set_whole_proof(splice);
         // Every file arrived: a held copy whose decoder cannot restart is decompressed in this
         // live pass rather than after the download (zero post-processing work).

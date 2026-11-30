@@ -4752,6 +4752,10 @@ impl crate::rarreader::Source for ContentSourceRarAdapter<'_> {
 pub struct SetMember {
     pub name: Vec<u8>,
     pub size: i64,
+    /// A volume still queued for download, of exact size `size` (see
+    /// [`CrossPackRepairSession::new_with_queued`]): not on disk under its name yet, every byte
+    /// of it a hole, never read or written.
+    pub queued: bool,
 }
 
 impl SetMember {
@@ -4759,7 +4763,13 @@ impl SetMember {
         Self {
             name: name.as_ref().to_vec(),
             size,
+            queued: false,
         }
+    }
+
+    /// A volume still queued for download whose exact size is known.
+    pub fn queued(name: impl AsRef<[u8]>, size: i64) -> Self {
+        Self { queued: true, ..Self::new(name, size) }
     }
 }
 
@@ -9053,14 +9063,15 @@ impl ContentMapper {
 
 /// Read-only on-disk `ContentSource` (`DiskContentSource` in `ContentMap.h`).
 pub struct DiskContentSource {
-    file: std::cell::RefCell<std::fs::File>,
+    /// None: a queued volume ([`SetMember::queued`]), its size known and nothing of it readable.
+    file: Option<std::cell::RefCell<std::fs::File>>,
     size: i64,
 }
 
 impl DiskContentSource {
     pub fn new(file: std::fs::File, size: i64) -> Self {
         Self {
-            file: std::cell::RefCell::new(file),
+            file: Some(std::cell::RefCell::new(file)),
             size,
         }
     }
@@ -9077,7 +9088,8 @@ impl ContentSource for DiskContentSource {
         if offset > self.size || size > self.size - offset {
             return Err(ReadError::OutOfRange);
         }
-        read_exact_at(&mut self.file.borrow_mut(), start, buf).map_err(|_| ReadError::Io)
+        let file = self.file.as_ref().ok_or(ReadError::Unavailable)?;
+        read_exact_at(&mut file.borrow_mut(), start, buf).map_err(|_| ReadError::Io)
     }
 }
 
@@ -9163,6 +9175,10 @@ impl ContentSourceSet for DiskSourceSet<'_> {
                 std::path::MAIN_SEPARATOR as u8,
                 &member.name,
             );
+            if member.queued {
+                // not on disk under its name until it is downloaded: its size only
+                return (member.size > 0).then_some(DiskContentSource { file: None, size: member.size });
+            }
             let size = file_size_bytes(&path_bytes).max(member.size);
             if size <= 0 {
                 return None;
@@ -9272,7 +9288,7 @@ impl DiskTargetFileSet {
     ) -> Option<&mut std::fs::File> {
         if !self.files.contains_key(&member_index) {
             let opened = if member_index >= 0 {
-                members.get(member_index as usize).and_then(|member| {
+                members.get(member_index as usize).filter(|m| !m.queued).and_then(|member| {
                     let path_bytes = crate::artwritercore::article_writer_format_dest_file_path(
                         &self.dest_dir,
                         std::path::MAIN_SEPARATOR as u8,
@@ -10196,6 +10212,82 @@ fn presize_dead_split_pieces(
         emit_msg(TargetMessageKind::Info, &msg);
     }
     made_files
+}
+
+/// Adds the queued volumes of a plain byte split of the download (`movie.mkv.004`, still
+/// downloading) to its set as hole-only members of their exact sizes ([`SetMember::queued`]),
+/// so the split maps its whole video: a duplicate's video of the same size matches it and
+/// lends into the volumes on disk while the others download (soak r0072p: while any volume was
+/// queued the set waited for its size, the backup was never asked to lend, the 60 s keep ran
+/// out and the failover fetched the release again from its first byte, 47.5 MB). Nothing is
+/// written into a queued volume: it has no repair target, and once downloaded a later pass
+/// borrows its holes. Only when every queued volume of the split has an exact size and the
+/// volumes number from 1 with none missing; otherwise the set waits as before
+/// ([`CrossPackRepairSession::set_queued_members`]). Not for a split 7-Zip, whose map reads
+/// headers in its last volume.
+fn add_queued_split_pieces(
+    set_members: &mut Vec<SetMember>,
+    member_holes: &mut Vec<Vec<NzbgetRsByteRange>>,
+    member_targets: &mut Vec<i32>,
+    queued: &[(Vec<u8>, Option<i64>)],
+    emit_msg: &mut dyn FnMut(TargetMessageKind, &[u8]),
+) {
+    let mut stems: Vec<Vec<u8>> = Vec::new();
+    // (only a split whose volumes on disk have holes: one with none has nothing to repair yet)
+    for (m, holes) in set_members.iter().zip(member_holes.iter()) {
+        if let Some((stem, _, false)) = split_piece_number(&m.name).filter(|_| !holes.is_empty()) {
+            if !stems.iter().any(|s| s.eq_ignore_ascii_case(stem)) {
+                stems.push(stem.to_vec());
+            }
+        }
+    }
+    for stem in stems {
+        // this split's volume number of `name`
+        let number_of = |name: &[u8]| -> Option<u32> {
+            split_piece_number(name)
+                .filter(|&(s, _, seven_zip)| !seven_zip && s.eq_ignore_ascii_case(&stem))
+                .map(|(_, n, _)| n)
+        };
+        let mut numbers: Vec<u32> = set_members.iter().filter_map(|m| number_of(&m.name)).collect();
+        let mut adds: Vec<(Vec<u8>, i64)> = Vec::new();
+        let mut unknown = false;
+        for (name, size) in queued {
+            let Some(n) = number_of(name) else {
+                continue;
+            };
+            if set_members.iter().any(|m| m.name.eq_ignore_ascii_case(name)) || numbers.contains(&n) {
+                continue;
+            }
+            match size {
+                Some(size) if *size > 0 => {
+                    numbers.push(n);
+                    adds.push((name.clone(), *size));
+                }
+                _ => unknown = true,
+            }
+        }
+        numbers.sort_unstable();
+        let complete = numbers.iter().enumerate().all(|(i, &n)| n as usize == i + 1);
+        if adds.is_empty() || unknown || !complete {
+            continue;
+        }
+        let bytes: i64 = adds.iter().map(|(_, size)| size).sum();
+        for (name, size) in &adds {
+            set_members.push(SetMember::queued(name, *size));
+            member_holes.push(vec![NzbgetRsByteRange { offset: 0, size: *size }]);
+            member_targets.push(-1);
+        }
+        let mut msg = b"Split ".to_vec();
+        msg.extend_from_slice(&stem);
+        msg.extend_from_slice(
+            format!(
+                ": {} volume(s) still queued mapped by their exact sizes ({bytes} bytes), so its video's size is known",
+                adds.len()
+            )
+            .as_bytes(),
+        );
+        emit_msg(TargetMessageKind::Info, &msg);
+    }
 }
 
 /// Finds whole dead volumes of stored RAR sets, plans where their inner bytes belong (see
@@ -11436,6 +11528,40 @@ impl CrossPackRepairSession {
         >,
         dead_context: DeadVolumeContext,
     ) -> Option<Self> {
+        Self::new_with_queued(
+            dest_dir,
+            member_names,
+            targets,
+            target_password,
+            tls_enabled,
+            aborted_cb,
+            emit_msg,
+            rar_volume_cb,
+            dead_context,
+            &[],
+        )
+    }
+
+    /// [`Self::new_with_dead`] told which data files are still queued, each with its exact size
+    /// when one is known (an arrived article's yEnc header, or the par2 index): the queued
+    /// volumes of a plain split on disk join its set as hole-only members, so its video has its
+    /// whole size and a duplicate lends past the frontier while they are still downloading (see
+    /// [`add_queued_split_pieces`]).
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_queued(
+        dest_dir: &[u8],
+        member_names: &[&[u8]],
+        targets: &[CrossPackTargetInput],
+        target_password: Option<&[u8]>,
+        tls_enabled: bool,
+        aborted_cb: Option<&dyn Fn() -> bool>,
+        emit_msg: &mut dyn FnMut(TargetMessageKind, &[u8]),
+        rar_volume_cb: Option<
+            &dyn Fn(&[u8], &crate::rarreader::Volume, &[crate::rarreader::RarFile]),
+        >,
+        dead_context: DeadVolumeContext,
+        queued: &[(Vec<u8>, Option<i64>)],
+    ) -> Option<Self> {
         let mut set_members = Vec::with_capacity(member_names.len());
         let mut member_holes = Vec::with_capacity(member_names.len());
         let mut member_targets = vec![-1i32; member_names.len()];
@@ -11461,6 +11587,7 @@ impl CrossPackRepairSession {
             set_members.push(SetMember::new(member_name, size));
             member_holes.push(holes_i);
         }
+        add_queued_split_pieces(&mut set_members, &mut member_holes, &mut member_targets, queued, emit_msg);
         let mut target_holes = target_holes;
         let presized = presize_dead_split_pieces(
             dest_dir,
@@ -23757,6 +23884,86 @@ mod dead_volume_fill_tests {
         forget_donor_maps(-7101);
         forget_donor_maps(-7102);
         assert_eq!(remembered_lzma2_refusal(&key, 1000), None);
+    }
+
+    /// Soak r0072p: a split whose later volumes are still queued, each of known exact size,
+    /// maps its whole video, settles and borrows its frontier volume's lost tail from a copy
+    /// of the same video; the queued volumes get no file. One queued volume of unknown size
+    /// leaves the set waiting as before.
+    #[test]
+    fn a_split_with_queued_volumes_of_known_size_lends_past_the_frontier() {
+        let root = std::env::temp_dir().join(format!("rg-splitqueued-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let video: Vec<u8> = (0..400_000u64).map(|i| (i.wrapping_mul(2654435761) >> 11) as u8).collect();
+        let piece = 110_000usize;
+        let name = |i: usize| format!("movie.mkv.{:03}", i + 1);
+        let run = |sizes: &[Option<i64>]| -> (Vec<u8>, Vec<String>, bool) {
+            let dl = root.join(format!("dl{}", sizes.iter().filter(|s| s.is_none()).count()));
+            std::fs::create_dir_all(&dl).unwrap();
+            // .001 whole, .002 died at its middle (its tail a hole), .003 and .004 still queued
+            std::fs::write(dl.join(name(0)), &video[..piece]).unwrap();
+            let mut second = video[piece..2 * piece].to_vec();
+            second[55_000..].fill(0);
+            std::fs::write(dl.join(name(1)), &second).unwrap();
+            let dest = crate::fsops::path_to_bytes(&dl).to_vec();
+            let names: Vec<Vec<u8>> = (0..2).map(|i| name(i).into_bytes()).collect();
+            let name_refs: Vec<&[u8]> = names.iter().map(|n| n.as_slice()).collect();
+            let targets = vec![CrossPackTargetInput {
+                filename: name(1).into_bytes(),
+                decoded_file_size: piece as i64,
+                encoded_size: piece as i64,
+                patch_eligible: true,
+                holes: vec![NzbgetRsByteRange { offset: 55_000, size: (piece - 55_000) as i64 }],
+                all_articles_failed: false,
+            }];
+            let queued: Vec<(Vec<u8>, Option<i64>)> =
+                (2..4).zip(sizes).map(|(i, &size)| (name(i).into_bytes(), size)).collect();
+            let queued_names: Vec<Vec<u8>> = queued.iter().map(|(n, _)| n.clone()).collect();
+            let mut msgs = Vec::new();
+            let mut emit = |_: TargetMessageKind, m: &[u8]| msgs.push(String::from_utf8_lossy(m).into_owned());
+            let mut session = CrossPackRepairSession::new_with_queued(
+                &dest,
+                &name_refs,
+                &targets,
+                None,
+                true,
+                None,
+                &mut emit,
+                None,
+                DeadVolumeContext { pending_data_files: Some(2), nzb_id: None, materialize: false, live: true },
+                &queued,
+            )
+            .expect("the split maps");
+            session.set_queued_members(&queued_names, &mut emit);
+            let patchable = session.has_patchable_holes();
+            let mut env = BareDonor { bytes: video.clone(), messages: Vec::new() };
+            if patchable {
+                session.process_donor(
+                    b"",
+                    b"Movie.Alt",
+                    b"",
+                    &[b"movie.mkv"],
+                    &[video.len() as i64],
+                    &[vec![video.len() as i32]],
+                    false,
+                    &mut env,
+                );
+            }
+            msgs.extend(env.messages);
+            assert!(!dl.join(name(2)).exists() && !dl.join(name(3)).exists(), "no file for a queued volume");
+            (std::fs::read(dl.join(name(1))).unwrap(), msgs, patchable)
+        };
+        let rest = (video.len() - 3 * piece) as i64;
+        let (second, msgs, patchable) = run(&[Some(piece as i64), Some(rest)]);
+        assert!(patchable, "{msgs:?}");
+        assert_eq!(second, video[piece..2 * piece], "the frontier volume's tail lent: {msgs:?}");
+        assert!(msgs.iter().any(|m| m.contains("2 volume(s) still queued mapped by their exact sizes")), "{msgs:?}");
+        assert!(!msgs.iter().any(|m| m.contains("waits for the volumes still downloading")), "{msgs:?}");
+        let (second, msgs, patchable) = run(&[Some(piece as i64), None]);
+        assert!(!patchable, "{msgs:?}");
+        assert_ne!(second, video[piece..2 * piece]);
+        assert!(msgs.iter().any(|m| m.contains("waits for the volumes still downloading")), "{msgs:?}");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

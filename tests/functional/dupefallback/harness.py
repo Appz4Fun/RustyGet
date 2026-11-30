@@ -5205,6 +5205,33 @@ def scenario_prodwholefile(daemon, t):
                not no_par_repair, ok))
 
 
+def scenario_prodwholefileearly(daemon, t):
+    """prodwholefile with the loaded-host order forced (soak 20261129T235827Z):
+    the last volume comes 3 s late, so direct unpack reaches the dead volume
+    and waits for its repair before the download ends, and its live borrow
+    takes the lost volume at the end of the download, ahead of post-processing
+    (which proves the repost byte-identical on an intact volume and recreates
+    the lost one whole). The borrow maps movie.mkv's bytes from the repost
+    (cross-packing) and nothing is recreated. Its network cost stays about the
+    recreation's: 1,936,000 B for the recreation (proof probes plus the
+    volume's 8 articles) against 1,872,000 B for the borrow, measured
+    2026-11-30 (its 13 "articles fetched" count 3 taken from the
+    fetched-article store). Bound: the recreation's cost plus one donor
+    article (200,000 B), 2,150,000 B."""
+    h, ok = _prod_wholefile(daemon, t, 'PE', {2: set(range(1, 7))})
+    log = t.read_file('nzbget.log').decode(errors='replace')
+    recreated = log.count('Recreating Rel.7z.003')
+    lent_live = (log.count('Lost volume Rel.7z.003 of a split taken as long as its first') == 1
+                 and len(re.findall(r'Recovered [0-9.]+ MB \(\d+ donor article\(s\)\) of movie\.mkv from duplicate DonPE \(cross-packing\)', log)) == 1)
+    fetched = int(_params(h).get('DupeBorrowFetched', '0') or 0)
+    no_par_repair = log.count('Repair not needed for RelPE') == 1 and 'Successfully repaired RelPE' not in log
+    good = (ok and h['Status'].startswith('SUCCESS') and recreated == 0 and lent_live
+            and 0 < fetched <= 2_150_000 and no_par_repair)
+    return ('prodwholefileearly', good,
+            'status=%s recreated_logs=%d lent_to_direct_unpack=%s DupeBorrowFetched=%d par_repaired=%s extracted_ok=%s'
+            % (h['Status'], recreated, lent_live, fetched, not no_par_repair, ok))
+
+
 def scenario_prodstream(daemon, t):
     """Stream repair under the production option set: two volumes with holes
     (one at its start, one in the middle), the byte-identical repost in
@@ -19248,6 +19275,7 @@ SCENARIOS = {
     'xpackbare_nodirect': scenario_xpackbare,
     'streamretry_nodirect': scenario_streamretry,
     'prodwholefile': scenario_prodwholefile,
+    'prodwholefileearly': scenario_prodwholefileearly,
     'prodstream': scenario_prodstream,
     'prodrarwhole': scenario_prodrarwhole,
     'prodrarstream': scenario_prodrarstream,
@@ -19835,6 +19863,7 @@ SCENARIO_OPTIONS = {
     'xpackbare_nodirect': ['DupeArticleFallback=stream', 'ParCheck=auto', 'DirectWrite=no'],
     'streamretry_nodirect': ['DupeArticleFallback=stream', 'ParCheck=auto', 'DirectWrite=no'],
     'prodwholefile': PROD_OPTIONS,
+    'prodwholefileearly': PROD_OPTIONS,
     'prodstream': PROD_OPTIONS,
     'prodrarwhole': PROD_OPTIONS,
     'prodrarstream': PROD_OPTIONS,
@@ -20004,7 +20033,7 @@ _SR_SR2_LAST_HOLD = threading.Event()
 
 # scenarios with a DelayingNntpProxy in front of Server1: [(message-id marker, delay in s
 # or a threading.Event that holds the request until it is set)]
-SCENARIO_DELAY_PROXY = {'keepnolender': [(b'knlA/Show.part%02d' % n, 1.0) for n in range(7, 20)], 'fleetbigqueue': [(b'-0-', 600.0)], 'dupausedunpack': [(b'dpuA/testfile3.part03', 200.0)], 'dupausedlive': [(b'dplA/testfile3.part03', 900.0)], 'slotpreemptpaused': [(b'sppA/v07', 900.0)], 'slotfinishedlive': [(b'sflA/v29', 900.0)], 'failcont_alt25busy': [(b'fcBlk/Blk.part03.rar?2=', 900.0)], 'livestraggler': LIVE_STRAGGLERS, 'lightburst': [(b'lbLoad', 0.25)], 'clientthreads': [(b'ctA/', 3.0)], 'xdecomp_slow': [(b'xdzB/', 0.7)], 'damagedfilestate': [(b'?6=500000:', 20.0, True)], 'articledecoyparrestart': [(b'?9=4000000:', 15.0, True), (b'?10=4500000:', 15.0, True)], 'directrenamesubdir': [(b'drA/obf', 0.4)], 'directrenamesubdirjoin': [(b'drA/obf', 0.4)], 'slowprobe': [(b'STAT ', 5.0), (b'spA/', 0.2)],
+SCENARIO_DELAY_PROXY = {'prodwholefileearly': [(b'PEA/v3', 3.0)], 'keepnolender': [(b'knlA/Show.part%02d' % n, 1.0) for n in range(7, 20)], 'fleetbigqueue': [(b'-0-', 600.0)], 'dupausedunpack': [(b'dpuA/testfile3.part03', 200.0)], 'dupausedlive': [(b'dplA/testfile3.part03', 900.0)], 'slotpreemptpaused': [(b'sppA/v07', 900.0)], 'slotfinishedlive': [(b'sflA/v29', 900.0)], 'failcont_alt25busy': [(b'fcBlk/Blk.part03.rar?2=', 900.0)], 'livestraggler': LIVE_STRAGGLERS, 'lightburst': [(b'lbLoad', 0.25)], 'clientthreads': [(b'ctA/', 3.0)], 'xdecomp_slow': [(b'xdzB/', 0.7)], 'damagedfilestate': [(b'?6=500000:', 20.0, True)], 'articledecoyparrestart': [(b'?9=4000000:', 15.0, True), (b'?10=4500000:', 15.0, True)], 'directrenamesubdir': [(b'drA/obf', 0.4)], 'directrenamesubdirjoin': [(b'drA/obf', 0.4)], 'slowprobe': [(b'STAT ', 5.0), (b'spA/', 0.2)],
                         'directunpackkeep': [(b'rel.part03', 2.0)],
                         'directunpackkeepnointer': [(b'rel.part03', 2.0)],
                         'truncatedstate': [(b'tsA/', 0.5)],

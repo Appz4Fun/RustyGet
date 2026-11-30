@@ -14886,6 +14886,46 @@ def scenario_lost7zendsplit(daemon, t):
     return _lost_7z_end(daemon, t, 'lost7zendsplit', 'split')
 
 
+def scenario_nested7zdeadouter(daemon, t):
+    """Soak c11: a 7z archive (Copy) stored in RAR5 volumes lost one whole middle RAR volume;
+    no par2 recovery; a bare copy of the mkv is whole. The dead volume holds bytes of the 7z,
+    which are the movie's where the 7z stores it: the map goes on through the 7z to the movie,
+    the bare copy lends them, the volume is rebuilt and the extraction completes. Nothing is
+    downloaded whole."""
+    import subprocess as _sp
+    if not generators.HAVE_7Z or not generators.HAVE_RAR:
+        return ('nested7zdeadouter', None, 'SKIP: 7z/rar not installed')
+    movie = _payload(9_000_000, 14330)
+    work = t.path('data', 'n7dA')
+    os.makedirs(work, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix='n7d-') as workdir:
+        whole = generators._seven_zip_pack([('movie.mkv', movie)], workdir, 'out.7z', [], method='Copy')
+    t.write_file(os.path.join('data', 'n7dA', 'Rel.inner.7z'), whole)
+    _sp.run([generators.RAR_PATH, 'a', '-m0', '-ma5', '-v1000k', '-idq', 'Rel.N.rar', 'Rel.inner.7z'],
+            cwd=work, check=True, capture_output=True)
+    os.remove(os.path.join(work, 'Rel.inner.7z'))
+    names = sorted(os.listdir(work))
+    members = []
+    for i, n in enumerate(names):
+        size = os.path.getsize(os.path.join(work, n))
+        parts = (size + 99_999) // 100_000
+        members.append(('n7dA/' + n, n, size, 100_000, set(range(1, parts + 1)) if i == 3 else set()))
+    cp = _place_copy(t, 'n7dB', movie, 'movie.mkv')
+    api = daemon.wait_ready()
+    _ds_append(api, 'BareCopy', build_nzb(cp, 'Bare.Movie.mkv', len(movie), 100_000, set()), 'n7d-key', 60)
+    daemon.append(api, 'RelN7', build_multi_nzb(members), False, 'n7d-key', 100)
+    h = daemon.wait_history(api, 'RelN7', timeout=400)
+    ok = _verify_output(t, movie, '.mkv', dirs=(('main', 'dst'), ('main', 'inter')))
+    broken = _grep_log(t, 'nested archive does not lie in mapped data')
+    lent = _grep_log(t, 'from duplicate BareCopy (cross-packing)')
+    rebuilt = _grep_log(t, 'Dead volumes in Rel.N.part01.rar: borrowing 1 volume(s)')
+    whole = _grep_log(t, 'Failing over ')
+    detail = 'status=%s mkv_identical=%s vols=%d broken_logs=%d lent_logs=%d rebuilt=%d failovers=%d' % (
+        h['Status'], ok, len(names), broken, lent, rebuilt, whole)
+    return ('nested7zdeadouter', ok and h['Status'].startswith('SUCCESS') and lent >= 1 and rebuilt >= 1
+            and whole == 0, detail)
+
+
 def _split_dead_piece(daemon, t, label):
     import subprocess as _sp
     if not generators.HAVE_RAR:
@@ -18853,6 +18893,7 @@ SCENARIOS = {
     'streamtimeout': scenario_streamtimeout,
     'headlessdonorfirst': scenario_headlessdonorfirst,
     'splitdeadpiece': scenario_splitdeadpiece,
+    'nested7zdeadouter': scenario_nested7zdeadouter,
     'splitdeadpiecelive': scenario_splitdeadpiecelive,
     'split7zdeadvolume': scenario_split7zdeadvolume,
     'lost7zendnested': scenario_lost7zendnested,
@@ -19803,6 +19844,7 @@ SCENARIO_OPTIONS = {
     'skipholetwin': PROD_OPTIONS + ['DownloadRate=1500'],
     'deadvolumenestednopar': PROD_OPTIONS + ['DownloadRate=4000'],
     'deadvolumeencrypted': PROD_OPTIONS + ['DownloadRate=4000'],
+    'nested7zdeadouter': PROD_OPTIONS + ['DownloadRate=4000'],
     'failcont_twin25': PROD_OPTIONS + ['DownloadRate=4000'],
     'failcont_twin50': PROD_OPTIONS + ['DownloadRate=4000'],
     'failcont_twin90': PROD_OPTIONS + ['DownloadRate=4000'],

@@ -8098,6 +8098,46 @@ impl ContentMapper {
         Self::compose_nested(&volume_maps, &inner)
     }
 
+    /// [`Self::compose_nested`] for one plain outer archive whose map leaves parts of the
+    /// nested archive out (dead volumes already handed to direct unpack keep their place but
+    /// have no run): the file's bytes there get no run either, as a volume whose headers are
+    /// unreadable gets none in an ordinary map. Only plain maps (no encryption, no further
+    /// layers).
+    fn compose_nested_over_gaps(outer: &ContentMap, inner: &ContentMap) -> Result<ContentMap, MapError> {
+        const BROKEN: &str = "nested archive does not lie in mapped data";
+        if outer.encrypted()
+            || inner.encrypted()
+            || inner.inside_encrypted()
+            || !inner.plain_layers.is_empty()
+            || !inner.run_layers.is_empty()
+            || !outer.plain_layers.is_empty()
+        {
+            return Err(MapError::Layer(BROKEN));
+        }
+        let mut map = ContentMap::default();
+        map.set_inner_name_bytes(inner.inner_name_bytes());
+        map.set_inner_size(inner.inner_size());
+        for run in inner.runs() {
+            if run.member_index != 0 {
+                return Err(MapError::Layer(BROKEN));
+            }
+            let (from, to) = (run.member_offset, run.member_offset + run.size);
+            for o in outer.runs() {
+                let (a, b) = (from.max(o.inner_offset), to.min(o.inner_offset + o.size));
+                if a < b {
+                    map.runs_mut().push(NzbgetRsContentRun {
+                        inner_offset: run.inner_offset + (a - from),
+                        member_index: o.member_index,
+                        member_offset: o.member_offset + (a - o.inner_offset),
+                        size: b - a,
+                    });
+                }
+            }
+        }
+        map.runs_mut().sort_by_key(|r| r.inner_offset);
+        Ok(map)
+    }
+
     /// How many volumes a nested archive set may have.
     const MAX_NESTED_VOLUMES: usize = 1000;
 
@@ -10295,7 +10335,8 @@ fn plan_dead_fills(
             }
             if inner.is_none() && n == 1 {
                 if let Some(f) = files.iter().max_by_key(|f| f.size) {
-                    if !f.stored || f.encrypted_data || !is_stream_eligible(base_file_name(&f.filename)) {
+                    let name = base_file_name(&f.filename);
+                    if !f.stored || f.encrypted_data || !(is_stream_eligible(name) || is_nested_archive_name(name)) {
                         usable = false;
                         break;
                     }
@@ -10390,6 +10431,19 @@ fn plan_dead_fills(
             if !holes_here {
                 continue;
             }
+        }
+        // An archive stored in the volumes is read to its end (a 7-Zip's end header, a ZIP's
+        // central directory lie in the last volume): not before every volume is placed.
+        if !is_stream_eligible(&inner_name) && states.iter().any(|s| matches!(s, VolumeState::Unknown)) {
+            if any_dead {
+                let mut msg = b"Dead volumes in ".to_vec();
+                msg.extend_from_slice(&volume_name(1));
+                msg.extend_from_slice(b" cannot be placed yet: the archive stored in them (");
+                msg.extend_from_slice(&inner_name);
+                msg.extend_from_slice(b") is read only once every volume is in");
+                emit_msg(TargetMessageKind::Info, &msg);
+            }
+            continue;
         }
         // The map: every volume up to the first one whose place is unknown.
         let mut map = ContentMap::default();
@@ -10645,6 +10699,79 @@ fn plan_dead_fills(
         if set_fills.is_empty() && inner_holes.is_empty() {
             continue;
         }
+        // The RAR set stores an archive around the video (soak c11: a 7-Zip inside RAR5
+        // volumes): the dead volumes hold bytes of that archive, which are the video's bytes
+        // where the archive stores them. The map goes on through it to the video
+        // (`ContentMapper::compose_nested_over_gaps`), so a twin's or alt's video lends them.
+        let (mut map, inner_holes) = if is_stream_eligible(&inner_name) {
+            (map, inner_holes)
+        } else {
+            let mut holes: Vec<Vec<NzbgetRsByteRange>> = member_holes.to_vec();
+            holes.resize(set_members.len(), Vec::new());
+            for d in &set_fills {
+                holes[d.member as usize] = target_holes[d.target].clone();
+            }
+            // Every byte a dead volume still needs must be the video's: the archive's own bytes
+            // (its headers, another file it stores) are in no copy's video.
+            let nested = nested_dead_fill_map(dest_dir, set_members, &holes, &map, &inner_name, inner_size)
+                .and_then(|composed| {
+                    for d in &set_fills {
+                        let mut left = target_holes[d.target].clone();
+                        for r in composed.runs().iter().filter(|r| r.member_index == d.member) {
+                            left = subtract_covered(
+                                &left,
+                                NzbgetRsByteRange { offset: r.member_offset, size: r.size },
+                            );
+                        }
+                        if !left.is_empty() {
+                            return Err(MapError::Layer(
+                                "a dead volume holds bytes of the archive that are not the video's",
+                            ));
+                        }
+                    }
+                    Ok(composed)
+                });
+            match nested {
+                Ok(composed) => {
+                    let mut hole_members = Vec::new();
+                    let mut hole_ranges = Vec::new();
+                    let dead: Vec<i32> = set_fills.iter().map(|d| d.member).collect();
+                    for (m, hs) in holes.iter().enumerate() {
+                        let m = m as i32;
+                        if !dead.contains(&m)
+                            && !(set.members.contains(&m) && (!regular_map || unmapped_holes(m as usize)))
+                        {
+                            continue;
+                        }
+                        for &h in hs {
+                            hole_members.push(m);
+                            hole_ranges.push(h);
+                        }
+                    }
+                    let holes = content_mapper_coalesce_ranges(&content_mapper_collect_inner_holes(
+                        composed.runs(),
+                        &hole_members,
+                        &hole_ranges,
+                    ));
+                    (composed, holes)
+                }
+                Err(why) => {
+                    let mut msg = b"Dead volumes in ".to_vec();
+                    msg.extend_from_slice(&volume_name(1));
+                    msg.extend_from_slice(b" cannot be borrowed: the archive stored in them (");
+                    msg.extend_from_slice(&inner_name);
+                    msg.extend_from_slice(b") does not map to a video: ");
+                    msg.extend_from_slice(why.to_string().as_bytes());
+                    emit_msg(TargetMessageKind::Info, &msg);
+                    for d in &set_fills {
+                        if d.offered.is_none() {
+                            let _ = std::fs::remove_file(crate::fsops::path(&path_of(&set_members[d.member as usize].name)));
+                        }
+                    }
+                    continue;
+                }
+            }
+        };
         // What the dead volumes still need (all of each, unless resumed) is not a hole here.
         let dead_left: i64 = set_fills
             .iter()
@@ -10703,6 +10830,42 @@ fn plan_dead_fills(
         fills.extend(set_fills);
     }
     fills
+}
+
+/// Whether `name` is an archive another archive may store around the video (a 7-Zip, ZIP or
+/// RAR file).
+fn is_nested_archive_name(name: &[u8]) -> bool {
+    ContentMapper::group_sets(&[SetMember::new(name, 1)])
+        .first()
+        .is_some_and(|s| matches!(s.format, MemberFormat::SevenZip | MemberFormat::Zip | MemberFormat::Rar))
+}
+
+/// The map of a dead-volume repair set whose RAR stores the archive `inner_name` around the
+/// video: `outer` maps that archive onto the members (the dead volumes' scratch files among
+/// them), the archive is read through it (its headers must lie in bytes that arrived: holes
+/// are not read), and the two maps compose into one from the video to the members.
+fn nested_dead_fill_map(
+    dest_dir: &[u8],
+    members: &[SetMember],
+    holes: &[Vec<NzbgetRsByteRange>],
+    outer: &ContentMap,
+    inner_name: &[u8],
+    inner_size: i64,
+) -> Result<ContentMap, MapError> {
+    let disk = DiskSourceSet::with_callbacks(dest_dir, members, None, None);
+    let holed = HoledSourceSet::new(&disk, holes);
+    let nested_members = [SetMember::new(inner_name, inner_size)];
+    let Some(nested_set) = ContentMapper::group_sets(&nested_members).into_iter().next() else {
+        return Err(MapError::NotMedia);
+    };
+    let layer = NestedLayerSources { volumes: vec![NestedLayerSource { outer, sources: &holed }] };
+    let inner =
+        ContentMapper::build_map_at_depth_wanting(&nested_members, &nested_set, &layer, None, false, 1, None)?;
+    let composed = ContentMapper::compose_nested_over_gaps(outer, &inner)?;
+    if composed.encrypted() || composed.inside_encrypted() || !composed.plain_layers.is_empty() {
+        return Err(MapError::EncryptedData);
+    }
+    Ok(composed)
 }
 
 /// Whether a volume's holes start at its first byte: the article holding its headers was lost.
@@ -24449,5 +24612,36 @@ mod seven_zip_end_give_up_tests {
         assert!(!dir.join(&names[1]).exists(), "its zeros do not stay behind");
         assert_eq!(s.dropped_placeholders(), &[0], "its target is reported for the job to restore");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod compose_over_gaps_tests {
+    use super::*;
+
+    fn run(inner_offset: i64, member_index: i32, member_offset: i64, size: i64) -> NzbgetRsContentRun {
+        NzbgetRsContentRun { inner_offset, member_index, member_offset, size }
+    }
+
+    #[test]
+    fn a_gap_in_the_outer_map_leaves_the_file_s_bytes_there_unmapped() {
+        // the archive (1000 bytes) over three volumes; the middle one (300..600) has no run
+        let mut outer = ContentMap::default();
+        outer.set_inner_size(1000);
+        outer.runs_mut().push(run(0, 0, 50, 300));
+        outer.runs_mut().push(run(600, 2, 50, 400));
+        // the file: the archive's bytes 32..932
+        let mut inner = ContentMap::default();
+        inner.set_inner_name_bytes(b"movie.mkv");
+        inner.set_inner_size(900);
+        inner.runs_mut().push(run(0, 0, 32, 900));
+        let map = ContentMapper::compose_nested_over_gaps(&outer, &inner).unwrap();
+        assert_eq!(map.runs(), &[run(0, 0, 82, 268), run(568, 2, 50, 332)]);
+        // with no gap it is the ordinary composition
+        let mut whole = outer.clone();
+        whole.runs_mut().insert(1, run(300, 1, 50, 300));
+        let a = ContentMapper::compose_nested_over_gaps(&whole, &inner).unwrap();
+        let b = ContentMapper::compose_nested(std::slice::from_ref(&whole), &inner).unwrap();
+        assert_eq!(a.runs(), b.runs());
     }
 }

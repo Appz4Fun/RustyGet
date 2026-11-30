@@ -5294,18 +5294,16 @@ def scenario_prodwholefile(daemon, t):
     fetched = [int(n) for n in re.findall(r'Donor DonPW article use: (\d+) article\(s\) fetched', log)]
     vol_len, donor_seg = 1_536_000, 200_000   # the lost volume; _prod_wholefile's donor article size
     vol_articles = -(-vol_len // donor_seg)
-    # Live PAR follows the direct renames of the completed volumes (it stopped at the first
-    # one before: "cancelled from src/directrenamer.rs").
+    # Live PAR follows the direct renames of the completed volumes and verifies the
+    # recreated volume's writes: no post-processing par work and a skipped par-check.
     # OPEN ITEM: on a loaded host the recreation path can leave direct unpack waiting, and
-    # post-processing extracts (farm-val-98a5b68a-1796068472f81n): counted, not asserted.
-    # OPEN ITEM: the recreated volume's write still stops live PAR (src/parlive/
-    # write_registry.rs, the G2 fix); once that lands, require live_skip and pp_par_work == 0.
+    # post-processing extracts: counted, not asserted.
     live_skip = 'Skipping par-check for RelPW: live PAR verified every file' in log
     pp_work, _ = _pp_par_work(t, 'RelPW')
     pp_extract = _pp_extractions(t, 'RelPW')
     rename_stop = log.count('stopped: cancelled from src/directrenamer.rs')
-    no_par_repair = ((log.count('Repair not needed for RelPW') == 1 or (live_skip and pp_work == 0))
-                     and 'Successfully repaired RelPW' not in log and rename_stop == 0)
+    no_par_repair = (live_skip and pp_work == 0 and rename_stop == 0
+                     and 'Successfully repaired RelPW' not in log)
     path_ok = ((recreated == 1 and not lent_live)
                or (recreated == 0 and lent_live and len(fetched) == 1 and fetched[0] <= 2 * vol_articles))
     return ('prodwholefile', ok and path_ok and no_par_repair and h['Status'].startswith('SUCCESS'),
@@ -5355,20 +5353,16 @@ def scenario_prodstream(daemon, t):
     par-check) and unpack extracts a byte-identical movie.mkv."""
     h, ok = _prod_wholefile(daemon, t, 'PS', {0: {1}, 2: {3, 4}})
     # live PAR takes every borrowed write in (v0, which lost its first article, is matched
-    # by its 16k hash once that article is back) and verifies the set: no par-check runs
+    # by its 16k hash once that article is back) and follows the direct renames: no par-check runs
     skipped = _grep_log(t, 'Skipping par-check for RelPS: live PAR verified every file')
     pp_work = (_grep_log(t, 'Checking pars for') + _grep_log(t, 'Live PAR does not cover')
                + _grep_log(t, 'Requesting par-check/repair for') + _grep_log(t, 'Repair not needed')
                + _live_par_stops_before_history(t, 'RelPS'))
-    # Until the direct rename follows a renamed file instead of stopping live PAR (pp-miss G1),
-    # a rename that lands after the session started stops it from directrenamer.rs on some
-    # runs; only then is the par-check allowed. A stop from a repair write never is.
     log = _log_text(t)
     ended = log.find('Collection RelPS added to history')
     stops = re.findall(r'Live PAR \(job \d+\) stopped: (.*)', log[:ended] if ended >= 0 else log)
     renamer_stop = sum('cancelled from src/directrenamer.rs' in why for why in stops)
-    no_pp = ((skipped >= 1 and pp_work == 0)
-             or (renamer_stop >= 1 and renamer_stop == len(stops) and _grep_log(t, 'write_registry.rs') == 0))
+    no_pp = (skipped >= 1 and pp_work == 0 and renamer_stop == 0)
     return ('prodstream', ok and h['Status'].startswith('SUCCESS') and no_pp,
             'status=%s par=%s unpack=%s live_par_skip=%d pp_work=%d direct_rename_stop=%d extracted_ok=%s'
             % (h['Status'], h['ParStatus'], h['UnpackStatus'], skipped, pp_work, renamer_stop, ok))
@@ -5424,11 +5418,8 @@ def scenario_prodrarstream(daemon, t):
     while direct unpack runs; repaired, par-checked (live PAR follows the
     direct renames of completed volumes), extracted byte-identical."""
     h, ok = _prod_rar(daemon, t, 'RS', {0: {1}, 2: {3}})
-    # Live PAR follows the direct renames of the completed volumes (it stopped at the first
-    # one before: "cancelled from src/directrenamer.rs").
-    # OPEN ITEM: the stream repair's writes still stop live PAR (src/parlive/
-    # write_registry.rs, the G2 fix); once that lands, require pp_par_work == 0 and a
-    # skipped par-check (both hold with it: farm-val-e1261b5e-17960671644y5s).
+    # Live PAR follows the direct renames of the completed volumes and verifies every
+    # borrowed write: no post-processing par work and a skipped par-check.
     # OPEN ITEM: post-processing still extracts the set. The first volume lost its first
     # article (its rar headers), so direct rename cannot name it before post-processing's
     # par-rename and direct unpack, which waits for the repair of its damaged volumes, never
@@ -5436,7 +5427,7 @@ def scenario_prodrarstream(daemon, t):
     pp_work, skipped = _pp_par_work(t, 'RelRS')
     pp_extract = _pp_extractions(t, 'RelRS')
     rename_stop = _grep_log(t, 'stopped: cancelled from src/directrenamer.rs')
-    return ('prodrarstream', ok and h['Status'].startswith('SUCCESS') and rename_stop == 0,
+    return ('prodrarstream', ok and h['Status'].startswith('SUCCESS') and pp_work == 0 and skipped >= 1 and rename_stop == 0,
             'status=%s par=%s unpack=%s rename_stops=%d pp_par_work=%d par_check_skipped=%d pp_extractions=%d '
             'extracted_ok=%s' % (h['Status'], h['ParStatus'], h['UnpackStatus'], rename_stop, pp_work, skipped,
                                  pp_extract, ok))

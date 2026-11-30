@@ -2565,7 +2565,7 @@ fn live_completion_follows_a_direct_rename_after_its_capture() {
     };
     streaming_session_queue_completed_file(id, 4096, || Ok(source)).unwrap();
     let moved = crate::parlive::with_target_naming(id, || {
-        streaming_session_follow_rename(id, 77, &desc.name, &named, || {
+        streaming_session_follow_rename(id, 77, &desc.name, &named, std::time::Duration::from_millis(200), || {
             (std::fs::rename(&obfuscated, &named).is_ok(), 0)
         })
     });
@@ -2601,7 +2601,7 @@ fn a_repair_never_recreates_a_target_renamed_since_its_capture() {
     // A repair captured v0; the direct renamer then moved it to its par2 name.
     let named = fx.0.join(desc.local_name());
     let moved = crate::parlive::with_target_naming(id, || {
-        streaming_session_follow_rename(id, 40, &desc.name, &named, || {
+        streaming_session_follow_rename(id, 40, &desc.name, &named, std::time::Duration::from_millis(200), || {
             (std::fs::rename(&gone, &named).is_ok(), 0)
         })
     });
@@ -2620,4 +2620,120 @@ fn a_repair_never_recreates_a_target_renamed_since_its_capture() {
     drop(context);
     streaming_session_forget(id);
     crate::parlive::forget_download_writes(id);
+}
+
+#[test]
+fn streaming_session_wait_idle_stops_early_and_wakes_when_released() {
+    let fx = Fixture::new();
+    let set = fx.set();
+    let id = -1909103;
+    let context = bound_session(&fx, &set, id);
+    let entry = active_streaming_session(id).unwrap();
+
+    let stopped = std::sync::atomic::AtomicBool::new(false);
+    let op_guard = entry.operation.lock().unwrap();
+    stopped.store(true, std::sync::atomic::Ordering::Release);
+    let started = std::time::Instant::now();
+    assert!(!streaming_session_wait_idle(
+        id,
+        std::time::Duration::from_secs(5),
+        &stopped,
+    ));
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(1),
+        "wait_idle should return immediately on stop"
+    );
+
+    stopped.store(false, std::sync::atomic::Ordering::Release);
+    drop(op_guard);
+    let held = Arc::new(std::sync::Barrier::new(2));
+    std::thread::scope(|scope| {
+        let held_thread = Arc::clone(&held);
+        let entry_ref = &entry;
+        scope.spawn(move || {
+            let guard = entry_ref.operation.lock().unwrap();
+            held_thread.wait();
+            std::thread::sleep(std::time::Duration::from_millis(25));
+            drop(guard);
+        });
+        held.wait();
+        assert!(streaming_session_wait_idle(
+            id,
+            std::time::Duration::from_secs(2),
+            &stopped,
+        ));
+    });
+
+    drop(entry);
+    drop(context);
+    streaming_session_forget(id);
+    crate::parlive::forget_download_writes(id);
+}
+
+#[test]
+fn on_range_replaced_reads_renamed_path_after_follow_rename() {
+    let fx = Fixture::new();
+    let set = fx.set();
+    let id = -1909104;
+    let file_id = set.main.as_ref().unwrap().recoverable_file_ids[0];
+    let desc = &set.file_descs[&file_id];
+    let named = fx.0.join(desc.local_name());
+    let original = std::fs::read(&named).unwrap();
+    let obf = fx.0.join("v0.bin");
+    std::fs::rename(&named, &obf).unwrap();
+    let mut corrupt = original.clone();
+    corrupt[0] ^= 0xff;
+    std::fs::write(&obf, &corrupt).unwrap();
+
+    streaming_session_start_bounded(id, &fx.0.join("testfile.par2"), &fx.0, 500 << 20).unwrap();
+    let source = LiveCompletedFile {
+        nzb_id: id,
+        base_dir: fx.0.clone(),
+        path: obf.clone(),
+        name: b"v0.bin".to_vec(),
+        hash16k: queue_hash16k(&desc.hash_16k).into_bytes(),
+        par_file: false,
+        successful: true,
+        accepted: Vec::new(),
+        queued_id: Some(88),
+    };
+    streaming_session_queue_completed_file(id, 4096, || Ok(source)).unwrap();
+    streaming_session_process_completed_file(id, |_| Ok(()))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        active_streaming_session(id)
+            .unwrap()
+            .session
+            .slice_states(&file_id)
+            .unwrap()[0],
+        par_rs::streaming::SliceState::Damaged
+    );
+
+    // Follow rename from obfuscated v0.bin to the par2 name, then rewrite slice 0 with good
+    // bytes and notify range_replaced directly without running another drain first.
+    let moved = crate::parlive::with_target_naming(id, || {
+        streaming_session_follow_rename(id, 88, &desc.name, &named, std::time::Duration::from_millis(200), || {
+            (std::fs::rename(&obf, &named).is_ok(), 0)
+        })
+    });
+    assert_eq!(moved, Some((true, 0)));
+    assert!(!obf.exists());
+
+    std::fs::write(&named, &original).unwrap();
+    let slice_len = set.main.as_ref().unwrap().slice_size;
+    assert_eq!(
+        streaming_session_on_range_replaced_at(id, &named, 0, desc.file_length.min(slice_len)),
+        Some(true)
+    );
+    assert!(
+        active_streaming_session(id)
+            .unwrap()
+            .session
+            .slice_states(&file_id)
+            .unwrap()
+            .iter()
+            .all(|state| *state == par_rs::streaming::SliceState::VerifiedGood)
+    );
+    streaming_session_forget(id);
 }

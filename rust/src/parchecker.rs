@@ -3439,18 +3439,19 @@ pub(crate) fn streaming_session_follow_rename(
     queue_id: i32,
     name: &[u8],
     path: &Path,
+    wait: std::time::Duration,
     rename: impl FnOnce() -> (bool, i32),
 ) -> Option<(bool, i32)> {
     let Some(entry) = active_streaming_session(nzb_id) else {
         return Some(rename());
     };
-    if entry.writers.repair_pending() {
+    if entry.session.is_cancelled() || entry.writers.repair_pending() {
         return None;
     }
-    // A session operation (an article drain, a completion's slice) is short; wait for it a
-    // little, by trying only: an operation never waits for the queue lock held here, and
-    // if one did, the bounded wait just ends (the file keeps its name for now).
-    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(200);
+    // A session operation (an article drain, a completion's slice) is short; wait for it up
+    // to `wait`, by trying only: an operation never waits for the queue lock held here, and
+    // if one did, the bounded wait just ends (the caller retries outside the queue lock).
+    let deadline = std::time::Instant::now() + wait;
     let _operation = loop {
         match entry.operation.try_lock() {
             Ok(guard) => break guard,
@@ -3479,6 +3480,41 @@ pub(crate) fn streaming_session_follow_rename(
         entry.note_written(id, path);
     }
     Some(result)
+}
+
+/// Waits, at most `timeout` and without any queue lock, until the download's live PAR
+/// session could follow a rename: no session, or no session operation running and no
+/// repair admitted. Returns early with `false` when `stopped` is set.
+pub(crate) fn streaming_session_wait_idle(
+    nzb_id: i32,
+    timeout: std::time::Duration,
+    stopped: &std::sync::atomic::AtomicBool,
+) -> bool {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        if stopped.load(Ordering::Acquire) {
+            return false;
+        }
+        let Some(entry) = active_streaming_session(nzb_id) else {
+            return true;
+        };
+        if entry.session.is_cancelled() {
+            return true;
+        }
+        let idle = !entry.writers.repair_pending()
+            && match entry.operation.try_lock() {
+                Ok(_) | Err(std::sync::TryLockError::Poisoned(_)) => true,
+                Err(std::sync::TryLockError::WouldBlock) => false,
+            };
+        if idle {
+            return true;
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        drop(entry);
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
 }
 
 /// The article cache wrote `items` (offset, bytes) of a queue file, into its DirectWrite
@@ -5521,6 +5557,7 @@ fn on_range_replaced(
                 };
             }
         };
+        entry.apply_target_paths()?;
         let outcome = entry.session.on_range_replaced(&id, offset, size, None)?;
         entry.unpause(outcome.unpause.as_ref());
         let open: Vec<String> = outcome

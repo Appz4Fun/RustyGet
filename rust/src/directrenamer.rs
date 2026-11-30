@@ -754,16 +754,124 @@ pub(crate) fn run_par_loader(
     }
 
     rename_test_wait_held(&host, stopped, nzb_id);
+    let mut pending = None;
     host.with_locked_queue(|dq_ptr| {
         let opts = host.opts();
         let nzb_ptr = host.queue_find_by_id(dq_ptr, nzb_id);
         if nzb_ptr.is_some() {
             let nzb = host.nzb_snap(nzb_ptr, false);
             if !nzb.skip_disk_write && !opts.skip_write {
-                rename_files_host(&host, &opts, dq_ptr, nzb_ptr, &par_hashes);
+                pending = rename_files_host(&host, &opts, dq_ptr, nzb_ptr, &par_hashes);
             }
         }
     });
+    // Completed files live PAR was busy with: retried once its session is idle, outside
+    // the queue lock, before direct rename counts as done (so direct unpack and
+    // post-processing see the new names). The last round stops live PAR for any file it
+    // still cannot follow, as a rename always did before live PAR could follow one.
+    let mut round = 0;
+    while let Some(mut pass) = pending.take() {
+        if stopped.load(std::sync::atomic::Ordering::Acquire) {
+            break;
+        }
+        round += 1;
+        let last_resort = round >= DEFERRED_RENAME_ROUNDS;
+        crate::parchecker::streaming_session_wait_idle(
+            nzb_id,
+            std::time::Duration::from_millis(DEFERRED_RENAME_IDLE_WAIT_MS),
+            stopped,
+        );
+        if stopped.load(std::sync::atomic::Ordering::Acquire) {
+            break;
+        }
+        host.with_locked_queue(|dq_ptr| {
+            let opts = host.opts();
+            let nzb_ptr = host.queue_find_by_id(dq_ptr, nzb_id);
+            if nzb_ptr.is_none() {
+                return;
+            }
+            pass.busy = false;
+            pass.renamed += retry_deferred_renames_host(&host, nzb_ptr, &mut pass, last_resort);
+            if pass.deferred.is_empty() || last_resort {
+                finish_rename_host(&host, &opts, dq_ptr, nzb_ptr, pass.renamed, &pass.kept);
+            } else {
+                pending = Some(pass);
+            }
+        });
+    }
+}
+
+/// Rounds of retrying completed files live PAR was busy with, and the idle wait (outside
+/// the queue lock) before each.
+const DEFERRED_RENAME_ROUNDS: u32 = 5;
+const DEFERRED_RENAME_IDLE_WAIT_MS: u64 = 2000;
+
+/// A direct-rename pass's completed files live PAR could not follow yet.
+#[cfg(unix)]
+struct RenamePass {
+    /// A follow already waited this round: the rest of it only tries, so the queue lock is
+    /// held for at most one bounded wait.
+    busy: bool,
+    /// (queue file id, name when deferred, new name).
+    deferred: Vec<(i32, Vec<u8>, Vec<u8>)>,
+    renamed: i32,
+    kept: Vec<Vec<u8>>,
+}
+
+#[cfg(unix)]
+impl RenamePass {
+    fn follow_wait(&self) -> std::time::Duration {
+        if self.busy {
+            std::time::Duration::ZERO
+        } else {
+            std::time::Duration::from_millis(200)
+        }
+    }
+}
+
+#[cfg(unix)]
+fn retry_deferred_renames_host(
+    host: &crate::queuesubsys_host::QueueSubsysHost,
+    nzb_ptr: NzbRef,
+    pass: &mut RenamePass,
+    last_resort: bool,
+) -> i32 {
+    let nzb = host.nzb_snap(nzb_ptr, false);
+    let completed = host.nzb_completed_files(nzb_ptr);
+    let mut renamed = 0;
+    for (id, old_name, new_name) in std::mem::take(&mut pass.deferred) {
+        // Gone, or renamed by something else meanwhile: nothing left to do for it.
+        let Some((idx, cf)) = completed
+            .iter()
+            .enumerate()
+            .find(|(_, cf)| cf.id == id && cf.filename == old_name)
+        else {
+            continue;
+        };
+        let old_output_filename = resolve_old_output_path(b"", &nzb.dest_dir, b'/', &cf.filename);
+        let output_filename = resolve_old_output_path(b"", &nzb.dest_dir, b'/', &new_name);
+        match rename_file_on_disk(
+            host,
+            nzb_ptr,
+            &old_output_filename,
+            &output_filename,
+            Some((cf.id, new_name.as_slice())),
+            pass.follow_wait(),
+            last_resort,
+        ) {
+            RenameOutcome::Moved => {
+                let orig = cf.origname.is_empty().then_some(cf.filename.as_slice());
+                host.nzb_update_completed_file(nzb_ptr, idx, &new_name, orig);
+                renamed += 1;
+            }
+            RenameOutcome::Failed => {}
+            RenameOutcome::Busy => {
+                pass.busy = true;
+                pass.deferred.push((id, old_name, new_name));
+            }
+        }
+    }
+    renamed
 }
 
 /// Test hook (functional harness only): with `RUSTYGET_TEST_DIRECT_RENAME_WAIT_HELD_MS`
@@ -818,19 +926,45 @@ fn rename_files_host(
     dq_ptr: usize,
     nzb_ptr: NzbRef,
     par_hashes: &[(std::ffi::CString, std::ffi::CString)],
-) {
+) -> Option<RenamePass> {
     use crate::queuesubsys_host::*;
 
     let mut vol: i32 = 1;
     let need_pars = check_need_rename_pars_host(host, nzb_ptr);
 
-    let mut kept: Vec<Vec<u8>> = Vec::new();
-    let mut renamed_count = rename_files_in_progress_host(
-        host, opts, nzb_ptr, par_hashes, need_pars, &mut vol, &mut kept,
+    let mut pass = RenamePass { busy: false, deferred: Vec::new(), renamed: 0, kept: Vec::new() };
+    pass.renamed = rename_files_in_progress_host(
+        host, opts, nzb_ptr, par_hashes, need_pars, &mut vol, &mut pass.kept,
     );
-    renamed_count += rename_completed_files_host(
-        host, opts, nzb_ptr, par_hashes, need_pars, &mut vol, &mut kept,
+    pass.renamed += rename_completed_files_host(
+        host, opts, nzb_ptr, par_hashes, need_pars, &mut vol, &mut pass,
     );
+
+    if !pass.deferred.is_empty() {
+        let mut msg = format!(
+            "Live PAR is busy with {} completed file(s); renaming them once it is free: ",
+            pass.deferred.len()
+        )
+        .into_bytes();
+        let names: Vec<&[u8]> = pass.deferred.iter().map(|(_, old, _)| old.as_slice()).collect();
+        msg.extend_from_slice(&names.join(&b", "[..]));
+        host.nzb_print_message(nzb_ptr, MK_DETAIL, &msg);
+        return Some(pass);
+    }
+    finish_rename_host(host, opts, dq_ptr, nzb_ptr, pass.renamed, &pass.kept);
+    None
+}
+
+#[cfg(unix)]
+fn finish_rename_host(
+    host: &crate::queuesubsys_host::QueueSubsysHost,
+    opts: &crate::queuesubsys_host::GlobalOptsSnap,
+    dq_ptr: usize,
+    nzb_ptr: NzbRef,
+    renamed_count: i32,
+    kept: &[Vec<u8>],
+) {
+    use crate::queuesubsys_host::*;
 
     let nzb = host.nzb_snap(nzb_ptr, false);
     if !kept.is_empty() {
@@ -1078,7 +1212,7 @@ fn rename_completed_files_host(
     par_hashes: &[(std::ffi::CString, std::ffi::CString)],
     need_pars: bool,
     vol: &mut i32,
-    kept: &mut Vec<Vec<u8>>,
+    pass: &mut RenamePass,
 ) -> i32 {
     use crate::queuesubsys_host::*;
 
@@ -1101,7 +1235,7 @@ fn rename_completed_files_host(
         if new_name.is_empty() {
             continue;
         }
-        if keeps_name_for_unpack(nzb.direct_unpack_status, nzb.id, &cf.filename, &new_name, kept) {
+        if keeps_name_for_unpack(nzb.direct_unpack_status, nzb.id, &cf.filename, &new_name, &mut pass.kept) {
             continue;
         }
 
@@ -1130,18 +1264,33 @@ fn rename_completed_files_host(
         }
 
         // A data file's rename within its folder keeps live PAR running: the session
-        // follows it (`streaming_session_follow_rename`), or, while it cannot, the file keeps
-        // its name for post-processing's par-rename. A par2 file's rename, or a move into
+        // follows it (`streaming_session_follow_rename`), or, while it is busy, the file is
+        // retried once it is idle (`run_par_loader`). A par2 file's rename, or a move into
         // another folder, still stops it first.
         let follow = (!cf.par_file).then_some((cf.id, new_name.as_slice()));
-        if rename_file_on_disk(host, nzb_ptr, &old_output_filename, &output_filename, follow) {
-            let orig = if cf.origname.is_empty() {
-                Some(cf.filename.as_slice())
-            } else {
-                None
-            };
-            host.nzb_update_completed_file(nzb_ptr, idx, &new_name, orig);
-            renamed += 1;
+        match rename_file_on_disk(
+            host,
+            nzb_ptr,
+            &old_output_filename,
+            &output_filename,
+            follow,
+            pass.follow_wait(),
+            false,
+        ) {
+            RenameOutcome::Moved => {
+                let orig = if cf.origname.is_empty() {
+                    Some(cf.filename.as_slice())
+                } else {
+                    None
+                };
+                host.nzb_update_completed_file(nzb_ptr, idx, &new_name, orig);
+                renamed += 1;
+            }
+            RenameOutcome::Failed => {}
+            RenameOutcome::Busy => {
+                pass.busy = true;
+                pass.deferred.push((cf.id, cf.filename.clone(), new_name.clone()));
+            }
         }
     }
 
@@ -1149,13 +1298,25 @@ fn rename_completed_files_host(
 }
 
 #[cfg(unix)]
+enum RenameOutcome {
+    Moved,
+    Failed,
+    /// Live PAR could not follow yet; nothing changed.
+    Busy,
+}
+
+/// `wait` bounds how long a follow waits for a live PAR session operation; with
+/// `last_resort`, a follow that still cannot happen stops live PAR and renames.
+#[cfg(unix)]
 fn rename_file_on_disk(
     host: &crate::queuesubsys_host::QueueSubsysHost,
     nzb_ptr: NzbRef,
     old_full: &[u8],
     new_full: &[u8],
     follow: Option<(i32, &[u8])>,
-) -> bool {
+    wait: std::time::Duration,
+    last_resort: bool,
+) -> RenameOutcome {
     use crate::queuesubsys_host::*;
 
     let nzb_id = host.nzb_snap(nzb_ptr, false).id;
@@ -1180,7 +1341,7 @@ fn rename_file_on_disk(
             msg.extend_from_slice(new_path);
             msg.extend_from_slice(b"\"");
             host.nzb_print_message(nzb_ptr, MK_ERROR, &msg);
-            return false;
+            return RenameOutcome::Failed;
         }
     }
 
@@ -1192,8 +1353,8 @@ fn rename_file_on_disk(
         (moved, std::io::Error::last_os_error().raw_os_error().unwrap_or(0))
     };
     // `Some(None)`: live PAR cannot follow right now (a repair holds its targets, or a
-    // session operation stayed busy): the file keeps its name for now, and post-processing's
-    // par-rename names it, rather than live PAR being stopped for a name.
+    // session operation stayed busy): nothing changes, and the caller retries the file
+    // once the session is idle, rather than live PAR being stopped for a name.
     let followed = follow.and_then(|(file_id, queue_name)| {
         crate::parlive::with_target_naming(nzb_id, || {
             // Something already under the new name (a file live repair created for a
@@ -1209,22 +1370,15 @@ fn rename_file_on_disk(
                 file_id,
                 queue_name,
                 crate::fsops::path(new_full),
+                wait,
                 rename,
             ))
         })
     });
     let (moved, move_errno) = match followed {
         Some(Some(result)) => result,
-        Some(None) => {
-            let mut msg = b"Leaving completed file ".to_vec();
-            msg.extend_from_slice(old_name);
-            msg.extend_from_slice(b" under its name for now: live PAR is busy with it (par-rename names it ");
-            msg.extend_from_slice(new_name);
-            msg.extend_from_slice(b" later)");
-            host.nzb_print_message(nzb_ptr, MK_DETAIL, &msg);
-            return false;
-        }
-        None => {
+        Some(None) if !last_resort => return RenameOutcome::Busy,
+        _ => {
             if follow.is_some() {
                 crate::postproc::direct_unpack_join_live_par_repair(nzb_id);
             }
@@ -1241,10 +1395,10 @@ fn rename_file_on_disk(
         msg.extend_from_slice(b": ");
         msg.extend_from_slice(&sys_err);
         host.nzb_print_message(nzb_ptr, MK_ERROR, &msg);
-        return false;
+        return RenameOutcome::Failed;
     }
 
-    true
+    RenameOutcome::Moved
 }
 
 #[cfg(test)]

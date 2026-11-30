@@ -20,7 +20,7 @@ bench = false
 doctest = false
 
 [dependencies]
-par-rs = { git = "https://github.com/Appz4Fun/par-rs", rev = "07a52d54736e446735ea81a7a040b21b08bac5fd" }
+par-rs = { git = "https://github.com/Appz4Fun/par-rs", rev = "b537e8936232409fd74e9ebe1f5d5d132d3b7dad" }
 zipfast = { git = "https://github.com/Appz4Fun/zipfast", rev = "fa031ee751ee294d6fb589b6caa1e986de3fdf1b", features = ["persistent-partials"] }
 vidmatch = { git = "https://github.com/Appz4Fun/vidmatch", rev = "636facc1223d2a87e5ca7a43bc1d2e169c39deb6" }
 zipview = { git = "https://github.com/xbmc4lyfe/zipview", rev = "2c3d73a06b29987cea1510e903e437a482076745" }

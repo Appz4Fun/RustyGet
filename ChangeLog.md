@@ -49,8 +49,10 @@ rustyget (unreleased)
       is written, so a clean download is verified without a par-check in
       post-processing, damage (even late in a large release) is repaired
       while the rest arrives, normally with nothing read back from disk.
-      Exceptions: after a restart the bytes already written are read once
-      (and logged); damage beyond the recovery blocks prepared up front (up to 16)
+      Exceptions: after a crash (or kill) the bytes already written are
+      read once, and each read-back line says why; a clean stop writes each
+      session's state to QueueDir (livepar-<id>.ckpt) and the restarted
+      session carries on from it with nothing read back; damage beyond the recovery blocks prepared up front (up to 16)
       reads the verified data once more; a download whose session waits
       for ParBuffer (held by another job's session, or lowered by memory
       pressure) reads back what it wrote past the pre-session store; a

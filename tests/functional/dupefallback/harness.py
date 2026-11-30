@@ -17088,66 +17088,112 @@ def scenario_liveparbacktoback(daemon, t):
                verifying, unskipped_a, unskipped_b, live_b, no_loan))
 
 
-def scenario_liveparrestartseed(daemon, t):
-    """liveparrestart on the default LiveParRepair=auto (inline hashing): the session runs
-    from the index par2 on, the daemon restarts mid-download, and the completed index is
-    queued as the start again ("queued a session start from"). Its seeding reads the bytes
-    written before the restart back once: allowed, but counted (source_bytes_read above 0 in
-    the I/O line) and logged: a completed file's replay per file ("seeding read ... back from
-    disk"), an unfinished file's articles as "read from their file by par-rs" (which path
-    takes them depends on where the restart falls). The session comes
-    back while data is left, and the damage in the last two files is repaired live as the
-    download ends: no batch par-repair, byte-exact."""
-    members, payloads = _livepar_release(t, 'lrd', 12610, {6: {60}, 7: {70}}, 8, size=4_000_000,
+def _livepar_restart(daemon, t, tag, port, crash):
+    """The body of liveparrestartseed / liveparrestartcrash: a 32 MB release (8 x 4 MB, damage
+    in the last two files) on the default LiveParRepair=auto, the session running from the
+    index par2 on; 1.5 s after it starts the daemon stops (shutdown, or SIGKILL with
+    <crash>) and starts again. Returns the history entry, whether the output is byte-exact,
+    and the measurements: data left at the stop and when the session came back, the
+    checkpoint written / resumed lines, the I/O line after the restart (bytes read back),
+    and the read-back lines after the restart with and without their reason."""
+    members, payloads = _livepar_release(t, tag, port, {6: {60}, 7: {70}}, 8, size=4_000_000,
                                          volumes=4)
     api = daemon.wait_ready()
-    daemon.append(api, 'Live', build_multi_nzb(members), False, 'lrd-key', 100)
+    daemon.append(api, 'Live', build_multi_nzb(members), False, tag + '-key', 100)
     deadline = time.time() + 60
     while time.time() < deadline and _grep_log(t, 'Live par2 for Live') == 0:
         time.sleep(0.2)
-    started = _grep_log(t, 'Live par2 for Live')
+    m = {'started': _grep_log(t, 'Live par2 for Live')}
     time.sleep(1.5)
     g = next((g for g in api.listgroups() if g['NZBName'] == 'Live'), None)
-    left_mb = g.get('RemainingSizeMB', 0) if g else 0
-    try:
-        api.shutdown()
-    except Exception:
-        pass
+    m['left_mb'] = g.get('RemainingSizeMB', 0) if g else 0
+    if crash:
+        t.procs[-1].kill()
+    else:
+        try:
+            api.shutdown()
+        except Exception:
+            pass
     t.procs[-1].wait(timeout=60)
-    live_before = _grep_log(t, 'as the download ended')
+    log_before = len(t.read_file('nzbget.log'))
+    m['live_before'] = _grep_log(t, 'as the download ended')
     sessions_before = _grep_log(t, 'Live par2 for Live')
-    seeding_before = _grep_log(t, 'back from disk (written before the session started)')
+    m['checkpoints'] = _grep_log(t, 'checkpoint written for the restart')
     daemon.start()
     api = daemon.wait_ready()
-    left_at_resume = None
+    m['left_at_resume'] = None
     deadline = time.time() + 120
-    while time.time() < deadline and left_at_resume is None:
+    while time.time() < deadline and m['left_at_resume'] is None:
         g = next((g for g in api.listgroups() if g['NZBName'] == 'Live'), None)
         if g is None:
             break
         if _grep_log(t, 'Live par2 for Live') > sessions_before:
-            left_at_resume = g.get('RemainingSizeMB', 0)
+            m['left_at_resume'] = g.get('RemainingSizeMB', 0)
         time.sleep(0.2)
     h = daemon.wait_history(api, 'Live', timeout=300)
     intact = all(_verify_output(t, data, name, dirs=(('main', 'dst'), ('main', 'inter')))
                  for name, data in payloads.items())
-    io = _livepar_io(t)
-    replays = _livepar_replays(t)
-    rearmed = _grep_log(t, 'queued a session start from')
-    seeding = _grep_log(t, 'back from disk (written before the session started)') - seeding_before
-    # Once per replayed file, never once per slice.
-    seeded_files = re.findall(r'seeding read [\d.]+ MB of (\S+) back from disk',
-                              t.read_file('nzbget.log').decode(errors='replace'))
-    per_file_once = len(seeded_files) == len(set(seeded_files))
-    live = _grep_log(t, 'as the download ended') - live_before
-    batch = _grep_log(t, 'PAR repair timings for')
-    ok = (h['Status'].startswith('SUCCESS') and intact and started > 0 and left_mb > 0
-          and rearmed >= 1 and bool(left_at_resume) and bool(io) and io['source_mb'] > 0
-          and (seeding >= 1 or io['read_by_parrs'] > 0) and per_file_once and live >= 1 and batch == 0)
-    return ('liveparrestartseed', ok, 'status=%s intact=%s started=%d left_mb=%s left_at_resume=%s rearmed=%d '
-            'seeding_logs=%d seeded_files=%s replay_mb=%s live_repairs=%d batch_repairs=%d io=%s'
-            % (h['Status'], intact, started, left_mb, left_at_resume, rearmed, seeding, seeded_files, replays, live,
-               batch, io))
+    # The new session's I/O line comes as it drops (around the move to history); the one
+    # before the restart must not stand in for it.
+    deadline = time.time() + 30
+    while time.time() < deadline and b') I/O: source_bytes_read' not in t.read_file('nzbget.log')[log_before:]:
+        time.sleep(0.2)
+    m['io'] = _livepar_io(t)
+    after = t.read_file('nzbget.log')[log_before:].decode(errors='replace')
+    m['resumed'] = after.count('resumed from its shutdown checkpoint')
+    m['rearmed'] = after.count('queued a session start from')
+    reads = [line for line in after.splitlines()
+             if 'is read back from its file' in line or 'seeding read' in line]
+    m['read_lines'] = len(reads)
+    m['read_lines_with_reason'] = sum('(no shutdown checkpoint' in line or 'checkpoint refused' in line
+                                      or 'checkpoint unreadable' in line for line in reads)
+    m['seeded'] = re.findall(r'seeding read ([\d.]+) MB of (\S+) back from disk', after)
+    m['live'] = _grep_log(t, 'as the download ended') - m['live_before']
+    m['batch'] = _grep_log(t, 'PAR repair timings for')
+    return h, intact, m
+
+
+def scenario_liveparrestartseed(daemon, t):
+    """liveparrestart on the default LiveParRepair=auto (inline hashing): the session runs
+    from the index par2 on and the daemon is shut down mid-download. Stopping, it writes the
+    session's checkpoint ("checkpoint written for the restart": slices hashed and folded,
+    the slots, partial slices' bytes); the restarted daemon queues the completed index as
+    the start again ("queued a session start from") and the new session takes the
+    checkpoint over before its first article ("resumed from its shutdown checkpoint"). So
+    nothing written before the restart is read back: source_bytes_read 0.0 MB (par-rs reads
+    and RustyGet replay) and no back-fill in the I/O line after the restart, no seeding or
+    read-back line. The session comes back while data is left, and the damage in the last
+    two files is repaired live as the download ends: no batch par-repair, byte-exact."""
+    h, intact, m = _livepar_restart(daemon, t, 'lrd', 12610, crash=False)
+    io = m['io']
+    ok = (h['Status'].startswith('SUCCESS') and intact and m['started'] > 0 and m['left_mb'] > 0
+          and m['checkpoints'] >= 1 and m['resumed'] >= 1 and m['rearmed'] >= 1
+          and bool(m['left_at_resume']) and bool(io) and io['source_mb'] == 0.0
+          and io['backfill_mb'] == 0.0 and m['read_lines'] == 0 and m['live'] >= 1 and m['batch'] == 0)
+    return ('liveparrestartseed', ok, 'status=%s intact=%s read_back_mb=%s %s'
+            % (h['Status'], intact, io.get('source_mb') if io else None,
+               {k: v for k, v in m.items() if k != 'io'}) + ' io=%s' % io)
+
+
+def scenario_liveparrestartcrash(daemon, t):
+    """liveparrestartseed with the daemon killed (SIGKILL) instead of shut down: no
+    checkpoint is written, so the new session cannot resume and reads what was on disk at
+    the kill back once (unavoidable: the hash state lived in the killed process). That is
+    allowed but never silent: every read-back line after the restart (a completed file's
+    "seeding read ... back from disk", an article "read back from its file") names the
+    reason, "(no shutdown checkpoint ...)", and the bytes are counted in the I/O line
+    (source_bytes_read, at most what was downloaded before the kill). The live repair still
+    finishes the job as the download ends: no batch par-repair, byte-exact."""
+    h, intact, m = _livepar_restart(daemon, t, 'lrk', 12615, crash=True)
+    io = m['io']
+    ok = (h['Status'].startswith('SUCCESS') and intact and m['started'] > 0 and m['left_mb'] > 0
+          and m['checkpoints'] == 0 and m['resumed'] == 0 and bool(io)
+          and io['source_mb'] <= 32.0 and m['read_lines'] == m['read_lines_with_reason']
+          and (io['source_mb'] == 0.0 or m['read_lines'] >= 1)
+          and m['live'] >= 1 and m['batch'] == 0)
+    return ('liveparrestartcrash', ok, 'status=%s intact=%s read_back_mb=%s %s'
+            % (h['Status'], intact, io.get('source_mb') if io else None,
+               {k: v for k, v in m.items() if k != 'io'}) + ' io=%s' % io)
 
 
 def scenario_liveparflushrace(daemon, t):
@@ -21698,6 +21744,7 @@ SCENARIOS = {
     'liveparhealthy': scenario_liveparhealthy,
     'liveparnohash': scenario_liveparnohash,
     'liveparrestartseed': scenario_liveparrestartseed,
+    'liveparrestartcrash': scenario_liveparrestartcrash,
     'liveparbacktoback': scenario_liveparbacktoback,
     'liveparrestartnojob': scenario_liveparrestartnojob,
     'liveparheldvolume': scenario_liveparheldvolume,
@@ -22322,6 +22369,7 @@ SCENARIO_OPTIONS = {
     'liveparhealthy': ['ParCheck=auto', 'ParRepair=yes', 'ArticleCache=256', 'DirectWrite=yes'],
     'liveparnohash': ['ParCheck=auto', 'ParRepair=yes', 'LiveParRepair=no', 'ArticleCache=256', 'DirectWrite=yes'],
     'liveparrestartseed': ['ParCheck=auto', 'ArticleCache=256', 'DirectWrite=yes', 'DownloadRate=3000'],
+    'liveparrestartcrash': ['ParCheck=auto', 'ArticleCache=256', 'DirectWrite=yes', 'DownloadRate=3000'],
     'liveparbacktoback': ['ParCheck=auto', 'ParRepair=yes', 'ArticleCache=256', 'DirectWrite=yes',
                           'PostStrategy=rocket', 'ParBuffer=200', 'DownloadRate=8000'],
     'liveparrestartnojob': ['ParCheck=auto', 'ArticleCache=256', 'DirectWrite=yes', 'DupeArticleFallback=no',

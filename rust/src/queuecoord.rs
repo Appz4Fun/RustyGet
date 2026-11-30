@@ -3314,6 +3314,9 @@ impl NzbgetRsQueueCoordinator {
     }
 
     fn stop_live_startups(&self) {
+        // Before the sessions are cancelled: each running one writes what it hashed so far,
+        // so the restarted daemon resumes it instead of reading those bytes back.
+        crate::parchecker::streaming_sessions_checkpoint_all();
         self.live_startups.stop(|| {
             self.stopped
                 .store(true, std::sync::atomic::Ordering::SeqCst);
@@ -3322,6 +3325,16 @@ impl NzbgetRsQueueCoordinator {
     }
 
     pub(crate) fn stop(&self, host: &crate::queuesubsys_host::QueueSubsysHost) {
+        // With live PAR sessions running, no new download starts and the running ones are
+        // told to stop and given a moment to end before the sessions' shutdown checkpoints:
+        // an article that finished after its checkpoint would be read back after the
+        // restart (liveparrestartseed: 3 articles, 0.15 MB).
+        if crate::parchecker::streaming_sessions_running() {
+            self.stopped
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            Self::notify_downloads_stop(host);
+            self.wait_download_threads(std::time::Duration::from_secs(3));
+        }
         self.stop_live_startups();
         self.par_loaders_stopped
             .store(true, std::sync::atomic::Ordering::Release);
@@ -3331,6 +3344,14 @@ impl NzbgetRsQueueCoordinator {
             crate::queuesubsys_host::MK_DEBUG,
             b"Stopping ArticleDownloads",
         );
+        Self::notify_downloads_stop(host);
+        host.log(
+            crate::queuesubsys_host::MK_DEBUG,
+            b"ArticleDownloads are notified",
+        );
+    }
+
+    fn notify_downloads_stop(host: &crate::queuesubsys_host::QueueSubsysHost) {
         host.with_locked_queue(|_| {
             let n = host.active_downloads_len();
             for i in 0..n {
@@ -3338,10 +3359,28 @@ impl NzbgetRsQueueCoordinator {
                 host.ad_action(ad.ad_ptr, crate::queuesubsys_host::AD_ACT_STOP, 0);
             }
         });
-        host.log(
-            crate::queuesubsys_host::MK_DEBUG,
-            b"ArticleDownloads are notified",
-        );
+    }
+
+    /// Waits, at most `limit`, for every article download thread to end.
+    fn wait_download_threads(&self, limit: std::time::Duration) {
+        let deadline = std::time::Instant::now() + limit;
+        let mut count = self
+            .active_dl_threads
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        while *count > 0 {
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                break;
+            }
+            count = self
+                .active_dl_threads
+                .1
+                .wait_timeout(count, deadline - now)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
     }
 
     fn load(&self, host: &crate::queuesubsys_host::QueueSubsysHost) {
@@ -5232,6 +5271,9 @@ impl NzbgetRsQueueCoordinator {
         })?;
         metadata.set_plan_hint(hint);
         let mut prepared = metadata.finish_tracked(&file.path, facts, &attempt)?;
+        // Before the install, so before any article reaches it: a session the daemon stopped
+        // cleanly carries on from its checkpoint instead of reading its bytes back.
+        let resumed = prepared.resume_from_checkpoint(file.nzb_id);
         if root_identity()? != root {
             return Err(RepairError::Cancelled);
         }
@@ -5244,6 +5286,10 @@ impl NzbgetRsQueueCoordinator {
             })
         })?;
         installed.finish(file.nzb_id);
+        // Installed: the checkpoint it resumed from is older than its state now.
+        if resumed {
+            crate::parchecker::streaming_checkpoint_consumed(file.nzb_id);
+        }
         Ok(())
     }
 
@@ -8742,6 +8788,7 @@ pub(crate) fn start_daemon_queue_coord() {
         return;
     }
     qc.stopped.store(false, std::sync::atomic::Ordering::SeqCst);
+    crate::parchecker::streaming_checkpoints_rearm();
     DAEMON_QC_RUNNING.store(true, std::sync::atomic::Ordering::SeqCst);
     if let Ok(h) = std::thread::Builder::new()
         .name("queue-coord".into())

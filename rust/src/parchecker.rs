@@ -22,10 +22,15 @@ use std::sync::{Arc, LazyLock, Mutex};
 
 #[cfg(test)]
 mod live_capture_tests;
+mod live_checkpoint;
 #[cfg(test)]
 mod live_lifecycle_tests;
 #[cfg(test)]
 mod live_trust_tests;
+pub(crate) use live_checkpoint::{
+    streaming_checkpoint_consumed, streaming_checkpoint_discard, streaming_checkpoints_rearm,
+    streaming_sessions_checkpoint_all, streaming_sessions_running,
+};
 mod live_metrics;
 pub(crate) mod live_namespace;
 #[cfg(test)]
@@ -155,6 +160,10 @@ pub fn load_par2_set_bytes(bytes: &[u8]) -> Result<PacketSet, std::io::Error> {
 
 struct ActiveStreamingSession {
     session: StreamingParSession,
+    /// Why bytes written before this session are read back from disk, if they are: it did
+    /// not resume from a shutdown checkpoint (none was written, or it was refused). Named
+    /// in the seeding and read-back lines.
+    resume_note: Mutex<Option<String>>,
     generation: SessionGeneration,
     writers: Arc<WriteCoordinator>,
     operation: Mutex<()>,
@@ -983,6 +992,7 @@ fn build_streaming_session_with(
         drain_kicked: AtomicBool::new(false),
         hold_low: AtomicU64::new(u64::MAX),
         hold_progress_ms: AtomicU64::new(0),
+        resume_note: Mutex::new(None),
     }))
 }
 
@@ -2717,6 +2727,18 @@ pub(crate) fn streaming_session_defer_committed_article(
                 .fetch_add(1, Ordering::Relaxed);
         }
         let Some(bytes) = snapshot else {
+            // Taken already: verified, or kept in RAM for its partial slice (resumed from
+            // the shutdown checkpoint, or captured from RAM before). Nothing to read. Not
+            // an article written again (taken before with another size or CRC32): its new
+            // bytes are read from the file.
+            let rewritten = queue
+                .taken
+                .get(&(id, offset))
+                .is_some_and(|&taken| taken != (size, crc32));
+            if !rewritten && entry.range_known(&id, offset, size) {
+                entry.metrics.verified_skips.fetch_add(1, Ordering::Relaxed);
+                return Ok(());
+            }
             entry.metrics.cache_misses.fetch_add(1, Ordering::Relaxed);
             // Not in the cache any more: the article reached its file. par-rs reads it
             // there once its slice is complete.
@@ -2742,8 +2764,9 @@ pub(crate) fn streaming_session_defer_committed_article(
                 // A read-back from disk: the first few are named, to find their cause.
                 if read_back < 8 {
                     let message = format!(
-                        "Live PAR (job {nzb_id}): article of {} at {offset} ({size} bytes) is read back from its file: not in the cache, and no copy of it was kept in RAM",
-                        String::from_utf8_lossy(identity.1)
+                        "Live PAR (job {nzb_id}): article of {} at {offset} ({size} bytes) is read back from its file: not in the cache, and no copy of it was kept in RAM{}",
+                        String::from_utf8_lossy(identity.1),
+                        entry.resume_reason(),
                     );
                     crate::log::log_active_bytes(crate::queuesubsys_host::MK_DETAIL, message.as_bytes());
                 }
@@ -4966,9 +4989,10 @@ pub(crate) fn streaming_session_process_completed_file_with_start(
         // logged here, once per file.
         if replayed > 0 {
             let message = format!(
-                "Live PAR (job {nzb_id}): seeding read {:.1} MB of {} back from disk (written before the session started)",
+                "Live PAR (job {nzb_id}): seeding read {:.1} MB of {} back from disk (written before the session started){}",
                 replayed as f64 / (1024.0 * 1024.0),
                 String::from_utf8_lossy(&file.name),
+                entry.resume_reason(),
             );
             crate::log::log_active_bytes(crate::queuesubsys_host::MK_DETAIL, message.as_bytes());
         }
@@ -5798,7 +5822,8 @@ fn reconcile_live_file(
                     .get(&file_id)
                     .map_or_else(String::new, |name| name.display().to_string());
                 let message = format!(
-                    "Live PAR (job {nzb_id}): slice {slice} of {name} ({count} bytes) is read back from its file at completion ({state:?})"
+                    "Live PAR (job {nzb_id}): slice {slice} of {name} ({count} bytes) is read back from its file at completion ({state:?}){}",
+                    entry.resume_reason()
                 );
                 crate::log::log_active_bytes(crate::queuesubsys_host::MK_DETAIL, message.as_bytes());
             }
@@ -7011,6 +7036,7 @@ pub fn streaming_session_has_session(nzb_id: i32) -> bool {
 #[track_caller]
 pub fn streaming_session_forget(nzb_id: i32) {
     presession_forget(nzb_id);
+    live_checkpoint::forget_checkpoint(nzb_id);
     LIVE_POLLS
         .lock()
         .unwrap_or_else(|e| e.into_inner())

@@ -2097,6 +2097,9 @@ mod native {
         }
 
         fn reset_for_redownload(&self, job: NzbRef, new_nzb: usize, paused: bool) {
+            // Its files are deleted and downloaded again: a live PAR checkpoint of the old
+            // download must not be restored into the new one.
+            crate::parchecker::streaming_checkpoint_discard(self.nzb_snap(job, false).id);
             // SAFETY: `new_nzb` is the address of the owning pointer that
             // `parse_nzb` returned, which holds the new job's address.
             let src_nzb_ptr =

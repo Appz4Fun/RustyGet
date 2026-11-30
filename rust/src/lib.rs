@@ -146,6 +146,7 @@ pub mod sevenzraw;
 pub mod frontiercut;
 pub mod rebuildproof;
 pub mod restartlend;
+pub mod spliceio;
 pub mod streamrepair;
 #[cfg(unix)]
 pub(crate) mod streamrepair_coord;

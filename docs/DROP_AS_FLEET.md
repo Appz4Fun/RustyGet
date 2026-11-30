@@ -998,14 +998,13 @@ file itself, so the splice works there and A's container is never rebuilt:
    a set with borrowed volumes (A's par2 check is not asked to vouch for dead volumes). The log
    says "Spliced the video of Backup B into Primary A at <F> (<bytes> from the backup)".
 
-The persistent direct unpack (Linux, stored RAR5 plain or `-p`, RAR 1.5-4 stored) has the same
-step in zipfast already: `PartialFile::abandon_tail(supplied checks)` ends the member at its
-committed output and `fill_writer(F)` takes B's bytes into the same file and inode, verified by
-`poll_verify`. Phase 2b does not use it yet: a set given up for a splice ends the persistent
-run with a missing volume, which hands the set to the progressive path (as any stop it does not
-handle), and that run re-extracts the member to the frontier from the volumes on disk and splices
-as above. Nothing is downloaded again; the local re-extraction to the frontier is the cost
-(OPEN ITEM: `abandon_tail` + `fill_writer` keep the persistent output instead).
+The persistent direct unpack (Linux, stored RAR5 plain or `-p`, RAR 1.5-4 stored) uses
+`PartialFile::abandon_tail(supplied checks)` to end an interrupted member at its committed output
+and streams B's plaintext directly into the same `PartialFile` (and inode) via
+`PartialFileSink` / `PartialFile::fill_from`, verified in place by `poll_verify` without re-reading
+the prefix or re-extracting (`restarts = 0`). Completed holed members (where direct unpack read past
+skippable holes before repairs gave up) likewise splice in place through `PartialFileSink` without
+leaving the persistent path.
 
 Phases: 1 the design, the scenarios and their baseline; 2a the splice on the progressive path
 from a stored B (done: `failcont_hpstore`, `failcont_aesalt`, `failcont_m3store`,
@@ -1054,15 +1053,22 @@ in the harness) it asserts what every continuing scenario does: A's direct unpac
 failover, B serving at most what lies past the frontier plus its headers and a few articles (a
 restart: its search region).
 
-Live splice protection & frontier cut (`#810` Part 1, `#811`): once held damaged volumes of an
-unrebuildable set fail to lend and par2 cannot cover them, `LiveRepairRunner::splice_live` starts
-the splice live during the download (`pp_work=0`, live PAR uninterrupted) and cuts the primary's
-remaining archive volumes via `frontiercut::cut_for_splice` so slow dead articles are dropped.
-`direct_unpack_splice_in_progress_or_placed` and `splice_covers_lost_articles` protect active
-and placed splices against premature health, dead-download, dupe-probe, par-damage, and failover
-aborts, while `should_skip_straggler_restart` and `known_missing_everywhere` short-circuits bound
-repeated asks for articles already 430 on every server. Remaining OPEN ITEMs: zero-reread
-direct-to-target splice and live split ZIP local-header splice (`#812`).
+Live splice protection & frontier cut (`#810` Parts 1–2, `#811`): once held damaged volumes of
+an unrebuildable set — or, once every data file has arrived (`pending_data_files == 0`), any
+remaining held volumes that live repair could not fill — fail to lend and par2 cannot cover them,
+`LiveRepairRunner::splice_live` waits for direct unpack to finish reading past skippable holes
+into `wait_repaired` when applicable, then starts the splice live during the download (`pp_work=0`,
+live PAR uninterrupted) and cuts the primary's remaining archive volumes via `frontiercut::cut_for_splice`
+so slow dead articles are dropped. `direct_unpack_splice_in_progress_or_placed` and
+`splice_covers_lost_articles` protect active and placed splices against premature health,
+dead-download, dupe-probe, par-damage, and failover aborts, while `should_skip_straggler_restart`
+and `known_missing_everywhere` short-circuits bound repeated asks for articles already 430 on every
+server. Part 2 (`#810`) eliminates redundant splice disk I/O across both unpack paths: `SpliceLedger`
+maintains 1 MiB prefix CRC32 checkpoints and a 256 KiB RAM tail window for `restartlend` and
+`prove_whole`, `place_file` moves completed outputs in O(1) via `std::fs::rename` on the same
+filesystem, and `PartialFileSink` splices Linux persistent `PartialFile`s in place via
+`abandon_tail` + `fill_from`. Remaining OPEN ITEMs: live split ZIP local-header splice (`#812`)
+and direct BLAKE2sp verification (`#817`).
 
 ### Every donor asked at once (2026-11-29)
 

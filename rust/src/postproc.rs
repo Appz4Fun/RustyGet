@@ -2647,6 +2647,9 @@ struct DirectUnpackHoldState {
     splice_wanted: bool,
     splice_unread: Vec<Vec<u8>>,
     splice: Option<SpliceTarget>,
+    /// True while [`DirectUnpackFeed::wait_repaired`] is actively waiting for held volumes
+    /// to be repaired (direct unpack already finished reading past any skippable holes).
+    waiting_repaired: bool,
     /// Full paths of held volumes released because their repair completed them (stream
     /// repair, a borrow or par2): whole on disk, also after a later repair of other volumes
     /// failed and the holds were given up (see `DirectUnpackFeed::released_repaired`).
@@ -2654,8 +2657,9 @@ struct DirectUnpackHoldState {
 }
 
 /// The member a splice completes (see [`direct_unpack_abandon_for_splice`]): a bare file beside
-/// the volumes holding the extraction's own output, with the bytes still missing as holes.
-#[derive(Clone, Debug)]
+/// the volumes holding the extraction's own output, with the bytes still missing as holes,
+/// or an in-place persistent `PartialFile` splice sink.
+#[derive(Clone)]
 pub(crate) struct SpliceTarget {
     /// File name inside the download's directory.
     pub name: Vec<u8>,
@@ -2665,6 +2669,22 @@ pub(crate) struct SpliceTarget {
     /// Missing ranges (`offset`, `len`), sorted.
     pub holes: Vec<(u64, u64)>,
     pub state: SpliceState,
+    pub ledger: Option<Arc<Mutex<crate::spliceio::SpliceLedger>>>,
+    pub sink: Option<Arc<Mutex<Box<dyn crate::spliceio::SpliceSink>>>>,
+}
+
+impl std::fmt::Debug for SpliceTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SpliceTarget")
+            .field("name", &String::from_utf8_lossy(&self.name))
+            .field("size", &self.size)
+            .field("frontier", &self.frontier)
+            .field("holes", &self.holes)
+            .field("state", &self.state)
+            .field("has_ledger", &self.ledger.is_some())
+            .field("has_sink", &self.sink.is_some())
+            .finish()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2904,6 +2924,19 @@ impl crate::progressive_unpack::VolumeFeed for DirectUnpackFeed {
         holes: Vec<(u64, u64)>,
         is_cancelled: &mut dyn FnMut() -> bool,
     ) -> bool {
+        self.splice_with(name, size, frontier, holes, None, None, is_cancelled)
+    }
+
+    fn splice_with(
+        &mut self,
+        name: &[u8],
+        size: u64,
+        frontier: u64,
+        holes: Vec<(u64, u64)>,
+        ledger: Option<Arc<Mutex<crate::spliceio::SpliceLedger>>>,
+        sink: Option<Arc<Mutex<Box<dyn crate::spliceio::SpliceSink>>>>,
+        is_cancelled: &mut dyn FnMut() -> bool,
+    ) -> bool {
         {
             let mut map = direct_unpack_holds();
             let Some(st) = map.get_mut(&self.nzb_id) else {
@@ -2918,6 +2951,8 @@ impl crate::progressive_unpack::VolumeFeed for DirectUnpackFeed {
                 frontier,
                 holes,
                 state: SpliceState::Pending,
+                ledger,
+                sink,
             });
             // post-processing comes back for it: the repair stage fills it
             st.awaiting_repair = true;
@@ -2964,6 +2999,18 @@ impl crate::progressive_unpack::VolumeFeed for DirectUnpackFeed {
     }
 
     fn wait_repaired(&mut self, is_cancelled: &mut dyn FnMut() -> bool) -> bool {
+        struct ClearWaiting(i32);
+        impl Drop for ClearWaiting {
+            fn drop(&mut self) {
+                if let Some(st) = direct_unpack_holds().get_mut(&self.0) {
+                    st.waiting_repaired = false;
+                }
+            }
+        }
+        if let Some(st) = direct_unpack_holds().get_mut(&self.nzb_id) {
+            st.waiting_repaired = true;
+        }
+        let _guard = ClearWaiting(self.nzb_id);
         loop {
             // volumes given up for a splice were not repaired
             if direct_unpack_abandoned(self.nzb_id)
@@ -4731,6 +4778,14 @@ pub(crate) fn direct_unpack_held_paths(nzb_id: i32) -> Vec<Vec<u8>> {
         .unwrap_or_default()
 }
 
+/// True when direct unpack of `nzb_id` is already inside [`DirectUnpackFeed::wait_repaired`]
+/// (or holds no skippable-hole volume that it might still be reading past).
+pub(crate) fn direct_unpack_waiting_repaired_or_no_skippable_holes(nzb_id: i32) -> bool {
+    direct_unpack_holds()
+        .get(&nzb_id)
+        .is_none_or(|st| st.waiting_repaired || st.holes.is_empty())
+}
+
 /// True once direct unpack of `nzb_id` gave its damaged volumes up for a splice, or for good.
 pub(crate) fn direct_unpack_splice_wanted_or_abandoned(nzb_id: i32) -> bool {
     direct_unpack_holds()
@@ -4788,6 +4843,8 @@ pub(crate) fn direct_unpack_splice_done(nzb_id: i32, filled: bool) {
     // the extraction goes on (or gives up) by itself: post-processing waits for it to end
     st.awaiting_repair = false;
     if let Some(t) = st.splice.as_mut() {
+        t.ledger = None;
+        t.sink = None;
         if t.state == SpliceState::Repairing || t.state == SpliceState::Pending {
             t.state = if filled { SpliceState::Filled } else { SpliceState::Failed };
         }
@@ -7925,6 +7982,8 @@ mod dead_volume_case_tests {
                 frontier: 100,
                 holes: Vec::new(),
                 state: SpliceState::Pending,
+                ledger: None,
+                sink: None,
             });
         }
         assert!(direct_unpack_splice_in_progress_or_placed(id));

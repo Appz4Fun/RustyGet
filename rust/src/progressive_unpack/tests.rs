@@ -7613,3 +7613,27 @@ fn a_first_volume_renamed_between_the_look_and_the_open_is_read_at_its_final_nam
     assert!(r.is_err());
     assert_eq!(tries, 1);
 }
+
+#[cfg(unix)]
+#[test]
+fn place_file_renames_in_place_without_copying_on_same_fs() {
+    use std::os::unix::fs::MetadataExt;
+    let dir = TestDir::new("place_file_inode");
+    let src = dir.dl().join("movie.rgsplice.mkv");
+    std::fs::write(&src, b"zero-copy-payload").unwrap();
+    let before_ino = std::fs::metadata(&src).unwrap().ino();
+
+    let placed = super::place_file(
+        &src,
+        &dir.out(),
+        std::path::Path::new("sub/movie.mkv"),
+        super::Overwrite::Always,
+        super::MemberMeta::default(),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(placed, dir.out().join("sub/movie.mkv"));
+    assert!(!src.exists());
+    assert_eq!(std::fs::metadata(&placed).unwrap().ino(), before_ino);
+    assert_eq!(std::fs::read(&placed).unwrap(), b"zero-copy-payload");
+}

@@ -169,11 +169,21 @@ where
     let damaged = run.damaged.clone();
     let result = run.extract(log_cb, is_cancelled);
     let outcome = match result {
-        Ok(summary) => run.publish().map(|()| summary).map_err(Step::Fallback),
+        Ok(summary) => run.publish().map(|()| summary).map_err(|why| {
+            if run.spliced {
+                Step::Fail(Failure::Other(why))
+            } else {
+                Step::Fallback(why)
+            }
+        }),
         Err(e) => Err(e),
     };
     let written = run.written;
+    let spliced = run.spliced;
     drop(run);
+    if spliced {
+        feed.lock().unwrap_or_else(|e| e.into_inner()).splice_placed(outcome.is_ok());
+    }
     log_cb(3, &meter.line(written));
     match outcome {
         Ok(summary) => {
@@ -749,6 +759,29 @@ impl VolumeSource for Provider {
 }
 
 /// One persistent extraction.
+enum SpliceInPlace {
+    Spliced,
+    NotSpliced,
+    Fallback,
+}
+
+fn missing_ranges(good: &[std::ops::Range<u64>], size: u64) -> Vec<(u64, u64)> {
+    let mut holes = Vec::new();
+    let mut at = 0u64;
+    for r in good {
+        let start = r.start.min(size);
+        let end = r.end.min(size);
+        if start > at {
+            holes.push((at, start - at));
+        }
+        at = at.max(end);
+    }
+    if at < size {
+        holes.push((at, size - at));
+    }
+    holes
+}
+
 struct Run<'a> {
     req: &'a Request<'a>,
     plan: &'a Plan,
@@ -777,6 +810,8 @@ struct Run<'a> {
     /// Members whose archive check failed once and were refilled from their repaired volumes:
     /// a second failure fails the job instead of waiting again.
     reverified: bool,
+    /// True once a held or mid-member partial file was spliced in place via another copy's video.
+    spliced: bool,
 }
 
 /// The holes of a running session whose volumes have not been repaired yet. Each one is read
@@ -1316,6 +1351,7 @@ impl<'a> Run<'a> {
             late: None,
             saved: Arc::new(Mutex::new(std::collections::HashSet::new())),
             reverified: false,
+            spliced: false,
         }
     }
 
@@ -1437,6 +1473,7 @@ impl<'a> Run<'a> {
             &format!("Unrar: direct unpack into persistent partial files ({volumes} volume(s))"),
         );
         let mut summary = zipfast::extract::Summary::default();
+        let mut terminated: Option<(ProgressiveFailure, Option<Vec<u8>>)> = None;
         {
             let mut drive = Driver::new(&mut session, self.feed.clone(), pending, self.req.on_wait);
             let mut current: Option<Vec<u8>> = None;
@@ -1624,7 +1661,8 @@ impl<'a> Run<'a> {
                         current = None;
                     }
                     Ok(Some(ProgressiveEvent::SessionTerminated { failure, .. })) => {
-                        return Err(self.stop(&failure, current.as_deref()));
+                        terminated = Some((failure, current.clone()));
+                        break;
                     }
                     Ok(Some(_)) => {}
                     Err(e) => return Err(self.stop(&e, current.as_deref())),
@@ -1632,6 +1670,32 @@ impl<'a> Run<'a> {
             }
         }
         drop(session);
+        if let Some((failure, member)) = terminated {
+            if !is_cancelled()
+                && !matches!(failure.kind, FailureKind::Canceled)
+                && !super::is_unsupported(&failure)
+                && self.feed.lock().unwrap_or_else(|e| e.into_inner()).can_splice()
+            {
+                match self.splice_in_place(log_cb, is_cancelled)? {
+                    SpliceInPlace::Spliced => {
+                        summary.files += 1;
+                        self.verify(log_cb, is_cancelled)?;
+                        return Ok(summary);
+                    }
+                    SpliceInPlace::Fallback => {
+                        return Err(Step::Fallback(SPLICE_FALLBACK.into()));
+                    }
+                    SpliceInPlace::NotSpliced => {
+                        self.feed.lock().unwrap_or_else(|e| e.into_inner()).splice_placed(false);
+                        let f = super::Failure::from_progressive(&failure);
+                        log_cb(1, &super::unrar_error_line(&f, b""));
+                        self.publish_intact(is_cancelled).map_err(Step::Fallback)?;
+                        return Err(Step::Fail(f));
+                    }
+                }
+            }
+            return Err(self.stop(&failure, member.as_deref()));
+        }
         // Volumes repaired since the last look: patch them now, before deciding to wait.
         refill_released(
             &mut self.inline,
@@ -1785,7 +1849,14 @@ impl<'a> Run<'a> {
         }
         if !repaired {
             if !is_cancelled() && self.feed.lock().unwrap_or_else(|e| e.into_inner()).can_splice() {
-                return Err(Step::Fallback(SPLICE_FALLBACK.into()));
+                match self.splice_in_place(log_cb, is_cancelled)? {
+                    SpliceInPlace::Spliced => return Ok(()),
+                    SpliceInPlace::Fallback => return Err(Step::Fallback(SPLICE_FALLBACK.into())),
+                    SpliceInPlace::NotSpliced => {
+                        self.feed.lock().unwrap_or_else(|e| e.into_inner()).splice_placed(false);
+                        return Err(Step::GaveUp);
+                    }
+                }
             }
             // Repair given up: the intact members are placed and the damage reported, as the
             // progressive path does (a fallback would not see the holes any more: the feed
@@ -2026,7 +2097,13 @@ impl<'a> Run<'a> {
                 return Err(Step::Fail(Failure::Canceled));
             }
             if self.feed.lock().unwrap_or_else(|e| e.into_inner()).can_splice() {
-                return Err(Step::Fallback(SPLICE_FALLBACK.into()));
+                match self.splice_in_place(log_cb, is_cancelled)? {
+                    SpliceInPlace::Spliced => return self.verify(log_cb, is_cancelled),
+                    SpliceInPlace::Fallback => return Err(Step::Fallback(SPLICE_FALLBACK.into())),
+                    SpliceInPlace::NotSpliced => {
+                        self.feed.lock().unwrap_or_else(|e| e.into_inner()).splice_placed(false);
+                    }
+                }
             }
             self.publish_intact(is_cancelled).map_err(Step::Fallback)?;
             return Err(Step::Fail(Failure::Damaged(
@@ -2075,6 +2152,113 @@ impl<'a> Run<'a> {
             );
         }
         self.verify(log_cb, is_cancelled)
+    }
+
+    fn splice_in_place<F>(
+        &mut self,
+        log_cb: &mut F,
+        is_cancelled: &mut dyn FnMut() -> bool,
+    ) -> Result<SpliceInPlace, Step>
+    where
+        F: FnMut(i32, &str),
+    {
+        let mut candidates = Vec::new();
+        for i in 0..self.handles.len() {
+            let Ok(held) = self.handles[i].1.held_output() else {
+                return Ok(SpliceInPlace::Fallback);
+            };
+            let missing = missing_ranges(&held.good, held.size);
+            if !missing.is_empty() || !held.finished {
+                candidates.push((i, held, missing));
+            }
+        }
+        if candidates.is_empty() {
+            return Ok(SpliceInPlace::Fallback);
+        }
+        if candidates.len() > 1 {
+            return Ok(SpliceInPlace::NotSpliced);
+        }
+        let (idx, held, missing) = candidates.into_iter().next().unwrap();
+        if missing.is_empty() {
+            return Ok(SpliceInPlace::Fallback);
+        }
+        let missing_total: u64 = missing.iter().map(|&(_, l)| l).sum();
+        let kept = held.size.saturating_sub(missing_total);
+        if kept == 0 {
+            return Ok(SpliceInPlace::NotSpliced);
+        }
+        let frontier = if held.finished {
+            held.size
+        } else {
+            held.good.iter().map(|r| r.end).max().unwrap_or(0)
+        };
+        if frontier == 0 {
+            return Ok(SpliceInPlace::NotSpliced);
+        }
+        let Ok(reader) = std::fs::File::open(&held.output_path) else {
+            return Ok(SpliceInPlace::Fallback);
+        };
+        let (key, file, member) = self.handles.remove(idx);
+        let splice_name = super::splice_file_name(&member.name);
+        log_cb(
+            2,
+            &format!(
+                "Unrar: keeping the {} bytes of {} extracted before the download died; asking another copy for the {} bytes missing{}",
+                kept,
+                String::from_utf8_lossy(&member.name),
+                missing_total,
+                if held.finished {
+                    " (it was read to its end around its holes)"
+                } else {
+                    ""
+                },
+            ),
+        );
+        let partial_slot = Arc::new(Mutex::new(Some(file)));
+        let keyed_failed = Arc::new(AtomicBool::new(false));
+        let sink = crate::spliceio::PartialFileSink::new(
+            partial_slot.clone(),
+            reader,
+            held.size,
+            held.checks.as_ref().and_then(|c| c.crc32),
+            held.checks.as_ref().and_then(|c| c.blake2sp),
+            !held.finished,
+            keyed_failed.clone(),
+        );
+        let filled = self
+            .feed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .splice_with(
+                &splice_name,
+                held.size,
+                frontier,
+                missing,
+                None,
+                Some(Arc::new(Mutex::new(Box::new(sink)))),
+                is_cancelled,
+            );
+        let Some(file) = partial_slot.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+            return Ok(SpliceInPlace::Fallback);
+        };
+        self.handles.insert(idx, (key, file, member));
+        if filled {
+            self.holes.clear();
+            self.adopted_holed.clear();
+            self.inline.pending.clear();
+            self.inline.declared.clear();
+            {
+                let mut damaged = self.damaged.lock().unwrap_or_else(|e| e.into_inner());
+                damaged.clear();
+                save_pending_repair(&self.plan.root.join(PENDING_REPAIR), &damaged);
+            }
+            self.spliced = true;
+            return Ok(SpliceInPlace::Spliced);
+        }
+        if keyed_failed.load(Ordering::Acquire) {
+            return Ok(SpliceInPlace::Fallback);
+        }
+        Ok(SpliceInPlace::NotSpliced)
     }
 
     /// Polls member `i`'s verification to its verdict.

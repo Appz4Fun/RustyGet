@@ -274,6 +274,20 @@ pub fn restart(
     known: &mut dyn FnMut(u64, &mut [u8]) -> bool,
     scratch_dir: &Path,
 ) -> Result<Restarted, String> {
+    restart_with_prefix_crc(backup, size, frontier, known, scratch_dir, None)
+}
+
+/// [`restart`] with an optional fast-path `prefix_crc(from)` callback (e.g. from
+/// `SpliceLedger::prefix_crc`) that computes the CRC32 of `[0..from)` from cached checkpoints
+/// instead of reading `0..from` back from disk.
+pub fn restart_with_prefix_crc(
+    backup: &mut Backup<'_>,
+    size: u64,
+    frontier: u64,
+    known: &mut dyn FnMut(u64, &mut [u8]) -> bool,
+    scratch_dir: &Path,
+    prefix_crc: Option<&mut dyn FnMut(u64, &mut dyn FnMut(u64, &mut [u8]) -> bool) -> Option<u32>>,
+) -> Result<Restarted, String> {
     let started = Instant::now();
     let reads = Reads::new(backup.sizes.to_vec());
     let map = build_map(backup, &reads)?;
@@ -387,7 +401,9 @@ pub fn restart(
         .finish(size - from)
         .map_err(|e| format!("its scratch file failed: {e}"))?;
     // The member's CRC32: the download's own output before the restart, then the decoded rest.
-    let prefix_crc = crc_of_known(known, from)
+    let prefix_crc = prefix_crc
+        .and_then(|f| f(from, known))
+        .or_else(|| crc_of_known(known, from))
         .ok_or_else(|| "the download's own output could not be read".to_string())?;
     let crc = zipfast::crc32::combine(prefix_crc, decoded_crc, size - from);
     // a RAR5 AES member keeps its CRC32 keyed with the password's hash key

@@ -2773,6 +2773,34 @@ impl NzbgetRsStreamRepairCtrl {
         counters: &mut RunCounters,
         splice: bool,
     ) -> Option<(bool, Vec<u8>)> {
+        self.exec_cross_pack_repair_with_splice(
+            q,
+            opts,
+            dest_dir,
+            targets,
+            donors,
+            member_names,
+            counters,
+            splice,
+            None,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn exec_cross_pack_repair_with_splice(
+        &self,
+        q: JobQueue<'_>,
+        opts: &HostOptions,
+        dest_dir: &[u8],
+        targets: &mut [RepairTarget],
+        donors: &[DonorSource],
+        member_names: &[Vec<u8>],
+        counters: &mut RunCounters,
+        splice: bool,
+        splice_ledger: Option<std::sync::Arc<std::sync::Mutex<crate::spliceio::SpliceLedger>>>,
+        splice_sink: Option<std::sync::Arc<std::sync::Mutex<Box<dyn crate::spliceio::SpliceSink>>>>,
+    ) -> Option<(bool, Vec<u8>)> {
         let member_name_refs: Vec<&[u8]> = member_names.iter().map(|m| m.as_slice()).collect();
         let target_inputs: Vec<CrossPackTargetInput> = targets
             .iter()
@@ -2845,7 +2873,7 @@ impl NzbgetRsStreamRepairCtrl {
                 (name, size)
             })
             .collect();
-        let Some(mut session) = CrossPackRepairSession::new_with_queued(
+        let Some(mut session) = CrossPackRepairSession::new_with_queued_and_splice(
             dest_dir,
             &member_name_refs,
             &target_inputs,
@@ -2856,9 +2884,11 @@ impl NzbgetRsStreamRepairCtrl {
             rar_vol_ref,
             dead_context,
             &queued_sizes,
+            splice_sink.clone(),
         ) else {
             return None;
         };
+        session.set_splice_io(splice_ledger, splice_sink);
         // Live: a split whose other volumes are still downloading has no video size yet,
         // unless each of them has its exact size (they joined its set above).
         session.set_queued_members(&queued_names, &mut emit_msg);
@@ -3767,7 +3797,9 @@ impl NzbgetRsStreamRepairCtrl {
             // par-check", the copy decompressed after the download).
             if (ns.post_info_ptr.is_none() || ns.has_unpack_thread)
                 && take_dead_volume_rerun(ns.id)
-                && direct_unpack_waits_on_dead_volume(ns.id)
+                && (direct_unpack_waits_on_dead_volume(ns.id)
+                    || (crate::postproc::direct_unpack_has_holds(ns.id)
+                        && !crate::postproc::direct_unpack_splice_wanted_or_abandoned(ns.id)))
             {
                 host.stream_repair_start_live(nzb_ptr);
                 // that pass hands post-processing the job when it ends
@@ -3993,7 +4025,7 @@ impl NzbgetRsStreamRepairCtrl {
             return false;
         }
         let opts = self.query_host_options();
-        let proven = self.exec_cross_pack_repair(
+        let proven = self.exec_cross_pack_repair_with_splice(
             q,
             &opts,
             &dest_dir,
@@ -4002,6 +4034,8 @@ impl NzbgetRsStreamRepairCtrl {
             &member_names,
             &mut counters,
             true,
+            splice.ledger.clone(),
+            splice.sink.clone(),
         );
         match proven {
             Some((true, donor)) => {
@@ -4124,10 +4158,13 @@ impl NzbgetRsStreamRepairCtrl {
         let base = |p: &[u8]| -> Vec<u8> {
             p.rsplit(|&b| b == crate::paths::PATH_SEPARATOR).next().unwrap_or(p).to_vec()
         };
-        if !held
+        let cannot_rebuild = held
             .iter()
-            .all(|p| crate::streamrepair::rar_set_cannot_be_rebuilt(&dest_dir, &base(p)))
-        {
+            .all(|p| crate::streamrepair::rar_set_cannot_be_rebuilt(&dest_dir, &base(p)));
+        // Rebuildable sets can still borrow and repair their volumes live while data files arrive;
+        // once every data file has arrived (`pending_data_files == 0`), any held volumes that
+        // live repair still could not fill are spliced here rather than left to post-processing.
+        if !cannot_rebuild && self.pending_data_files(q).0 != Some(0) {
             return;
         }
         // Another copy must be there to splice from: without one the damage is left to
@@ -4146,12 +4183,25 @@ impl NzbgetRsStreamRepairCtrl {
         if !all_held_tried_and_unfilled(&held, &targets) {
             return;
         }
+        if !cannot_rebuild {
+            let hole_wait = std::time::Instant::now();
+            while !crate::postproc::direct_unpack_waiting_repaired_or_no_skippable_holes(id)
+                && !self.host_is_stopped(q)
+                && hole_wait.elapsed() < std::time::Duration::from_secs(5)
+            {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+        }
         let mut msg = b"Keeping what direct unpack extracted of ".to_vec();
         msg.extend_from_slice(&nzb_name);
-        msg.extend_from_slice(
+        msg.extend_from_slice(if cannot_rebuild {
             b" to complete it from another copy's video while the download goes on: its damaged \
-              volumes cannot be rebuilt as its own container and par2 cannot cover them",
-        );
+              volumes cannot be rebuilt as its own container and par2 cannot cover them"
+                as &[u8]
+        } else {
+            b" to complete it from another copy's video while the download goes on: no duplicate \
+              could repair its damaged volumes and par2 cannot cover them"
+        });
         self.print_message(q, MessageKind::Info, &msg);
         crate::postproc::direct_unpack_abandon_for_splice(id);
         // The extraction stops at its frontier and registers the member to complete (at once

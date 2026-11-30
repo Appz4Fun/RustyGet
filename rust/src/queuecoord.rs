@@ -6739,12 +6739,23 @@ impl NzbgetRsQueueCoordinator {
             host.nzb_push_completed_file(nzb.ptr, file.ptr, &filename, file_status, file_crc);
 
             // A dead volume the live repair could not place yet may be placeable now that
-            // another volume arrived, and a volume that just went dead wants a borrow pass of
-            // its own: run it again while direct unpack waits on one.
+            // another volume arrived, a volume that just went dead wants a borrow pass of its
+            // own, and once the last data file arrives any remaining held volumes need a final
+            // live pass / splice decision before post-processing takes over.
+            let waits_on_dead = crate::postproc::direct_unpack_waits_on_dead_volume(nzb.id);
+            let final_with_holds = !waits_on_dead
+                && crate::postproc::direct_unpack_has_holds(nzb.id)
+                && !(0..host.nzb_file_len(nzb.ptr)).any(|i| {
+                    let qf_ptr = host.nzb_file_at(nzb.ptr, i);
+                    qf_ptr != file.ptr && {
+                        let qf = host.file_snap(qf_ptr);
+                        !qf.par_file && !qf.deleted
+                    }
+                });
             if completed
                 && opts.dupe_article_fallback == crate::queuesubsys_host::DAF_LIVE
                 && opts.direct_unpack
-                && crate::postproc::direct_unpack_waits_on_dead_volume(nzb.id)
+                && (waits_on_dead || final_with_holds)
                 && !crate::postproc::direct_unpack_was_spliced(nzb.id)
                 && !direct_unpack_verified(host.nzb_snap(nzb.ptr, false).direct_unpack_status)
                 && !(crate::frontiercut::is_splice_cut(nzb.id)

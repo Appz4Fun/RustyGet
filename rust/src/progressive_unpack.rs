@@ -174,6 +174,21 @@ pub trait VolumeFeed: Send + 'static {
     ) -> bool {
         false
     }
+    /// Variant of [`VolumeFeed::splice`] carrying an optional inline [`SpliceLedger`] and/or
+    /// in-place [`SpliceSink`] so verification and restart avoid re-reading extracted bytes.
+    #[allow(clippy::too_many_arguments)]
+    fn splice_with(
+        &mut self,
+        name: &[u8],
+        size: u64,
+        frontier: u64,
+        holes: Vec<(u64, u64)>,
+        _ledger: Option<Arc<Mutex<crate::spliceio::SpliceLedger>>>,
+        _sink: Option<Arc<Mutex<Box<dyn crate::spliceio::SpliceSink>>>>,
+        is_cancelled: &mut dyn FnMut() -> bool,
+    ) -> bool {
+        self.splice(name, size, frontier, holes, is_cancelled)
+    }
     /// Whether [`VolumeFeed::splice`] would take a member now: only then is its output copied.
     fn can_splice(&self) -> bool {
         false
@@ -267,6 +282,7 @@ fn splice_member(
     let mut holes: Vec<(u64, u64)> = Vec::new();
     let mut buf = vec![0u8; 1 << 20];
     let mut at = 0u64;
+    let mut ledger = crate::spliceio::SpliceLedgerBuilder::new(size);
     let copied = (|| -> Option<()> {
         out.set_len(size).ok()?;
         while at < frontier {
@@ -278,10 +294,12 @@ fn splice_member(
                 ArtifactRead::Filled { count } if count > 0 => {
                     out.seek(SeekFrom::Start(at)).ok()?;
                     out.write_all(&buf[..count]).ok()?;
+                    ledger.record_filled(at, &buf[..count]);
                     at += count as u64;
                 }
                 ArtifactRead::Hole { len } if len > 0 => {
                     let len = len.min(frontier - at);
+                    ledger.note_hole();
                     holes.push((at, len));
                     at += len;
                 }
@@ -314,10 +332,11 @@ fn splice_member(
             if frontier == size { " (it was read to its end around its holes)" } else { "" }
         ),
     );
+    let ledger = Arc::new(Mutex::new(ledger.finish()));
     let filled = feed
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .splice(&splice_name, size, frontier, holes, is_cancelled);
+        .splice_with(&splice_name, size, frontier, holes, Some(ledger), None, is_cancelled);
     let placed = filled
         && match place_file(&path, req.dest, &rel, req.overwrite, member.meta) {
             Ok(Some(target)) => {
@@ -360,6 +379,20 @@ fn place_file(
             .map_err(|e| Failure::Other(format!("cannot create {}: {e}", parent_rel.display())))?;
     } else {
         std::fs::create_dir_all(dest).map_err(io)?;
+    }
+    #[cfg(unix)]
+    {
+        if let Ok(f) = std::fs::OpenOptions::new().read(true).write(true).open(src) {
+            apply_meta(&f, meta);
+            drop(f);
+        }
+        match std::fs::rename(src, target) {
+            Ok(()) => return Ok(Some(target.to_path_buf())),
+            Err(e)
+                if e.kind() == std::io::ErrorKind::CrossesDevices
+                    || e.raw_os_error() == Some(libc::EXDEV) => {}
+            Err(e) => return Err(io(e)),
+        }
     }
     let (tmp, mut out) = create_unique_sibling(target).map_err(io)?;
     let copied = std::fs::File::open(src)

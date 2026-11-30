@@ -9261,6 +9261,8 @@ pub struct DiskTargetFileSet {
     dest_dir: Vec<u8>,
     write_root: Option<crate::parlive::SourceWriteContext>,
     files: std::collections::BTreeMap<i32, Option<std::fs::File>>,
+    splice_ledger: Option<std::sync::Arc<std::sync::Mutex<crate::spliceio::SpliceLedger>>>,
+    splice_sink: Option<std::sync::Arc<std::sync::Mutex<Box<dyn crate::spliceio::SpliceSink>>>>,
 }
 
 impl DiskTargetFileSet {
@@ -9273,6 +9275,8 @@ impl DiskTargetFileSet {
             )
             .ok(),
             files: std::collections::BTreeMap::new(),
+            splice_ledger: None,
+            splice_sink: None,
         }
     }
 
@@ -9793,35 +9797,68 @@ impl ContentSourceSet for DonorSetSources<'_, '_> {
     }
 }
 
+struct SpliceContentSource {
+    sink: std::sync::Arc<std::sync::Mutex<Box<dyn crate::spliceio::SpliceSink>>>,
+    size: i64,
+}
+
+impl ContentSource for SpliceContentSource {
+    fn size(&self) -> i64 {
+        self.size
+    }
+
+    fn read(&self, offset: i64, buf: &mut [u8]) -> ReadResult {
+        let start = u64::try_from(offset).map_err(|_| ReadError::OutOfRange)?;
+        let end = start.checked_add(buf.len() as u64).ok_or(ReadError::OutOfRange)?;
+        let size_u64 = u64::try_from(self.size).map_err(|_| ReadError::OutOfRange)?;
+        if end > size_u64 {
+            return Err(ReadError::OutOfRange);
+        }
+        self.sink
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .read_at(start, buf)
+            .map_err(|_| ReadError::Io)
+    }
+}
+
+struct SpliceSourceSet<'a> {
+    disk: &'a DiskSourceSet<'a>,
+    splice: Option<SpliceContentSource>,
+}
+
+impl ContentSourceSet for SpliceSourceSet<'_> {
+    fn get_source(&self, member_index: i32) -> Option<&dyn ContentSource> {
+        if member_index == 0 {
+            if let Some(s) = &self.splice {
+                return Some(s as &dyn ContentSource);
+            }
+        }
+        self.disk.get_source(member_index)
+    }
+
+    fn aborted(&self) -> bool {
+        self.disk.aborted()
+    }
+
+    fn on_rar_volume_parsed(
+        &self,
+        member_name: &[u8],
+        vol: &crate::rarreader::Volume,
+        files: &[crate::rarreader::RarFile],
+    ) {
+        self.disk.on_rar_volume_parsed(member_name, vol, files);
+    }
+}
+
 struct DiskTargetFileSetAdapter<'a, 'b, 'c> {
     files: &'a mut DiskTargetFileSet,
     members: &'a [SetMember],
     env: &'b std::cell::RefCell<&'c mut dyn CrossPackDonorEnv>,
 }
 
-impl TargetFileSet for DiskTargetFileSetAdapter<'_, '_, '_> {
-    fn is_stopped(&self) -> bool {
-        self.env.borrow_mut().is_stopped()
-    }
-
-    fn has_file(&mut self, member_index: i32) -> bool {
-        self.files.get_file(self.members, member_index).is_some()
-    }
-
-    fn read_file(&mut self, member_index: i32, offset: i64, buf: &mut [u8]) -> std::io::Result<()> {
-        let start = io_offset(offset)?;
-        let file = self
-            .files
-            .get_file(self.members, member_index)
-            .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound))?;
-        read_exact_at(file, start, buf)
-    }
-
-    fn write_file(&mut self, member_index: i32, offset: i64, data: &[u8]) -> std::io::Result<()> {
-        io_offset(offset)?;
-        if self.env.borrow_mut().is_stopped() {
-            return Err(std::io::ErrorKind::Interrupted.into());
-        }
+impl DiskTargetFileSetAdapter<'_, '_, '_> {
+    fn write_disk_file(&mut self, member_index: i32, offset: i64, data: &[u8]) -> std::io::Result<()> {
         let member = usize::try_from(member_index)
             .ok()
             .and_then(|index| self.members.get(index))
@@ -9837,9 +9874,62 @@ impl TargetFileSet for DiskTargetFileSetAdapter<'_, '_, '_> {
             .files
             .get_file(self.members, member_index)
             .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound))?;
-        let io_res = guarded_donor_write(file, &context, offset, data);
+        guarded_donor_write(file, &context, offset, data)
+    }
+}
+
+impl TargetFileSet for DiskTargetFileSetAdapter<'_, '_, '_> {
+    fn is_stopped(&self) -> bool {
+        self.env.borrow_mut().is_stopped()
+    }
+
+    fn has_file(&mut self, member_index: i32) -> bool {
+        if member_index == 0 && self.files.splice_sink.is_some() {
+            return true;
+        }
+        self.files.get_file(self.members, member_index).is_some()
+    }
+
+    fn read_file(&mut self, member_index: i32, offset: i64, buf: &mut [u8]) -> std::io::Result<()> {
+        let start = io_offset(offset)?;
+        if member_index == 0 {
+            if let Some(ledger) = &self.files.splice_ledger {
+                if ledger.lock().unwrap_or_else(|e| e.into_inner()).read_tail(start, buf) {
+                    return Ok(());
+                }
+            }
+            if let Some(sink) = &self.files.splice_sink {
+                return sink.lock().unwrap_or_else(|e| e.into_inner()).read_at(start, buf);
+            }
+        }
+        let file = self
+            .files
+            .get_file(self.members, member_index)
+            .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound))?;
+        read_exact_at(file, start, buf)
+    }
+
+    fn write_file(&mut self, member_index: i32, offset: i64, data: &[u8]) -> std::io::Result<()> {
+        let start = io_offset(offset)?;
+        if self.env.borrow_mut().is_stopped() {
+            return Err(std::io::ErrorKind::Interrupted.into());
+        }
+        let io_res = if member_index == 0 {
+            if let Some(sink) = &self.files.splice_sink {
+                sink.lock().unwrap_or_else(|e| e.into_inner()).write_at(start, data)
+            } else {
+                self.write_disk_file(member_index, offset, data)
+            }
+        } else {
+            self.write_disk_file(member_index, offset, data)
+        };
         if io_res.is_ok() {
             self.env.borrow_mut().note_patched(data.len() as i64);
+            if member_index == 0 {
+                if let Some(ledger) = &self.files.splice_ledger {
+                    ledger.lock().unwrap_or_else(|e| e.into_inner()).record_write(start, data);
+                }
+            }
         }
         if let Err(err) = &io_res {
             let err_msg = write_error_message_bytes(&err);
@@ -11731,6 +11821,37 @@ impl CrossPackRepairSession {
         dead_context: DeadVolumeContext,
         queued: &[(Vec<u8>, Option<i64>)],
     ) -> Option<Self> {
+        Self::new_with_queued_and_splice(
+            dest_dir,
+            member_names,
+            targets,
+            target_password,
+            tls_enabled,
+            aborted_cb,
+            emit_msg,
+            rar_volume_cb,
+            dead_context,
+            queued,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_with_queued_and_splice(
+        dest_dir: &[u8],
+        member_names: &[&[u8]],
+        targets: &[CrossPackTargetInput],
+        target_password: Option<&[u8]>,
+        tls_enabled: bool,
+        aborted_cb: Option<&dyn Fn() -> bool>,
+        emit_msg: &mut dyn FnMut(TargetMessageKind, &[u8]),
+        rar_volume_cb: Option<
+            &dyn Fn(&[u8], &crate::rarreader::Volume, &[crate::rarreader::RarFile]),
+        >,
+        dead_context: DeadVolumeContext,
+        queued: &[(Vec<u8>, Option<i64>)],
+        splice_sink: Option<std::sync::Arc<std::sync::Mutex<Box<dyn crate::spliceio::SpliceSink>>>>,
+    ) -> Option<Self> {
         let mut set_members = Vec::with_capacity(member_names.len());
         let mut member_holes = Vec::with_capacity(member_names.len());
         let mut member_targets = vec![-1i32; member_names.len()];
@@ -11770,7 +11891,16 @@ impl CrossPackRepairSession {
 
         let disk_sources =
             DiskSourceSet::with_callbacks(dest_dir, &set_members, aborted_cb, rar_volume_cb);
-        let holed_sources = HoledSourceSet::new(&disk_sources, &member_holes);
+        let splice_sources = SpliceSourceSet {
+            disk: &disk_sources,
+            splice: splice_sink.and_then(|sink| {
+                set_members
+                    .first()
+                    .filter(|m| m.size > 0)
+                    .map(|m| SpliceContentSource { sink, size: m.size })
+            }),
+        };
+        let holed_sources = HoledSourceSet::new(&splice_sources, &member_holes);
         let pw = target_password.filter(|p| !p.is_empty());
         let repair_sets = ContentMapper::build_repair_sets_with_tls(
             &set_members,
@@ -11895,6 +12025,15 @@ impl CrossPackRepairSession {
         // with what is not borrowed yet as holes.
         session.finish_dead_fills_with(emit_msg);
         Some(session)
+    }
+
+    pub(crate) fn set_splice_io(
+        &mut self,
+        ledger: Option<std::sync::Arc<std::sync::Mutex<crate::spliceio::SpliceLedger>>>,
+        sink: Option<std::sync::Arc<std::sync::Mutex<Box<dyn crate::spliceio::SpliceSink>>>>,
+    ) {
+        self.target_files.splice_ledger = ledger;
+        self.target_files.splice_sink = sink;
     }
 
     /// Tells the session which data files of the download are still queued (live: not
@@ -13324,6 +13463,15 @@ impl CrossPackRepairSession {
                         let raw_filled = donor_set.format == MemberFormat::SevenZip
                             && set_maps[set_index].is_none()
                             && lzma2_refused.is_none()
+                            && self
+                                .prepare_splice_tail_if_needed(
+                                    repair_set_idx,
+                                    &donor_members,
+                                    donor_set,
+                                    &donor_sources,
+                                    donor_password,
+                                )
+                                .is_ok()
                             && self.exec_lzma2_raw_repair(
                                 repair_set_idx,
                                 &donor_members,
@@ -13344,6 +13492,9 @@ impl CrossPackRepairSession {
                             && donor_media == Some(set_index)
                             && target_media == Some(repair_set_idx);
                         if raw_filled && self.repair_sets[repair_set_idx].inner_holes.is_empty() {
+                            if let Some(sink) = &self.target_files.splice_sink {
+                                let _ = sink.lock().unwrap_or_else(|e| e.into_inner()).flush();
+                            }
                             // Everything is filled. Holes the raw chunks did not reach (stretches
                             // the coder compressed) are left to the decompression step below.
                             continue;
@@ -13485,7 +13636,18 @@ impl CrossPackRepairSession {
                                 .borrow_mut()
                                 .emit_message_bytes(TargetMessageKind::Info, &msg);
                         }
-                        if can_decompress {
+                        if can_decompress
+                            && !(!decompress_live
+                                && self
+                                    .prepare_splice_tail_if_needed(
+                                        repair_set_idx,
+                                        &donor_members,
+                                        donor_set,
+                                        &donor_sources,
+                                        donor_password,
+                                    )
+                                    .is_err())
+                        {
                             let first_donor_name = &donor_members[donor_set.members[0] as usize].name;
                             let mut key = Vec::with_capacity(
                                 donor_queued_filename.len() + 1 + first_donor_name.len(),
@@ -13596,6 +13758,18 @@ impl CrossPackRepairSession {
                         .emit_message_bytes(TargetMessageKind::Info, &msg);
                     continue;
                 }
+                if self
+                    .prepare_splice_tail_if_needed(
+                        repair_set_idx,
+                        &donor_members,
+                        donor_set,
+                        &donor_sources,
+                        donor_password,
+                    )
+                    .is_err()
+                {
+                    continue;
+                }
                 donor_sources.take_served_parts();
 
                 let donor_info_str = String::from_utf8_lossy(donor_info_name);
@@ -13660,6 +13834,20 @@ impl CrossPackRepairSession {
                     }
                 }
                 self.repair_sets[repair_set_idx].inner_holes = left_over;
+                if written > 0 {
+                    if let Some(sink) = &self.target_files.splice_sink {
+                        if let Err(err) = sink.lock().unwrap_or_else(|e| e.into_inner()).flush() {
+                            credit_recovery = false;
+                            let err_msg = write_error_message_bytes(&err);
+                            let mut msg =
+                                b"Could not flush spliced video during stream repair: ".to_vec();
+                            msg.extend_from_slice(&err_msg);
+                            env_cell
+                                .borrow_mut()
+                                .emit_message_bytes(TargetMessageKind::Error, &msg);
+                        }
+                    }
+                }
                 if !(credit_recovery && written > 0) {
                     env_cell.borrow_mut().drop_uncredited();
                 }
@@ -13756,24 +13944,17 @@ impl CrossPackRepairSession {
         }
     }
 
-    /// Checks the whole video of repair set `target` against the CRC32 the member of `donor_set`
-    /// records for its output ([`crate::restartlend::member_crc`], from the donor's headers).
-    /// `Err`: this copy gives no verdict (its headers unread, no CRC32, a keyed one without its
-    /// password); `Ok(Err)`: refused (it differs, or the copy's set holds other files, which the
-    /// download's dead volumes may hold too and a splice of one file does not restore).
-    #[allow(clippy::too_many_arguments)]
-    fn prove_whole(
-        &mut self,
+    fn donor_member_check(
+        &self,
         target: usize,
         donor_members: &[SetMember],
         donor_set: &MemberSet,
         donor_sources: &DonorSetSources<'_, '_>,
         donor_password: &[u8],
-        env_cell: &std::cell::RefCell<&mut dyn CrossPackDonorEnv>,
-    ) -> Result<Result<(), String>, String> {
+    ) -> Result<zipfast::map::MemberCheck, String> {
         let target_map = self.repair_sets[target]
             .map
-            .clone()
+            .as_ref()
             .ok_or_else(|| "the download's video is not mapped".to_string())?;
         let size = u64::try_from(target_map.inner_size()).unwrap_or(0);
         let sizes: Vec<u64> = donor_set
@@ -13815,12 +13996,115 @@ impl CrossPackRepairSession {
             size,
         );
         donor_sources.set_fetch_budget(None);
-        let want = want?;
+        want
+    }
+
+    fn prepare_splice_tail_if_needed(
+        &self,
+        target: usize,
+        donor_members: &[SetMember],
+        donor_set: &MemberSet,
+        donor_sources: &DonorSetSources<'_, '_>,
+        donor_password: &[u8],
+    ) -> Result<(), String> {
+        let needs = self
+            .target_files
+            .splice_sink
+            .as_ref()
+            .is_some_and(|s| s.lock().unwrap_or_else(|e| e.into_inner()).needs_tail_abandon());
+        if !needs {
+            return Ok(());
+        }
+        let want = self.donor_member_check(
+            target,
+            donor_members,
+            donor_set,
+            donor_sources,
+            donor_password,
+        )?;
+        if want.others() > 0 {
+            return Err(format!(
+                "its set holds {} other file(s); the download's lost volumes may too",
+                want.others()
+            ));
+        }
+        let Some(sink) = &self.target_files.splice_sink else {
+            return Ok(());
+        };
+        sink.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .prepare_tail(want.keyed(), want.recorded_crc32(), want.recorded_blake2sp())
+    }
+
+    /// Checks the whole video of repair set `target` against the CRC32 the member of `donor_set`
+    /// records for its output ([`crate::restartlend::member_crc`], from the donor's headers).
+    /// `Err`: this copy gives no verdict (its headers unread, no CRC32, a keyed one without its
+    /// password); `Ok(Err)`: refused (it differs, or the copy's set holds other files, which the
+    /// download's dead volumes may hold too and a splice of one file does not restore).
+    #[allow(clippy::too_many_arguments)]
+    fn prove_whole(
+        &mut self,
+        target: usize,
+        donor_members: &[SetMember],
+        donor_set: &MemberSet,
+        donor_sources: &DonorSetSources<'_, '_>,
+        donor_password: &[u8],
+        env_cell: &std::cell::RefCell<&mut dyn CrossPackDonorEnv>,
+    ) -> Result<Result<(), String>, String> {
+        let target_map = self.repair_sets[target]
+            .map
+            .clone()
+            .ok_or_else(|| "the download's video is not mapped".to_string())?;
+        let want = self.donor_member_check(
+            target,
+            donor_members,
+            donor_set,
+            donor_sources,
+            donor_password,
+        )?;
         if want.others() > 0 {
             return Ok(Err(format!(
                 "its set holds {} other file(s); the download's lost volumes may too",
                 want.others()
             )));
+        }
+        if let Some(sink) = &self.target_files.splice_sink {
+            if let Some(verdict) = sink.lock().unwrap_or_else(|e| e.into_inner()).verified_crc() {
+                match verdict {
+                    Err(why) => return Ok(Err(why)),
+                    Ok((plain_crc, plain_b2)) => {
+                        if want.recorded_blake2sp().is_none() {
+                            return Ok(match plain_crc {
+                                Some(crc) => {
+                                    if want.matches(crc) {
+                                        Ok(())
+                                    } else {
+                                        Err("the completed video does not match the CRC32 of the copy's member".into())
+                                    }
+                                }
+                                None => Ok(()),
+                            });
+                        } else if let Some(b2) = plain_b2 {
+                            return Ok(if want.verify(plain_crc, Some(&b2)) {
+                                Ok(())
+                            } else {
+                                Err("the completed video does not match the checksum of the copy's member".into())
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        if want.recorded_blake2sp().is_none() {
+            if let Some(ledger) = &self.target_files.splice_ledger {
+                if let Some(crc) = ledger.lock().unwrap_or_else(|e| e.into_inner()).whole_crc() {
+                    return Ok(if want.matches(crc) {
+                        Ok(())
+                    } else {
+                        Err("the completed video does not match the CRC32 of the copy's member".into())
+                    });
+                }
+            }
         }
         let mut adapter = DiskTargetFileSetAdapter {
             files: &mut self.target_files,
@@ -13912,6 +14196,7 @@ impl CrossPackRepairSession {
             }
             donor_sources.prefetch_member_ranges(&by_member);
         };
+        let splice_ledger = self.target_files.splice_ledger.clone();
         let mut adapter = DiskTargetFileSetAdapter {
             files: &mut self.target_files,
             members: &self.set_members,
@@ -13944,12 +14229,20 @@ impl CrossPackRepairSession {
             read: &mut read,
             prefetch: &mut prefetch,
         };
-        crate::restartlend::restart(
+        let mut prefix_crc_fn = |from: u64, read_slice: &mut dyn FnMut(u64, &mut [u8]) -> bool| -> Option<u32> {
+            let ledger = splice_ledger.as_ref()?;
+            ledger
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .prefix_crc(from, read_slice)
+        };
+        crate::restartlend::restart_with_prefix_crc(
             &mut backup,
             size,
             u64::try_from(frontier).unwrap_or(0),
             &mut known,
             crate::fsops::path(&self.dest_dir),
+            Some(&mut prefix_crc_fn),
         )
     }
 
@@ -15515,7 +15808,7 @@ impl CrossPackRepairSession {
         }
 
         let donor_info_str = String::from_utf8_lossy(donor_info_name);
-        let (written, holes_filled, credit_recovery) = {
+        let (mut written, holes_filled, mut credit_recovery) = {
             let mut target_adapter = DiskTargetFileSetAdapter {
                 files: &mut self.target_files,
                 members: &self.set_members,
@@ -15530,6 +15823,20 @@ impl CrossPackRepairSession {
                 &donor_info_str,
             )
         };
+        if written > 0 {
+            if let Some(sink) = &self.target_files.splice_sink {
+                if let Err(err) = sink.lock().unwrap_or_else(|e| e.into_inner()).flush() {
+                    credit_recovery = false;
+                    written = 0;
+                    let err_msg = write_error_message_bytes(&err);
+                    let mut msg = b"Could not flush spliced video during stream repair: ".to_vec();
+                    msg.extend_from_slice(&err_msg);
+                    env_cell
+                        .borrow_mut()
+                        .emit_message_bytes(TargetMessageKind::Error, &msg);
+                }
+            }
+        }
         env_cell.borrow_mut().sync_target_holes(&self.target_holes);
         if credit_recovery && written > 0 {
             env_cell.borrow_mut().add_recovered(written, holes_filled);

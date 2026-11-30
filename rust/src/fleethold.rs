@@ -271,15 +271,20 @@ fn order_by_costs(members: &[MemberFacts], costs: &[crate::repaircost::CopyCost]
     let largest = members.iter().map(|m| m.size).max().unwrap_or(0);
     // soak r0038: within a health tier a fragile copy goes last; the forecast
     // puts every copy without a verified path there
-    // (a fragile copy after an unverified one: its map may not even be built)
+    // (a fragile copy after an unverified one: its map may not even be built),
+    // and a copy that finishes only through post-processing work (a par2
+    // repair or an unpack after the download) after one that ends extracted
+    // and repaired as its download ends
     let unverified: Vec<u8> = members
         .iter()
         .zip(costs)
         .map(|(m, c)| {
             if m.fragile() {
+                3
+            } else if c.path == crate::repaircost::Path::Unverified {
                 2
             } else {
-                u8::from(c.path == crate::repaircost::Path::Unverified)
+                u8::from(c.post.is_some())
             }
         })
         .collect();

@@ -8855,9 +8855,15 @@ pub unsafe fn fleet_append(
             .collect();
         let costs = crate::repaircost::forecast_all(&cand_facts, &[]);
         let verified: Vec<bool> = (0..candidates.len()).map(|i| healthy[i] && costs[i].verified()).collect();
-        let rule = if verified.iter().any(|&v| v) {
+        // a copy that ends extracted and repaired as its download ends before one that needs
+        // post-processing work (a par2 repair or an unpack after the download)
+        let live: Vec<bool> = (0..candidates.len()).map(|i| verified[i] && costs[i].post.is_none()).collect();
+        let rule = if live.iter().any(|&v| v) {
+            crate::dupesearch_nzb::lead_easiest_healthy(&mut ranked_idx, &live, ease);
+            "healthy, a verified path with no post-processing, easiest to borrow into"
+        } else if verified.iter().any(|&v| v) {
             crate::dupesearch_nzb::lead_easiest_healthy(&mut ranked_idx, &verified, ease);
-            "healthy, a verified path, easiest to borrow into"
+            "healthy, a verified path (every one needs post-processing), easiest to borrow into"
         } else {
             crate::dupesearch_nzb::lead_easiest_healthy(&mut ranked_idx, &healthy, ease);
             "no healthy copy has a verified path: healthy, easiest to borrow into"

@@ -439,7 +439,7 @@ for copies grouped by name (a `dupes:` key, DupeMode SCORE, DupeCheck on):
   is no path, and no longer keeps a download whose extraction a duplicate
   patched from failing over (the failover logs `Repair forecast for
   <copy>: finishing it is no longer preferred`). While a download's listed
-  par2 recovery covers its damage, a duplicate's payload map expected to
+  par2 recovery covers its damage and repairs live (`LiveParRepair`), a duplicate's payload map expected to
   cost more than twice its holes (what that recovery may cost; from the
   volumes' sizes and article sizes, before any read: none for a bare or
   split set, the first volume's first article and the last volume's edges
@@ -447,7 +447,18 @@ for copies grouped by name (a `dupes:` key, DupeMode SCORE, DupeCheck on):
   not read, and a read that runs past it stops there and is not tried
   again for as much (soak r0047: 17.4 MB of volume headers read to lend
   1.8 MB). Once par2 failed or cannot cover, the bound is the failover's
-  bytes; with no par2 there is none. Hole positions are not an input yet.
+  bytes; with no par2, or a par2 repair only after the download, there is
+  none. Hole positions are not an input yet.
+  The user's bar is zero post-processing work: the file extracted and
+  repaired when the download ends. A copy whose forecast path implies
+  post-processing work (a par2 repair after the download without
+  `LiveParRepair`, a known 7-Zip, which direct unpack does not read, or any
+  archive without `DirectUnpack`) goes after the copies that end live within
+  its health tier (before unverified ones), the first primary is a healthy
+  verified copy with no post-processing when there is one, and the audit
+  line says `implies post-processing: <work>` for such a choice and
+  `then <work> (post-processing)` for such an option. A 7-Zip not known as
+  one (no password) is not seen.
   The donor search and its order are not changed. The queue coordinator writes the order every second as
   `DupeFleetOrder` (0 the primary, 1 next, 2, 3, ...) and `DupeFleetPrimary`
   on every copy, and failover takes the first live copy of the same order, so

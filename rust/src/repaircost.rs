@@ -100,6 +100,9 @@ pub struct CopyCost {
     /// the measured yield of its borrows so far ([`borrow_yield_permille`]),
     /// `None` not measured
     pub borrow: Option<i64>,
+    /// the post-processing work finishing it by `path` implies ([`post_work`]),
+    /// `None` when it ends extracted and repaired as its download ends
+    pub post: Option<&'static str>,
 }
 
 impl CopyCost {
@@ -201,8 +204,36 @@ pub fn missing_permille(f: &MemberFacts) -> Option<i64> {
     Some(if by_share > 0 { by_share } else { by_sample })
 }
 
-/// The forecast for copy `f` with `lenders` among the other copies.
+/// The forecast for copy `f` with `lenders` among the other copies, with the
+/// post-processing work it implies under the loaded options.
 pub fn forecast(f: &MemberFacts, lenders: Lenders) -> CopyCost {
+    let mut c = forecast_path(f, lenders);
+    c.post = post_work_with(f, &c, crate::options::live_par_repair(), crate::options::direct_unpack());
+    c
+}
+
+/// The post-processing work finishing copy `f` by its forecast `c` implies
+/// (the user's bar: the file extracted and repaired when the download ends,
+/// no post-processing work): a par2 repair after the download unless
+/// `LiveParRepair` (`live_par`) folds it while downloading; a 7-Zip unpacked
+/// after the download (direct unpack reads RAR sets only), when the copy is
+/// known as one (an encrypted 7-Zip); and, without `DirectUnpack`, any
+/// archive (ease 1 or more) unpacked after the download. A 7-Zip not known
+/// as one (no password, ease 2) is not seen (a known limit). `None`: it ends
+/// as its download ends.
+pub fn post_work_with(f: &MemberFacts, c: &CopyCost, live_par: bool, direct_unpack: bool) -> Option<&'static str> {
+    if c.path == Path::Par2 && !live_par {
+        Some("par2 repair after the download")
+    } else if f.encrypted_7z {
+        Some("7-Zip unpack after the download")
+    } else if !direct_unpack && f.ease >= 1 {
+        Some("unpack after the download")
+    } else {
+        None
+    }
+}
+
+fn forecast_path(f: &MemberFacts, lenders: Lenders) -> CopyCost {
     let size = f.size.max(0);
     let par = f.par_size.clamp(0, size);
     let data = size - par;
@@ -229,6 +260,7 @@ pub fn forecast(f: &MemberFacts, lenders: Lenders) -> CopyCost {
             repair: 0,
             path: Path::Unknown,
             borrow,
+            post: None,
         };
     };
     let holes = if miss > 0 {
@@ -243,6 +275,7 @@ pub fn forecast(f: &MemberFacts, lenders: Lenders) -> CopyCost {
             repair: 0,
             path: Path::Whole,
             borrow,
+            post: None,
         };
     }
     let cost = |permille: i64| holes.saturating_mul(permille) / 1000;
@@ -269,6 +302,7 @@ pub fn forecast(f: &MemberFacts, lenders: Lenders) -> CopyCost {
             repair,
             path,
             borrow,
+            post: None,
         },
         // an encrypted 7-Zip: how it is packed is not known (its headers are
         // at its end), a stored one takes borrowed bytes by range; neither
@@ -290,6 +324,7 @@ pub fn forecast(f: &MemberFacts, lenders: Lenders) -> CopyCost {
                 repair: 0,
                 path: Path::Unknown,
                 borrow,
+                post: None,
             }
         }
         None => CopyCost {
@@ -298,6 +333,7 @@ pub fn forecast(f: &MemberFacts, lenders: Lenders) -> CopyCost {
             repair: 0,
             path: Path::Unverified,
             borrow,
+            post: None,
         },
     }
 }
@@ -378,6 +414,9 @@ pub fn option_text(name: &[u8], c: &CopyCost, rate: i64) -> Vec<u8> {
         Some(y) => out.extend_from_slice(format!(", its borrows so far x{:.1}", y as f64 / 1000.0).as_bytes()),
         None => {}
     }
+    if let Some(work) = c.post {
+        out.extend_from_slice(format!(", then {work} (post-processing)").as_bytes());
+    }
     if c.verified() && rate > 0 {
         out.extend_from_slice(format!(", ~{} s", c.bytes() / rate).as_bytes());
     }
@@ -398,7 +437,11 @@ pub fn decision_line(
     out.extend_from_slice(subject);
     out.extend_from_slice(b": ");
     out.extend_from_slice(chosen);
-    out.extend_from_slice(format!(" chosen ({rule})").as_bytes());
+    // a choice that finishes only through post-processing says so
+    match options.iter().find(|(name, _)| name.as_slice() == chosen).and_then(|(_, c)| c.post) {
+        Some(work) => out.extend_from_slice(format!(" chosen ({rule}; implies post-processing: {work})").as_bytes()),
+        None => out.extend_from_slice(format!(" chosen ({rule})").as_bytes()),
+    }
     for (name, c) in options.iter().take(12) {
         out.extend_from_slice(b"; ");
         out.extend_from_slice(&option_text(name, c, rate));
@@ -824,6 +867,7 @@ mod tests {
             repair: 0,
             path: Path::Whole,
             borrow: None,
+            post: None,
         };
         assert_eq!(cost_bucket(&c, 100_000_000), 9);
         let d = CopyCost {
@@ -832,12 +876,13 @@ mod tests {
             repair: 30_000_000,
             path: Path::Range,
             borrow: None,
+            post: None,
         };
         assert_eq!(cost_bucket(&d, 100_000_000), 13);
         assert_eq!(cost_bucket(&c, 0), 99_000_000);
-        let u = CopyCost { own: 1, holes: 1, repair: 0, path: Path::Unverified, borrow: None };
+        let u = CopyCost { own: 1, holes: 1, repair: 0, path: Path::Unverified, borrow: None, post: None };
         assert_eq!(cost_bucket(&u, 100_000_000), i64::MAX);
-        let k = CopyCost { own: 90_000_000, holes: 20_000_000, repair: 0, path: Path::Unknown, borrow: None };
+        let k = CopyCost { own: 90_000_000, holes: 20_000_000, repair: 0, path: Path::Unknown, borrow: None, post: None };
         assert_eq!(cost_bucket(&k, 100_000_000), 11);
     }
 
@@ -907,5 +952,29 @@ mod tests {
             ..f
         };
         assert_eq!(forecast(&par, lenders).path, Path::Par2);
+    }
+
+    #[test]
+    fn post_processing_work_is_named_and_said_in_the_audit_line() {
+        let f = copy(990, (99, 100), DonorKind::Borrowable, 1);
+        let par = MemberFacts { par_size: 10_000_000, par_recovery: Some(true), ..f };
+        let c = forecast_path(&par, Lenders::default());
+        assert_eq!(c.path, Path::Par2);
+        assert_eq!(post_work_with(&par, &c, false, true), Some("par2 repair after the download"));
+        assert_eq!(post_work_with(&par, &c, true, true), None);
+        let range = forecast_path(&f, Lenders { twin: false, range: true });
+        assert_eq!(post_work_with(&f, &range, false, true), None);
+        assert_eq!(post_work_with(&f, &range, false, false), Some("unpack after the download"));
+        let bare = MemberFacts { ease: 0, ..f };
+        assert_eq!(post_work_with(&bare, &forecast_path(&bare, Lenders::default()), false, false), None);
+        let seven = MemberFacts { encrypted_7z: true, ..copy(990, (99, 100), DonorKind::Unborrowable, 3) };
+        assert_eq!(
+            post_work_with(&seven, &forecast_path(&seven, Lenders::default()), true, true),
+            Some("7-Zip unpack after the download")
+        );
+        let c = CopyCost { post: Some("par2 repair after the download"), ..c };
+        let s = String::from_utf8(decision_line(b"M", b"c01", "r", &[(b"c01".to_vec(), c)], 0)).unwrap();
+        assert!(s.starts_with("Repair forecast for M: c01 chosen (r; implies post-processing: par2 repair after the download); c01: "), "{s}");
+        assert!(s.contains("by par2 recovery), then par2 repair after the download (post-processing)"), "{s}");
     }
 }

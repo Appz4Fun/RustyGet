@@ -2046,6 +2046,15 @@ pub fn par_preset() -> i32 {
 pub static LIVE_PAR_REPAIR: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+/// `DirectUnpack` of the loaded configuration (true until one is loaded): RAR
+/// sets extract while they download; without it every archive unpacks in
+/// post-processing (the repair cost forecast counts that).
+pub static DIRECT_UNPACK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+pub fn direct_unpack() -> bool {
+    DIRECT_UNPACK.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// `LiveParRepair` of the loaded configuration.
 pub fn live_par_repair() -> bool {
     LIVE_PAR_REPAIR.load(std::sync::atomic::Ordering::Relaxed)
@@ -2701,6 +2710,7 @@ pub fn init_scalar_options_host<H: OptionsHost>(
     s.secure_control = i32::from(host.parse_bool_value(c"SecureControl"));
     s.unpack = i32::from(host.parse_bool_value(c"Unpack"));
     s.direct_unpack = i32::from(host.parse_bool_value(c"DirectUnpack"));
+    DIRECT_UNPACK.store(s.direct_unpack != 0, std::sync::atomic::Ordering::Relaxed);
     s.use_temp_unpack_dir = i32::from(host.parse_bool_value(c"UseTempUnpackDir"));
     s.unpack_cleanup_disk = i32::from(host.parse_bool_value(c"UnpackCleanupDisk"));
     s.unpack_pause_queue = i32::from(host.parse_bool_value(c"UnpackPauseQueue"));

@@ -17947,9 +17947,12 @@ def scenario_forecastwholefirst(daemon, t):
 def scenario_mapcostskip(daemon, t):
     """Repair cost forecast, the cost of a donor's payload map (soak r0047:
     17.4 MB of a duplicate's volume headers read to lend 1.8 MB that par2
-    covered). Production options with direct unpack: a 4-volume stored rar
-    set of movie.mkv whose second volume loses one 300 KB article, with real
-    par2 recovery that covers it; an alt in history (marked dead, so only
+    covered). Production options with direct unpack and live par2 repair
+    (LiveParRepair: a par2 repair after the download is post-processing
+    work, which a live borrow beats whatever its bytes, so the bound holds
+    only for a live one): a 4-volume stored rar set of movie.mkv whose
+    second volume loses one 300 KB article, with real par2 recovery that
+    covers it; an alt in history (marked dead, so only
     stream repair reads it) holds the same movie in 13 stored rar volumes
     not posted alike (their articles 100 KB and 200 KB in turn), so its map
     reads every volume's first article, about 1.9 MB, more than the 600 KB
@@ -20225,7 +20228,7 @@ SCENARIO_OPTIONS = {
     'deadvolumetwolenders': PROD_OPTIONS + ['DownloadRate=1000'],
     'deadlastvolume': PROD_OPTIONS + ['DownloadRate=1000'],
     'skipholepar': PROD_OPTIONS + ['DownloadRate=1500'],
-    'mapcostskip': PROD_OPTIONS + ['DownloadRate=1500'],
+    'mapcostskip': PROD_OPTIONS + ['DownloadRate=1500', 'LiveParRepair=yes', 'ArticleCache=256', 'DirectWrite=yes'],
     'persistdeadprimary': PROD_OPTIONS + ['DownloadRate=1500'],
     'persistrestart': PROD_OPTIONS + ['DownloadRate=1500'],
     'persistrestartdamaged': PROD_OPTIONS + ['DownloadRate=1500'],

@@ -10255,8 +10255,8 @@ fn presize_dead_split_pieces(
 /// queued the set waited for its size, the backup was never asked to lend, the 60 s keep ran
 /// out and the failover fetched the release again from its first byte, 47.5 MB). Nothing is
 /// written into a queued volume: it has no repair target, and once downloaded a later pass
-/// borrows its holes. Only when every queued volume of the split has an exact size and the
-/// volumes number from 1 with none missing; otherwise the set waits as before
+/// borrows its holes. Layout completeness and uniform segment sizes are validated via
+/// [`zipfast::map::derive_split_from_first`]; otherwise the set waits as before
 /// ([`CrossPackRepairSession::set_queued_members`]). Not for a split 7-Zip, whose map reads
 /// headers in its last volume.
 fn add_queued_split_pieces(
@@ -10282,33 +10282,68 @@ fn add_queued_split_pieces(
                 .filter(|&(s, _, seven_zip)| !seven_zip && s == stem.as_slice())
                 .map(|(_, n, _)| n)
         };
-        let mut numbers: Vec<u32> = set_members.iter().filter_map(|m| number_of(&m.name)).collect();
-        let mut adds: Vec<(Vec<u8>, i64)> = Vec::new();
-        let mut unknown = false;
+        let mut by_num: std::collections::BTreeMap<u32, Option<u64>> =
+            std::collections::BTreeMap::new();
+        let mut duplicate = false;
+        let mut first_held_len = None;
+        for m in set_members.iter() {
+            let Some(n) = number_of(&m.name) else {
+                continue;
+            };
+            let len = (m.size > 0).then_some(m.size as u64);
+            if n == 1 {
+                first_held_len = len;
+            }
+            if by_num.insert(n, len).is_some() {
+                duplicate = true;
+                break;
+            }
+        }
+        if duplicate {
+            continue;
+        }
+        let mut adds: Vec<(u32, Vec<u8>)> = Vec::new();
         for (name, size) in queued {
             let Some(n) = number_of(name) else {
                 continue;
             };
-            if set_members.iter().any(|m| m.name == *name) || numbers.contains(&n) {
+            if set_members.iter().any(|m| m.name == *name) || by_num.contains_key(&n) {
                 continue;
             }
-            match size {
-                Some(size) if *size > 0 => {
-                    numbers.push(n);
-                    adds.push((name.clone(), *size));
-                }
-                _ => unknown = true,
-            }
+            let len = size.and_then(|s| (s > 0).then_some(s as u64));
+            by_num.insert(n, len);
+            adds.push((n, name.clone()));
         }
-        numbers.sort_unstable();
-        let complete = numbers.iter().enumerate().all(|(i, &n)| n as usize == i + 1);
-        if adds.is_empty() || unknown || !complete {
+        let count = by_num.keys().next_back().copied().unwrap_or(0);
+        if adds.is_empty() || count < 2 {
             continue;
         }
-        let bytes: i64 = adds.iter().map(|(_, size)| size).sum();
-        for (name, size) in &adds {
-            set_members.push(SetMember::queued(name, *size));
-            member_holes.push(vec![NzbgetRsByteRange { offset: 0, size: *size }]);
+        let mut sizes = vec![None; count as usize];
+        for (n, len) in by_num {
+            sizes[(n - 1) as usize] = len;
+        }
+        let Ok(layout) = zipfast::map::derive_split_from_first(&zipfast::map::SplitFromFirst {
+            first: zipfast::map::FirstVolume::Bare,
+            count,
+            sizes: &sizes,
+            first_held_len,
+        }) else {
+            continue;
+        };
+        if layout.total().is_none() {
+            continue;
+        }
+        let mut bytes: i64 = 0;
+        for (n, name) in &adds {
+            let Some(range) = layout.volume(n - 1) else {
+                continue;
+            };
+            let Ok(size) = i64::try_from(range.end - range.start) else {
+                continue;
+            };
+            bytes = bytes.saturating_add(size);
+            set_members.push(SetMember::queued(name, size));
+            member_holes.push(vec![NzbgetRsByteRange { offset: 0, size }]);
             member_targets.push(-1);
         }
         let mut msg = b"Split ".to_vec();
@@ -24158,6 +24193,7 @@ mod dead_volume_fill_tests {
         let name = |i: usize| format!("movie.mkv.{:03}", i + 1);
         let run = |sizes: &[Option<i64>]| -> (Vec<u8>, Vec<String>, bool) {
             let dl = root.join(format!("dl{}", sizes.iter().filter(|s| s.is_none()).count()));
+            let _ = std::fs::remove_dir_all(&dl);
             std::fs::create_dir_all(&dl).unwrap();
             // .001 whole, .002 died at its middle (its tail a hole), .003 and .004 still queued
             std::fs::write(dl.join(name(0)), &video[..piece]).unwrap();
@@ -24219,6 +24255,11 @@ mod dead_volume_fill_tests {
         assert!(msgs.iter().any(|m| m.contains("2 volume(s) still queued mapped by their exact sizes")), "{msgs:?}");
         assert!(!msgs.iter().any(|m| m.contains("waits for the volumes still downloading")), "{msgs:?}");
         let (second, msgs, patchable) = run(&[Some(piece as i64), None]);
+        assert!(!patchable, "{msgs:?}");
+        assert_ne!(second, video[piece..2 * piece]);
+        assert!(msgs.iter().any(|m| m.contains("waits for the volumes still downloading")), "{msgs:?}");
+        // Non-uniform middle queued piece is rejected by zipfast::map::derive_split_from_first.
+        let (second, msgs, patchable) = run(&[Some(piece as i64 + 1), Some(rest)]);
         assert!(!patchable, "{msgs:?}");
         assert_ne!(second, video[piece..2 * piece]);
         assert!(msgs.iter().any(|m| m.contains("waits for the volumes still downloading")), "{msgs:?}");

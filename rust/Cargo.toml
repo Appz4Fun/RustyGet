@@ -21,7 +21,7 @@ doctest = false
 
 [dependencies]
 par-rs = { git = "https://github.com/Appz4Fun/par-rs", rev = "07a52d54736e446735ea81a7a040b21b08bac5fd" }
-zipfast = { git = "https://github.com/Appz4Fun/zipfast", rev = "ac18427022dc9f916e02672d4ed4aed7ace89318", features = ["persistent-partials"] }
+zipfast = { git = "https://github.com/Appz4Fun/zipfast", rev = "7b828087dbffc1669294401aa570f7727392e715", features = ["persistent-partials"] }
 vidmatch = { git = "https://github.com/Appz4Fun/vidmatch", rev = "636facc1223d2a87e5ca7a43bc1d2e169c39deb6" }
 zipview = { git = "https://github.com/xbmc4lyfe/zipview", rev = "2c3d73a06b29987cea1510e903e437a482076745" }
 # nntp-rs v0.4.4

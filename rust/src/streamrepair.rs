@@ -13330,6 +13330,38 @@ impl CrossPackRepairSession {
                     }
                 }
                 Err(e) => {
+                    // A volume on disk that lost its headers is still written back whole when
+                    // zipfast rebuilds its exact frame though no stand-in could be made (a
+                    // RAR5 part with a BLAKE2sp hash, `-htb`): extraction reads it from disk.
+                    if let Some(t) = d.on_disk_target {
+                        let back = self.write_back_volume(&d);
+                        if let Err(we) = &back {
+                            let mut msg = b"Cannot write rebuilt ".to_vec();
+                            msg.extend_from_slice(name);
+                            msg.extend_from_slice(format!(" back to disk: {we}").as_bytes());
+                            emit(TargetMessageKind::Warning, &msg);
+                        }
+                        if back.is_ok() {
+                            if let Some(h) = self.target_holes.get_mut(t) {
+                                h.clear();
+                            }
+                            self.note_put_back();
+                            if d.offered.is_none() {
+                                let _ = std::fs::remove_file(crate::fsops::path(
+                                    &self.dead_fill_data_path(&d),
+                                ));
+                            }
+                            let mut msg = b"Rebuilt ".to_vec();
+                            msg.extend_from_slice(name);
+                            msg.extend_from_slice(
+                                b" on disk: its headers and borrowed holes are written back (no stand-in: ",
+                            );
+                            msg.extend_from_slice(e.as_bytes());
+                            msg.push(b')');
+                            emit(TargetMessageKind::Info, &msg);
+                            continue;
+                        }
+                    }
                     // A volume handed over with holes is still read through its scratch file.
                     if d.offered.is_none() {
                         let _ =
@@ -13399,7 +13431,7 @@ impl CrossPackRepairSession {
 
     /// Writes the volume that lost its headers, fill `d` (borrowed in full), back over its
     /// file: its headers and tail as the sibling's but for its number and part checksum
-    /// ([`crate::deadvolume::faithful_frame`]), and the borrowed holes of its data. Only when
+    /// ([`Self::faithful_volume_frame`]), and the borrowed holes of its data. Only when
     /// the result has the file's size and matches every byte that arrived, so nothing on disk
     /// moves. Streams in chunks: volumes run to hundreds of MB.
     fn write_back_volume(&self, d: &DeadFill) -> Result<(), String> {
@@ -13426,17 +13458,8 @@ impl CrossPackRepairSession {
         if data.metadata().map_err(io("borrowed data"))?.len() != d.packed as u64 {
             return Err("the borrowed data is not the part's size".into());
         }
+        let (head, tail) = self.faithful_volume_frame(d, &mut data)?;
         let mut buf = vec![0u8; CHUNK];
-        let mut hasher = crc32fast::Hasher::new();
-        loop {
-            let n = data.read(&mut buf).map_err(io("borrowed data"))?;
-            if n == 0 {
-                break;
-            }
-            hasher.update(&buf[..n]);
-        }
-        let part_crc = hasher.finalize();
-        let (head, tail) = self.faithful_volume_frame(d, part_crc)?;
         let at = d.template_data_offset as u64;
         let mut f = std::fs::OpenOptions::new()
             .read(true)
@@ -13619,10 +13642,18 @@ impl CrossPackRepairSession {
         Ok(())
     }
 
-    /// The exact headers and tail of RAR5 dead volume `d`, whose part has checksum `part_crc`,
-    /// rebuilt from its sibling's (see [`crate::deadvolume::faithful_frame`]): the sibling's
-    /// framing must all be there, and the rebuilt headers as long as the sibling's.
-    fn faithful_volume_frame(&self, d: &DeadFill, part_crc: u32) -> Result<(Vec<u8>, Vec<u8>), String> {
+    /// The exact headers and tail of RAR5 dead volume `d` in front of the set's last, whose
+    /// part is `data` (the borrowed bytes, read from their start), rebuilt from its sibling's
+    /// by zipfast ([`zipfast::rar5::rebuild_volume_headers`]: the main header's volume number
+    /// and locator, the file header's split flags, data size and part hashes, CRC32 and with
+    /// `-htb` BLAKE2sp, the quick-open copy and the end header): the sibling's framing must
+    /// all be there, and the rebuilt headers as long as the sibling's. As long as the sibling
+    /// too: rar fills every middle volume alike.
+    fn faithful_volume_frame(
+        &self,
+        d: &DeadFill,
+        data: &mut std::fs::File,
+    ) -> Result<(Vec<u8>, Vec<u8>), String> {
         use std::io::{Read, Seek, SeekFrom};
         let path_of = |m: i32| {
             crate::artwritercore::article_writer_format_dest_file_path(
@@ -13659,15 +13690,18 @@ impl CrossPackRepairSession {
         let mut sib_tail = Vec::new();
         sibling.seek(SeekFrom::Start(end)).map_err(io("sibling volume"))?;
         sibling.read_to_end(&mut sib_tail).map_err(io("sibling volume"))?;
-        let (head, tail) = crate::deadvolume::faithful_frame(
-            5,
-            &sib_head,
-            &sib_tail,
-            d.template_index,
-            d.index,
-            part_crc,
-        )
-        .map_err(|e| e.to_string())?;
+        data.seek(SeekFrom::Start(0)).map_err(io("borrowed data"))?;
+        let hashes = zipfast::rar5::PartHashes::of_reader(data).map_err(io("borrowed data"))?;
+        let target = zipfast::rar5::TargetVolume {
+            index: d.index as u64,
+            volume_len: sibling_len,
+            last: false,
+            hashes,
+            data_len: Some(d.packed as u64),
+            packed_offset: None,
+        };
+        let frame = zipfast::rar5::rebuild_volume_headers(&sib_head, &sib_tail, &target).map_err(|e| e.to_string())?;
+        let (head, tail) = (frame.head, frame.tail);
         if head.len() as u64 != at {
             return Err(format!("rebuilt headers are {} bytes, the sibling's {at}", head.len()));
         }
@@ -13695,7 +13729,6 @@ impl CrossPackRepairSession {
     fn write_live_volume(&self, d: &DeadFill) -> Result<bool, String> {
         use std::io::{Read, Write};
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        const CHUNK: usize = 1 << 20;
         if d.version != 5 || d.last {
             return Err("only a RAR5 volume in front of the last is rebuilt exactly".into());
         }
@@ -13734,16 +13767,7 @@ impl CrossPackRepairSession {
         if data.metadata().map_err(|e| format!("borrowed data: {e}"))?.len() != d.packed as u64 {
             return Err("the borrowed data is not the part's size".into());
         }
-        let mut buf = vec![0u8; CHUNK];
-        let mut hasher = crc32fast::Hasher::new();
-        loop {
-            let n = data.read(&mut buf).map_err(|e| format!("borrowed data: {e}"))?;
-            if n == 0 {
-                break;
-            }
-            hasher.update(&buf[..n]);
-        }
-        let (head, tail) = self.faithful_volume_frame(d, hasher.finalize())?;
+        let (head, tail) = self.faithful_volume_frame(d, &mut data)?;
         // Nothing arrived of the volume to check the rebuilt frame against: only a tail that
         // holds nothing but the quick-open copy (resealed for this part) is rebuilt exactly.
         // A recovery record there belongs to the sibling.

@@ -6727,7 +6727,7 @@ def scenario_failcont_aescontainer(daemon, t):
                backup_unpacks, integ))
 
 
-def _headlost_volume(daemon, t, name, rar5, par=False, old_style=False):
+def _headlost_volume(daemon, t, name, rar5, par=False, old_style=False, rar_extra=(), sibling_only=False):
     """A plain stored rar set without par2 loses the first articles of one
     middle volume (its headers and the start of its data) and a few in its
     middle; the rest of that volume arrives. Its backup in history holds the
@@ -6744,7 +6744,7 @@ def _headlost_volume(daemon, t, name, rar5, par=False, old_style=False):
     movie = _payload(15_000_000, 23071)
     with tempfile.TemporaryDirectory(prefix='hlv-') as workdir:
         if rar5:
-            vols = generators.rar5_store_volumes_hp('movie.mkv', movie, 1_000_000, None, workdir)
+            vols = generators.rar5_store_volumes_hp('movie.mkv', movie, 1_000_000, None, workdir, rar_extra)
         else:
             vols = generators.rar3_store_volumes_valid('movie.mkv', movie, 1_000_000)
     lost = {1, 2, 3, 20, 21}
@@ -6798,6 +6798,11 @@ def _headlost_volume(daemon, t, name, rar5, par=False, old_style=False):
     # lost data and its archive checksums vouch for every byte (par-check is skipped).
     on_disk = _grep_log(t, 'Rebuilt %s on disk' % vol_name(6))
     on_disk_ok = (on_disk == 1 or quick_open >= 1) if rar5 else on_disk == 0
+    if sibling_only:
+        # Written back by the branch that has no stand-in (`-htb` refuses one).
+        no_stand_in = _grep_log(t, 'Rebuilt %s on disk: its headers and borrowed holes are '
+                                   'written back (no stand-in' % vol_name(6))
+        on_disk_ok = on_disk == 1 and from_sibling >= 1 and no_stand_in == 1
     par_failed = _grep_log(t, 'Repair failed for Primary')
     du_ok = _grep_log(t, 'Direct unpack for Primary successful')
     integ = _verify_output(t, movie, '.mkv', dirs=(('main', 'dst'), ('main', 'inter')))
@@ -6815,6 +6820,16 @@ def scenario_headlostvolume(daemon, t):
 
 def scenario_headlostvolume5(daemon, t):
     return _headlost_volume(daemon, t, 'headlostvolume5', rar5=True)
+
+
+def scenario_headlostvolumehtb(daemon, t):
+    """headlostvolumepar with BLAKE2sp part hashes (-htb) and no quick-open record (-qo-):
+    the volume's headers are rebuilt from a sibling by zipfast (rar5::rebuild_volume_headers,
+    #345) and the volume, its holes borrowed, is written back over its file byte for byte, so
+    par verification finds it whole. RustyGet's own frame rebuild took only CRC32 part
+    hashes."""
+    return _headlost_volume(daemon, t, 'headlostvolumehtb', rar5=True, par=True,
+                            rar_extra=('-htb', '-qo-'), sibling_only=True)
 
 
 def scenario_headlostvolumeold(daemon, t):
@@ -19501,6 +19516,7 @@ SCENARIOS = {
     'failcont_fleetaes': scenario_failcont_fleetaes,
     'headlostvolume': scenario_headlostvolume,
     'headlostvolume5': scenario_headlostvolume5,
+    'headlostvolumehtb': scenario_headlostvolumehtb,
     'headlostvolumepar': scenario_headlostvolumepar,
     'headlostvolumeold': scenario_headlostvolumeold,
     'deadvolumeunlabelled': scenario_deadvolumeunlabelled,
@@ -20112,6 +20128,7 @@ SCENARIO_OPTIONS = {
     'failcont_fleetaes': PROD_OPTIONS + ['DownloadRate=4000'],
     'headlostvolume': PROD_OPTIONS + ['DownloadRate=4000'],
     'headlostvolume5': PROD_OPTIONS + ['DownloadRate=4000'],
+    'headlostvolumehtb': PROD_OPTIONS + ['DownloadRate=4000'],
     'headlostvolumepar': PROD_OPTIONS + ['DownloadRate=4000'],
     'headlostvolumeold': PROD_OPTIONS + ['DownloadRate=4000'],
     'deadvolumeunlabelled': PROD_OPTIONS + ['DownloadRate=4000'],

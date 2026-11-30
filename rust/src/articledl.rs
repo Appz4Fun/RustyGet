@@ -1652,6 +1652,9 @@ struct ProcLive {
     nzb_id: i32,
     file_id: i32,
     par_file: bool,
+    /// A data file of a job whose bytes are kept for a live session not running yet
+    /// (`parchecker::presession_wanted`).
+    presession: bool,
     decoded_size: u64,
     filename: Vec<u8>,
     hash16k: Vec<u8>,
@@ -2052,6 +2055,10 @@ impl RsArticleWriter {
                 } else if self.live_tee.is_none()
                     && !session_now
                     && crate::parchecker::presession_wanted(nzb.par_size)
+                    && crate::parchecker::presession_room(
+                        nzb.id,
+                        u64::try_from(self.article_size).unwrap_or(0),
+                    )
                 {
                     self.presession_tee = Some((
                         nzb.id,
@@ -2596,6 +2603,25 @@ impl RsArticleWriter {
             .clone()
             .filter(|live| !live.par_file && !self.proc_raw_article && !self.proc_skip_disk_write)
             .filter(|live| crate::parchecker::streaming_session_has_session(live.nzb_id));
+        // No session yet (`LiveParRepair=auto` starts one when a file completes damaged,
+        // this one maybe): the cached articles written here are kept for it, as a direct
+        // write's are (`presession_keep`), so its catch-up of this file reads nothing back.
+        let unsessioned = self
+            .proc_live
+            .clone()
+            .filter(|live| live.presession && !self.proc_raw_article && !self.proc_skip_disk_write)
+            .filter(|live| !crate::parchecker::streaming_session_has_session(live.nzb_id));
+        let presession = unsessioned
+            .clone()
+            .filter(|_| live_source.is_none() && memory_monitor_tier() != PRESSURE_CRITICAL);
+        // Room checked before any copy is made: a job past its share copies nothing.
+        let room = presession
+            .as_ref()
+            .map_or(0, |live| crate::parchecker::presession_room_bytes(live.nzb_id));
+        let kept = std::cell::RefCell::new(Vec::<(u64, Vec<u8>)>::new());
+        // Written again without a copy kept: an older kept copy of these is stale.
+        let unkept = std::cell::RefCell::new(Vec::<u64>::new());
+        let kept_bytes = std::cell::Cell::new(0u64);
         let held = std::cell::RefCell::new(Vec::<(u64, Vec<u8>)>::new());
         let held_bytes = std::cell::Cell::new(0u64);
         let (crc, commit_err, failed_delta, short_copies) = article_writer_process_articles_counted(
@@ -2626,6 +2652,20 @@ impl RsArticleWriter {
                     .map_or(0, |f| f.write_bytes(buf))
             },
             |item_idx| {
+                if let (Some(_), Ok(offset)) =
+                    (unsessioned.as_ref(), u64::try_from(items[item_idx].segment_offset))
+                {
+                    let content = items[item_idx].segment_content.filter(|_| presession.is_some());
+                    // At most the room the pre-session store has for this job.
+                    let size = content.map(|c| kept_bytes.get() + c.len() as u64);
+                    match (content, size) {
+                        (Some(content), Some(size)) if size <= room => {
+                            kept_bytes.set(size);
+                            kept.borrow_mut().push((offset, content.to_vec()));
+                        }
+                        _ => unkept.borrow_mut().push(offset),
+                    }
+                }
                 if let (Some(live), Some(content)) =
                     (live_source.as_ref(), items[item_idx].segment_content)
                 {
@@ -2676,6 +2716,33 @@ impl RsArticleWriter {
             |msg| host.log_nzb(MK_ERROR, msg),
         );
         self.proc_outfile = outfile_cell.into_inner();
+        if let Some(live) = unsessioned.as_ref() {
+            let kept = kept.into_inner();
+            let mut unkept = unkept.into_inner();
+            // Only bytes written whole are kept: a failed commit leaves the file to be read.
+            if commit_err {
+                unkept.extend(kept.iter().map(|(offset, _)| *offset));
+            } else if !kept.is_empty() {
+                let items: Vec<(u64, &[u8])> =
+                    kept.iter().map(|(offset, bytes)| (*offset, bytes.as_slice())).collect();
+                if crate::parchecker::streaming_session_has_session(live.nzb_id) {
+                    // A session started while these were written: hand them to it (as a
+                    // completed file's writes, not readable in the file yet) instead of a
+                    // store it already took from.
+                    crate::parchecker::streaming_session_articles_completed(
+                        live.nzb_id,
+                        (Some(live.file_id), &live.filename, &live.hash16k),
+                        false,
+                        &items,
+                    );
+                } else {
+                    crate::parchecker::presession_keep(live.nzb_id, live.file_id, &items);
+                }
+            }
+            if !unkept.is_empty() {
+                crate::parchecker::presession_drop(live.nzb_id, live.file_id, &unkept);
+            }
+        }
         self.proc_crc = crc;
         if let Some(live) = live.as_ref() {
             if live.par_file && commit_err {
@@ -2815,6 +2882,7 @@ impl RsArticleWriter {
                 nzb_id: nzb.id,
                 file_id: file.id,
                 par_file: file.par_file,
+                presession: !file.par_file && crate::parchecker::presession_wanted(nzb.par_size),
                 decoded_size: u64::try_from(file.decoded_file_size).unwrap_or(0),
                 filename: file.filename.clone(),
                 hash16k: file.hash16k.clone(),

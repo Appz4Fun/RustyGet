@@ -3164,9 +3164,10 @@ pub(crate) fn streaming_session_articles_completed(
 }
 
 /// Bytes RustyGet wrote for a job before its live session could take them: articles written
-/// before the session started (the par2 index has to arrive and be parsed first), and
-/// recovery volume articles written before the volume's size was known. Kept, within
-/// [`PRESESSION_LIMIT`] for all jobs, for the capture (data files, `presession_take`) or the
+/// before the session started (the par2 index has to arrive and be parsed first, and under
+/// `LiveParRepair=auto` a file must complete damaged), and recovery volume articles written
+/// before the volume's size was known. Kept, within [`presession_limit`] for all jobs (a job
+/// past its fair share gives copies back to one that needs room), for the capture (data files, `presession_take`) or the
 /// recovery volume's tee (`presession_take_file`), so par-rs never reads them back. Every item
 /// is a copy of bytes already written successfully. Dropped after [`PRESESSION_TTL`] (a job
 /// whose session never starts), when taken, and with the job's session or the job.
@@ -3174,7 +3175,8 @@ pub(crate) fn streaming_session_articles_completed(
 struct PresessionKept {
     jobs: HashMap<i32, PresessionJob>,
     bytes: u64,
-    /// Jobs whose bytes passed [`PRESESSION_LIMIT`] (logged once each).
+    /// Jobs some of whose bytes were not kept (or were given back) for want of room: logged
+    /// once, when a session of the job starts and has to read them back.
     overflowed: std::collections::HashSet<i32>,
 }
 
@@ -3185,31 +3187,138 @@ struct PresessionJob {
 }
 
 pub(crate) const PRESESSION_LIMIT: u64 = 64 << 20;
+
+/// What the pre-session store may hold for every job together: [`PRESESSION_LIMIT`], and at
+/// most a quarter of the effective ParBuffer, so it shrinks with it under memory pressure.
+/// Not leased from the live budget pool itself: the store exists to feed a session at the
+/// moment that session leases its own budget from the pool, and a lease held by the store
+/// then could refuse the very session it was kept for. Nothing is kept at critical memory
+/// pressure (every caller checks the tier).
+pub(crate) fn presession_limit() -> u64 {
+    PRESESSION_LIMIT.min(effective_live_pool_bytes() / 4)
+}
+
+fn presession_job_bytes(job: &PresessionJob) -> u64 {
+    job.articles.values().map(|b| b.len() as u64).sum()
+}
+
+/// A job's fair share of `limit`: an even split among the jobs kept for, `nzb_id` included.
+fn presession_fair_share(kept: &PresessionKept, nzb_id: i32, limit: u64) -> u64 {
+    let jobs = kept.jobs.len() as u64 + u64::from(!kept.jobs.contains_key(&nzb_id));
+    limit / jobs.max(1)
+}
+
+/// Bytes `nzb_id` may still keep: the free room, plus what other jobs hold past their fair
+/// share while `nzb_id` is under its own.
+fn presession_room_locked(kept: &PresessionKept, nzb_id: i32, limit: u64) -> u64 {
+    let free = limit.saturating_sub(kept.bytes);
+    let fair = presession_fair_share(kept, nzb_id, limit);
+    let own = kept.jobs.get(&nzb_id).map_or(0, presession_job_bytes);
+    let over: u64 = kept
+        .jobs
+        .iter()
+        .filter(|(id, _)| **id != nzb_id)
+        .map(|(_, job)| presession_job_bytes(job).saturating_sub(fair))
+        .sum();
+    free + over.min(fair.saturating_sub(own))
+}
+
+/// Whether `size` more bytes of job `nzb_id` would be kept now: checked before a copy is
+/// made, so a job whose bytes would be refused allocates none.
+pub(crate) fn presession_room(nzb_id: i32, size: u64) -> bool {
+    presession_room_bytes(nzb_id) >= size
+}
+
+/// The bytes job `nzb_id` may still keep (see [`presession_room`]).
+pub(crate) fn presession_room_bytes(nzb_id: i32) -> u64 {
+    let limit = presession_limit();
+    let kept = PRESESSION.lock().unwrap_or_else(|e| e.into_inner());
+    presession_room_locked(&kept, nzb_id, limit)
+}
+
+/// Makes room for `size` bytes of job `nzb_id` by giving back copies of other jobs past
+/// their fair share (one job never holds the store at another's cost). False when the job
+/// is past its own share, or nobody else is: the bytes are not kept.
+fn presession_make_room(kept: &mut PresessionKept, nzb_id: i32, size: u64, limit: u64) -> bool {
+    while kept.bytes.saturating_add(size) > limit {
+        let fair = presession_fair_share(kept, nzb_id, limit);
+        let own = kept.jobs.get(&nzb_id).map_or(0, presession_job_bytes);
+        if own.saturating_add(size) > fair {
+            return false;
+        }
+        let Some((victim, mut held)) = kept
+            .jobs
+            .iter()
+            .filter(|(id, _)| **id != nzb_id)
+            .map(|(id, job)| (*id, presession_job_bytes(job)))
+            .filter(|(_, held)| *held > fair)
+            .max_by_key(|(_, held)| *held)
+        else {
+            return false;
+        };
+        let Some(job) = kept.jobs.get_mut(&victim) else {
+            return false;
+        };
+        let mut freed = 0u64;
+        // The latest-written copies go first: the earliest are the first a session takes.
+        let mut keys: Vec<(i32, u64)> = job.articles.keys().copied().collect();
+        keys.sort_unstable();
+        while held > fair && kept.bytes - freed + size > limit {
+            let Some(key) = keys.pop() else { break };
+            let len = job.articles.remove(&key).map_or(0, |b| b.len() as u64);
+            held -= len;
+            freed += len;
+        }
+        if job.articles.is_empty() {
+            kept.jobs.remove(&victim);
+        }
+        kept.bytes -= freed;
+        if kept.overflowed.len() < 4096 {
+            kept.overflowed.insert(victim);
+        }
+        if freed == 0 {
+            return false;
+        }
+    }
+    true
+}
+
 const PRESESSION_TTL: std::time::Duration = std::time::Duration::from_secs(120);
 
 static PRESESSION: LazyLock<Mutex<PresessionKept>> =
     LazyLock::new(|| Mutex::new(PresessionKept::default()));
 
 /// Whether a job's written bytes are worth keeping for a live session not running (or not
-/// sized) yet: live PAR is on and the job has par2 files.
+/// sized) yet: live PAR is on (`LiveParRepair=yes`, or `auto`, whose session starts only once
+/// a file of the set completed damaged) and the job has par2 files. Under `auto` the damaged
+/// file's good bytes, and those of the files before it, are written before its session
+/// starts: kept, the session takes them from RAM instead of reading them back from disk
+/// (soak r0100: a split piece's slices around a lost article were never covered, and its
+/// replay read every piece back).
 pub(crate) fn presession_wanted(par_size: i64) -> bool {
-    par_size > 0 && crate::options::live_par_repair()
+    par_size > 0 && crate::options::live_par_for_damage()
 }
 
 /// Keeps copies of `items` (offset, bytes written) of queue file `file_id` of job `nzb_id`
 /// (see [`PresessionKept`]). No I/O; returns the bytes kept.
 pub(crate) fn presession_keep(nzb_id: i32, file_id: i32, items: &[(u64, &[u8])]) -> u64 {
     let now = std::time::Instant::now();
+    let limit = presession_limit();
     let mut kept = PRESESSION.lock().unwrap_or_else(|e| e.into_inner());
     let mut freed = 0u64;
-    kept.jobs.retain(|_, job| {
+    let mut expired = Vec::new();
+    kept.jobs.retain(|id, job| {
         let keep = now.duration_since(job.since) < PRESESSION_TTL;
         if !keep {
-            freed += job.articles.values().map(|b| b.len() as u64).sum::<u64>();
+            freed += presession_job_bytes(job);
+            expired.push(*id);
         }
         keep
     });
     kept.bytes -= freed;
+    for id in expired {
+        kept.overflowed.remove(&id);
+    }
     let mut added = 0u64;
     let mut refused = 0usize;
     for &(offset, bytes) in items {
@@ -3223,7 +3332,9 @@ pub(crate) fn presession_keep(nzb_id: i32, file_id: i32, items: &[(u64, &[u8])])
         if size == 0 {
             continue;
         }
-        if kept.bytes.saturating_add(size) > PRESESSION_LIMIT {
+        if kept.bytes.saturating_add(size) > limit
+            && !presession_make_room(&mut kept, nzb_id, size, limit)
+        {
             refused += 1;
             continue;
         }
@@ -3237,15 +3348,10 @@ pub(crate) fn presession_keep(nzb_id: i32, file_id: i32, items: &[(u64, &[u8])])
         added += size;
     }
     kept.jobs.retain(|_, job| !job.articles.is_empty());
-    let first_overflow = refused > 0 && kept.overflowed.len() < 4096 && kept.overflowed.insert(nzb_id);
-    drop(kept);
-    if first_overflow {
-        // The fallback is a read back from disk once the session starts: say so, once a job.
-        let message = format!(
-            "Live PAR (job {nzb_id}): bytes written before its session passed the {} MB kept for it; par-rs reads the articles past that back from disk",
-            PRESESSION_LIMIT >> 20
-        );
-        crate::log::log_active_bytes(crate::queuesubsys_host::MK_DETAIL, message.as_bytes());
+    // Logged only if a session of the job starts and misses them (`presession_take`): most
+    // jobs kept for never start one.
+    if refused > 0 && kept.overflowed.len() < 4096 {
+        kept.overflowed.insert(nzb_id);
     }
     added
 }
@@ -3271,6 +3377,27 @@ pub(crate) fn presession_drop(nzb_id: i32, file_id: i32, offsets: &[u64]) {
 /// The kept bytes of the article of queue file `file_id` at `offset` of `size` bytes.
 fn presession_take(nzb_id: i32, file_id: i32, offset: u64, size: u64) -> Option<Vec<u8>> {
     let mut kept = PRESESSION.lock().unwrap_or_else(|e| e.into_inner());
+    let taken = presession_take_locked(&mut kept, nzb_id, file_id, offset, size);
+    let missed_overflow = taken.is_none() && kept.overflowed.remove(&nzb_id);
+    drop(kept);
+    if missed_overflow {
+        // The session started and reads back from disk what had no room: say so, once a job.
+        let message = format!(
+            "Live PAR (job {nzb_id}): bytes written before its session passed the {} MB kept for it; par-rs reads the articles past that back from disk",
+            presession_limit() >> 20
+        );
+        crate::log::log_active_bytes(crate::queuesubsys_host::MK_DETAIL, message.as_bytes());
+    }
+    taken
+}
+
+fn presession_take_locked(
+    kept: &mut PresessionKept,
+    nzb_id: i32,
+    file_id: i32,
+    offset: u64,
+    size: u64,
+) -> Option<Vec<u8>> {
     let job = kept.jobs.get_mut(&nzb_id)?;
     if job.since.elapsed() >= PRESESSION_TTL {
         let freed: u64 = job.articles.values().map(|b| b.len() as u64).sum();
@@ -4877,6 +5004,23 @@ pub fn streaming_session_on_range_replaced_by_name(
             .ok_or(RepairError::UnknownFile(FileId([0; 16])))?;
         let outcome = entry.session.on_range_replaced(&id, offset, size, None)?;
         entry.unpause(outcome.unpause.as_ref());
+        let open: Vec<String> = outcome
+            .slices
+            .iter()
+            .filter(|(_, r)| {
+                matches!(r, par_rs::streaming::PatchedSlice::Damaged
+                    | par_rs::streaming::PatchedSlice::Unreconcilable)
+            })
+            .map(|(b, r)| format!("{b}:{r:?}"))
+            .collect();
+        if !open.is_empty() {
+            let msg = format!(
+                "Live PAR (job {nzb_id}): {} rewritten at {offset} ({size} bytes) leaves slice(s) {}",
+                String::from_utf8_lossy(name),
+                open.join(", ")
+            );
+            crate::log::log_active_bytes(crate::queuesubsys_host::MK_DETAIL, msg.as_bytes());
+        }
         Ok(outcome.is_reconciled() && entry.session.diverged_slices().is_empty())
     })?;
     Some(outcome.unwrap_or(false))
@@ -7255,6 +7399,33 @@ pub fn calc_stage_progress(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// One healthy job never holds the whole pre-session store: a second job under its fair
+    /// share takes back what the first holds past its own, the latest-written copies first.
+    #[test]
+    fn presession_store_shares_room_between_jobs() {
+        let mut kept = PresessionKept::default();
+        let now = std::time::Instant::now();
+        let limit = 8u64;
+        let mut first = PresessionJob { since: now, articles: HashMap::new() };
+        for i in 0..8u64 {
+            first.articles.insert((1, i), vec![0; 1]);
+        }
+        kept.jobs.insert(10, first);
+        kept.bytes = 8;
+        // Room for the second job: half the store, all of it held by the first now.
+        assert_eq!(presession_room_locked(&kept, 20, limit), 4);
+        assert!(presession_make_room(&mut kept, 20, 3, limit));
+        assert_eq!(kept.bytes, 5);
+        let first = &kept.jobs[&10];
+        assert!(first.articles.contains_key(&(1, 0)) && !first.articles.contains_key(&(1, 7)));
+        assert!(kept.overflowed.contains(&10));
+        // Past its own share, a job takes nothing from another.
+        kept.jobs.insert(20, PresessionJob { since: now, articles: (0..3u64).map(|i| ((2, i), vec![0; 1])).collect() });
+        kept.bytes = 8;
+        assert!(!presession_make_room(&mut kept, 20, 2, limit));
+        assert_eq!(kept.bytes, 8);
+    }
 
     /// Slices decode-ahead rebuilt before the repair call (handed on first, as the next
     /// operation would): a repair finds those verified already.

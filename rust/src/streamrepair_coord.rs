@@ -274,6 +274,32 @@ pub(crate) fn stream_repair_running(nzb_id: i32) -> bool {
         .contains_key(&nzb_id)
 }
 
+/// Job parameter marking that the full par-check of a job was asked for only by a stream
+/// repair that put borrowed bytes back (`resolve_completion_par_action`). A quick par-check
+/// would trust the failed articles' checksums for them. Live PAR does not: each borrowed
+/// write reaches it as a replaced range it reads back and verifies again
+/// (`WriteContext::range_replaced`), so its verified cover still stands for such a job
+/// (`prepost::live_par_cover`). Saved with the job, as `force_par_full` is, so a restart
+/// keeps both.
+pub(crate) const FULL_PAR_FOR_BORROW_PARAM: &[u8] = b"DupeParFullForBorrow";
+
+fn note_full_par_check_for_borrow(nzb: NzbRef) {
+    crate::qnzb::set_param(nzb, FULL_PAR_FOR_BORROW_PARAM, Some(b"yes"));
+}
+
+/// Whether the full par-check of `nzb` was asked for only by a stream repair's borrowed
+/// bytes (see [`FULL_PAR_FOR_BORROW_PARAM`]).
+pub(crate) fn full_par_check_only_for_borrow(nzb: NzbRef) -> bool {
+    crate::qnzb::param(nzb, FULL_PAR_FOR_BORROW_PARAM).as_deref() == Some(b"yes")
+}
+
+/// Something else asked for a full par-check of `nzb` (a par-check requested again), or its
+/// par damage was forgotten (the job went back to the queue): the borrow alone no longer
+/// explains it. The mark otherwise leaves with the job.
+pub(crate) fn forget_full_par_check_for_borrow(nzb: NzbRef) {
+    crate::qnzb::set_param(nzb, FULL_PAR_FOR_BORROW_PARAM, None);
+}
+
 /// Marks the stream repair of a download running for as long as it lives
 /// (also on unwind).
 struct RunningRepair(i32);
@@ -3436,6 +3462,12 @@ impl NzbgetRsStreamRepairCtrl {
                 host.nzb_set_par_status(nzb_ptr, status);
             }
             if action.force_par_full {
+                // Only this borrow asks for it (nothing else did before): live PAR, which
+                // re-verified each borrowed range as it landed, may still stand for it.
+                let before = host.post_snap(post_ptr).force_par_full;
+                if !before {
+                    note_full_par_check_for_borrow(nzb_ptr);
+                }
                 host.post_set_int(post_ptr, POST_INT_FORCE_PAR_FULL, 1);
             }
             if action.clear_request_par_check {
@@ -4495,6 +4527,22 @@ fn rar_tail_only(full: &[u8], holes: &[(u64, u64)]) -> Option<u64> {
 mod tests {
 
     use super::*;
+
+    #[test]
+    fn full_par_check_for_borrow_mark_is_a_saved_job_parameter() {
+        let p = crate::qnzb::nzbget_rs_nzb_scalars_new();
+        let nzb = NzbRef::from_addr(p as usize);
+        assert!(!full_par_check_only_for_borrow(nzb));
+        note_full_par_check_for_borrow(nzb);
+        assert!(full_par_check_only_for_borrow(nzb));
+        // a parameter: written to the queue file with the job, so a restart keeps it
+        assert!(crate::qnzb::params(nzb)
+            .iter()
+            .any(|(n, v)| n.as_slice() == FULL_PAR_FOR_BORROW_PARAM && v.as_slice() == b"yes"));
+        forget_full_par_check_for_borrow(nzb);
+        assert!(!full_par_check_only_for_borrow(nzb));
+        unsafe { crate::qnzb::nzbget_rs_nzb_scalars_free(p) };
+    }
 
     #[test]
     fn measured_damaged_reads_the_fleet_measurement() {

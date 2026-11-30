@@ -973,8 +973,18 @@ fn live_par_cover(
     if nzb.reprocess {
         return Err("post-processing again".into());
     }
-    if nzb.unpack_tried || ps.force_par_full || ps.force_repair {
-        return Err("a full par-check was asked for".into());
+    // A full par-check asked for only by a stream repair's borrowed bytes is no reason: live
+    // PAR read each borrowed range back and verified it again.
+    let full_for_borrow_only = ps.force_par_full
+        && crate::streamrepair_coord::full_par_check_only_for_borrow(nzb.ptr);
+    if nzb.unpack_tried {
+        return Err("a full par-check was asked for after an unpack".into());
+    }
+    if ps.force_par_full && !full_for_borrow_only {
+        return Err(format!("a full par-check was asked for (job {})", nzb.id));
+    }
+    if ps.force_repair {
+        return Err("a repair was asked for".into());
     }
     if !crate::postproc::live_par_work_idle(nzb.id) {
         return Err("live PAR is still working".into());
@@ -2028,6 +2038,9 @@ impl NzbgetRsPrePostProcessor {
                 nzb.file_count == 0,
             );
             if act == 1 {
+                if new_force_full && !ps.force_par_full {
+                    crate::streamrepair_coord::forget_full_par_check_for_borrow(nzb.ptr);
+                }
                 host.post_set_int(ps.ptr, POST_INT_FORCE_PAR_FULL, i32::from(new_force_full));
                 host.nzb_set_par_status(nzb.ptr, NzbParStatus::None);
                 host.post_set_int(ps.ptr, POST_INT_REQUEST_PAR_CHECK, 0);

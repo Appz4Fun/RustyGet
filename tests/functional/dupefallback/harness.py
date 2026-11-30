@@ -17128,6 +17128,82 @@ def scenario_liveparlastvolume(daemon, t):
     return scenario_liveparheadlost(daemon, t, name='liveparlastvolume', last=True)
 
 
+def _when_logged(log, pattern):
+    """Epoch seconds of the first log line matching <pattern> (after the level), or None."""
+    m = re.search(r'^(\w{3} \w{3} +\d+ [\d:]+ \d{4})\t(?:\d+\t\d+\t)?\w+\t' + pattern, log, re.M)
+    return time.mktime(time.strptime(m.group(1), '%a %b %d %H:%M:%S %Y')) if m else None
+
+
+def scenario_liveparsplitborrow(daemon, t):
+    """Soak r0100 (c12-split): a bare split (movie.mkv.001 ...) with only a par2 index (no
+    recovery volumes) loses articles in three pieces; a stored RAR5 alt of the same mkv is
+    whole. Live PAR starts (LiveParRepair=auto, default) and stream repair lends the lost
+    bytes from the alt while the split downloads and is joined. Post-processing must do no
+    par work: the stream repair's recovery used to ask for a full par-check, which made live
+    PAR's verified cover refused ("Live PAR does not cover ... (a full par-check was asked
+    for)") and every piece was verified again. Now live PAR's cover (every slice re-verified
+    after the borrowed bytes landed) skips the par-check: no "Verifying file" or "Repairing",
+    a "live PAR verified every file" skip, direct unpack done within 10 s of the end of the
+    download, the movie byte-exact, and nothing read back from disk for the session that
+    started late ("RustyGet replay 0.0 MB": the bytes written before it were kept in RAM;
+    before, the damaged piece's slices around the hole were never covered and stayed
+    damaged after the borrow filled it)."""
+    import subprocess as _sp
+    if not generators.HAVE_RAR:
+        return ('liveparsplitborrow', None, 'SKIP: rar not installed')
+    movie = _payload(12_000_000, 24100)
+    pieces = generators.split_bytes(movie, [2_000_000] * 5)
+    damage = {1: {5}, 2: {12}, 4: {3, 17}}
+    members = []
+    for i, p in enumerate(pieces):
+        name = 'movie.mkv.%03d' % (i + 1)
+        rel = 'lsbA/' + name
+        t.write_file(os.path.join('data', rel), p)
+        members.append((rel, name, len(p), 100_000, damage.get(i, set())))
+    par = generators.par2_index([('movie.mkv.%03d' % (i + 1), p) for i, p in enumerate(pieces)])
+    t.write_file(os.path.join('data', 'lsbA/movie.par2'), par)
+    members.insert(0, ('lsbA/movie.par2', 'movie.mkv.001.par2', len(par), 500_000, set()))
+    work = t.path('data', 'lsbB')
+    os.makedirs(work, exist_ok=True)
+    t.write_file(os.path.join('data', 'lsbB', 'movie.mkv'), movie)
+    _sp.run([generators.RAR_PATH, 'a', '-m0', '-ma5', '-v1500k', '-idq', 'Alt.rar', 'movie.mkv'],
+            cwd=work, check=True, capture_output=True)
+    os.remove(os.path.join(work, 'movie.mkv'))
+    bnames = sorted(n for n in os.listdir(work) if n.endswith('.rar'))
+    bmembers = [('lsbB/%s' % n, n, os.path.getsize(os.path.join(work, n)), 100_000, set()) for n in bnames]
+    api = daemon.wait_ready()
+    _ds_append(api, 'StoredAlt', build_multi_nzb(bmembers), 'lsb-key', 60)
+    daemon.append(api, 'RelLSB', build_multi_nzb(members), False, 'lsb-key', 100)
+    h = daemon.wait_history(api, 'RelLSB', timeout=400)
+    log = t.read_file('nzbget.log').decode(errors='replace')
+    intact = _verify_output(t, movie, '.mkv', dirs=(('main', 'dst'), ('main', 'inter')))
+    requested, verifying, repairing, live = _no_post_par(t, 'RelLSB')
+    started = log.count('Live PAR: queued a session start from movie')
+    lent = log.count('from duplicate StoredAlt (cross-packing)')
+    covered = log.count('Skipping par-check for RelLSB: live PAR verified every file')
+    refused = re.findall(r'Live PAR does not cover RelLSB \(([^)]*)\)', log)
+    end = _when_logged(log, 'Collection RelLSB completely downloaded')
+    du = _when_logged(log, 'Direct unpack for RelLSB successful')
+    du_after_end = du - end if end is not None and du is not None else None
+    # Ordered by log position first (timestamps have 1 s steps): done before the download
+    # ended, or within 10 s (plus one step of rounding) after it.
+    end_pos = log.find('Collection RelLSB completely downloaded')
+    du_pos = log.find('Direct unpack for RelLSB successful')
+    du_soon = (end_pos >= 0 and du_pos >= 0
+               and (du_pos < end_pos or (du_after_end is not None and du_after_end <= 11)))
+    # The session starts once a piece completed damaged: the bytes written before it are
+    # taken from RAM, never read back from disk ("RustyGet replay" in its I/O line).
+    replays = [float(x) for x in re.findall(r'Live PAR \(job \d+\) I/O: .*?RustyGet replay ([\d.]+) MB', log)]
+    ok = (h['Status'].startswith('SUCCESS') and intact and started >= 1 and lent >= 1 and covered == 1
+          and requested == 0 and verifying == 0 and repairing == 0 and not refused
+          and du_soon and replays and max(replays) == 0.0)
+    return ('liveparsplitborrow', ok, 'status=%s par=%s unpack=%s intact=%s live_starts=%d lent=%d '
+            'live_cover_skips=%d cover_refused=%s par_requests=%d verifying_lines=%d repairing_lines=%d '
+            'live_repairs=%d replay_mb=%s du_after_end_s=%s'
+            % (h['Status'], h.get('ParStatus'), h.get('UnpackStatus'), intact, started, lent, covered,
+               refused, requested, verifying, repairing, live, replays, du_after_end))
+
+
 def scenario_liveparrartrustlatedeclare(daemon, t):
     """liveparrartrust (live PAR on, two volumes losing articles, part07 served corrupt) with
     the extraction waiting at each volume until the download ended
@@ -20871,6 +20947,7 @@ SCENARIOS = {
     'liveparrartrustlatedeclare': scenario_liveparrartrustlatedeclare,
     'liveparheadlost': scenario_liveparheadlost,
     'liveparlastvolume': scenario_liveparlastvolume,
+    'liveparsplitborrow': scenario_liveparsplitborrow,
     'livepartrusted': scenario_livepartrusted,
     'livepartrustedtemp': scenario_livepartrustedtemp,
     'parinplace': scenario_parinplace,
@@ -21487,6 +21564,7 @@ SCENARIO_OPTIONS = {
                                              'DirectWrite=yes', 'UnpackCleanupDisk=no'],
     'liveparheadlost': PROD_OPTIONS + ['DirectWrite=yes', 'DownloadRate=1500'],
     'liveparlastvolume': PROD_OPTIONS + ['DirectWrite=yes', 'DownloadRate=1500'],
+    'liveparsplitborrow': PROD_OPTIONS + ['DirectWrite=yes', 'DownloadRate=1500'],
     'liveparrartrustlatedeclare': PROD_OPTIONS + ['LiveParRepair=yes', 'ArticleCache=256', 'DirectWrite=yes',
                                                   'UnpackCleanupDisk=no'],
     'parinplace': ['ParCheck=auto', 'LiveParRepair=no'],

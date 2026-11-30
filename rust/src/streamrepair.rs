@@ -9214,6 +9214,10 @@ fn guarded_donor_write(
     if !live {
         context.invalidate_identity();
     }
+    // With no session yet, copies kept for one (`parchecker::presession_keep`) stay true: a
+    // borrowed write fills only a hole, and a hole's article was never written whole, so no
+    // copy of it was kept (the completion write drops an older copy at an offset it wrote
+    // without one).
     let result = (|| {
         file.seek(SeekFrom::Start(offset)).and_then(|position| {
             if position != offset {

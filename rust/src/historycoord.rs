@@ -1834,6 +1834,7 @@ mod native {
         fn forget_par_damage(&self, job: NzbRef) {
             let nzb = self.nzb_snap(job, false);
             crate::dupefallback::par_damage_forget_all(nzb.id);
+            crate::streamrepair_coord::forget_full_par_check_for_borrow(job);
         }
 
         fn failed_article_samples(&self, job: NzbRef) -> Vec<crate::dupeprobe::ProbeSample> {

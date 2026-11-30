@@ -3675,6 +3675,7 @@ impl NzbgetRsQueueCoordinator {
             crate::dupeintake::INNER_PARAM,
             crate::twinfields::INNER_KEY_PARAM,
             crate::twin::LIVE_VIDEO_PARAM,
+            crate::streamrepair_coord::FULL_PAR_FOR_BORROW_PARAM,
         ] {
             host.nzb_set_param(dest_ptr, param, None);
         }
@@ -8768,7 +8769,7 @@ pub(crate) const PAR_ARTICLES_PARAM: &[u8] = b"DupeParArticles";
 /// The fleet identity a part split off a download does not keep: it is not
 /// another post of the fleet, so neither its labels nor its rank or fleet
 /// membership (`DupeFleetMember` would make it a managed fleet copy forever).
-pub(crate) const SPLIT_DROPPED_PARAMS: [&[u8]; 11] = [
+pub(crate) const SPLIT_DROPPED_PARAMS: [&[u8]; 12] = [
     b"DupeFiles",
     crate::twin::PAR_SET_PARAM,
     b"DupeKind",
@@ -8780,6 +8781,7 @@ pub(crate) const SPLIT_DROPPED_PARAMS: [&[u8]; 11] = [
     crate::fleethold::MEMBER_PARAM,
     crate::dupesearch_coord::VIDEO_PARAM,
     crate::twin::LIVE_VIDEO_PARAM,
+    crate::streamrepair_coord::FULL_PAR_FOR_BORROW_PARAM,
 ];
 pub(crate) const PAR_FILES_PARAM: &[u8] = b"DupeParFiles";
 

@@ -724,7 +724,9 @@ mod host {
             return None;
         }
         let members = queued_members(host, dq_ptr, &q.dupe_key);
-        let ordered = held_in_order_costs_of(host, &members, NzbRef::NONE);
+        // (the copy failing over is held already when a park releases the next one: listed
+        // once, as finishing it)
+        let ordered = held_in_order_costs_of(host, &members, from.map_or(NzbRef::NONE, |f| f.ptr));
         let mut options: Vec<(Vec<u8>, crate::repaircost::CopyCost)> = Vec::new();
         if let Some(from) = from.filter(|f| f.ptr != q.ptr) {
             let f = facts_of(host, from);
@@ -1791,6 +1793,43 @@ mod tests {
         assert_eq!(ids, vec![4, 5]);
         let costs = crate::repaircost::forecast_all(&[hp, stored], &[bare_weak]);
         assert_eq!(costs[1].path, crate::repaircost::Path::Range);
+    }
+
+    /// The user's bar, zero post-processing work: within a tier a copy that would finish only
+    /// through a par2 repair after the download (no `LiveParRepair`, the default) goes after
+    /// one a range borrow finishes live, though that costs more bytes.
+    #[test]
+    fn a_copy_finishing_through_post_processing_goes_after_a_live_one() {
+        use crate::donorkind::DonorKind;
+        assert!(!crate::options::live_par_repair());
+        let copy = |id: i32, alive: i32, sample: (i32, i32), kind: DonorKind, ease: u8| MemberFacts {
+            alive,
+            sample,
+            kind: kind as u8,
+            ease,
+            par_recovery: Some(false),
+            par_size: 40 * 1024,
+            size: 100 << 20,
+            id,
+            ..Default::default()
+        };
+        let lender = copy(1, 1000, (50, 50), DonorKind::Borrowable, 1);
+        let par_only = MemberFacts {
+            par_recovery: Some(true),
+            par_size: 10 << 20,
+            ..copy(2, 920, (46, 50), DonorKind::Unborrowable, 2)
+        };
+        let stored = copy(3, 920, (46, 50), DonorKind::Borrowable, 1);
+        let members = [par_only, stored, lender];
+        let costs = crate::repaircost::forecast_all(&members, &[]);
+        assert_eq!(costs[0].path, crate::repaircost::Path::Par2);
+        assert_eq!(costs[0].post, Some("par2 repair after the download"));
+        assert_eq!(costs[1].path, crate::repaircost::Path::Range);
+        assert_eq!(costs[1].post, None);
+        assert!(costs[1].bytes() > costs[0].bytes(), "the live copy costs more bytes");
+        assert_eq!(members[0].tier(), members[1].tier());
+        let ids: Vec<i32> = failover_order(&members).into_iter().map(|i| members[i].id).collect();
+        assert_eq!(ids, vec![1, 3, 2]);
     }
 
     #[test]

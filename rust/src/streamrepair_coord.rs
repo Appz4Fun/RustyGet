@@ -395,6 +395,34 @@ fn known_same_video(nzb_id: i32, donor_id: i32, files_fp: &[u8], donors: &[(i32,
     })
 }
 
+/// Whether the damage of download `ns` projected over all its data still fits its par2
+/// bytes, once enough of it was tried to project at all: `PROJECTION_SAMPLE` articles, or
+/// half of a smaller download (`par_cannot_cover` projects only past the sample and takes an
+/// earlier download as covered; for weighing a donor's map that unknown must not count as
+/// covered).
+fn par_projection_covers(ns: &crate::queuesubsys_host::NzbSnap) -> bool {
+    let tried = i64::from(ns.current_success_articles) + i64::from(ns.current_failed_articles);
+    let sample = i64::from(crate::dupefallback::PROJECTION_SAMPLE).min(i64::from(ns.total_articles.max(2)) / 2);
+    if tried < sample.max(1) {
+        return false;
+    }
+    let par_available = ns.par_size.saturating_sub(ns.par_current_failed_size);
+    let data_failed = ns.current_failed_size.saturating_sub(ns.par_current_failed_size);
+    let data_total = ns.size.saturating_sub(ns.par_size);
+    let data_tried = ns
+        .current_success_size
+        .saturating_sub(ns.par_current_success_size)
+        .saturating_add(data_failed);
+    if data_failed <= 0 {
+        return true;
+    }
+    if data_tried <= 0 || data_total <= 0 {
+        return false;
+    }
+    let projected = i128::from(data_failed) * i128::from(data_total) / i128::from(data_tried);
+    projected <= i128::from(par_available)
+}
+
 /// What two par2 fingerprints (`DupeFiles`, TwinCheck's) say of a copy: `Some(true)` when both
 /// are known and equal (the same files: a twin), `Some(false)` when both are known and differ,
 /// `None` when either is unknown (`lost`, `none` or missing). Only equality is used: a
@@ -1094,6 +1122,7 @@ impl NzbgetRsStreamRepairCtrl {
             par_covers: ns.par_size > 0
                 && host.opts().par_check != crate::queuesubsys_host::PC_MANUAL
                 && !crate::dupefallback::par_cannot_cover_snap(&ns, true)
+                && par_projection_covers(&ns)
                 // recovery volumes still listed by name (an index alone covers nothing)
                 && crate::fleethold::par_recovery_of(
                     (0..host.nzb_file_len(nzb))

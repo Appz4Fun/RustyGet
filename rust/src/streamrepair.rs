@@ -23652,7 +23652,7 @@ mod dead_volume_fill_tests {
         let _ = std::fs::remove_dir_all(&root);
         let dl = root.join("dl");
         std::fs::create_dir_all(&dl).unwrap();
-        let data: Vec<u8> = (0..1_000_000u64).map(|i| (i.wrapping_mul(2654435761) >> 7) as u8).collect();
+        let data: Vec<u8> = (0..4_000_000u64).map(|i| (i.wrapping_mul(2654435761) >> 7) as u8).collect();
         let mut damaged = data.clone();
         damaged[50_000..50_768].fill(0);
         std::fs::write(dl.join("Movie.2160p.mkv"), &damaged).unwrap();
@@ -23666,7 +23666,7 @@ mod dead_volume_fill_tests {
             all_articles_failed: false,
         }];
         // the duplicate: a stored RAR5 set of ten volumes, one article each
-        let vols = rar5_set("Movie.2160p.mkv", &data, 100_000);
+        let vols = rar5_set("Movie.2160p.mkv", &data, 400_000);
         let names: Vec<Vec<u8>> = (0..vols.len()).map(|i| format!("alt.part{:02}.rar", i + 1).into_bytes()).collect();
         let name_refs: Vec<&[u8]> = names.iter().map(Vec::as_slice).collect();
         let sizes: Vec<i64> = vols.iter().map(|v| v.len() as i64).collect();
@@ -23693,6 +23693,23 @@ mod dead_volume_fill_tests {
                 .count();
             assert_eq!(skipped, usize::from(!read), "{alternative:?}: {:?}", env.messages);
         }
+        // remembered for the duplicate: not estimated or logged again for as much or less, read
+        // again once lending could save more (here a failover)
+        let donor_id = 4_242_301;
+        for (alternative, fetched, logged) in [(Some(0), false, true), (Some(0), false, false), (Some(50_000_000), true, false)] {
+            let mut emit = |_: TargetMessageKind, _: &[u8]| {};
+            let mut session =
+                CrossPackRepairSession::new(&dest, &[b"Movie.2160p.mkv"], &targets, None, true, None, &mut emit, None)
+                    .expect("a hole to repair");
+            session.set_map_memo_donor(donor_id);
+            session.set_map_alternative(alternative);
+            let mut env = CountingDonor { fetches: 0, messages: Vec::new() };
+            session.process_donor(b"dupe.nzb", b"Movie.Alt", b"", &name_refs, &sizes, &articles, false, &mut env);
+            assert_eq!(env.fetches > 0, fetched, "{alternative:?}: {:?}", env.messages);
+            let skipped = env.messages.iter().any(|m| m.starts_with("Repair forecast: not reading the payload map"));
+            assert_eq!(skipped, logged, "{alternative:?}: {:?}", env.messages);
+        }
+        forget_donor_maps(donor_id);
         let _ = std::fs::remove_dir_all(&root);
     }
 

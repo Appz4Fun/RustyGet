@@ -17955,12 +17955,12 @@ def scenario_mapcostskip(daemon, t):
     covers it; an alt in history (marked dead, so only
     stream repair reads it) holds the same movie in 13 stored rar volumes
     not posted alike (their articles 100 KB and 200 KB in turn), so its map
-    reads every volume's first article, about 1.9 MB, more than the 600 KB
+    reads every volume's first article, about 1.9 MB, more than the 1.3 MB
     the par2 recovery for the hole may cost. The alt's map is not read (a
-    "Repair forecast: not reading the payload map" line), par2 repairs the
-    volume, the extracted movie is byte-identical, and the alt serves less
-    than the hole's recovery bound (600 KB). Before, the map read every
-    volume header of the alt."""
+    "Repair forecast: not reading the payload map" line), live par2 repairs
+    the volume ("Live par-repair" logged), the extracted movie is
+    byte-identical, and the alt serves less than two of its articles' worth
+    (600 KB). Before, the map read every volume header of the alt."""
     import subprocess as _sp
     tag = 'MCS'
     seg = 300_000
@@ -17995,10 +17995,11 @@ def scenario_mapcostskip(daemon, t):
     ids = _failcont_requests(t)
     alt_served = _all_served_bytes(ids, tag + 'B/')
     skipped = _grep_log(t, 'Repair forecast: not reading the payload map of Other.part01.rar')
-    good = (ok and h['Status'].startswith('SUCCESS') and h['ParStatus'] == 'SUCCESS' and skipped >= 1 and
-            alt_served < 2 * seg)
-    return ('mapcostskip', good, 'status=%s par=%s extracted_ok=%s alt_volumes=%d alt_served=%d map_skipped=%d' % (
-        h['Status'], h['ParStatus'], ok, len(alt), alt_served, skipped))
+    live = _grep_log(t, 'Live par-repair for Rel' + tag)
+    good = (ok and h['Status'].startswith('SUCCESS') and h['ParStatus'] == 'SUCCESS' and live >= 1 and
+            skipped >= 1 and alt_served < 2 * seg)
+    return ('mapcostskip', good, 'status=%s par=%s live_par=%d extracted_ok=%s alt_volumes=%d alt_served=%d '
+            'map_skipped=%d' % (h['Status'], h['ParStatus'], live, ok, len(alt), alt_served, skipped))
 
 
 def scenario_fleetprimaryfirst(daemon, t):

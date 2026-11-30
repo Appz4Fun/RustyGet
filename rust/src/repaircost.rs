@@ -207,8 +207,9 @@ pub fn missing_permille(f: &MemberFacts) -> Option<i64> {
 /// The forecast for copy `f` with `lenders` among the other copies, with the
 /// post-processing work it implies under the loaded options.
 pub fn forecast(f: &MemberFacts, lenders: Lenders) -> CopyCost {
-    let mut c = forecast_path(f, lenders);
-    c.post = post_work_with(f, &c, crate::options::live_par_repair(), crate::options::direct_unpack());
+    let live_par = crate::options::live_par_repair();
+    let mut c = forecast_path(f, lenders, live_par);
+    c.post = post_work_with(f, &c, live_par, crate::options::direct_unpack());
     c
 }
 
@@ -233,12 +234,16 @@ pub fn post_work_with(f: &MemberFacts, c: &CopyCost, live_par: bool, direct_unpa
     }
 }
 
-fn forecast_path(f: &MemberFacts, lenders: Lenders) -> CopyCost {
+/// The cheapest path for `f`; `live_par`: par2 repairs while downloading
+/// (`LiveParRepair`). Without it a par2 repair is post-processing work, so a
+/// live borrow (twin or range) is taken before it whatever their bytes.
+fn forecast_path(f: &MemberFacts, lenders: Lenders, live_par: bool) -> CopyCost {
     let size = f.size.max(0);
     let par = f.par_size.clamp(0, size);
     let data = size - par;
     // a copy that borrowed before (released, then held again): its own yield replaces the
-    // assumed one, and a failing borrow is no path
+    // assumed one for range borrows, and a failing borrow is no range path (a twin's one for
+    // one articles cost no map reads, so a yield measured on alts says nothing of them)
     let borrow = borrow_yield_permille(f.borrow_fetched, f.borrow_recovered);
     let failing = borrow.is_some_and(|y| y > FAILING_BORROW_PERMILLE);
     let left = if f.remaining > 0 {
@@ -279,23 +284,24 @@ fn forecast_path(f: &MemberFacts, lenders: Lenders) -> CopyCost {
         };
     }
     let cost = |permille: i64| holes.saturating_mul(permille) / 1000;
-    let mut best: Option<(i64, Path)> = None;
-    let mut offer = |c: i64, p: Path| {
-        if best.is_none_or(|(b, _)| c < b) {
-            best = Some((c, p));
+    // (post-processing work, bytes): a path that ends live comes first
+    let mut best: Option<(bool, i64, Path)> = None;
+    let mut offer = |post: bool, c: i64, p: Path| {
+        if best.is_none_or(|(bp, b, _)| (post, c) < (bp, b)) {
+            best = Some((post, c, p));
         }
     };
     // in donor order: twins first, then par2, then range-lending alts
-    if f.twin && lenders.twin && !failing {
-        offer(cost(borrow.unwrap_or(TWIN_FACTOR_PERMILLE).max(TWIN_FACTOR_PERMILLE)), Path::Twin);
+    if f.twin && lenders.twin {
+        offer(false, cost(TWIN_FACTOR_PERMILLE), Path::Twin);
     }
     if f.par_recovery == Some(true) && par.saturating_mul(1000 - miss) / 1000 >= holes {
-        offer(cost(PAR2_FACTOR_PERMILLE), Path::Par2);
+        offer(!live_par, cost(PAR2_FACTOR_PERMILLE), Path::Par2);
     }
     if f.ease <= 1 && !f.locked && lenders.range && !failing {
-        offer(cost(borrow.unwrap_or(RANGE_FACTOR_PERMILLE)), Path::Range);
+        offer(false, cost(borrow.unwrap_or(RANGE_FACTOR_PERMILLE)), Path::Range);
     }
-    match best {
+    match best.map(|(_, c, p)| (c, p)) {
         Some((repair, path)) => CopyCost {
             own,
             holes,
@@ -469,6 +475,11 @@ pub fn measured_rate() -> i64 {
 /// more than this).
 pub const PAR2_FETCH_PERMILLE: i64 = 2000;
 
+/// The least a par2 repair is taken to fetch for any hole: a recovery file
+/// holds whole slices (often of megabytes) and its own packets, so a small
+/// hole costs far more than its bytes.
+pub const PAR2_MIN_FETCH: i64 = 1_000_000;
+
 /// What lending into a download could save at most, for weighing a donor's
 /// payload map before it is read: `alternative` is what the download fetches
 /// instead (`Some(0)`: its par2 covers its holes, so at most the recovery
@@ -476,7 +487,10 @@ pub const PAR2_FETCH_PERMILLE: i64 = 2000;
 /// `None`: not known, no limit).
 pub fn map_savings(alternative: Option<i64>, lendable: i64) -> Option<i64> {
     match alternative {
-        Some(0) => Some(lendable.max(0).saturating_mul(PAR2_FETCH_PERMILLE) / 1000),
+        Some(0) => {
+            let holes = lendable.max(0);
+            Some((holes.saturating_mul(PAR2_FETCH_PERMILLE) / 1000).max(holes.saturating_add(PAR2_MIN_FETCH)))
+        }
         Some(n) if n > 0 => Some(n),
         _ => None,
     }
@@ -486,9 +500,10 @@ pub fn map_savings(alternative: Option<i64>, lendable: i64) -> Option<i64> {
 /// fetch, from what is known before any read: its format, whether its
 /// volumes are posted alike (`posted_alike`, from their article sizes), the
 /// first article of each volume (`firsts`) and the last article of the last
-/// one (`last_of_last`). A lower bound (a nested archive, a lost volume
-/// header or a cached article changes it), so a donor is never skipped on a
-/// guess that it costs more:
+/// one (`last_of_last`). Meant as a lower bound: a nested archive or a lost
+/// volume header costs more (the read itself is capped for those); a header
+/// article already cached (TwinCheck read it) costs nothing, which this does
+/// not see (a known limit):
 ///
 /// - a bare or split set needs no header: 0;
 /// - a RAR set of three or more volumes posted alike reads its first
@@ -526,11 +541,22 @@ pub const MEASURED_BORROW_MIN: i64 = 4_000_000;
 /// (permille) is failing: it no longer counts as a path.
 pub const FAILING_BORROW_PERMILLE: i64 = 10_000;
 
-/// Whether a copy's borrows so far are failing: [`MEASURED_BORROW_MIN`]
-/// bytes fetched at least, and more than [`FAILING_BORROW_PERMILLE`] per byte
-/// recovered.
-pub fn borrow_failing(fetched: i64, recovered: i64) -> bool {
-    borrow_yield_permille(fetched, recovered).is_some_and(|y| y > FAILING_BORROW_PERMILLE)
+/// Whether finishing a download by borrowing costs more than failing over:
+/// the bytes it still misses (`unrecovered`) at the measured yield of its
+/// borrows so far ([`borrow_yield_permille`]) against what the failover
+/// fetches (`failover`). Not measured yet (under [`MEASURED_BORROW_MIN`]
+/// fetched), nothing missing or a failover of unknown size: false (finishing
+/// stays preferred). Sunk header reads raise the yield, so this leans to
+/// finishing: only a failover costing less than the rest at that yield wins.
+pub fn finishing_costs_more(fetched: i64, recovered: i64, unrecovered: i64, failover: i64) -> bool {
+    if unrecovered <= 0 || failover <= 0 {
+        return false;
+    }
+    match borrow_yield_permille(fetched, recovered) {
+        Some(i64::MAX) => true,
+        Some(y) => (i128::from(unrecovered) * i128::from(y) / 1000) > i128::from(failover),
+        None => false,
+    }
 }
 
 /// The measured yield of a copy's borrows so far, in donor bytes fetched per
@@ -889,6 +915,8 @@ mod tests {
     #[test]
     fn map_savings_are_the_par2_recovery_or_the_failover() {
         assert_eq!(map_savings(Some(0), 1_000_000), Some(2_000_000));
+        // a small hole still costs a recovery file's slices
+        assert_eq!(map_savings(Some(0), 768), Some(1_000_768));
         assert_eq!(map_savings(Some(90_000_000), 1_000_000), Some(90_000_000));
         assert_eq!(map_savings(None, 1_000_000), None);
         assert_eq!(map_savings(Some(-1), 1_000_000), None);
@@ -919,10 +947,6 @@ mod tests {
         assert_eq!(borrow_yield_permille(6_000_000, 2_000_000), Some(3000));
         // recovered more than fetched (a twin's articles kept from before): at least x1
         assert_eq!(borrow_yield_permille(4_000_000, 8_000_000), Some(1000));
-        assert!(!borrow_failing(17_400_000, 1_800_000));
-        assert!(borrow_failing(17_400_000, 1_000_000));
-        assert!(borrow_failing(4_000_000, 0));
-        assert!(!borrow_failing(1_000_000, 0));
     }
 
     #[test]
@@ -958,23 +982,62 @@ mod tests {
     fn post_processing_work_is_named_and_said_in_the_audit_line() {
         let f = copy(990, (99, 100), DonorKind::Borrowable, 1);
         let par = MemberFacts { par_size: 10_000_000, par_recovery: Some(true), ..f };
-        let c = forecast_path(&par, Lenders::default());
+        let c = forecast_path(&par, Lenders::default(), false);
         assert_eq!(c.path, Path::Par2);
         assert_eq!(post_work_with(&par, &c, false, true), Some("par2 repair after the download"));
         assert_eq!(post_work_with(&par, &c, true, true), None);
-        let range = forecast_path(&f, Lenders { twin: false, range: true });
+        let range = forecast_path(&f, Lenders { twin: false, range: true }, false);
         assert_eq!(post_work_with(&f, &range, false, true), None);
         assert_eq!(post_work_with(&f, &range, false, false), Some("unpack after the download"));
         let bare = MemberFacts { ease: 0, ..f };
-        assert_eq!(post_work_with(&bare, &forecast_path(&bare, Lenders::default()), false, false), None);
+        assert_eq!(post_work_with(&bare, &forecast_path(&bare, Lenders::default(), false), false, false), None);
         let seven = MemberFacts { encrypted_7z: true, ..copy(990, (99, 100), DonorKind::Unborrowable, 3) };
         assert_eq!(
-            post_work_with(&seven, &forecast_path(&seven, Lenders::default()), true, true),
+            post_work_with(&seven, &forecast_path(&seven, Lenders::default(), false), true, true),
             Some("7-Zip unpack after the download")
         );
         let c = CopyCost { post: Some("par2 repair after the download"), ..c };
         let s = String::from_utf8(decision_line(b"M", b"c01", "r", &[(b"c01".to_vec(), c)], 0)).unwrap();
         assert!(s.starts_with("Repair forecast for M: c01 chosen (r; implies post-processing: par2 repair after the download); c01: "), "{s}");
         assert!(s.contains("by par2 recovery), then par2 repair after the download (post-processing)"), "{s}");
+    }
+
+    #[test]
+    fn a_live_borrow_beats_a_par2_repair_after_the_download() {
+        let f = MemberFacts { par_size: 10_000_000, par_recovery: Some(true), ..copy(990, (99, 100), DonorKind::Borrowable, 1) };
+        let range = Lenders { twin: false, range: true };
+        // par2 after the download is post-processing: the range borrow, though it costs more bytes
+        let c = forecast_path(&f, range, false);
+        assert_eq!(c.path, Path::Range);
+        assert_eq!(post_work_with(&f, &c, false, true), None);
+        // par2 folded while downloading ends live too: the fewer bytes win
+        assert_eq!(forecast_path(&f, range, true).path, Path::Par2);
+        // nothing to borrow from: par2, with its post-processing named
+        let c = forecast_path(&f, Lenders::default(), false);
+        assert_eq!(c.path, Path::Par2);
+        assert_eq!(post_work_with(&f, &c, false, true), Some("par2 repair after the download"));
+        // a twin's articles are not priced by a yield its copy measured on alts
+        let t = MemberFacts {
+            files_fp: 9,
+            borrow_fetched: 40_000_000,
+            borrow_recovered: 1_000_000,
+            ..copy(990, (99, 100), DonorKind::Twin, 1)
+        };
+        let c = forecast_path(&t, Lenders { twin: true, range: true }, false);
+        assert_eq!(c.path, Path::Twin);
+        assert_eq!(c.repair, c.holes);
+    }
+
+    #[test]
+    fn finishing_costs_more_only_when_the_rest_at_its_yield_outweighs_the_failover() {
+        // r0047-like: 17.4 MB of headers for 1.7 MB patched (x10.2), 2 MB still missing,
+        // a 95 MB failover: finishing stays preferred
+        assert!(!finishing_costs_more(17_400_000, 1_700_000, 2_000_000, 95_000_000));
+        // 60 MB missing at that yield: the failover is cheaper
+        assert!(finishing_costs_more(17_400_000, 1_700_000, 60_000_000, 95_000_000));
+        assert!(!finishing_costs_more(1_000_000, 10_000, 60_000_000, 95_000_000), "not measured");
+        assert!(!finishing_costs_more(17_400_000, 1_700_000, 0, 95_000_000));
+        assert!(!finishing_costs_more(17_400_000, 1_700_000, 60_000_000, 0));
+        assert!(finishing_costs_more(8_000_000, 0, 1, 95_000_000));
     }
 }

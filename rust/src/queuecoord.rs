@@ -6633,9 +6633,9 @@ impl NzbgetRsQueueCoordinator {
             // A duplicate whose bytes the running extraction already patched in (a nested or
             // otherwise unlabelled alt the cross-packing repair maps by the video inside) lends:
             // the article-level count of recovered articles misses those bytes.
-            // Unless those borrows are failing: fetching many times what they recover, they no
-            // longer keep the download on (repair cost forecast: finishing this copy is no
-            // longer the cheaper path).
+            // Unless finishing by borrowing costs more than the failover: the bytes still
+            // missing at the measured yield of its borrows so far outweigh the backup's
+            // (repair cost forecast).
             let patched_in = nzb.direct_unpack_status == DirectUnpackStatus::Running
                 && nzb.dupe_recovered_bytes > 0
                 && !backup_cannot_lend(host, nzb, &backup_nzb);
@@ -6643,7 +6643,17 @@ impl NzbgetRsQueueCoordinator {
                 .nzb_get_param(nzb.ptr, crate::streamrepair_coord::BORROW_FETCHED_PARAM)
                 .and_then(|v| std::str::from_utf8(crate::cstr::until_nul(&v)).ok()?.trim().parse::<i64>().ok())
                 .unwrap_or(0);
-            let borrow_failing = crate::repaircost::borrow_failing(borrow_fetched, nzb.dupe_recovered_bytes);
+            let unrecovered = nzb
+                .failed_size
+                .saturating_sub(nzb.par_failed_size)
+                .saturating_sub(nzb.dupe_recovered_bytes);
+            let failover_bytes = if backup_nzb.remaining_size > 0 { backup_nzb.remaining_size } else { backup_nzb.size };
+            let borrow_failing = crate::repaircost::finishing_costs_more(
+                borrow_fetched,
+                nzb.dupe_recovered_bytes,
+                unrecovered,
+                failover_bytes,
+            );
             let lendable = lendable || (patched_in && !borrow_failing);
             // An extraction direct unpack already finished and verified has nothing left to
             // lose or gain: replacing the download only downloads and extracts it again (nest3v
@@ -6663,10 +6673,12 @@ impl NzbgetRsQueueCoordinator {
                 note_cannot_continue(host, &opts, &nzb, &backup_nzb);
                 if patched_in && borrow_failing {
                     let line = format!(
-                        "Repair forecast for {}: finishing it is no longer preferred: its borrows fetched {:.1} MB for {:.1} MB recovered",
+                        "Repair forecast for {}: finishing it is no longer preferred: its borrows fetched {:.1} MB for {:.1} MB recovered, {:.1} MB still missing, the failover fetches {:.1} MB",
                         String::from_utf8_lossy(&nzb.name),
                         borrow_fetched as f64 / 1e6,
-                        nzb.dupe_recovered_bytes as f64 / 1e6
+                        nzb.dupe_recovered_bytes as f64 / 1e6,
+                        unrecovered as f64 / 1e6,
+                        failover_bytes as f64 / 1e6
                     );
                     host.nzb_print_message(
                         nzb.ptr,

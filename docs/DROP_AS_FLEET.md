@@ -433,31 +433,41 @@ for copies grouped by name (a `dupes:` key, DupeMode SCORE, DupeCheck on):
   probe's final choice, logs `Repair forecast for <key>: <copy> chosen
   (<reason>); <copy>: <MB> (own + repair by <path>), ~<s>; ...` so the soak
   can audit it; a failover lists finishing the copy it leaves first.
-  A copy that borrowed before is priced by its measured yield (donor bytes
-  fetched, `DupeBorrowFetched`, per byte recovered, once 4 MB were fetched)
-  instead of the assumed x1 or x2; more than x10 is a failing borrow, which
-  is no path, and no longer keeps a download whose extraction a duplicate
-  patched from failing over (the failover logs `Repair forecast for
-  <copy>: finishing it is no longer preferred`). While a download's listed
-  par2 recovery covers its damage and repairs live (`LiveParRepair`), a duplicate's payload map expected to
-  cost more than twice its holes (what that recovery may cost; from the
-  volumes' sizes and article sizes, before any read: none for a bare or
-  split set, the first volume's first article and the last volume's edges
-  for a RAR set posted alike, every volume's first article otherwise) is
-  not read, and a read that runs past it stops there and is not tried
-  again for as much (soak r0047: 17.4 MB of volume headers read to lend
-  1.8 MB). Once par2 failed or cannot cover, the bound is the failover's
-  bytes; with no par2, or a par2 repair only after the download, there is
-  none. Hole positions are not an input yet.
+  A copy that borrowed before has its range borrows priced by their
+  measured yield (donor bytes fetched, `DupeBorrowFetched`, per byte
+  recovered, once 4 MB were fetched) instead of the assumed x2; more than
+  x10 is a failing borrow, no range path. A twin's one-for-one articles
+  read no maps, so no yield measured on alts prices them. A download whose
+  extraction an alt patched is kept on unless finishing it costs more than
+  the failover: the bytes it still misses at that yield against the
+  backup's (the failover logs `Repair forecast for <copy>: finishing it is
+  no longer preferred: ...`). While a download's listed par2 recovery
+  covers its damage projected over its data (once 200 articles, or half of
+  a smaller download, were tried) and repairs live (`LiveParRepair`), an
+  alt's payload map expected to cost more than that recovery may (twice the
+  holes, at least the holes and 1 MB: a recovery file holds whole slices)
+  is not read. The estimate comes from the volumes' sizes and article
+  sizes, before any read: none for a bare or split set, the first volume's
+  first article and the last volume's edges for a RAR set posted alike,
+  every volume's first article otherwise; a header already cached is not
+  seen. A read that runs past the bound stops there and is not tried again
+  for as much (soak r0047: 17.4 MB of volume headers read to lend 1.8 MB).
+  Once par2 failed or cannot cover, the bound is the failover's bytes; with
+  no par2, or a par2 repair only after the download, there is none. Hole
+  positions are not an input yet.
   The user's bar is zero post-processing work: the file extracted and
-  repaired when the download ends. A copy whose forecast path implies
-  post-processing work (a par2 repair after the download without
-  `LiveParRepair`, a known 7-Zip, which direct unpack does not read, or any
-  archive without `DirectUnpack`) goes after the copies that end live within
-  its health tier (before unverified ones), the first primary is a healthy
-  verified copy with no post-processing when there is one, and the audit
-  line says `implies post-processing: <work>` for such a choice and
-  `then <work> (post-processing)` for such an option. A 7-Zip not known as
+  repaired when the download ends. A copy's path is the cheapest one that
+  ends live (a twin or range borrow, or par2 under `LiveParRepair`), a par2
+  repair after the download only when no live path is there. A copy whose
+  path implies post-processing work (that par2 repair, a known 7-Zip, which
+  direct unpack does not read, or any archive without `DirectUnpack`) goes
+  after the copies that end live within tiers 0 and 1 (before unverified
+  ones), the first primary is a healthy verified copy with no
+  post-processing when there is one, and the audit line says `implies
+  post-processing: <work>` for such a choice and `then <work>
+  (post-processing)` for such an option. A known 7-Zip is known only when
+  it is judged unrepairable (tier 3, ordered by its own keys), so for
+  failover order that shows only in the audit line; a 7-Zip not known as
   one (no password) is not seen.
   The donor search and its order are not changed. The queue coordinator writes the order every second as
   `DupeFleetOrder` (0 the primary, 1 next, 2, 3, ...) and `DupeFleetPrimary`

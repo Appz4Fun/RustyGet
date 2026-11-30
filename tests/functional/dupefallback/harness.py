@@ -5671,7 +5671,7 @@ def _log_text(t):
 
 def _failcont(daemon, t, name, backup, die, fleet=False, twin_label='DupeCopyKind', need_live=False,
               primary='store', blocker=False, twin_finishes=False, keep_pick=False, heads_kept=False, damaged_backup=False,
-              held_ends=False, lent_once=False, splice_past=False, held_live=False):
+              held_ends=False, lent_once=False, splice_past=False, held_live=False, livepar_quiet=False):
     """The ultimate goal (extract while downloading, 2026-11-25): a stored rar
     set of movie.mkv extracts while it downloads, and the primary dies at
     ``die`` (a fraction of its data: every article from there on is gone). Its
@@ -5762,6 +5762,7 @@ def _failcont(daemon, t, name, backup, die, fleet=False, twin_label='DupeCopyKin
     tag += 'o' if lent_once else ''
     tag += 'j' if splice_past else ''
     tag += 'z' if held_live else ''
+    tag += 'l' if livepar_quiet else ''
     password = 'fleet-pw 9' if backup == 'aes' else None
     primary_password = 'prim-pw 3' if primary in ('aes', 'paes') else None
     if backup == 'aestwin':
@@ -6091,6 +6092,21 @@ def _failcont(daemon, t, name, backup, die, fleet=False, twin_label='DupeCopyKin
             ok = (ok and b_count > 0 and c_count > 0 and c_again <= b_again_ok
                   and _grep_log(t, 'from duplicate Backup2') >= 1
                   and _grep_log(t, 'of duplicate Backup2 for') == 0)
+        if livepar_quiet:
+            # soak r0103 (c06): the splice's output (movie.rgsplice.mkv beside the volumes) is
+            # RustyGet's own file, no file of the par2 set: writing the alt's bytes into it never
+            # stops live PAR. (OPEN ITEM: the splice itself runs once the download ended, after
+            # the repairs gave up: post-processing work, reported, not asserted here)
+            # (while the job runs: the one its move to history makes is the session's end)
+            log = _log_text(t)
+            ended = log.find('Collection Primary added to history')
+            stops = len(re.findall(r'Live PAR \(job \d+\) stopped', log[:ended] if ended >= 0 else log))
+            pp_work = (_grep_log(t, 'Checking pars for Primary') + _grep_log(t, 'Not resuming direct unpack')
+                       + _grep_log(t, 'still missing after stream repair')
+                       + _grep_log(t, 'recovering from duplicates before par-check')
+                       + _grep_log(t, 'Requesting par-check/repair for Primary'))
+            name = '%s (live_par_stops=%d pp_work=%d)' % (name, stops, pp_work)
+            ok = ok and stops == 0
         if primary == 'rar4':
             # the volume in front of the dead one lost its end block with its data: once the
             # borrow made the data whole, zipfast rebuilt the block (its data CRC from the
@@ -6592,6 +6608,7 @@ FLIP_CONTINUE = {
     'failcont_splicepastnp': 'splice',
     'failcont_hpstore': 'splice',
     'failcont_m3store': 'splice',
+    'failcont_splicelivepar': 'splice',
     'failcont_splicetwin': 'splice',
     'failcont_aesalt': 'splice',
     'failcont_rar4last': 'splice',
@@ -6628,6 +6645,14 @@ def scenario_failcont_paesm3damaged(daemon, t):
 def scenario_failcont_m3store(daemon, t):
     """A compressed RAR5 (-m3) set dies at half: a stored alt continues it."""
     return _failcont(daemon, t, 'failcont_m3store', 'alt', 0.50, primary='m3')
+
+
+def scenario_failcont_splicelivepar(daemon, t):
+    """Soak r0103 (c06): failcont_m3store (a compressed primary that copies cannot lend to dies,
+    a stored alt's video completes its extraction through a splice) while live PAR reads the
+    primary: the splice output written beside the volumes must not stop live PAR (it did nine
+    times)."""
+    return _failcont(daemon, t, 'failcont_splicelivepar', 'alt', 0.50, primary='m3', livepar_quiet=True)
 
 
 def scenario_failcont_splicetwin(daemon, t):
@@ -21080,6 +21105,7 @@ SCENARIOS = {
     'failcont_paesm3damaged': scenario_failcont_paesm3damaged,
     'failcont_hpstore': scenario_failcont_hpstore,
     'failcont_m3store': scenario_failcont_m3store,
+    'failcont_splicelivepar': scenario_failcont_splicelivepar,
     'failcont_splicetwin': scenario_failcont_splicetwin,
     'failcont_keepverified': scenario_failcont_keepverified,
     'failcont_keepheads': scenario_failcont_keepheads,
@@ -21729,6 +21755,7 @@ SCENARIO_OPTIONS = {
     'failcont_paesm3damaged': PROD_OPTIONS + ['DownloadRate=4000'],
     'failcont_hpstore': PROD_OPTIONS + ['DownloadRate=4000'],
     'failcont_m3store': PROD_OPTIONS + ['DownloadRate=4000'],
+    'failcont_splicelivepar': PROD_OPTIONS + ['DownloadRate=4000'],
     'failcont_splicetwin': PROD_OPTIONS + ['DownloadRate=4000'],
     'failcont_keepverified': PROD_OPTIONS + ['DownloadRate=4000'],
     'failcont_keepheads': PROD_OPTIONS + ['DownloadRate=4000'],
@@ -21838,7 +21865,7 @@ def _promote_fallback(options, mode):
 FALLBACK_MODE_BOUND = {'livegate', 'streamrestartcredit', 'wholefilerestart', 'wholefilestale'}
 # scenarios that read nserv's request log (nserv.log)
 CAPTURE_REQUESTS = {'crcbadonce', 'crcbadtwoserver', 'crcbadpasses', 'repost', 'slowtwin', 'repairbudget', 'repairbudgettwin', 'repairbudgetsplit', 'repairbudgetsamesize', 'diskfullrestart', 'cachecommitfull', 'interdirbudget', 'interdirbudgetprio', 'altfetchonce', 'wholefileproofcost', 'dropnzbdir', 'fleetstaysqueued', 'fleetprimaryfirst', 'forecastwholefirst', 'mapcostskip'} | {
-    'failcont_twin25', 'failcont_twin50', 'failcont_twin90', 'failcont_alt25', 'failcont_alt50', 'failcont_altlive', 'failcont_alt90', 'failcont_aes25', 'failcont_aes50', 'failcont_aes90', 'failcont_compressed', 'failcont_othervideo', 'failcont_twinlabel', 'failcont_fleettwin', 'failcont_fleetalt', 'failcont_fleetaes', 'failcont_aestwin', 'failcont_aesalt', 'failcont_rar5m3', 'failcont_rar5m3aes', 'failcont_rar5m3other', 'failcont_lzma2', 'failcont_lzma2aes', 'failcont_norestart', 'weakswitchalt', 'weakswitchtwin', 'weakswitchaes', 'weakswitchm3', 'failcont_aescontainer', 'failcont_alt25busy'} | {'failcont_paesstore', 'failcont_paesm3', 'failcont_paesm3damaged', 'failcont_hpstore', 'failcont_m3store', 'failcont_rar4last', 'failcont_splicetwin', 'failcont_keepverified', 'failcont_keepheads', 'failcont_heldends', 'failcont_heldlive', 'failcont_lentonce', 'failcont_splicepast', 'failcont_splicepastnp', 'failcont_splitheads'}
+    'failcont_twin25', 'failcont_twin50', 'failcont_twin90', 'failcont_alt25', 'failcont_alt50', 'failcont_altlive', 'failcont_alt90', 'failcont_aes25', 'failcont_aes50', 'failcont_aes90', 'failcont_compressed', 'failcont_othervideo', 'failcont_twinlabel', 'failcont_fleettwin', 'failcont_fleetalt', 'failcont_fleetaes', 'failcont_aestwin', 'failcont_aesalt', 'failcont_rar5m3', 'failcont_rar5m3aes', 'failcont_rar5m3other', 'failcont_lzma2', 'failcont_lzma2aes', 'failcont_norestart', 'weakswitchalt', 'weakswitchtwin', 'weakswitchaes', 'weakswitchm3', 'failcont_aescontainer', 'failcont_alt25busy'} | {'failcont_paesstore', 'failcont_paesm3', 'failcont_paesm3damaged', 'failcont_hpstore', 'failcont_m3store', 'failcont_rar4last', 'failcont_splicetwin', 'failcont_keepverified', 'failcont_keepheads', 'failcont_heldends', 'failcont_heldlive', 'failcont_lentonce', 'failcont_splicepast', 'failcont_splicepastnp', 'failcont_splitheads', 'failcont_splicelivepar'}
 # extra nserv arguments per scenario (-w: response latency in ms)
 SCENARIO_NSERV_ARGS = {'slowtwin': ['-x', '2000'], 'diskfullrestart': ['-w', '300'], 'cachecommitfull': ['-w', '100'], 'interdirbudget': ['-w', '2000'], 'interdirbudgetprio': ['-w', '2000'], 'streamtimeoutwrites': ['-w', '800'], 'fleetslowprobe': ['-x', '2000'], 'fleetprobespeed': ['-w', '300'], 'fleetprobebusy': ['-w', '300'], 'fleetprobehealthfail': ['-w', '800'], 'finaldeletemidway': ['-w', '300'], 'finaldeleterestart': ['-w', '300'], 'restartmidway': ['-w', '300'], 'xpacklatency': ['-w', '1000'], 'xpack7zmanyvols': ['-w', '300'], 'xpackrarmanyvols': ['-w', '300'], 'deadpickprobe': ['-w', '500'], 'deadpickafterreload': ['-w', '500'],
                        'deadpickpartial': ['-w', '100'], 'deadpickstray': ['-w', '500'], 'forcefailover': ['-w', '500'], 'copybackup': ['-w', '500'], 'copyoffailed': ['-w', '500'], 'deaddownloadstray2': ['-w', '300'], 'deaddownloadrestart': ['-w', '300'], 'deadbackupsonly': ['-w', '500'], 'backuporder': ['-w', '500'], 'deaddownloadlate': ['-w', '300'], 'deadpickservers': ['-w', '200'],

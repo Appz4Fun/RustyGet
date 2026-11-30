@@ -259,6 +259,12 @@ fn is_release_extra_ext(ext: &[u8]) -> bool {
     EXTRAS.iter().any(|e| ext.eq_ignore_ascii_case(e))
 }
 
+/// The small files a release carries beside its archive set (nfo, sfv, srr, pictures, ...):
+/// never an archive volume under another name.
+pub fn is_side_file_ext(ext: &[u8]) -> bool {
+    !ext.is_empty() && (is_release_extra_ext(ext) || is_nfo_ext(ext) || is_image_ext(ext))
+}
+
 pub fn is_archive_file(name: &[u8]) -> bool {
     is_seven_zip_file(name) || is_rar_file(name)
 }

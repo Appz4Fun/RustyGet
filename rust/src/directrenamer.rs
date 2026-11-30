@@ -147,6 +147,166 @@ pub fn need_rename_pars(pars: &[(Option<&CStr>, &CStr)]) -> bool {
     })
 }
 
+/// Whether the files of a download (`names`, every queued and completed file) already carry
+/// the names direct rename would give them, as far as direct unpack is concerned: one archive
+/// set named in order (`x.part01.rar` .. `x.partNN.rar`, `x.rar` `x.r00` .., `x.7z.001` ..,
+/// Info-ZIP and split sets), every volume of it there by name, beside par2 files and the small
+/// side files a release carries. Direct rename only gives a file the name its par2 set lists
+/// for its first 16 KiB, so it changes nothing direct unpack reads in such a download, and
+/// direct unpack need not wait for it: it waited for every file's first article and the
+/// smallest par2 file, so one slow or failing par2 article kept a plainly named set from
+/// extracting during the whole download (soak r0073p: the copy released by failover was
+/// unpacked in post-processing). A name direct rename might yet change (an obfuscated one, a
+/// second set, a set with a volume missing by name) keeps it waiting as before.
+pub fn names_need_no_rename<N: AsRef<[u8]>>(names: &[N]) -> bool {
+    final_set(names).is_some()
+}
+
+/// The archive set of a download whose names are final ([`names_need_no_rename`]): the names of
+/// its volumes as the download has them.
+fn final_set<N: AsRef<[u8]>>(names: &[N]) -> Option<Vec<Vec<u8>>> {
+    let mut archives: Vec<Vec<u8>> = Vec::new();
+    for name in names {
+        let base = crate::queuecoord::base_file_name(name.as_ref());
+        if base.is_empty() {
+            return None;
+        }
+        if crate::util::ends_with(base, b".par2", false) {
+            continue;
+        }
+        let ext = crate::filetypes::file_extension(base);
+        if crate::filetypes::is_archive_file(base)
+            || crate::livefeed::is_live_volume(base)
+            || crate::filetypes::is_archive_ext(ext)
+        {
+            archives.push(base.to_vec());
+        } else if !crate::filetypes::is_side_file_ext(ext) {
+            return None;
+        }
+    }
+    let mut mains = archives
+        .iter()
+        .filter(|a| crate::unpack::direct_unpack_is_main_archive(a));
+    let (Some(first), None) = (mains.next(), mains.next()) else {
+        return None;
+    };
+    let set: Vec<Vec<u8>> = if crate::livefeed::is_live_first(first) {
+        match crate::livefeed::live_set(first, &archives) {
+            Some(set) => set.volumes,
+            None => return None,
+        }
+    } else if crate::filetypes::is_rar_file(first) {
+        let rars = archives
+            .iter()
+            .filter(|a| crate::filetypes::is_rar_file(a))
+            .count() as u64;
+        crate::postproc::rar_volume_names(first, rars)
+    } else {
+        vec![first.clone()]
+    };
+    (set.len() == archives.len()
+        && archives
+            .iter()
+            .all(|a| set.iter().any(|s| s.eq_ignore_ascii_case(a))))
+    .then_some(archives)
+}
+
+/// The archive set each direct unpack that started while direct rename ran (on the posted
+/// names, final by [`names_need_no_rename`]) extracts, by download id: the names it reads the
+/// set by. Only such an extraction keeps its volumes' names ([`keeps_posted_name`]); any other
+/// direct unpack goes by the names the download has, renamed as ever.
+static POSTED_SETS: std::sync::Mutex<Vec<(i32, Vec<Vec<u8>>)>> = std::sync::Mutex::new(Vec::new());
+
+fn posted_sets() -> std::sync::MutexGuard<'static, Vec<(i32, Vec<Vec<u8>>)>> {
+    POSTED_SETS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Direct unpack of download `nzb` starts now: when direct rename still runs, it starts on the
+/// posted names, and the set it reads keeps them while it extracts. A start without a running
+/// direct rename forgets an earlier extraction's set.
+#[cfg(unix)]
+pub(crate) fn note_direct_unpack_start_host(
+    host: &crate::queuesubsys_host::QueueSubsysHost,
+    nzb: &crate::queuesubsys_host::NzbSnap,
+) {
+    let set = (nzb.direct_rename_status == crate::status::DirectRenameStatus::Running)
+        .then(|| final_set(&download_names(host, nzb.ptr)))
+        .flatten();
+    let mut sets = posted_sets();
+    sets.retain(|(id, _)| *id != nzb.id);
+    if let Some(set) = set {
+        sets.push((nzb.id, set));
+    }
+}
+
+/// The direct unpack of download `nzb_id` ended (or never started): nothing keeps names for it.
+pub(crate) fn forget_posted_set(nzb_id: i32) {
+    posted_sets().retain(|(id, _)| *id != nzb_id);
+}
+
+/// Whether file `old_name` of download `nzb_id` keeps its name instead of `new_name` (direct
+/// rename's, or the name in an article): a direct unpack that started on the posted names reads
+/// it as a volume of its set and waits for it by that name. Case-only changes are no renames.
+/// Once the extraction is over, renaming is safe: the archives it extracted follow their files'
+/// new names (`qnzb::rename_completed_file`), so post-processing still takes its files.
+pub(crate) fn rename_races_unpack(
+    status: crate::status::DirectUnpackStatus,
+    nzb_id: i32,
+    old_name: &[u8],
+    new_name: &[u8],
+) -> bool {
+    let sets = posted_sets();
+    let set = sets.iter().find(|(id, _)| *id == nzb_id).map(|(_, s)| s.as_slice());
+    keeps_posted_name(status, set, old_name, new_name)
+}
+
+/// [`rename_races_unpack`] on the set the running direct unpack started on (`None`: it did not
+/// start on the posted names).
+fn keeps_posted_name(
+    status: crate::status::DirectUnpackStatus,
+    set: Option<&[Vec<u8>]>,
+    old_name: &[u8],
+    new_name: &[u8],
+) -> bool {
+    let old = crate::queuecoord::base_file_name(old_name);
+    status == crate::status::DirectUnpackStatus::Running
+        && !old_name.eq_ignore_ascii_case(new_name)
+        && set.is_some_and(|set| set.iter().any(|v| v.eq_ignore_ascii_case(old)))
+}
+
+/// Every queued and completed file name of download `nzb_ptr`.
+#[cfg(unix)]
+fn download_names(host: &crate::queuesubsys_host::QueueSubsysHost, nzb_ptr: NzbRef) -> Vec<Vec<u8>> {
+    let mut names: Vec<Vec<u8>> = (0..host.nzb_file_len(nzb_ptr))
+        .map(|i| host.file_snap(host.nzb_file_at(nzb_ptr, i)))
+        .filter(|f| !f.deleted)
+        .map(|f| cstr::until_nul(&f.filename).to_vec())
+        .collect();
+    names.extend(
+        (0..host.nzb_completed_files_len(nzb_ptr))
+            .map(|i| cstr::until_nul(&host.nzb_completed_file_at(nzb_ptr, i).filename).to_vec()),
+    );
+    names
+}
+
+/// Whether direct rename still holds direct unpack of download `nzb` back: no direct unpack
+/// has started yet, direct rename runs, and the download's names are not already final
+/// ([`names_need_no_rename`]). The names are read only in that case, so a started direct
+/// unpack or a finished rename costs nothing per completed file.
+#[cfg(unix)]
+pub(crate) fn holds_direct_unpack_host(
+    host: &crate::queuesubsys_host::QueueSubsysHost,
+    nzb: &crate::queuesubsys_host::NzbSnap,
+) -> bool {
+    if nzb.direct_rename_status != crate::status::DirectRenameStatus::Running
+        || nzb.direct_unpack_status != crate::status::DirectUnpackStatus::None
+    {
+        return false;
+    }
+    let names = download_names(host, nzb.ptr);
+    !names_need_no_rename(&names)
+}
+
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RsDirectRenameParDelta {
@@ -664,12 +824,24 @@ fn rename_files_host(
     let mut vol: i32 = 1;
     let need_pars = check_need_rename_pars_host(host, nzb_ptr);
 
-    let mut renamed_count =
-        rename_files_in_progress_host(host, opts, nzb_ptr, par_hashes, need_pars, &mut vol);
-    renamed_count +=
-        rename_completed_files_host(host, opts, nzb_ptr, par_hashes, need_pars, &mut vol);
+    let mut kept: Vec<Vec<u8>> = Vec::new();
+    let mut renamed_count = rename_files_in_progress_host(
+        host, opts, nzb_ptr, par_hashes, need_pars, &mut vol, &mut kept,
+    );
+    renamed_count += rename_completed_files_host(
+        host, opts, nzb_ptr, par_hashes, need_pars, &mut vol, &mut kept,
+    );
 
     let nzb = host.nzb_snap(nzb_ptr, false);
+    if !kept.is_empty() {
+        let mut msg = format!(
+            "Direct rename leaves {} file(s) of the set direct unpack is extracting under their names for now: ",
+            kept.len()
+        )
+        .into_bytes();
+        msg.extend_from_slice(&kept.join(&b", "[..]));
+        host.nzb_print_message(nzb_ptr, MK_INFO, &msg);
+    }
     if renamed_count > 0 {
         let mut msg = b"Successfully renamed ".to_vec();
         msg.extend_from_slice(renamed_count.to_string().as_bytes());
@@ -809,6 +981,24 @@ fn try_create_hard_link_host(
     }
 }
 
+/// Direct unpack started while direct rename ran (the names were final,
+/// [`names_need_no_rename`]) and is extracting the set by its names now: a file of it keeps
+/// its name ([`rename_races_unpack`]), noted in `kept` for one summary line. Post-processing's
+/// par-rename renames it after the extraction; the extracted archives follow their new names.
+fn keeps_name_for_unpack(
+    unpack_status: crate::status::DirectUnpackStatus,
+    nzb_id: i32,
+    filename: &[u8],
+    new_name: &[u8],
+    kept: &mut Vec<Vec<u8>>,
+) -> bool {
+    if !rename_races_unpack(unpack_status, nzb_id, filename, new_name) {
+        return false;
+    }
+    kept.push(filename.to_vec());
+    true
+}
+
 #[cfg(unix)]
 fn rename_files_in_progress_host(
     host: &crate::queuesubsys_host::QueueSubsysHost,
@@ -817,6 +1007,7 @@ fn rename_files_in_progress_host(
     par_hashes: &[(std::ffi::CString, std::ffi::CString)],
     need_pars: bool,
     vol: &mut i32,
+    kept: &mut Vec<Vec<u8>>,
 ) -> i32 {
     use crate::queuesubsys_host::*;
 
@@ -839,6 +1030,9 @@ fn rename_files_in_progress_host(
             vol,
         );
         if new_name.is_empty() {
+            continue;
+        }
+        if keeps_name_for_unpack(nzb.direct_unpack_status, nzb.id, &f.filename, &new_name, kept) {
             continue;
         }
 
@@ -884,6 +1078,7 @@ fn rename_completed_files_host(
     par_hashes: &[(std::ffi::CString, std::ffi::CString)],
     need_pars: bool,
     vol: &mut i32,
+    kept: &mut Vec<Vec<u8>>,
 ) -> i32 {
     use crate::queuesubsys_host::*;
 
@@ -904,6 +1099,9 @@ fn rename_completed_files_host(
             vol,
         );
         if new_name.is_empty() {
+            continue;
+        }
+        if keeps_name_for_unpack(nzb.direct_unpack_status, nzb.id, &cf.filename, &new_name, kept) {
             continue;
         }
 
@@ -1075,6 +1273,75 @@ mod tests {
         let mut vol = i32::MAX;
         par_name(b"", b"", b"S", b'/', &mut vol, &mut |_| false);
         assert_eq!(vol, i32::MIN);
+    }
+
+    /// Soak r0073p: a plainly named RAR5 set with its par2 files needs no rename, so direct
+    /// unpack does not wait for direct rename; obfuscated, partial or mixed names still do.
+    #[test]
+    fn plainly_named_sets_need_no_rename() {
+        use super::names_need_no_rename as plain;
+        let set = |n: usize| -> Vec<String> {
+            (1..=n).map(|i| format!("Show.part{i:02}.rar")).collect()
+        };
+        let mut names = set(17);
+        names.push("Show.par2".into());
+        names.push("Show.vol0+3.par2".into());
+        names.push("Show.nfo".into());
+        names.push("Show.sfv".into());
+        assert!(plain(&names));
+        assert!(plain(&["Show.rar", "Show.r00", "Show.r01", "Show.par2"]));
+        assert!(plain(&["Show.7z.001", "Show.7z.002", "Show.par2"]));
+        assert!(plain(&["Show.rar"]));
+        // a volume missing by name (it may be an obfuscated file direct rename names)
+        assert!(!plain(&["Show.part01.rar", "Show.part03.rar", "a8f7d6e5"]));
+        assert!(!plain(&["Show.part01.rar", "Show.part03.rar"]));
+        // obfuscated names, a second set, nothing to extract
+        assert!(!plain(&["a8f7d6e5", "b9e8c7d6", "x.par2"]));
+        assert!(!plain(&["a.part01.rar", "a.part02.rar", "b.part01.rar", "b.part02.rar"]));
+        assert!(!plain(&["Show.par2", "Show.nfo"]));
+        assert!(!plain(&["Show.part01.rar", "Show.part02.rar", "Show.mkv"]));
+        // old-style RAR names with a middle volume missing by name
+        assert!(plain(&["Show.rar", "Show.r00", "Show.r01", "Show.r02"]));
+        assert!(!plain(&["Show.rar", "Show.r00", "Show.r02"]));
+        // a 7z split with a gap, and without
+        assert!(!plain(&["Show.7z.001", "Show.7z.003"]));
+        assert!(plain(&["Show.7z.001", "Show.7z.002", "Show.7z.003"]));
+        // an Info-ZIP split (.z01 .. and the .zip that ends it)
+        assert!(plain(&["Show.z01", "Show.z02", "Show.zip", "Show.par2"]));
+        assert!(!plain(&["Show.z01", "Show.z03", "Show.zip"]));
+        // a split file
+        assert!(plain(&["movie.mkv.001", "movie.mkv.002", "movie.par2"]));
+        assert!(!plain(&["movie.mkv.001", "movie.mkv.003"]));
+        // mixed case
+        assert!(plain(&["Show.PART01.rar", "show.part02.RAR", "SHOW.PAR2"]));
+        // side files a release carries
+        assert!(plain(&["Show.part01.rar", "Show.part02.rar", "readme.txt", "setup.exe", "cover.jpg"]));
+        // in a folder of the download
+        assert!(plain(&["sub/Show.part01.rar", "sub/Show.part02.rar"]));
+    }
+
+    #[test]
+    fn a_rename_never_changes_the_set_direct_unpack_reads() {
+        use super::keeps_posted_name as keeps;
+        use crate::status::DirectUnpackStatus as Du;
+        let set: Vec<Vec<u8>> = (1..=3).map(|i| format!("Show.part{i:02}.rar").into_bytes()).collect();
+        let posted = Some(set.as_slice());
+        // a volume of the set direct unpack started on keeps its posted name
+        assert!(keeps(Du::Running, posted, b"Show.part01.rar", b"Show.S01E01.part01.rar"));
+        assert!(keeps(Du::Running, posted, b"Show.part02.rar", b"x9.part02.rar"), "an article's name");
+        assert!(keeps(Du::Running, posted, b"sub/Show.part03.rar", b"x.rar"));
+        assert!(!keeps(Du::Running, posted, b"Show.part01.rar", b"show.PART01.rar"), "case only");
+        // not a volume of that set: an obfuscated file takes its name, into the set or not
+        assert!(!keeps(Du::Running, posted, b"a8f7d6e5", b"Show.part02.rar"));
+        assert!(!keeps(Du::Running, posted, b"a.par2", b"Show.vol0+1.par2"));
+        // a direct unpack that did not start on the posted names keeps nothing (DirectRename=no,
+        // or a direct rename that had finished): obfuscated subjects, plain names in the articles
+        assert!(!keeps(Du::Running, None, b"a8f7d6e5", b"Show.part02.rar"));
+        assert!(!keeps(Du::Running, None, b"Show.part01.rar", b"Other.part01.rar"));
+        // over: the extracted archives follow the new names (qnzb::rename_completed_file)
+        assert!(!keeps(Du::Success, posted, b"Show.part01.rar", b"Other.part01.rar"));
+        assert!(!keeps(Du::Failure, posted, b"Show.part01.rar", b"Other.part01.rar"));
+        assert!(!keeps(Du::None, posted, b"Show.part01.rar", b"Other.part01.rar"));
     }
 
     #[test]

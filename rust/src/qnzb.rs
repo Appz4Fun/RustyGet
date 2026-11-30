@@ -647,7 +647,20 @@ pub(crate) fn rename_completed_file(nzb: NzbRef, old: &[u8], new: &[u8]) -> bool
         c.origname = c.filename.clone();
     }
     c.filename = c_string(new);
+    follow_rename(&mut files.extracted, old, new);
     true
+}
+
+/// An archive direct unpack (or an unpack) extracted keeps its place in the list under its
+/// file's new name: post-processing's par-rename may rename the volumes of a set direct unpack
+/// extracted under its posted names (its par2 lists others), and post-processing then takes
+/// the set as extracted instead of unpacking it again.
+fn follow_rename(extracted: &mut [CString], old: &[u8], new: &[u8]) {
+    for a in extracted.iter_mut() {
+        if crate::downloadinfo::completed_same_filename(a.to_bytes(), old) {
+            *a = c_string(new);
+        }
+    }
 }
 
 /// The directory the download moves to when done (NzbInfo::BuildFinalDirName).
@@ -2067,11 +2080,15 @@ pub(crate) fn rename_completed(nzb: NzbRef, idx: usize, filename: &[u8], orignam
     let Some(d) = nzb_data(nzb) else {
         return;
     };
-    if let Some(c) = d.files().completed.get_mut(idx) {
+    let mut files = d.files();
+    let files = &mut *files;
+    if let Some(c) = files.completed.get_mut(idx) {
         if let Some(o) = origname {
             c.origname = c_string(o);
         }
+        let old = c.filename.to_bytes().to_vec();
         c.filename = c_string(filename);
+        follow_rename(&mut files.extracted, &old, filename);
     }
 }
 
@@ -3105,7 +3122,14 @@ mod tests {
         merge_from(pn, qn);
         assert_eq!(completed_file_count(qn), 0);
         assert_eq!(completed_file_count(pn), 1);
+        // an archive direct unpack extracted follows its file's new name (par-rename after it)
+        push_extracted_archive(pn, b"A.R00");
+        push_extracted_archive(pn, b"other.rar");
         assert!(rename_completed_file(pn, b"a.r00", b"b.r00"));
+        assert_eq!(extracted_archives(pn), vec![b"b.r00".to_vec(), b"other.rar".to_vec()]);
+        rename_completed(pn, 0, b"c.r00", None);
+        assert_eq!(extracted_archives(pn), vec![b"c.r00".to_vec(), b"other.rar".to_vec()]);
+        rename_completed(pn, 0, b"b.r00", None);
         // failure becomes partial
         assert!(!update_completed_status(pn, 5, 2));
         let c = completed_file(pn, 0).unwrap();

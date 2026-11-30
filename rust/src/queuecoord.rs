@@ -4246,7 +4246,7 @@ impl NzbgetRsQueueCoordinator {
                         crate::liveorder::set_order(id, &order);
                     }
                 }
-                if nzb.direct_rename_status != DirectRenameStatus::Running {
+                if !crate::directrenamer::holds_direct_unpack_host(host, &nzb) {
                     host.prepost_queue_changed(
                         dq_ptr,
                         crate::queuesubsys_host::ASPECT_LIVE_HEAD,
@@ -5522,10 +5522,29 @@ impl NzbgetRsQueueCoordinator {
                 && ad.status == crate::queuesubsys_host::AD_FINISHED
                 && ad.has_article_filename
             {
-                let use_from_article = opts.file_naming == crate::queuesubsys_host::NF_ARTICLE
+                let mut use_from_article = opts.file_naming == crate::queuesubsys_host::NF_ARTICLE
                     || (opts.file_naming == crate::queuesubsys_host::NF_AUTO
                         && !crate::deobfuscation::is_excessively_obfuscated(&ad.article_filename)
                         && !nzb.many_dupe_files);
+                // A direct unpack that started on the download's posted names (they were final,
+                // `directrenamer::names_need_no_rename`) waits for this volume by its name: the
+                // name in the article does not pull it from under the extraction.
+                if use_from_article
+                    && crate::directrenamer::rename_races_unpack(
+                        host.nzb_snap(nzb.ptr, false).direct_unpack_status,
+                        nzb.id,
+                        &file.filename,
+                        &ad.article_filename,
+                    )
+                {
+                    use_from_article = false;
+                    let mut msg = b"Keeping the name ".to_vec();
+                    msg.extend_from_slice(&file.filename);
+                    msg.extend_from_slice(b" (the article names it ");
+                    msg.extend_from_slice(&ad.article_filename);
+                    msg.extend_from_slice(b"): direct unpack is extracting the set under its names");
+                    host.nzb_print_message(nzb.ptr, crate::queuesubsys_host::MK_DETAIL, &msg);
+                }
                 if use_from_article {
                     host.file_set_str(
                         file.ptr,

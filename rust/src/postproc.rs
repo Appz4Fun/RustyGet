@@ -5314,6 +5314,7 @@ impl NzbgetRsDirectUnpack {
         use crate::queuesubsys_host::NZB_ACT_CLEAR_UNPACK_THREAD;
         host.nzb_action(nzb_ptr, NZB_ACT_CLEAR_UNPACK_THREAD);
         host.nzb_set_direct_unpack_status(nzb_ptr, status);
+        crate::directrenamer::forget_posted_set(host.nzb_snap(nzb_ptr, false).id);
     }
 
     fn add_extra_time(&self, host: &QueueSubsysHost, nzb_ptr: NzbRef, clear_working: bool) {

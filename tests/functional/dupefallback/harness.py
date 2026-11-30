@@ -7584,6 +7584,309 @@ def scenario_deadlastvolume(daemon, t):
             % (hp['Status'], hb['Status'], listed, not_proven, failed_over, lent, integ))
 
 
+# `directunpackparslow`: the main par2 file's article waits at the news server until every
+# volume is downloaded
+_DRU_PAR_GATE = threading.Event()
+
+
+def scenario_directunpackparslow(daemon, t):
+    """Soak r0073p (c01): a properly named RAR5 store set (Show.partNN.rar) with its par2
+    index and a recovery volume, under the production options (DirectRename=yes). The main
+    .par2 file's only article is held at the news server until every volume is downloaded.
+    Direct rename waited for every file's first article and the smallest par2 file before it
+    let direct unpack start, so the set was not extracted during the download at all: it was
+    unpacked in post-processing once the par2 came. The names are final here (direct rename
+    would change none), so direct unpack starts while the volumes download and succeeds,
+    post-processing takes its files ("Using directly unpacked files") and extracts nothing
+    after the download ends, and the movie is byte-exact."""
+    if not generators.HAVE_RAR:
+        return ('directunpackparslow', None, 'SKIP: rar not installed')
+    _DRU_PAR_GATE.clear()
+    try:
+        seg = 100_000
+        movie = _payload(6_000_000, 7303)
+        with tempfile.TemporaryDirectory(prefix='dru-') as workdir:
+            vols = generators.rar5_store_volumes_hp('movie.mkv', movie, 750_000, None, workdir)
+        names = ['Show.part%02d.rar' % (i + 1) for i in range(len(vols))]
+        members = []
+        for vname, data in zip(names, vols):
+            rel = 'druA/%s' % vname
+            t.write_file(os.path.join('data', rel), data)
+            members.append((rel, vname, len(data), seg, set()))
+        par = generators.par2_index(list(zip(names, vols)))
+        t.write_file(os.path.join('data', 'druA/Show.par2'), par)
+        members.append(('druA/Show.par2', 'Show.par2', len(par), len(par), set()))
+        t.write_file(os.path.join('data', 'druA/Show.vol00+01.par2'), par)
+        members.append(('druA/Show.vol00+01.par2', 'Show.vol00+01.par2', len(par), len(par) // 2 + 1, set()))
+        api = daemon.wait_ready()
+        daemon.append(api, 'RelDRU', build_multi_nzb(members), False, 'dru-key', 100)
+        deadline = time.time() + 90
+        done = 0
+        while time.time() < deadline:
+            done = sum(_grep_log(t, 'INFO\tSuccessfully downloaded RelDRU/%s\n' % n) for n in names)
+            if done == len(names):
+                break
+            time.sleep(0.2)
+        # a little time for a direct unpack that starts from the last volume
+        time.sleep(3)
+        started_live = _grep_log(t, 'Directly unpacking RelDRU')
+        complete_early = _grep_log(t, 'Collection RelDRU completely downloaded')
+        _DRU_PAR_GATE.set()
+        h = daemon.wait_history(api, 'RelDRU', timeout=180)
+    finally:
+        _DRU_PAR_GATE.set()
+    held = len(daemon.proxy.holds.get(b'druA/Show.par2?', [])) if daemon.proxy else 0
+    du_ok = _grep_log(t, 'Direct unpack for RelDRU successful')
+    used = _grep_log(t, 'Using directly unpacked files')
+    pp_extract = _pp_extractions(t, 'RelDRU')
+    integ = _verify_output(t, movie, '.mkv')
+    ok = (h['Status'].startswith('SUCCESS') and done == len(names) and held >= 1 and complete_early == 0
+          and started_live >= 1 and du_ok == 1 and used >= 1 and pp_extract == 0 and integ)
+    return ('directunpackparslow', ok,
+            'status=%s volumes_done=%d/%d par2_held=%d complete_before_par2=%d du_started_during_download=%d '
+            'du_ok=%d used_direct=%d pp_extract=%d extracted_ok=%s'
+            % (h['Status'], done, len(names), held, complete_early, started_live, du_ok, used, pp_extract, integ))
+
+
+def _dru_set(t, tag, movie, served, subjects, par_names, seg=100_000):
+    """A RAR5 store set of ``movie`` (750 kB volumes) served at ``tag/<served name>`` under
+    ``subjects`` in the nzb, with a par2 index and a recovery volume (``tag/Show.par2``,
+    ``tag/Show.vol00+01.par2``) that list the volumes as ``par_names``. Each argument names the
+    volumes by number: a function of the 1-based volume number. Returns (members, volumes)."""
+    with tempfile.TemporaryDirectory(prefix='dru-') as workdir:
+        vols = generators.rar5_store_volumes_hp('movie.mkv', movie, 750_000, None, workdir)
+    members = []
+    for i, data in enumerate(vols, 1):
+        rel = '%s/%s' % (tag, served(i))
+        t.write_file(os.path.join('data', rel), data)
+        members.append((rel, subjects(i), len(data), seg, set()))
+    par = generators.par2_index([(par_names(i), d) for i, d in enumerate(vols, 1)])
+    t.write_file(os.path.join('data', '%s/Show.par2' % tag), par)
+    members.append(('%s/Show.par2' % tag, 'Show.par2', len(par), len(par), set()))
+    t.write_file(os.path.join('data', '%s/Show.vol00+01.par2' % tag), par)
+    members.append(('%s/Show.vol00+01.par2' % tag, 'Show.vol00+01.par2', len(par), len(par) // 2 + 1, set()))
+    return members, vols
+
+
+def _wait_log(t, needle, timeout):
+    """Waits (at most ``timeout`` s) until ``needle`` is in the daemon log; True if it is."""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if _grep_log(t, needle):
+            return True
+        time.sleep(0.2)
+    return False
+
+
+def _pp_extractions(t, name):
+    """What post-processing extracted itself after download ``name`` ended (its unpack stage
+    always opens with "Unpacking <name>", also when it only takes direct unpack's files)."""
+    log = t.read_file('nzbget.log').decode(errors='replace')
+    if log.find('Collection %s completely downloaded' % name) < 0:
+        return -1
+    # direct unpack may read its last volume just after the download ended; post-processing's
+    # unpack stage begins after it
+    start = log.find('\tUnpacking %s\n' % name)
+    if start < 0:
+        return 0
+    after = log[start:]
+    return sum(after.count(s) for s in ('Unrar: Extracting', '7-Zip: Extracting',
+                                        'unpacking all files again', 'unpacking them again'))
+
+
+# `directunpackparnames`: the main par2 waits until direct unpack has started, and one article
+# of the eighth volume until direct rename has finished
+_DPN_PAR_GATE = threading.Event()
+_DPN_VOL_GATE = threading.Event()
+
+
+def scenario_directunpackparnames(daemon, t):
+    """directunpackparslow with par2 naming the volumes otherwise (the nzb has Show.partNN.rar,
+    the par2 Show.S01E01.1080p-GRP.partNN.rar). Direct unpack starts on the posted names, which
+    look final. Direct rename finishes while the extraction waits for a volume (an article of
+    it held at the news server): it leaves the set's files under their names (the race guard).
+    Post-processing's par-rename gives them the par2 names after the extraction; the archives
+    direct unpack extracted follow their new names, so post-processing takes its files and
+    extracts nothing again (before, it found "archive files not processed by direct unpack"
+    and unpacked everything again). Byte-exact."""
+    if not generators.HAVE_RAR:
+        return ('directunpackparnames', None, 'SKIP: rar not installed')
+    _DPN_PAR_GATE.clear()
+    _DPN_VOL_GATE.clear()
+    try:
+        movie = _payload(6_000_000, 7304)
+        members, vols = _dru_set(t, 'dpnA', movie, lambda i: 'Show.part%02d.rar' % i,
+                                 lambda i: 'Show.part%02d.rar' % i,
+                                 lambda i: 'Show.S01E01.1080p-GRP.part%02d.rar' % i)
+        api = daemon.wait_ready()
+        daemon.append(api, 'RelDPN', build_multi_nzb(members), False, 'dpn-key', 100)
+        started_live = _wait_log(t, 'Directly unpacking RelDPN', 90)
+        _DPN_PAR_GATE.set()
+        renamed = (_wait_log(t, 'Direct rename leaves', 60) or
+                   _wait_log(t, 'renamed files found for RelDPN', 1) or _wait_log(t, 'Successfully renamed', 1))
+        _DPN_VOL_GATE.set()
+        h = daemon.wait_history(api, 'RelDPN', timeout=180)
+    finally:
+        _DPN_PAR_GATE.set()
+        _DPN_VOL_GATE.set()
+    guard = _grep_log(t, 'Direct rename leaves')
+    du_ok = _grep_log(t, 'Direct unpack for RelDPN successful')
+    used = _grep_log(t, 'Using directly unpacked files')
+    again = _grep_log(t, 'not processed by direct unpack')
+    pp_renamed = _grep_log(t, 'Show.S01E01.1080p-GRP.part01.rar')
+    pp_extract = _pp_extractions(t, 'RelDPN')
+    integ = _verify_output(t, movie, '.mkv')
+    ok = (h['Status'].startswith('SUCCESS') and started_live and renamed and guard >= 1 and du_ok == 1
+          and used >= 1 and again == 0 and pp_renamed >= 1 and pp_extract == 0 and integ)
+    return ('directunpackparnames', ok,
+            'status=%s du_started_during_download=%s rename_done=%s guard_logs=%d du_ok=%d used_direct=%d '
+            'extracted_again_logs=%d par2_name_logs=%d pp_extract=%d extracted_ok=%s'
+            % (h['Status'], started_live, renamed, guard, du_ok, used, again, pp_renamed, pp_extract, integ))
+
+
+# `directunpackyencnames`: every article of the volumes after the first waits until direct
+# unpack has started, the main par2 until every volume is downloaded
+_DYN_HEAD_GATE = threading.Event()
+_DYN_PAR_GATE = threading.Event()
+
+
+def scenario_directunpackyencnames(daemon, t):
+    """Plain names in the nzb (Show.partNN.rar, the par2 lists the same), but the articles of
+    every volume after the first carry another name (x9.partNN.rar; FileNaming=auto takes an
+    article's name). Their articles come only after direct unpack started on the first volume,
+    under the posted names (every article names its file: one of them would show the other
+    names, and the names would no longer be final). The name in an article then no longer replaces a volume's
+    name under the extraction ("Keeping the name"): direct unpack finds every volume, succeeds
+    during the download, and post-processing extracts nothing. Before, the second volume became
+    x9.part02.rar, direct unpack waited for Show.part02.rar for good, failed when the download
+    ended and post-processing unpacked the set. Byte-exact."""
+    if not generators.HAVE_RAR:
+        return ('directunpackyencnames', None, 'SKIP: rar not installed')
+    _DYN_HEAD_GATE.clear()
+    _DYN_PAR_GATE.clear()
+    try:
+        movie = _payload(6_000_000, 7305)
+        members, vols = _dru_set(t, 'dynA', movie,
+                                 lambda i: ('Show' if i == 1 else 'x9') + '.part%02d.rar' % i,
+                                 lambda i: 'Show.part%02d.rar' % i, lambda i: 'Show.part%02d.rar' % i)
+        api = daemon.wait_ready()
+        daemon.append(api, 'RelDYN', build_multi_nzb(members), False, 'dyn-key', 100)
+        started_live = _wait_log(t, 'Directly unpacking RelDYN', 20)
+        _DYN_HEAD_GATE.set()
+        n = len(vols)
+        done = 0
+        deadline = time.time() + 90
+        while time.time() < deadline:
+            done = sum(max(_grep_log(t, 'INFO\tSuccessfully downloaded RelDYN/Show.part%02d.rar\n' % i),
+                           _grep_log(t, 'INFO\tSuccessfully downloaded RelDYN/x9.part%02d.rar\n' % i))
+                       for i in range(1, n + 1))
+            if done == n:
+                break
+            time.sleep(0.2)
+        time.sleep(3)
+        complete_early = _grep_log(t, 'Collection RelDYN completely downloaded')
+        _DYN_PAR_GATE.set()
+        h = daemon.wait_history(api, 'RelDYN', timeout=180)
+    finally:
+        _DYN_HEAD_GATE.set()
+        _DYN_PAR_GATE.set()
+    kept = _grep_log(t, 'Keeping the name Show.part')
+    du_ok = _grep_log(t, 'Direct unpack for RelDYN successful')
+    used = _grep_log(t, 'Using directly unpacked files')
+    pp_extract = _pp_extractions(t, 'RelDYN')
+    integ = _verify_output(t, movie, '.mkv')
+    ok = (h['Status'].startswith('SUCCESS') and started_live and done == n and complete_early == 0
+          and kept >= 1 and du_ok == 1 and used >= 1 and pp_extract == 0 and integ)
+    return ('directunpackyencnames', ok,
+            'status=%s du_started_on_first_volume=%s volumes_done=%d/%d complete_before_par2=%d kept_names=%d '
+            'du_ok=%d used_direct=%d pp_extract=%d extracted_ok=%s'
+            % (h['Status'], started_live, done, n, complete_early, kept, du_ok, used, pp_extract, integ))
+
+
+# `directunpackobfsubjects`: every article of the fifth and later volumes waits until direct
+# unpack has started
+_DOS_TAIL_GATE = threading.Event()
+
+
+def scenario_directunpackobfsubjects(daemon, t):
+    """DirectRename=no (nzbget's default): the nzb's subjects are obfuscated (f01a8e7d6c5b4 ..)
+    and the articles carry the plain names (Show.partNN.rar; FileNaming=auto takes them). Direct
+    unpack starts on the first volumes; the later ones (held at the news server until it has
+    started) get their names from their articles while it runs, as ever: only a direct unpack
+    that started on the posted names during a direct rename keeps its volumes' names. It
+    extracts every volume during the download, post-processing extracts nothing, byte-exact.
+    (The first keep rule kept the obfuscated name of any file whose new name was an archive's
+    while a direct unpack ran: it then waited for Show.part05.rar until the download ended and
+    post-processing unpacked the set.)"""
+    if not generators.HAVE_RAR:
+        return ('directunpackobfsubjects', None, 'SKIP: rar not installed')
+    _DOS_TAIL_GATE.clear()
+    try:
+        movie = _payload(6_000_000, 7307)
+        members, vols = _dru_set(t, 'dosA', movie, lambda i: 'Show.part%02d.rar' % i,
+                                 lambda i: 'f%02da8e7d6c5b4' % i, lambda i: 'Show.part%02d.rar' % i)
+        api = daemon.wait_ready()
+        daemon.append(api, 'RelDOS', build_multi_nzb(members), False, 'dos-key', 100)
+        started_live = _wait_log(t, 'Directly unpacking RelDOS', 20)
+        _DOS_TAIL_GATE.set()
+        h = daemon.wait_history(api, 'RelDOS', timeout=180)
+    finally:
+        _DOS_TAIL_GATE.set()
+    kept = _grep_log(t, 'Keeping the name')
+    du_ok = _grep_log(t, 'Direct unpack for RelDOS successful')
+    used = _grep_log(t, 'Using directly unpacked files')
+    live_done = _log_before(t, 'Direct unpack for RelDOS successful', '\tUnpacking RelDOS\n')
+    pp_extract = _pp_extractions(t, 'RelDOS')
+    integ = _verify_output(t, movie, '.mkv')
+    ok = (h['Status'].startswith('SUCCESS') and started_live and kept == 0 and du_ok == 1 and used >= 1
+          and live_done and pp_extract == 0 and integ)
+    return ('directunpackobfsubjects', ok,
+            'status=%s du_started_on_first_volumes=%s kept_names=%d du_ok=%d used_direct=%d pp_extract=%d '
+            'extracted_ok=%s' % (h['Status'], started_live, kept, du_ok, used, pp_extract, integ))
+
+
+# `directunpackobfwait`: the main par2 waits until every volume is downloaded
+_DOW_PAR_GATE = threading.Event()
+
+
+def scenario_directunpackobfwait(daemon, t):
+    """Negative control for directunpackparslow: one volume is posted under an obfuscated name
+    (a8f7d6e5 for Show.part03.rar, the par2 has the right one), so the names are not final and
+    direct unpack still waits for direct rename, which waits for the slow main par2: nothing is
+    extracted while the volumes download. Once the par2 comes, direct rename names the volume
+    and the release ends SUCCESS, byte-exact (extracted in post-processing or at the very end
+    of the download)."""
+    if not generators.HAVE_RAR:
+        return ('directunpackobfwait', None, 'SKIP: rar not installed')
+    _DOW_PAR_GATE.clear()
+    try:
+        movie = _payload(6_000_000, 7306)
+        obf = lambda i: 'a8f7d6e5' if i == 3 else 'Show.part%02d.rar' % i
+        members, vols = _dru_set(t, 'dowA', movie, obf, obf, lambda i: 'Show.part%02d.rar' % i)
+        api = daemon.wait_ready()
+        daemon.append(api, 'RelDOW', build_multi_nzb(members), False, 'dow-key', 100)
+        n = len(vols)
+        done = 0
+        deadline = time.time() + 90
+        while time.time() < deadline:
+            done = sum(_grep_log(t, 'INFO\tSuccessfully downloaded RelDOW/%s\n' % m[1]) for m in members[:n])
+            if done == n:
+                break
+            time.sleep(0.2)
+        time.sleep(3)
+        started_early = _grep_log(t, 'Directly unpacking RelDOW')
+        _DOW_PAR_GATE.set()
+        h = daemon.wait_history(api, 'RelDOW', timeout=180)
+    finally:
+        _DOW_PAR_GATE.set()
+    renamed = _grep_log(t, 'a8f7d6e5 to Show.part03.rar')
+    integ = _verify_output(t, movie, '.mkv')
+    ok = h['Status'].startswith('SUCCESS') and done == n and started_early == 0 and renamed >= 1 and integ
+    return ('directunpackobfwait', ok,
+            'status=%s volumes_done=%d/%d du_started_before_par2=%d renamed_logs=%d extracted_ok=%s'
+            % (h['Status'], done, n, started_early, renamed, integ))
+
+
 def scenario_fleetleadlender(daemon, t):
     """Soak r0002: a 50-article probe found the stored copies 48 of 50 alive and the RAR5
     -m3 -hp copy 49 of 50, so only the compressed one passed the 97.5% line and led; it
@@ -20218,6 +20521,11 @@ SCENARIOS = {
     'deadvolumeothersize': scenario_deadvolumeothersize,
     'deadvolumetwolenders': scenario_deadvolumetwolenders,
     'deadlastvolume': scenario_deadlastvolume,
+    'directunpackparslow': scenario_directunpackparslow,
+    'directunpackparnames': scenario_directunpackparnames,
+    'directunpackyencnames': scenario_directunpackyencnames,
+    'directunpackobfwait': scenario_directunpackobfwait,
+    'directunpackobfsubjects': scenario_directunpackobfsubjects,
     'fleetleadlender': scenario_fleetleadlender,
     'persistdeadprimary': scenario_persistdeadprimary,
     'persistrestart': scenario_persistrestart,
@@ -20858,6 +21166,13 @@ SCENARIO_OPTIONS = {
     'deadvolumeothersize': PROD_OPTIONS + ['DownloadRate=1000'],
     'deadvolumetwolenders': PROD_OPTIONS + ['DownloadRate=1000'],
     'deadlastvolume': PROD_OPTIONS + ['DownloadRate=1000'],
+    'directunpackparslow': PROD_OPTIONS,
+    'directunpackparnames': PROD_OPTIONS,
+    # its held first articles must not take every connection
+    'directunpackyencnames': PROD_OPTIONS + ['Server1.Connections=32'],
+    'directunpackobfwait': PROD_OPTIONS,
+    # its held articles must not take every connection
+    'directunpackobfsubjects': PROD_OPTIONS + ['DirectRename=no', 'Server1.Connections=32'],
     'skipholepar': PROD_OPTIONS + ['DownloadRate=1500'],
     'mapcostskip': PROD_OPTIONS + ['DownloadRate=1500', 'LiveParRepair=yes', 'ArticleCache=256', 'DirectWrite=yes'],
     'twincounterpart': PROD_OPTIONS + ['DownloadRate=1500'],
@@ -20954,6 +21269,13 @@ SCENARIO_DELAY_PROXY = {'failcont_splicepast': [(b'fcahjB/Other.part%02d.rar?%d=
                                                  for v in range(1, 16) for k in range(2, 15)],
                         'prodwholefileearly': [(b'PEA/v3', 3.0)], 'keepnolender': [(b'knlA/Show.part%02d' % n, 1.0) for n in range(7, 20)], 'fleetbigqueue': [(b'-0-', 600.0)], 'dupausedunpack': [(b'dpuA/testfile3.part03', 200.0)], 'dupausedlive': [(b'dplA/testfile3.part03', 900.0)], 'slotpreemptpaused': [(b'sppA/v07', 900.0)], 'slotfinishedlive': [(b'sflA/v29', 900.0)], 'failcont_alt25busy': [(b'fcBlk/Blk.part03.rar?2=', 900.0)], 'livestraggler': LIVE_STRAGGLERS, 'lightburst': [(b'lbLoad', 0.25)], 'clientthreads': [(b'ctA/', 3.0)], 'xdecomp_slow': [(b'xdzB/', 0.7)], 'damagedfilestate': [(b'?6=500000:', 20.0, True)], 'articledecoyparrestart': [(b'?9=4000000:', 15.0, True), (b'?10=4500000:', 15.0, True)], 'directrenamesubdir': [(b'drA/obf', 0.4)], 'directrenamesubdirjoin': [(b'drA/obf', 0.4)], 'slowprobe': [(b'STAT ', 5.0), (b'spA/', 0.2)],
                         'directunpackkeep': [(b'rel.part03', 2.0)],
+                        'directunpackparslow': [(b'druA/Show.par2?', _DRU_PAR_GATE)],
+                        'directunpackparnames': [(b'dpnA/Show.par2?', _DPN_PAR_GATE),
+                                                 (b'dpnA/Show.part08.rar?3=', _DPN_VOL_GATE)],
+                        'directunpackyencnames': [(b'dynA/Show.par2?', _DYN_PAR_GATE)] +
+                                                 [(b'dynA/x9.part%02d.rar?' % i, _DYN_HEAD_GATE) for i in range(2, 10)],
+                        'directunpackobfwait': [(b'dowA/Show.par2?', _DOW_PAR_GATE)],
+                        'directunpackobfsubjects': [(b'dosA/Show.part%02d.rar?' % i, _DOS_TAIL_GATE) for i in range(5, 10)],
                         'directunpackkeepnointer': [(b'rel.part03', 2.0)],
                         'truncatedstate': [(b'tsA/', 0.5)],
                         'queuesyncslow': [(b'qsA/', 0.3)],

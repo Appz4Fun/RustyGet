@@ -909,6 +909,10 @@ pub fn calc_post_pause_state(
 /// the hold came ends after it; when the hold stopped a direct unpack that had not started
 /// extracting yet (waiting for an unpack slot), its status went back to none, and that volume
 /// started a new one.
+///
+/// `rename_holds` is a direct rename still running that may yet rename a file direct unpack
+/// reads (`directrenamer::holds_direct_unpack_host`): one running in a download whose names are
+/// already final holds nothing back.
 #[allow(clippy::too_many_arguments)]
 pub fn classify_file_downloaded_direct_unpack(
     opt_direct_unpack: bool,
@@ -916,7 +920,7 @@ pub fn classify_file_downloaded_direct_unpack(
     opt_skip_write: bool,
     skip_disk_write: bool,
     direct_unpack_status: DirectUnpackStatus,
-    direct_rename_status: DirectRenameStatus,
+    rename_holds: bool,
     has_unpack_thread: bool,
     fleet_held: bool,
 ) -> i32 {
@@ -924,7 +928,7 @@ pub fn classify_file_downloaded_direct_unpack(
         return 0;
     }
     if direct_unpack_status == DirectUnpackStatus::None
-        && direct_rename_status != DirectRenameStatus::Running
+        && !rename_holds
         && !fleet_held
     {
         1
@@ -2986,7 +2990,7 @@ impl NzbgetRsPrePostProcessor {
             opts.skip_write,
             nzb.skip_disk_write,
             nzb.direct_unpack_status,
-            nzb.direct_rename_status,
+            crate::directrenamer::holds_direct_unpack_host(host, &nzb),
             nzb.has_unpack_thread,
             crate::fleethold::is_held(host, nzb_ptr),
         );
@@ -2999,6 +3003,7 @@ impl NzbgetRsPrePostProcessor {
             .as_ref()
             .map_or(true, |v| v.eq_ignore_ascii_case(b"yes"));
         if want_unpack && self.room_for_direct_unpack(host, dq_ptr, nzb_ptr) {
+            crate::directrenamer::note_direct_unpack_start_host(host, &nzb);
             host.direct_unpack_start_job(nzb_ptr);
         }
     }
@@ -3087,7 +3092,7 @@ impl NzbgetRsPrePostProcessor {
             opts.skip_write,
             nzb.skip_disk_write,
             nzb.direct_unpack_status,
-            nzb.direct_rename_status,
+            crate::directrenamer::holds_direct_unpack_host(host, &nzb),
             nzb.has_unpack_thread,
             crate::fleethold::is_held(host, nzb_ptr),
         );
@@ -3105,6 +3110,7 @@ impl NzbgetRsPrePostProcessor {
                     .as_ref()
                     .map_or(true, |v| v.eq_ignore_ascii_case(b"yes"));
                 if want_unpack && self.room_for_direct_unpack(host, dq_ptr, nzb_ptr) {
+                    crate::directrenamer::note_direct_unpack_start_host(host, &nzb);
                     host.direct_unpack_start_job(nzb_ptr);
                 }
             }
@@ -3152,14 +3158,24 @@ mod tests {
     #[test]
     fn a_held_copy_starts_no_direct_unpack() {
         use super::classify_file_downloaded_direct_unpack as act;
-        use crate::status::{DirectRenameStatus as Dr, DirectUnpackStatus as Du};
-        let after_stop = |held| act(true, false, false, false, Du::None, Dr::Success, false, held);
+        use crate::status::DirectUnpackStatus as Du;
+        let after_stop = |held| act(true, false, false, false, Du::None, false, false, held);
         assert_eq!(after_stop(false), 1, "not held: the volume starts the direct unpack");
         assert_eq!(after_stop(true), 0, "held: no direct unpack starts");
         // the same for a volume whose headers were written (live_head_written)
-        assert_eq!(act(true, false, false, false, Du::None, Dr::None, false, true), 0);
+        assert_eq!(act(true, false, false, false, Du::None, false, false, true), 0);
         // a direct unpack still running (its thread winding down) is told of the volume as before
-        assert_eq!(act(true, false, false, false, Du::Running, Dr::Success, true, true), 2);
+        assert_eq!(act(true, false, false, false, Du::Running, false, true, true), 2);
+    }
+
+    /// Soak r0073p: a direct rename that may still rename the set holds direct unpack back;
+    /// one whose download's names are already final does not.
+    #[test]
+    fn only_a_rename_that_may_change_the_set_holds_direct_unpack() {
+        use super::classify_file_downloaded_direct_unpack as act;
+        use crate::status::DirectUnpackStatus as Du;
+        assert_eq!(act(true, false, false, false, Du::None, true, false, false), 0);
+        assert_eq!(act(true, false, false, false, Du::None, false, false, false), 1);
     }
 
     #[test]

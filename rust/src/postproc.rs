@@ -6404,9 +6404,16 @@ impl NzbgetRsDirectUnpack {
                 MK_DEBUG,
                 &[b"Could not find NzbInfo for ", local.info_name.as_slice()].concat(),
             );
+            let _ = take_direct_unpack_spliced(self.nzb_id);
+            direct_unpack_forget_holds(self.nzb_id);
             return;
         }
 
+        if !extracted {
+            // Direct unpack did not finish (failed, stopped, or deleted): drop any placed
+            // splice mark so health/failover checks and prepost do not treat it as spliced.
+            let _ = take_direct_unpack_spliced(self.nzb_id);
+        }
         if extracted || self.deleted.load(Ordering::Acquire) {
             // Direct unpack read the borrowed dead volumes, or the download was deleted:
             // nothing else needs them. (A stop for a failure or a hold leaves them: the
@@ -7901,6 +7908,15 @@ mod dead_volume_case_tests {
         assert!(take_direct_unpack_spliced(id));
         assert!(!direct_unpack_splice_in_progress_or_placed(id));
 
+        // Simulate a failed direct unpack exit after a splice was placed: clearing the
+        // placed mark before keeping borrows ensures health/failover checks resume.
+        spliced().insert(id);
+        assert!(direct_unpack_splice_in_progress_or_placed(id));
+        let _ = take_direct_unpack_spliced(id);
+        direct_unpack_forget_holds_keep_borrows(id);
+        assert!(!direct_unpack_splice_in_progress_or_placed(id));
+
+        direct_unpack_hold(id, b"/dl/Set.part05.rar");
         direct_unpack_holds().get_mut(&id).unwrap().splice = None;
         direct_unpack_holds().get_mut(&id).unwrap().abandoned = true;
         assert!(!direct_unpack_splice_in_progress_or_placed(id));

@@ -1563,6 +1563,7 @@ impl NzbgetRsStreamRepairCtrl {
             let failed_size = jd.failed_size;
             let missed_size = jd.missed_size;
             let steps_hash = jd.steps_hash;
+            let live_attempted = jd.live_attempted;
             let mut filename = jd.filename;
             if is_par2_job_or_file(is_par_file, &filename) {
                 continue;
@@ -1591,7 +1592,7 @@ impl NzbgetRsStreamRepairCtrl {
                 failed_articles,
                 is_par_file,
                 patch_eligible: true,
-                tried_before: false,
+                tried_before: live_attempted,
                 positional_rank: -1,
                 positional_window: 0,
                 steps_hash,
@@ -4140,12 +4141,9 @@ impl NzbgetRsStreamRepairCtrl {
         if donors.is_empty() {
             return;
         }
-        // Only volumes this repair tried and could not fill: one it has not taken on yet may
-        // still be lent by a twin.
-        if held.iter().any(|p| {
-            let name = base(p);
-            !targets.iter().any(|t| t.filename.eq_ignore_ascii_case(&name) && t.needs_repair())
-        }) {
+        // Only volumes a live repair pass tried and could not fill: one not taken on yet
+        // may still be lent by a twin.
+        if !all_held_tried_and_unfilled(&held, &targets) {
             return;
         }
         let mut msg = b"Keeping what direct unpack extracted of ".to_vec();
@@ -4709,6 +4707,19 @@ fn hole_spans(t: &RepairTarget) -> Vec<(i64, i64)> {
         .iter()
         .map(|h| (h.offset, h.offset.saturating_add(h.size)))
         .collect()
+}
+
+#[cfg(any(unix, test))]
+fn all_held_tried_and_unfilled(held: &[Vec<u8>], targets: &[RepairTarget]) -> bool {
+    held.iter().all(|p| {
+        let name = p
+            .rsplit(|&b| b == crate::paths::PATH_SEPARATOR)
+            .next()
+            .unwrap_or(p);
+        targets
+            .iter()
+            .any(|t| t.filename.eq_ignore_ascii_case(name) && t.tried_before && t.needs_repair())
+    })
 }
 
 /// What another live pass is for: whether a file with holes that no pass of this repair took
@@ -5329,6 +5340,35 @@ mod tests {
         crate::postproc::direct_unpack_forget_holds(987_654);
         assert!(held);
         assert!(!borrowable_dead_volume(dir, &obf));
+    }
+
+    #[test]
+    fn splice_live_requires_every_held_volume_to_be_tried_and_unfilled() {
+        let mut tried_unfilled = target("Movie.part02.rar", 1000, vec![NzbgetRsByteRange { offset: 0, size: 10 }]);
+        tried_unfilled.tried_before = true;
+
+        let untried = target("Movie.part03.rar", 1000, vec![NzbgetRsByteRange { offset: 0, size: 10 }]);
+
+        let mut tried_repaired = target("Movie.part04.rar", 1000, vec![]);
+        tried_repaired.failed_articles = 0;
+        tried_repaired.tried_before = true;
+
+        assert!(all_held_tried_and_unfilled(
+            &[b"/dl/movie.part02.rar".to_vec()],
+            std::slice::from_ref(&tried_unfilled),
+        ));
+        assert!(!all_held_tried_and_unfilled(
+            &[b"/dl/Movie.part03.rar".to_vec()],
+            std::slice::from_ref(&untried),
+        ));
+        assert!(!all_held_tried_and_unfilled(
+            &[b"/dl/Movie.part04.rar".to_vec()],
+            std::slice::from_ref(&tried_repaired),
+        ));
+        assert!(!all_held_tried_and_unfilled(
+            &[b"/dl/Movie.part02.rar".to_vec(), b"/dl/Movie.part03.rar".to_vec()],
+            &[tried_unfilled, untried],
+        ));
     }
 
     #[test]

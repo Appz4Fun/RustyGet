@@ -744,6 +744,7 @@ pub(crate) struct StreamRepairJobDetailSnap {
     pub failed_size: i64,
     pub missed_size: i64,
     pub steps_hash: u64,
+    pub live_attempted: bool,
     pub filename: Vec<u8>,
     pub holes: Vec<crate::dupefallback::NzbgetRsByteRange>,
 }
@@ -2616,6 +2617,7 @@ impl QueueSubsysHost {
                 failed_size,
                 missed_size,
                 steps_hash,
+                live_attempted: false,
                 filename: filename.to_vec(),
                 holes: holes.to_vec(),
             },

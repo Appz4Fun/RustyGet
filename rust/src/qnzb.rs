@@ -2177,6 +2177,7 @@ pub(crate) fn repair_job(
         failed_size: j.failed_size,
         missed_size: j.missed_size,
         steps_hash: j.steps_hash,
+        live_attempted: j.live_attempted,
         filename: j.filename.to_bytes().to_vec(),
         holes: j
             .holes
@@ -3156,6 +3157,7 @@ mod tests {
                 failed_size: 30,
                 missed_size: 2,
                 steps_hash: 0xabc,
+                live_attempted: false,
                 filename: b"m.mkv".to_vec(),
                 holes: vec![range(10, 5), range(40, 7)],
             },
@@ -3171,8 +3173,13 @@ mod tests {
             ),
             (9, 100, 12, 32)
         );
+        assert!(!repair_job(pn, 0).unwrap().live_attempted);
         assert!(!mark_repair_job_live_attempted(pn, 0));
+        assert!(repair_job(pn, 0).unwrap().live_attempted);
         assert!(mark_repair_job_live_attempted(pn, 0));
+        unmark_repair_job_live_attempted(pn, 0);
+        assert!(!repair_job(pn, 0).unwrap().live_attempted);
+        assert!(!mark_repair_job_live_attempted(pn, 0));
         update_repair_job_holes(pn, 0, 200, &[range(10, 5)]);
         let j = repair_job(pn, 0).unwrap();
         assert_eq!((j.file_id, j.failed_articles, j.par_file), (9, 4, true));

@@ -1997,6 +1997,7 @@ impl NzbgetRsPrePostProcessor {
         let opts = host.opts();
         let nzb = host.nzb_snap(nzb_ptr, false);
         if !nzb.has_unpack_thread {
+            let _ = crate::postproc::take_direct_unpack_spliced(nzb.id);
             crate::postproc::direct_unpack_forget_holds(nzb.id);
         }
         let fails_over = crate::dupecoord::fails_over_snap(&opts, &nzb);

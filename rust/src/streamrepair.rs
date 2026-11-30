@@ -10315,7 +10315,11 @@ fn add_queued_split_pieces(
             adds.push((n, name.clone()));
         }
         let count = by_num.keys().next_back().copied().unwrap_or(0);
-        if adds.is_empty() || count < 2 {
+        if adds.is_empty()
+            || count < 2
+            || by_num.first_key_value().is_some_and(|(&k, _)| k != 1)
+            || by_num.len() != count as usize
+        {
             continue;
         }
         let mut sizes = vec![None; count as usize];
@@ -24263,6 +24267,59 @@ mod dead_volume_fill_tests {
         assert!(!patchable, "{msgs:?}");
         assert_ne!(second, video[piece..2 * piece]);
         assert!(msgs.iter().any(|m| m.contains("waits for the volumes still downloading")), "{msgs:?}");
+        // Sparse huge piece number must not OOM when allocating piece sizes.
+        let dl_sparse = root.join("dl_sparse");
+        let _ = std::fs::remove_dir_all(&dl_sparse);
+        std::fs::create_dir_all(&dl_sparse).unwrap();
+        std::fs::write(dl_sparse.join(name(0)), &video[..piece]).unwrap();
+        let mut second_sparse = video[piece..2 * piece].to_vec();
+        second_sparse[55_000..].fill(0);
+        std::fs::write(dl_sparse.join(name(1)), &second_sparse).unwrap();
+        let mut msgs_sparse = Vec::new();
+        let mut emit_sparse = |_: TargetMessageKind, m: &[u8]| {
+            msgs_sparse.push(String::from_utf8_lossy(m).into_owned());
+        };
+        let sparse_queued = vec![
+            (name(2).into_bytes(), Some(piece as i64)),
+            (b"movie.mkv.999999999".to_vec(), Some(rest)),
+        ];
+        let mut session_sparse = CrossPackRepairSession::new_with_queued(
+            &crate::fsops::path_to_bytes(&dl_sparse),
+            &[name(0).as_bytes(), name(1).as_bytes()],
+            &[CrossPackTargetInput {
+                filename: name(1).into_bytes(),
+                decoded_file_size: piece as i64,
+                encoded_size: piece as i64,
+                patch_eligible: true,
+                holes: vec![NzbgetRsByteRange {
+                    offset: 55_000,
+                    size: (piece - 55_000) as i64,
+                }],
+                all_articles_failed: false,
+            }],
+            None,
+            true,
+            None,
+            &mut emit_sparse,
+            None,
+            DeadVolumeContext {
+                pending_data_files: Some(2),
+                nzb_id: None,
+                materialize: false,
+                live: true,
+            },
+            &sparse_queued,
+        )
+        .expect("the split maps");
+        let sparse_names: Vec<Vec<u8>> = sparse_queued.into_iter().map(|(n, _)| n).collect();
+        session_sparse.set_queued_members(&sparse_names, &mut emit_sparse);
+        assert!(!session_sparse.has_patchable_holes(), "{msgs_sparse:?}");
+        assert!(
+            msgs_sparse
+                .iter()
+                .any(|m| m.contains("waits for the volumes still downloading")),
+            "{msgs_sparse:?}"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 

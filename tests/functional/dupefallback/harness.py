@@ -16231,6 +16231,63 @@ def scenario_liveparnocache(daemon, t):
             % (h['Status'], intact, live, batch, end_s, io))
 
 
+def scenario_liveparvoltwin(daemon, t):
+    """Soak r0078p (S5). The download loses two data articles (two damaged
+    blocks) and one article in each recovery block of its only par2 volume,
+    so its own par2 set can repair nothing. A proven twin in history (the
+    same post: the same files and the same par2 set, set id included) lost
+    the same data articles, so it cannot lend those; its par2 volume is
+    whole. The download borrows the volume's lost articles from the twin one
+    for one, and live par repairs the two blocks with them as the download
+    ends: no par-repair or other post-processing repair. Before, dupe
+    fallback turned every par2-file away and the recovery blocks were lost."""
+    missing = {0: {5}, 1: {5}}
+    members, payloads = _livepar_release(t, 'lvP', 13210, missing, 2)
+    vol = next(m[1] for m in members if '.vol' in m[1])
+    vol_parts = -(-next(m[2] for m in members if m[1] == vol) // 50_000)
+    # one lost article inside each of the two recovery packets
+    lost_vol = {3, vol_parts - 3}
+    primary = [m[:4] + (lost_vol,) if m[1] == vol else m for m in members]
+    os.makedirs(t.path('data', 'lvT'), exist_ok=True)
+    twin = []
+    for m in members:
+        shutil.copyfile(t.path('data', m[0]), t.path('data', 'lvT', m[1]))
+        twin.append(('lvT/%s' % m[1],) + m[1:])
+    api = daemon.wait_ready()
+    daemon.append(api, 'Primary', build_multi_nzb(primary), True, 'lvt-key', 100)
+    daemon.append(api, 'Twin', build_multi_nzb(twin), False, 'lvt-key', 90)
+    daemon.wait_history(api, 'Twin', timeout=60)
+
+    def param(h, name):
+        return next((p['Value'] for p in h.get('Parameters', []) if p['Name'] == name), '')
+    deadline = time.time() + 60
+    kind = sets = None
+    while time.time() < deadline:
+        th = next((h for h in api.history() if h['Name'] == 'Twin'), {})
+        pg = next((g for g in api.listgroups() if g['NZBName'] == 'Primary'), {})
+        kind = param(th, 'DupeKind')
+        sets = (param(pg, 'DupeParSet'), param(th, 'DupeParSet'))
+        if kind == 'twin' and sets[0] and sets[0] == sets[1]:
+            break
+        time.sleep(0.5)
+    api.editqueue('GroupResume', 0, '', [g['NZBID'] for g in api.listgroups() if g['NZBName'] == 'Primary'])
+    h = daemon.wait_history(api, 'Primary', timeout=300)
+    intact = all(_verify_output(t, data, name, dirs=(('main', 'dst'), ('main', 'inter')))
+                 for name, data in payloads.items())
+    borrowed = re.findall(r'Recovered (\d+) of \d+ missing article\(s\) of %s from duplicate' % re.escape(vol),
+                          t.read_file('nzbget.log').decode(errors='replace'))
+    live = _grep_log(t, 'as the download ended')
+    batch = _grep_log(t, 'PAR repair timings for')
+    twin_pp = _grep_log(t, 'Trying the par2 set of twin')
+    ok = (kind == 'twin' and bool(sets[0]) and sets[0] == sets[1]
+          and h['Status'].startswith('SUCCESS') and intact
+          and sum(int(n) for n in borrowed) == len(lost_vol)
+          and live >= 1 and batch == 0 and twin_pp == 0)
+    return ('liveparvoltwin', ok,
+            'kind=%s same_set=%s status=%s intact=%s vol_borrowed=%s live_repairs=%d batch_repairs=%d twin_pp=%d'
+            % (kind, bool(sets[0]) and sets[0] == sets[1], h['Status'], intact, borrowed, live, batch, twin_pp))
+
+
 def scenario_liveparobfuscated(daemon, t):
     """Obfuscated data file names (not renamed while downloading: DirectRename=no), two
     damaged blocks. The live repair at download end takes the damaged files under their
@@ -20518,6 +20575,7 @@ SCENARIOS = {
     'promotedbackupcut': scenario_promotedbackupcut,
     'promotedbackupdeadvol': scenario_promotedbackupdeadvol,
     'liveparnocache': scenario_liveparnocache,
+    'liveparvoltwin': scenario_liveparvoltwin,
     'liveparobfuscated': scenario_liveparobfuscated,
     'liveparplanned': scenario_liveparplanned,
     'livepargrow': scenario_livepargrow,
@@ -21121,6 +21179,7 @@ SCENARIO_OPTIONS = {
     'pardamagerepairable': ['ParCheck=auto', 'HealthCheck=dupe', 'DupeArticleFallback=no'],
     'liveparnocache': ['ParCheck=auto', 'LiveParRepair=yes', 'ArticleCache=0', 'DirectWrite=yes'],
     'rerartwinprimary': ['DupeArticleFallback=yes', 'ParCheck=auto', 'ParRepair=yes', 'LiveParRepair=yes'],
+    'liveparvoltwin': ['DupeArticleFallback=yes', 'ParCheck=auto', 'ParRepair=yes', 'LiveParRepair=yes', 'DirectWrite=yes'],
     'liveparobfuscated': ['ParCheck=auto', 'LiveParRepair=yes', 'ArticleCache=256', 'DirectWrite=yes',
                           'ParRename=yes', 'DirectRename=no'],
     'liveparplanned': ['ParCheck=auto', 'LiveParRepair=yes', 'ArticleCache=256', 'DirectWrite=yes'],

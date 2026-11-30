@@ -30,6 +30,31 @@ pub fn block_size(data: &[u8]) -> u64 {
         .find_map(|opts| load_par2_bytes(data, opts).ok()?.slice_size())
         .unwrap_or(0)
 }
+/// The recovery set id of the par2 set in `data`, bound by its intact Main
+/// packet; None without one (a damaged index proves no set).
+pub fn par2_set_id(data: &[u8]) -> Option<[u8; 16]> {
+    use par_rs::packet::{load_par2_bytes, ScanOptions};
+    set_id_of(&load_par2_bytes(data, ScanOptions::METADATA).ok()?)
+}
+
+/// The set id of `set` when an intact Main packet binds it.
+pub fn set_id_of(set: &par_rs::packet::PacketSet) -> Option<[u8; 16]> {
+    set.main.as_ref()?;
+    set.set_id.map(|id| id.0)
+}
+
+/// A posting's par2 recovery set id (lower-case hex), read with its
+/// fingerprint: two proven twins with the same one have interchangeable par2
+/// volumes, article for article. A twin by its file list alone may have made
+/// its par2 set with another block size (another set id): its volumes are no
+/// use to this download.
+pub const PAR_SET_PARAM: &[u8] = b"DupeParSet";
+
+/// The `DupeParSet` value of a set id.
+pub fn par_set_param(id: &[u8; 16]) -> Vec<u8> {
+    id.iter().map(|b| format!("{b:02x}")).collect::<String>().into_bytes()
+}
+
 /// The posting's fingerprint: equal for postings of byte-identical files,
 /// whatever their names. FNV-1a over the sorted "md5:length" lines, so the
 /// values TwinCheck stored before (in C++) stay valid. "" for no files.
@@ -2351,6 +2376,7 @@ fn run_twin_job(token: usize, qdir: &[u8]) {
         Some(ref data) => store_put_par2_dir(qdir, spec.nzb_id, &spec.posting, data),
         None => (String::new(), false),
     };
+    let mut set_id = data_opt.as_deref().and_then(par2_set_id);
     let mut salvaged_note = String::new();
     if fetched && fp.is_empty() {
         // F2b: the index .par2 is lost; its volumes repeat its critical
@@ -2397,6 +2423,7 @@ fn run_twin_job(token: usize, qdir: &[u8]) {
                 ", salvaged from {} article(s) of its par2 volumes: the index is lost",
                 pieces.len()
             );
+            set_id = set_id_of(&s.set);
             let (print, whole) = store_put_sigs_dir(qdir, spec.nzb_id, &spec.posting, s.sigs, s.complete);
             fp = print;
             complete = whole;
@@ -2431,6 +2458,8 @@ fn run_twin_job(token: usize, qdir: &[u8]) {
             }
             let name = qh.nzb_snap(nzb_ptr, false).name;
             qh.nzb_set_param(nzb_ptr, b"DupeFiles", Some(fp.as_bytes()));
+            let set_param = set_id.filter(|_| known).map(|id| par_set_param(&id));
+            qh.nzb_set_param(nzb_ptr, PAR_SET_PARAM, set_param.as_deref());
             let mut msg = b"Fingerprint of ".to_vec();
             msg.extend_from_slice(&name);
             msg.extend_from_slice(

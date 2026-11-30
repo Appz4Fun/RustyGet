@@ -1241,6 +1241,53 @@ pub fn first_content_of_head(head8: &[u8]) -> Option<i32> {
     })
 }
 
+/// Whether a donor may lend par2 articles one for one: a proven twin
+/// (TwinCheck `kind` "twin": every file of both par2 sets the same) whose
+/// par2 recovery set id (`DupeParSet`) is this copy's. A twin by its files
+/// alone may have made its par2 set with another block size: other volumes.
+pub fn twin_par_allowed(kind: &[u8], own_set: &[u8], donor_set: &[u8]) -> bool {
+    let own_set = own_set.trim_ascii();
+    kind == b"twin" && !own_set.is_empty() && own_set == donor_set.trim_ascii()
+}
+
+/// A par2-file of the download or of a donor, for [`match_twin_par_file`].
+#[derive(Debug, Clone)]
+pub struct TwinParSpec<'a> {
+    pub filename: &'a [u8],
+    /// The name the download's nzb gives the file (empty for a donor).
+    pub alt_filename: &'a [u8],
+    pub size: i64,
+    pub total_articles: i32,
+    pub parts: &'a [i32],
+    pub sizes: &'a [i32],
+}
+
+/// The donor par2-file that is the target's own in a twin's post: the same
+/// name (any case) and the same layout exactly (size, article count, every
+/// article's size). Another volume of the same set can share a layout but
+/// holds other recovery blocks, so a name is required; several matches
+/// match none.
+pub fn match_twin_par_file(target: &TwinParSpec<'_>, donors: &[TwinParSpec<'_>]) -> Option<usize> {
+    if target.parts.is_empty() || target.parts.len() != target.sizes.len() {
+        return None;
+    }
+    let mut found = None;
+    for (i, df) in donors.iter().enumerate() {
+        let named = is_donor_filename_match(target.filename, target.alt_filename, df.filename);
+        let same_layout = df.size == target.size
+            && df.total_articles == target.total_articles
+            && df.parts == target.parts
+            && df.sizes == target.sizes;
+        if named && same_layout {
+            if found.is_some() {
+                return None;
+            }
+            found = Some(i);
+        }
+    }
+    found
+}
+
 /// Pure-Rust descriptor for a target or donor file in `match_donor_file`.
 #[derive(Debug, Clone)]
 pub struct DonorFileSpec<'a> {
@@ -2329,16 +2376,50 @@ fn match_donor_file_parsed<'a>(
     target_nzb_filename: &[u8],
     donor_nzb_id: i32,
     donor_print: &[u8],
+    donor_par_set: &[u8],
     twin_only: bool,
 ) -> Option<&'a crate::articlefetcher::DonorParsedFile> {
-    if file_is_par_snap(target_file) {
-        return None;
-    }
     let own_identity = if own_nzb.ptr.is_some() {
         twin_identity_of(host, own_nzb)
     } else {
         Vec::new()
     };
+    let par_target = file_is_par_snap(target_file)
+        || target_file.first_content == crate::queuesubsys_host::FC_PAR2;
+    if par_target {
+        if donor_nzb_id == 0 || own_identity.is_empty() || donor_print.is_empty() {
+            return None;
+        }
+        let kind =
+            crate::twin::store_kind_dir(qdir, own_nzb.id, &own_identity, donor_nzb_id, donor_print);
+        let own_set = host
+            .nzb_get_param(own_nzb.ptr, crate::twin::PAR_SET_PARAM)
+            .unwrap_or_default();
+        if !twin_par_allowed(&kind, &own_set, donor_par_set) {
+            return None;
+        }
+        let target = TwinParSpec {
+            filename: &target_file.filename,
+            alt_filename: target_nzb_filename,
+            size: target_file.size,
+            total_articles: target_file.total_articles,
+            parts: target_parts,
+            sizes: target_sizes,
+        };
+        let donors: Vec<TwinParSpec<'_>> = parsed_donor
+            .files
+            .iter()
+            .map(|df| TwinParSpec {
+                filename: &df.filename,
+                alt_filename: b"",
+                size: df.size,
+                total_articles: df.total_articles,
+                parts: &df.article_parts,
+                sizes: &df.article_sizes,
+            })
+            .collect();
+        return match_twin_par_file(&target, &donors).and_then(|i| parsed_donor.files.get(i));
+    }
     let mut twin_allowed = false;
     if twin_only {
         let kind = if donor_nzb_id != 0 && !own_identity.is_empty() && !donor_print.is_empty() {
@@ -2641,6 +2722,9 @@ fn pin_sources_host(
                 &target_nzb_filename,
                 donor.id,
                 &donor_identity,
+                &host
+                    .nzb_get_param(donor.ptr, crate::twin::PAR_SET_PARAM)
+                    .unwrap_or_default(),
                 donor_twin_only,
             ) {
                 let mut found_msg: Option<&[u8]> = None;
@@ -2738,20 +2822,25 @@ pub(crate) fn try_fallback_host(
     if art_idx >= file.articles_len {
         return false;
     }
-    if opts.dupe_article_fallback == crate::queuesubsys_host::DAF_NONE
-        || opts.raw_article
-        || file_is_par_snap(file)
-    {
+    if opts.dupe_article_fallback == crate::queuesubsys_host::DAF_NONE || opts.raw_article {
         return false;
     }
 
     let content = first_content_host(host, file);
+    // a par2-file borrows only from a proven twin with the same par2 set:
+    // its volumes are the same bytes, article for article, and give live par
+    // the recovery blocks this copy lost (see `match_twin_par_file`)
+    let twin_par = file_is_par_snap(file) || content == crate::queuesubsys_host::FC_PAR2;
     if !check_try_preconditions(
         opts.dupe_article_fallback,
         crate::queuesubsys_host::DAF_NONE,
         opts.raw_article,
         false,
-        content,
+        if twin_par {
+            crate::queuesubsys_host::FC_OTHER
+        } else {
+            content
+        },
         crate::queuesubsys_host::FC_PAR2,
         crate::queuesubsys_host::FC_UNKNOWN,
         art.part_number,
@@ -2782,7 +2871,7 @@ pub(crate) fn try_fallback_host(
     }
 
     let mut defer = false;
-    if opts.dupe_article_fallback >= crate::queuesubsys_host::DAF_STREAM {
+    if opts.dupe_article_fallback >= crate::queuesubsys_host::DAF_STREAM && !twin_par {
         let par_defer = opts.par_check != crate::queuesubsys_host::PC_MANUAL
             && should_defer_to_par_snap(host, nzb);
         let damage = if par_defer {
@@ -2843,7 +2932,7 @@ pub(crate) fn try_fallback_host(
     }
 
     if round == 0 {
-        pin_sources_host(cache, host, opts, dq_ptr, nzb, file, art, defer);
+        pin_sources_host(cache, host, opts, dq_ptr, nzb, file, art, defer || twin_par);
     } else if round == 1 && register_lead_failure_host(host, file, art) {
         let mut msg = b"Switching lead duplicate collection for ".to_vec();
         msg.extend_from_slice(&file.filename);
@@ -2884,7 +2973,9 @@ pub(crate) fn try_fallback_host(
                 art.message_id = orig.clone();
                 host.article_edit(art.ptr, crate::qarticle::ArticleEdit::MessageId(&orig));
             }
-        } else if pinned_round == 0 && !art.dupe_proactive {
+        } else if pinned_round == 0 && !art.dupe_proactive && !twin_par {
+            // a par2 article no twin can lend is no data lost: it never
+            // counts toward failover or parking
             nzb.dupe_unsourced_articles += 1;
             host.nzb_set_int(
                 nzb.ptr,
@@ -2993,6 +3084,61 @@ mod tests {
         let (_, read) = load_par2_sums_counted(&dir);
         assert!(read > 32 << 20, "read {read} bytes");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Soak r0078p (S5): a proven twin's par2 volume was never borrowed, so
+    /// live par had no recovery blocks. Only a twin with the same par2 set
+    /// (same files, same set id) lends, and only the file of the same name
+    /// and layout.
+    #[test]
+    fn a_twin_with_the_same_par2_set_lends_its_par2_volume() {
+        let set = b"0123456789abcdef0123456789abcdef";
+        assert!(twin_par_allowed(b"twin", set, set));
+        // the same files in a par2 set of another block size: other volumes
+        assert!(!twin_par_allowed(b"twin", set, b"fedcba9876543210fedcba9876543210"));
+        assert!(!twin_par_allowed(b"twin", b"", b""));
+        assert!(!twin_par_allowed(b"twin", set, b""));
+        for kind in [&b"twin:3/4"[..], b"alt", b"container", b"other", b""] {
+            assert!(!twin_par_allowed(kind, set, set));
+        }
+
+        let parts = [1, 2, 3];
+        let sizes = [50_000, 50_000, 12_000];
+        let other_sizes = [50_000, 50_000, 11_000];
+        let spec = |filename: &'static [u8], sizes: &'static [i32]| TwinParSpec {
+            filename,
+            alt_filename: b"",
+            size: sizes.iter().map(|&s| i64::from(s)).sum(),
+            total_articles: 3,
+            parts: &[1, 2, 3],
+            sizes,
+        };
+        let target = TwinParSpec {
+            filename: b"rel.vol00+04.par2",
+            alt_filename: b"",
+            size: 112_000,
+            total_articles: 3,
+            parts: &parts,
+            sizes: &sizes,
+        };
+        const S: &[i32] = &[50_000, 50_000, 12_000];
+        const O: &[i32] = &[50_000, 50_000, 11_000];
+        assert_eq!(other_sizes, O);
+        let donors = [
+            spec(b"rel.par2", O),
+            spec(b"rel.vol04+04.par2", S),
+            spec(b"REL.VOL00+04.PAR2", S),
+        ];
+        assert_eq!(match_twin_par_file(&target, &donors), Some(2));
+        // the same name in another layout is not this file
+        assert_eq!(match_twin_par_file(&target, &[spec(b"rel.vol00+04.par2", O)]), None);
+        // another volume of the same layout holds other blocks
+        assert_eq!(match_twin_par_file(&target, &[spec(b"rel.vol04+04.par2", S)]), None);
+        // two candidates: none
+        assert_eq!(
+            match_twin_par_file(&target, &[spec(b"rel.vol00+04.par2", S), spec(b"Rel.vol00+04.par2", S)]),
+            None
+        );
     }
 
     #[test]

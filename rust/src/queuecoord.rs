@@ -3667,6 +3667,7 @@ impl NzbgetRsQueueCoordinator {
 
         for param in [
             b"DupeFiles".as_slice(),
+            crate::twin::PAR_SET_PARAM,
             b"DupeKind".as_slice(),
             crate::donorkind::KIND_PARAM,
             b"DupeSampled".as_slice(),
@@ -8767,8 +8768,9 @@ pub(crate) const PAR_ARTICLES_PARAM: &[u8] = b"DupeParArticles";
 /// The fleet identity a part split off a download does not keep: it is not
 /// another post of the fleet, so neither its labels nor its rank or fleet
 /// membership (`DupeFleetMember` would make it a managed fleet copy forever).
-pub(crate) const SPLIT_DROPPED_PARAMS: [&[u8]; 10] = [
+pub(crate) const SPLIT_DROPPED_PARAMS: [&[u8]; 11] = [
     b"DupeFiles",
+    crate::twin::PAR_SET_PARAM,
     b"DupeKind",
     crate::donorkind::KIND_PARAM,
     b"DupeSampled",

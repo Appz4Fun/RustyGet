@@ -10255,6 +10255,92 @@ def scenario_livefedrar5m3(daemon, t):
                        volumes[0][0])
 
 
+def _rar5_data_span(vol):
+    """(offset, size) of the first file block's data in RAR5 volume ``vol`` (clear headers),
+    or None when it cannot be read."""
+    def vint(buf, i):
+        v = shift = 0
+        while i < len(buf):
+            c = buf[i]
+            i += 1
+            v |= (c & 0x7f) << shift
+            shift += 7
+            if not c & 0x80:
+                return v, i
+        raise ValueError('truncated vint')
+    try:
+        i = 8
+        while i < len(vol):
+            hsize, j = vint(vol, i + 4)
+            end = j + hsize
+            kind, k = vint(vol, j)
+            flags, k = vint(vol, k)
+            if flags & 1:
+                _, k = vint(vol, k)
+            data = 0
+            if flags & 2:
+                data, k = vint(vol, k)
+            if kind == 2:
+                return end, data
+            i = end + data
+    except (ValueError, IndexError):
+        return None
+    return None
+
+
+def scenario_livefedrar5aescut(daemon, t):
+    """A compressed RAR5 set with AES data (rar -m3 -p, the password in its nzb) whose volume
+    and article sizes are odd, so its volume boundaries cut the encrypted member mid cipher
+    block (checked from each volume's file header), as do most write frontiers: the shape of
+    zipfast #344's cut member, which RustyGet never salvages (DamagedInput::Refuse). It is
+    decoded article by article while it downloads: what a frontier cuts short waits for the
+    next article, nothing is read back after its volume finished, the movie comes out byte
+    for byte, and nothing is unpacked again in post-processing."""
+    if not generators.HAVE_RAR:
+        return ('livefedrar5aescut', None, 'SKIP: rar not installed')
+    label, name, tag, password = 'livefedrar5aescut', 'RelAC', 'acA', 'cut mid block'
+    scale = _live_scale()
+    movie = _video_like(30_000_000 * scale, 7304)
+    with tempfile.TemporaryDirectory(prefix='lfr5ac-') as workdir:
+        vols = _rar5_volumes_args('movie.mkv', movie, 3_000_011 * scale + (scale % 16 == 0), ['-m3', '-p' + password],
+                                  workdir)
+    # where each volume boundary falls in the encrypted member: its data so far
+    spans = [_rar5_data_span(v) for v in vols]
+    cuts, at = [], 0
+    for span in spans[:-1]:
+        at += span[1] if span else 0
+        cuts.append(at % 16 if span else None)
+    mid_block = bool(cuts) and all(c not in (None, 0) for c in cuts)
+    members = []
+    for i, data in enumerate(vols, 1):
+        vname = 'Rel.part%02d.rar' % i
+        rel = '%s/%s' % (tag, vname)
+        t.write_file(os.path.join('data', rel), data)
+        members.append((rel, vname, len(data), 400_009, set()))
+    api = daemon.wait_ready()
+    clock = _live_clock(t, name, ['Live extraction read'])
+    daemon.append(api, name, build_multi_nzb(members, password=password), False, tag + '-key', 100)
+    h = daemon.wait_history(api, name, timeout=300)
+    clock.close()
+    extracted = _verify_output(t, movie, '.mkv', dirs=(('main', 'dst'), ('main', 'inter')))
+    live = _grep_log(t, 'Unrar: Extracting from Rel.part01.rar')
+    du_ok = _grep_log(t, 'Direct unpack for %s successful' % name)
+    used = _grep_log(t, 'Using directly unpacked files')
+    again = max(0, _grep_log(t, 'Unpacking %s' % name) - used)
+    reads = _live_reads(t)
+    as_written, read_back, finished = reads if reads else (0.0, None, None)
+    stray = _stray_temp_files(t)
+    ok = (mid_block and extracted and live >= 1 and du_ok == 1 and used == 1 and again == 0 and
+          as_written > 0 and read_back == 0 and not stray and
+          h['Status'].startswith('SUCCESS') and h['UnpackStatus'] == 'SUCCESS')
+    return (label, ok, 'status=%s unpack=%s extracted_ok=%s live=%d du_ok=%d used_direct=%d unpacked_again=%d '
+            'cut_mod16=%s as_written_mb=%s read_back_mb=%s finished_mb=%s stray_temp=%s volumes=%d '
+            'extracted_after_download_s=%s' % (
+                h['Status'], h['UnpackStatus'], extracted, live, du_ok, used, again, cuts, as_written,
+                read_back, finished, stray, len(vols),
+                clock.span('Collection %s completely downloaded' % name, 'Live extraction read')))
+
+
 def scenario_livefed7z(daemon, t):
     """A 7z made by 7-Zip and cut into pieces by 7-Zip (-v) is read article by article while
     it downloads. Stored (-m0=Copy): a debug build decodes LZMA2 slower than the throttled
@@ -19582,6 +19668,7 @@ SCENARIOS = {
     'liveedgehole5': scenario_liveedgehole5,
     'livefedrar5store': scenario_livefedrar5store,
     'livefedrar5m3': scenario_livefedrar5m3,
+    'livefedrar5aescut': scenario_livefedrar5aescut,
     'livefed7z': scenario_livefed7z,
     'liveorder7z': scenario_liveorder7z,
     'liveorderrar': scenario_liveorderrar,
@@ -20206,6 +20293,7 @@ SCENARIO_OPTIONS = {
     # Writer-fed live extraction: a download slower than the decode, as on a real line.
     'livefedrar5store': WRITER_FED_OPTIONS + ['DownloadRate=8000'],
     'livefedrar5m3': WRITER_FED_OPTIONS + ['DownloadRate=6000'],
+    'livefedrar5aescut': WRITER_FED_OPTIONS + ['DownloadRate=6000'],
     'livefed7z': WRITER_FED_OPTIONS + ['DownloadRate=6000'],
     # Extraction-order downloads: direct rename's first articles show where a set starts,
     # the NZB's own order is kept (ReorderFiles off), and the line is slower than the decode.

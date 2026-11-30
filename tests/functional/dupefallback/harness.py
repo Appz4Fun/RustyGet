@@ -19953,6 +19953,106 @@ def scenario_failcont_twindeadlast(daemon, t):
                 to_alt, compared, twin_probed))
 
 
+_RPR_GATE = threading.Event()
+
+
+def scenario_failcont_repairprio(daemon, t):
+    """#823: a provider limited to one connection (`Server1.Connections=1`,
+    `LightConnections=0`), a running download and concurrent fleet kind
+    probes. Repair probes (`Stream repair: ... (X s waiting for a connection,
+    answered in Y s)`) must not queue behind bulk downloads or fleet/kind
+    probes: max probe wait <= 1.0 s and live repair finishes with pp_work=0."""
+    _RPR_GATE.clear()
+    try:
+        return _run_failcont_repairprio(daemon, t)
+    finally:
+        _RPR_GATE.set()
+
+
+def _run_failcont_repairprio(daemon, t):
+    tag = 'RPR'
+    seg = 200_000
+    movie = _payload(5_000_000, 29017)
+    vols = generators.rar3_store_volumes_valid('movie.mkv', movie, 1_000_000)
+    names = ['Rel.part%02d.rar' % (i + 1) for i in range(len(vols))]
+    members = []
+    for i, (name, data) in enumerate(zip(names, vols)):
+        t.write_file(os.path.join('data', tag + '_P', name), data)
+        # Missing middle article in volume 2 triggers live stream repair while vol 3-5 download.
+        members.append(('%s_P/%s' % (tag, name), name, len(data), seg, {3} if i == 1 else set()))
+
+    # DeadRPR: headers and other volumes alive (>85% alive so dupeprobe passes), but the payload
+    # articles covering vol 2's hole are missing so NativeNntpHost hits 430 and logs wait time.
+    dvols = generators.rar3_store_volumes_valid('movie.mkv', movie, 1_000_000)
+    dead_members = []
+    for i, data in enumerate(dvols):
+        rel = '%s_D/v%d' % (tag, i)
+        t.write_file(os.path.join('data', rel), data)
+        dead_members.append((rel, 'Dead.part%02d.rar' % (i + 1), len(data), 150_000,
+                             {2, 3, 4, 5, 6, 7} if i == 1 else set()))
+
+    # AltRPR: healthy stored RAR alt that supplies the hole live.
+    avols = generators.rar3_store_volumes_valid('movie.mkv', movie, 700_000)
+    alt_members = []
+    for i, data in enumerate(avols):
+        rel = '%s_A/v%d' % (tag, i)
+        t.write_file(os.path.join('data', rel), data)
+        alt_members.append((rel, 'Alt.part%02d.rar' % (i + 1), len(data), 150_000, set()))
+
+    # Twelve fleet copies whose concurrent kind/health probes contend for Server1's single connection.
+    fleet_copies = []
+    for k in range(12):
+        kdata = _payload(3_000_000, 29100 + k)
+        kvols = generators.rar3_store_volumes_valid('other%d.mkv' % k, kdata, 800_000)
+        kmembers = []
+        for i, data in enumerate(kvols):
+            rel = '%s_K%d/v%d' % (tag, k, i)
+            t.write_file(os.path.join('data', rel), data)
+            kmembers.append((rel, 'Probe%d.part%02d.rar' % (k, i + 1), len(data), 150_000, set()))
+        fleet_copies.append(('Probe%d.RPR.nzb' % k, build_multi_nzb(kmembers)))
+
+    api = daemon.wait_ready()
+    stored = [{'Name': 'DupeAlive', 'Value': '0'}, {'Name': 'DupeCopyKind', 'Value': 'borrowable'},
+              {'Name': 'DupeKind', 'Value': 'alt'}]
+    _ds_append(api, 'Alt' + tag, build_multi_nzb(alt_members), tag + '-key', 40, params=stored)
+    _ds_append(api, 'Dead' + tag, build_multi_nzb(dead_members), tag + '-key', 60, params=stored)
+    daemon.append(api, 'Rel' + tag, build_multi_nzb(members), False, tag + '-key', 100)
+    # Wait until Rel.part02.rar hits the gated article right before finishing with missing {3}.
+    deadline = time.time() + 30
+    while time.time() < deadline and b'RPR_P/Rel.part02.rar?4=' not in daemon.proxy.fired:
+        time.sleep(0.05)
+    # Trigger the 12-copy fleet probe storm while Rel.part02.rar holds Server1's single
+    # connection, give the 12 probes 2.0s to queue inside nntp-rs at Priority::Next, then
+    # release the gate so live repair enters right behind the queued fleet probes.
+    def _run_fleet():
+        _fleet(daemon, fleet_copies, key=tag + '-fleet-key', timeout=25)
+    ft = threading.Thread(target=_run_fleet, daemon=True)
+    ft.start()
+    time.sleep(2.0)
+    _RPR_GATE.set()
+    h = daemon.wait_history(api, 'Rel' + tag, timeout=240)
+    ft.join(timeout=30)
+    time.sleep(1)
+    ok = _verify_output(t, movie, '.mkv', dirs=(('main', 'dst'), ('main', 'inter')))
+    log = t.read_file('nzbget.log').decode(errors='replace')
+    lent = _grep_log(t, 'from duplicate Alt' + tag)
+    requested = _grep_log(t, 'Requesting par-check/repair for Rel' + tag)
+    repair_log = (log.split('Starting live stream repair for Rel' + tag, 1)[1]
+                  if ('Starting live stream repair for Rel' + tag) in log else '')
+    probes = re.findall(r'Stream repair: article <([^>]*)> not available on (\S+) \(([\d.]+) s waiting for a '
+                        r'connection, answered in ([\d.]+) s', repair_log)
+    waits = [float(p[2]) for p in probes]
+    max_wait = max(waits) if waits else None
+    for line in [l for l in log.splitlines()
+                 if 'waiting for a connection' in l or 'tream repair' in l or 'Fleet' in l][:40]:
+        print('  RPR| ' + line[:240])
+    good = (ok and h['Status'].startswith('SUCCESS') and lent >= 1 and requested == 0
+            and len(probes) >= 1 and max_wait is not None and max_wait <= 1.0)
+    return ('failcont_repairprio', good,
+            'status=%s par=%s ok=%s lent=%d requested=%d probes=%d max_wait=%s waits=%s' % (
+                h['Status'], h['ParStatus'], ok, lent, requested, len(probes), max_wait, waits))
+
+
 def scenario_deadvolumenoparcheck(daemon, t):
     """Soak r0070p: direct unpack extracted every volume, a dead one read as
     borrowed, and verified each file against the archive checksums; the
@@ -21640,6 +21740,7 @@ SCENARIOS = {
     'deadvolumenoparcheck': scenario_deadvolumenoparcheck,
     'slowtwin': scenario_slowtwin,
     'failcont_twindeadlast': scenario_failcont_twindeadlast,
+    'failcont_repairprio': scenario_failcont_repairprio,
     'wholefileonly': scenario_wholefileonly,
     'wholefilewrongdonor': scenario_wholefilewrongdonor,
     'wholefilenofirst': scenario_wholefilenofirst,
@@ -22300,6 +22401,7 @@ SCENARIO_OPTIONS = {
     'deadvolumenoparcheck': PROD_OPTIONS + ['DownloadRate=1000'],
     'slowtwin': PROD_OPTIONS + ['DownloadRate=1500', 'DupeStreamTimeout=12', 'Server1.Connections=8'],
     'failcont_twindeadlast': PROD_OPTIONS + ['DownloadRate=1500', 'DupeStreamTimeout=12', 'Server1.Connections=8'],
+    'failcont_repairprio': PROD_OPTIONS + ['DupeStreamTimeout=20', 'Server1.Connections=1', 'LightConnections=0'],
     'persistdeadprimary': PROD_OPTIONS + ['DownloadRate=1500'],
     'persistrestart': PROD_OPTIONS + ['DownloadRate=1500'],
     'persistrestartdamaged': PROD_OPTIONS + ['DownloadRate=1500'],
@@ -22399,6 +22501,7 @@ SCENARIO_DELAY_PROXY = {'deletestoprestart': [(b'dsA/', 2.0)],
                         'directunpackparslow': [(b'druA/Show.par2?', _DRU_PAR_GATE)],
                         'directunpackparnames': [(b'dpnA/Show.par2?', _DPN_PAR_GATE),
                                                  (b'dpnA/Show.part08.rar?3=', _DPN_VOL_GATE)],
+                        'failcont_repairprio': [(b'RPR_P/Rel.part02.rar?4=', _RPR_GATE), (b'RPR_P/', 0.05), (b'RPR_K', 0.45), (b'RPR_D/', 0.10)],
                         'directunpackyencnames': [(b'dynA/Show.par2?', _DYN_PAR_GATE)] +
                                                  [(b'dynA/x9.part%02d.rar?' % i, _DYN_HEAD_GATE) for i in range(2, 10)],
                         'directunpackobfwait': [(b'dowA/Show.par2?', _DOW_PAR_GATE)],

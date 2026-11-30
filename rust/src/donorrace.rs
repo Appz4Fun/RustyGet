@@ -221,12 +221,13 @@ impl Race {
             if left.is_zero() || self.cancel.is_cancelled() {
                 break;
             }
+            let (work, priority) = ask_keys_work();
             let opts = nntp_rs::FetchOptions {
                 cancel: Some(self.cancel.clone()),
                 timeout: Some(left),
-                // repair reads: download slots, ahead of bulk downloads
-                work: nntp_rs::Work::Download,
-                priority: nntp_rs::Priority::Repair,
+                // repair probes: download slots at top priority ahead of kind probes and bulk (#823)
+                work,
+                priority,
                 ..Default::default()
             };
             let id = String::from_utf8_lossy(crate::cstr::until_nul(key)).into_owned();
@@ -501,4 +502,16 @@ mod tests {
         assert!(articles_over_holes(&[], &[], 400, &[(0, 10)], 4).is_empty());
         assert!(articles_over_holes(&sizes, &ids, 0, &[(0, 10)], 4).is_empty());
     }
+
+    #[test]
+    fn donor_race_probes_use_next_priority() {
+        assert_eq!(
+            ask_keys_work(),
+            (nntp_rs::Work::Download, nntp_rs::Priority::Next)
+        );
+    }
+}
+
+pub(crate) fn ask_keys_work() -> (nntp_rs::Work, nntp_rs::Priority) {
+    (nntp_rs::Work::Download, nntp_rs::Priority::Next)
 }

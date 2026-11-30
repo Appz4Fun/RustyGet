@@ -330,9 +330,9 @@ impl crate::articlefetcher::NntpHost for ProbeNntpHost {
     fn shared_work(&self) -> Option<(nntp_rs::Work, nntp_rs::Priority)> {
         // probe reads hold a probe read slot (light_pool::PROBE_READS), which
         // bounds how many run; each takes the next free download slot ahead of
-        // the downloads waiting, so probes keep their floor beside a
-        // saturating download (#719)
-        Some((nntp_rs::Work::Download, nntp_rs::Priority::Next))
+        // bulk downloads (#719) while yielding to writer-waiting Next and repair
+        // traffic (#823)
+        Some((nntp_rs::Work::Download, nntp_rs::Priority::Ahead))
     }
 
     fn detail(&self, msg: &[u8]) {
@@ -400,5 +400,14 @@ mod tests {
         assert!(!stat_slot_needed(false, false, true), "no fleet probed");
         assert!(!stat_slot_needed(true, true, true), "downloads held: the probe share as before");
         assert!(!stat_slot_needed(true, false, false), "downloads idle: the probe share as before");
+    }
+
+    #[test]
+    fn probe_host_uses_ahead_priority_without_starving_repair() {
+        use crate::articlefetcher::NntpHost;
+        assert_eq!(
+            PROBE_HOST.shared_work(),
+            Some((nntp_rs::Work::Download, nntp_rs::Priority::Ahead))
+        );
     }
 }

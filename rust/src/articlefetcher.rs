@@ -117,6 +117,12 @@ pub trait NntpHost: Send + Sync {
     fn light_host(&self) -> Option<&'static dyn NntpHost> {
         None
     }
+    /// The host for live repair's single-article light reads: takes light
+    /// reserve slots when free, and keeps `Priority::Next` if it must borrow
+    /// or wait when connections are scarce.
+    fn repair_light_host(&self) -> Option<&'static dyn NntpHost> {
+        None
+    }
     /// The daemon's hosts fetch through the shared nntp-rs pool
     /// (`crate::nntprs_pool`) as this kind of work and rank; `None` (test
     /// hosts): through [`Self::get_connection`] and the raw requests.
@@ -192,9 +198,13 @@ impl NntpHost for NativeNntpHost {
         Some(&LIGHT_HOST)
     }
 
+    fn repair_light_host(&self) -> Option<&'static dyn NntpHost> {
+        Some(&REPAIR_LIGHT_HOST)
+    }
+
     fn shared_work(&self) -> Option<(nntp_rs::Work, nntp_rs::Priority)> {
-        // repair and donor reads: download slots, ahead of bulk downloads
-        Some((nntp_rs::Work::Download, nntp_rs::Priority::Repair))
+        // live repair and donor reads: top priority ahead of fleet/kind probes and bulk (#823)
+        Some((nntp_rs::Work::Download, nntp_rs::Priority::Next))
     }
 
     fn release(&self, conn: ConnHandle, keep_connected: bool) {
@@ -359,6 +369,68 @@ impl NntpHost for LightNntpHost {
     }
     fn light_host(&self) -> Option<&'static dyn NntpHost> {
         Some(&LIGHT_HOST)
+    }
+
+    fn repair_light_host(&self) -> Option<&'static dyn NntpHost> {
+        Some(&REPAIR_LIGHT_HOST)
+    }
+    fn shared_work(&self) -> Option<(nntp_rs::Work, nntp_rs::Priority)> {
+        Some((nntp_rs::Work::Light, nntp_rs::Priority::Ahead))
+    }
+}
+
+/// [`LIGHT_HOST`] for live stream repair's single-article header/footer reads:
+/// uses the light reserve when available, while ranking at [`nntp_rs::Priority::Next`]
+/// ahead of `TwinCheck` and fleet probes (#823).
+pub struct RepairLightNntpHost;
+
+pub static REPAIR_LIGHT_HOST: RepairLightNntpHost = RepairLightNntpHost;
+
+impl NntpHost for RepairLightNntpHost {
+    fn status(&self) -> HostStatus {
+        LIGHT_HOST.status()
+    }
+    fn server(&self, index: usize) -> Option<ServerInfo> {
+        LIGHT_HOST.server(index)
+    }
+    fn get_connection(&self, level: i32, excluded: &[ServerHandle]) -> Option<ConnInfo> {
+        LIGHT_HOST.get_connection(level, excluded)
+    }
+    fn release(&self, conn: ConnHandle, keep_connected: bool) {
+        LIGHT_HOST.release(conn, keep_connected);
+    }
+    fn conn_server(&self, conn: ConnHandle) -> Option<ServerInfo> {
+        LIGHT_HOST.conn_server(conn)
+    }
+    fn connect(&self, conn: ConnHandle) -> bool {
+        LIGHT_HOST.connect(conn)
+    }
+    fn join_group(&self, conn: ConnHandle, group: &[u8]) -> Option<Vec<u8>> {
+        LIGHT_HOST.join_group(conn, group)
+    }
+    fn request(&self, conn: ConnHandle, cmd: &[u8]) -> Option<Vec<u8>> {
+        LIGHT_HOST.request(conn, cmd)
+    }
+    fn read(&self, conn: ConnHandle, buf: &mut [u8]) -> Option<usize> {
+        LIGHT_HOST.read(conn, buf)
+    }
+    fn disconnect(&self, conn: ConnHandle) {
+        LIGHT_HOST.disconnect(conn);
+    }
+    fn cancel(&self, conn: ConnHandle) {
+        LIGHT_HOST.cancel(conn);
+    }
+    fn set_io_timeout(&self, conn: ConnHandle, secs: i32) {
+        LIGHT_HOST.set_io_timeout(conn, secs);
+    }
+    fn detail(&self, msg: &[u8]) {
+        LIGHT_HOST.detail(msg);
+    }
+    fn light_host(&self) -> Option<&'static dyn NntpHost> {
+        Some(&LIGHT_HOST)
+    }
+    fn repair_light_host(&self) -> Option<&'static dyn NntpHost> {
+        Some(&REPAIR_LIGHT_HOST)
     }
     fn shared_work(&self) -> Option<(nntp_rs::Work, nntp_rs::Priority)> {
         Some((nntp_rs::Work::Light, nntp_rs::Priority::Next))
@@ -2864,5 +2936,22 @@ mod tests {
         assert!(second.success);
         assert_eq!(bad_bodies.load(Ordering::SeqCst), 1);
         assert_eq!(good_bodies.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn native_and_light_host_priorities() {
+        assert_eq!(
+            NativeNntpHost.shared_work(),
+            Some((nntp_rs::Work::Download, nntp_rs::Priority::Next))
+        );
+        assert_eq!(
+            LIGHT_HOST.shared_work(),
+            Some((nntp_rs::Work::Light, nntp_rs::Priority::Ahead))
+        );
+        assert_eq!(
+            REPAIR_LIGHT_HOST.shared_work(),
+            Some((nntp_rs::Work::Light, nntp_rs::Priority::Next))
+        );
+        assert!(NativeNntpHost.repair_light_host().is_some());
     }
 }

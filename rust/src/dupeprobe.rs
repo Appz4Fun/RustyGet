@@ -576,13 +576,9 @@ impl NzbgetRsDupeProbe {
             ..Default::default()
         };
         // a light RustyGet slot runs in nntp-rs's light reserve; otherwise the
-        // walk takes one of the server's download connections, ahead of the
-        // waiting downloads
-        let (work, priority) = if light {
-            (nntp_rs::Work::Light, nntp_rs::Priority::Next)
-        } else {
-            (nntp_rs::Work::Download, nntp_rs::Priority::Next)
-        };
+        // walk takes a download slot ahead of bulk downloads while yielding to
+        // writer-waiting Next and live repair traffic (#823)
+        let (work, priority) = probe_checkout_work(light);
         let opts = nntp_rs::FetchOptions { priority, ..opts };
         let mut co = match shared.pool.checkout(idx, work, &opts) {
             Ok(c) => c,
@@ -1730,5 +1726,25 @@ mod tests {
 
         assert!(!is_dead(0, 0, 0));
         assert!(!is_dead(0, 0, 6));
+    }
+
+    #[test]
+    fn dupeprobe_checkout_uses_ahead_priority() {
+        assert_eq!(
+            probe_checkout_work(true),
+            (nntp_rs::Work::Light, nntp_rs::Priority::Ahead)
+        );
+        assert_eq!(
+            probe_checkout_work(false),
+            (nntp_rs::Work::Download, nntp_rs::Priority::Ahead)
+        );
+    }
+}
+
+pub(crate) fn probe_checkout_work(light: bool) -> (nntp_rs::Work, nntp_rs::Priority) {
+    if light {
+        (nntp_rs::Work::Light, nntp_rs::Priority::Ahead)
+    } else {
+        (nntp_rs::Work::Download, nntp_rs::Priority::Ahead)
     }
 }

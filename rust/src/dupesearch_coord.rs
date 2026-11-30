@@ -1883,13 +1883,10 @@ fn pooled_donor_exchange(
     batch: &[DonorRequest],
 ) -> Result<Vec<DonorAnswer>, PooledExchangeError> {
     let timeout = Duration::from_secs(crate::fleetprobe::PROBE_IO_TIMEOUT_SEC.max(1) as u64);
-    // a light RustyGet slot runs in nntp-rs's light reserve; a probe or check
-    // slot of the main pool on a download slot, ahead of waiting downloads
-    let (work, priority) = if light {
-        (nntp_rs::Work::Light, nntp_rs::Priority::Next)
-    } else {
-        (nntp_rs::Work::Download, nntp_rs::Priority::Next)
-    };
+    // a light RustyGet slot runs in nntp-rs's light reserve; otherwise a probe
+    // or check takes a download slot ahead of bulk downloads while yielding to
+    // writer-waiting Next and live repair traffic (#823)
+    let (work, priority) = donor_exchange_work(light);
     let opts = nntp_rs::FetchOptions {
         timeout: Some(timeout),
         priority,
@@ -1944,11 +1941,17 @@ fn pooled_donor_exchange(
             }));
         }
     };
-    // the body checks below read on this connection but into the pool's shared
-    // bodies (body_shared), so a borrow that follows finds the body kept
+    // Release the checkout immediately after STATs so each follow-up BODY
+    // re-enters the ranked pool and yields to waiting urgent repair traffic (#823).
+    drop(co);
+    enum BodyCheckErr {
+        Busy,
+        Failed,
+    }
+    // the body checks below read into the pool's shared bodies (body_shared),
+    // so a borrow that follows finds the body kept
     for i in 0..batch.len() {
         if http_stopped() || donor_stopping() {
-            co.mark_broken();
             for j in i..batch.len() {
                 if batch[j].gate.is_some() && answers[j] == DonorAnswer::Present {
                     answers[j] = DonorAnswer::Error;
@@ -1965,7 +1968,7 @@ fn pooled_donor_exchange(
         if answers[i] != DonorAnswer::Present {
             continue;
         }
-        let res = gate.body_once_fallible(|| {
+        let res = gate.body_once_fallible(|| -> Result<DonorAnswer, BodyCheckErr> {
             let id = String::from_utf8_lossy(&crate::nntp::nntp_health_format_bracketed_id(
                 batch[i].message_id.as_bytes(),
             ))
@@ -1978,6 +1981,22 @@ fn pooled_donor_exchange(
             {
                 return Ok(DonorAnswer::BodyBad);
             }
+            if let Some(d) = shared.pool.cached(&id) {
+                return Ok(if d.format == nntp_rs::Format::Yenc && !d.data.is_empty() {
+                    DonorAnswer::Present
+                } else {
+                    DonorAnswer::BodyBad
+                });
+            }
+            if http_stopped() || donor_stopping() {
+                return Err(BodyCheckErr::Failed);
+            }
+            let mut body_co = match shared.pool.checkout(idx, work, &opts) {
+                Ok(c) => c,
+                Err(nntp_rs::Error::Timeout(_)) => return Err(BodyCheckErr::Busy),
+                Err(_) => return Err(BodyCheckErr::Failed),
+            };
+            body_co.set_io_timeout(timeout);
             let bad_epoch = crate::articlefetcher::bad_body_epoch();
             let attempts = crate::nntprs_pool::AttemptLog::default();
             let fopts = nntp_rs::FetchOptions {
@@ -1985,7 +2004,7 @@ fn pooled_donor_exchange(
                 pacer: Some(crate::articlefetcher::repair_pace()),
                 ..Default::default()
             };
-            let got = co.body_shared(&id, &fopts);
+            let got = body_co.body_shared(&id, &fopts);
             crate::articlefetcher::note_bad_bodies(
                 shared,
                 &attempts.take(),
@@ -2001,13 +2020,27 @@ fn pooled_donor_exchange(
                 }
                 Ok(_) | Err(nntp_rs::Error::Decode(_)) => Ok(DonorAnswer::BodyBad),
                 Err(nntp_rs::Error::NotFound) => Ok(DonorAnswer::BodyBad),
-                Err(_) => Err(()),
+                Err(_) => {
+                    body_co.mark_broken();
+                    Err(BodyCheckErr::Failed)
+                }
             }
         });
         match res {
             Ok(ans) => answers[i] = ans,
-            Err(()) => {
-                co.mark_broken();
+            Err(BodyCheckErr::Busy) => {
+                answers[i] = DonorAnswer::Unreached;
+                for j in (i + 1)..batch.len() {
+                    if batch[j].gate.is_some() && answers[j] == DonorAnswer::Present {
+                        answers[j] = DonorAnswer::Unreached;
+                    }
+                }
+                return Err(PooledExchangeError::Exchange(DonorExchangeError {
+                    answers,
+                    busy: true,
+                }));
+            }
+            Err(BodyCheckErr::Failed) => {
                 answers[i] = DonorAnswer::Error;
                 for j in (i + 1)..batch.len() {
                     if batch[j].gate.is_some() && answers[j] == DonorAnswer::Present {
@@ -10099,5 +10132,25 @@ mod locked_copy_tests {
         // set on the queued copy after intake
         assert!(!fleet_candidate_locked(true, false, true));
         assert!(!fleet_candidate_locked(false, false, false));
+    }
+
+    #[test]
+    fn donor_exchange_uses_ahead_priority() {
+        assert_eq!(
+            donor_exchange_work(true),
+            (nntp_rs::Work::Light, nntp_rs::Priority::Ahead)
+        );
+        assert_eq!(
+            donor_exchange_work(false),
+            (nntp_rs::Work::Download, nntp_rs::Priority::Ahead)
+        );
+    }
+}
+
+pub(crate) fn donor_exchange_work(light: bool) -> (nntp_rs::Work, nntp_rs::Priority) {
+    if light {
+        (nntp_rs::Work::Light, nntp_rs::Priority::Ahead)
+    } else {
+        (nntp_rs::Work::Download, nntp_rs::Priority::Ahead)
     }
 }

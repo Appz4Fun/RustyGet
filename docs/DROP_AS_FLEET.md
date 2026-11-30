@@ -1132,6 +1132,31 @@ par2 files, five servers answering a missing article after 3 s): the alt lends 2
 repair starts, 5 s before; the twin is neither cross-packed nor probed, the repack is never
 compared (farm runs `farm-val-a3fe108e`, before, and `farm-val-62242531`, after).
 
+### Repair and donor probes outrank fleet probes and bulk downloads (#823, 2026-11-30)
+
+When a provider has one connection, `nntp-rs` `Priority::Next` (0) beats `Repair` (1), `Ahead` (2) and
+`Bulk` (3), and `Work::Light` previously borrowed idle download slots even while `Next` or `Repair`
+requests were waiting. Fleet and kind probes (`fleetprobe::PROBE_HOST`, `dupeprobe::probe_checkout_work`,
+`dupesearch_coord::donor_exchange_work`, and `articlefetcher::LIGHT_HOST`) previously used
+`Priority::Next`, queueing repair traffic (`NativeNntpHost` and `donorrace::ask_keys`, both at
+`Priority::Repair`) behind concurrent kind probes.
+
+- Live repair reads (`articlefetcher::NativeNntpHost::shared_work`), live repair single-article light
+  header reads (`articlefetcher::REPAIR_LIGHT_HOST` at `(Work::Light, Priority::Next)`), and
+  donor race STATs (`donorrace::ask_keys_work`) now rank at `Priority::Next`.
+- Fleet and kind probes (`fleetprobe::PROBE_HOST`, `dupeprobe`, `dupesearch_coord`, `LIGHT_HOST`)
+  now use `Priority::Ahead` so they stay ahead of `Bulk` downloads without starving `Next` / repair,
+  and `pooled_donor_exchange` releases its connection between `stat_many` and each per-body check so
+  waiting urgent repair traffic can preempt between bodies.
+- `nntp-rs` (`28aa6b05`) yields `Work::Light` download-slot borrowing on saturated / 1-connection
+  servers while stricter `Next` / `Repair` waiters exist, arms `WaitTicket` for urgent `Work::Light`
+  (`Next` / `Repair`) callers, ranks `stat_staggered` / `stat_many` waiters via `WaitTicket`, and
+  aborts orphaned staggered STAT tasks on early hit or cancellation.
+
+Tests: Rust unit tests in `fleetprobe::tests`, `dupeprobe::tests`, `dupesearch_coord::tests`,
+`donorrace::tests`, and `articlefetcher::tests`; functional `failcont_repairprio` (`Server1.Connections=1`,
+`LightConnections=0`, 12 concurrent fleet probes: `max_wait <= 1.0 s`, `pp_work=0`).
+
 ## Done when (acceptance tests)
 
 | Done when | Test |

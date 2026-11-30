@@ -1226,9 +1226,9 @@ impl NzbgetRsStreamRepairCtrl {
             tls_enabled,
             debug_enabled,
             // single reads (archive headers and footers while the payload map
-            // is built, one article at a time) take light connections; the
-            // batch fetchers that borrow in bulk stay on the main pool
-            fetcher: ArticleFetcher::new(crate::light_pool::light(nntp_host)),
+            // is built, one article at a time) take light connections at Next
+            // priority; the batch fetchers that borrow in bulk stay on the main pool
+            fetcher: ArticleFetcher::new(nntp_host.repair_light_host().unwrap_or(nntp_host)),
             batch_fetcher: BatchFetcherPool::new(nntp_host),
             prefetch_plan: Mutex::new(std::collections::VecDeque::new()),
             timed_out: Arc::new(AtomicBool::new(false)),

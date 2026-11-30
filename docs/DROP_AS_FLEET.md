@@ -463,7 +463,10 @@ for copies grouped by name (a `dupes:` key, DupeMode SCORE, DupeCheck on):
   direct unpack does not read, or any archive without `DirectUnpack`) goes
   after the copies that end live within tiers 0 and 1 (before unverified
   ones), the first primary is a healthy verified copy with no
-  post-processing when there is one, and the audit line says `implies
+  post-processing when there is one, the fewest bytes first (in steps of a
+  tenth of the largest copy; soak r0071p led a stored copy with 10.7 MB of
+  holes over a twin with none, then repaired it with par2 after the
+  download), then the easiest to borrow into, and the audit line says `implies
   post-processing: <work>` for such a choice and `then <work>
   (post-processing)` for such an option. A known 7-Zip is known only when
   it is judged unrepairable (tier 3, ordered by its own keys), so for

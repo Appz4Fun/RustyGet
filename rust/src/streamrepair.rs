@@ -11570,7 +11570,7 @@ impl CrossPackRepairSession {
     /// (repair cost forecast): `Some(0)` its par2 covers its holes, `Some(n)` a failover
     /// fetching `n` bytes, `None` not known. A donor set's payload map expected to cost more
     /// than lending could save ([`crate::repaircost::map_savings`]) is not read, and a read
-    /// that runs past it stops (soak r0047: 17.4 MB of a duplicate's volume headers read to
+    /// that runs past it stops (soak r0047: 17.4 MB of an alt's volume headers read to
     /// lend 1.8 MB that par2 covered).
     pub fn set_map_alternative(&mut self, alternative: Option<i64>) {
         self.map_alternative = alternative;
@@ -12587,7 +12587,12 @@ impl CrossPackRepairSession {
                         let firsts: Vec<i64> = donor_set.members.iter().map(|&m| article(m, false)).collect();
                         let n = donor_set.members.len();
                         let alike = n >= 3 && donor_sources.posted_alike(&donor_set.members[..n - 1]);
-                        let last_of_last = donor_set.members.last().map_or(0, |&m| article(m, true));
+                        // (a last volume of one article: that article is its first, counted once)
+                        let last_of_last = donor_set
+                            .members
+                            .last()
+                            .filter(|&&m| donor_article_sizes.get(m as usize).is_some_and(|a| a.len() > 1))
+                            .map_or(0, |&m| article(m, true));
                         let estimate =
                             crate::repaircost::map_read_estimate(donor_set.format, alike, &firsts, last_of_last);
                         let stopped_at = memo_key.as_ref().and_then(remembered_costly_map);
@@ -23642,8 +23647,8 @@ mod dead_volume_fill_tests {
         fn emit_extractor_log(&mut self, _: i32, _: &str) {}
     }
 
-    /// Repair cost forecast (soak r0047: 17.4 MB of a duplicate's volume headers read to lend
-    /// 1.8 MB that par2 covered): while the download's par2 covers its holes, a duplicate whose
+    /// Repair cost forecast (soak r0047: 17.4 MB of an alt's volume headers read to lend
+    /// 1.8 MB that par2 covered): while the download's par2 covers its holes, an alt whose
     /// payload map is expected to cost more than that par2 recovery is not read at all, and the
     /// skip is logged once; with nothing known to fall back on (`None`) it is read as before.
     #[test]
@@ -23652,7 +23657,7 @@ mod dead_volume_fill_tests {
         let _ = std::fs::remove_dir_all(&root);
         let dl = root.join("dl");
         std::fs::create_dir_all(&dl).unwrap();
-        let data: Vec<u8> = (0..4_000_000u64).map(|i| (i.wrapping_mul(2654435761) >> 7) as u8).collect();
+        let data: Vec<u8> = (0..8_000_000u64).map(|i| (i.wrapping_mul(2654435761) >> 7) as u8).collect();
         let mut damaged = data.clone();
         damaged[50_000..50_768].fill(0);
         std::fs::write(dl.join("Movie.2160p.mkv"), &damaged).unwrap();
@@ -23665,15 +23670,15 @@ mod dead_volume_fill_tests {
             holes: vec![NzbgetRsByteRange { offset: 50_000, size: 768 }],
             all_articles_failed: false,
         }];
-        // the duplicate: a stored RAR5 set of ten volumes, one article each
-        let vols = rar5_set("Movie.2160p.mkv", &data, 400_000);
+        // the alt: a stored RAR5 set of ten volumes, two articles each
+        let vols = rar5_set("Movie.2160p.mkv", &data, 800_000);
         let names: Vec<Vec<u8>> = (0..vols.len()).map(|i| format!("alt.part{:02}.rar", i + 1).into_bytes()).collect();
         let name_refs: Vec<&[u8]> = names.iter().map(Vec::as_slice).collect();
         let sizes: Vec<i64> = vols.iter().map(|v| v.len() as i64).collect();
-        let articles: Vec<Vec<i32>> = vols.iter().map(|v| vec![v.len() as i32]).collect();
-        let first_volume = vols[0].len() as i64;
+        let articles: Vec<Vec<i32>> = vols.iter().map(|v| vec![(v.len() / 2) as i32, (v.len() - v.len() / 2) as i32]).collect();
+        let first_article = i64::from(articles[0][0]);
         assert!(
-            crate::repaircost::map_read_estimate(MemberFormat::Rar, true, &[first_volume; 10], first_volume)
+            crate::repaircost::map_read_estimate(MemberFormat::Rar, true, &[first_article; 10], first_article)
                 > crate::repaircost::map_savings(Some(0), 768).unwrap()
         );
         for (alternative, read) in [(Some(0), false), (None, true), (Some(50_000_000), true)] {
@@ -23693,7 +23698,7 @@ mod dead_volume_fill_tests {
                 .count();
             assert_eq!(skipped, usize::from(!read), "{alternative:?}: {:?}", env.messages);
         }
-        // remembered for the duplicate: not estimated or logged again for as much or less, read
+        // remembered for the alt: not estimated or logged again for as much or less, read
         // again once lending could save more (here a failover)
         let donor_id = 4_242_301;
         for (alternative, fetched, logged) in [(Some(0), false, true), (Some(0), false, false), (Some(50_000_000), true, false)] {

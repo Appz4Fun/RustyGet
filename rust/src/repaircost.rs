@@ -500,7 +500,8 @@ pub fn map_savings(alternative: Option<i64>, lendable: i64) -> Option<i64> {
 /// fetch, from what is known before any read: its format, whether its
 /// volumes are posted alike (`posted_alike`, from their article sizes), the
 /// first article of each volume (`firsts`) and the last article of the last
-/// one (`last_of_last`). Meant as a lower bound: a nested archive or a lost
+/// one (`last_of_last`, 0 when that volume is a single article: it is its
+/// first). Meant as a lower bound: a nested archive or a lost
 /// volume header costs more (the read itself is capped for those); a header
 /// article already cached (TwinCheck read it) costs nothing, which this does
 /// not see (a known limit):
@@ -546,8 +547,9 @@ pub const FAILING_BORROW_PERMILLE: i64 = 10_000;
 /// borrows so far ([`borrow_yield_permille`]) against what the failover
 /// fetches (`failover`). Not measured yet (under [`MEASURED_BORROW_MIN`]
 /// fetched), nothing missing or a failover of unknown size: false (finishing
-/// stays preferred). Sunk header reads raise the yield, so this leans to
-/// finishing: only a failover costing less than the rest at that yield wins.
+/// stays preferred). Sunk header reads raise the yield, which leans toward
+/// failing over; the failover being a whole copy keeps finishing preferred
+/// unless much is still missing.
 pub fn finishing_costs_more(fetched: i64, recovered: i64, unrecovered: i64, failover: i64) -> bool {
     if unrecovered <= 0 || failover <= 0 {
         return false;

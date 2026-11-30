@@ -8858,12 +8858,22 @@ pub unsafe fn fleet_append(
         // a copy that ends extracted and repaired as its download ends before one that needs
         // post-processing work (a par2 repair or an unpack after the download)
         let live: Vec<bool> = (0..candidates.len()).map(|i| verified[i] && costs[i].post.is_none()).collect();
+        // and among those the fewest bytes, in steps of a tenth of the largest copy, before
+        // ease (soak r0071p: a stored copy with 10.7 MB of holes to borrow led over a twin with
+        // none, then needed a par2 repair after the download; r0070p: a split with 4.8 MB of
+        // holes over whole copies)
+        let largest = cand_facts.iter().map(|f| f.size).max().unwrap_or(0);
+        let cheapest = |mask: &[bool]| -> Vec<bool> {
+            let bucket = |i: usize| crate::repaircost::cost_bucket(&costs[i], largest);
+            let low = (0..mask.len()).filter(|&i| mask[i]).map(bucket).min();
+            (0..mask.len()).map(|i| mask[i] && Some(bucket(i)) == low).collect()
+        };
         let rule = if live.iter().any(|&v| v) {
-            crate::dupesearch_nzb::lead_easiest_healthy(&mut ranked_idx, &live, ease);
-            "healthy, a verified path with no post-processing, easiest to borrow into"
+            crate::dupesearch_nzb::lead_easiest_healthy(&mut ranked_idx, &cheapest(&live), ease);
+            "healthy, a verified path with no post-processing, fewest bytes, easiest to borrow into"
         } else if verified.iter().any(|&v| v) {
-            crate::dupesearch_nzb::lead_easiest_healthy(&mut ranked_idx, &verified, ease);
-            "healthy, a verified path (every one needs post-processing), easiest to borrow into"
+            crate::dupesearch_nzb::lead_easiest_healthy(&mut ranked_idx, &cheapest(&verified), ease);
+            "healthy, a verified path (every one needs post-processing), fewest bytes, easiest to borrow into"
         } else {
             crate::dupesearch_nzb::lead_easiest_healthy(&mut ranked_idx, &healthy, ease);
             "no healthy copy has a verified path: healthy, easiest to borrow into"

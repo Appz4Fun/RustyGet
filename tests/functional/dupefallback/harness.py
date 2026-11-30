@@ -17951,7 +17951,7 @@ def scenario_mapcostskip(daemon, t):
     (LiveParRepair: a par2 repair after the download is post-processing
     work, which a live borrow beats whatever its bytes, so the bound holds
     only for a live one): a 4-volume stored rar set of movie.mkv whose
-    second volume loses one 300 KB article, with real par2 recovery that
+    third volume loses one 300 KB article, with real par2 recovery that
     covers it; an alt in history (marked dead, so only
     stream repair reads it) holds the same movie in 13 stored rar volumes
     not posted alike (their articles 100 KB and 200 KB in turn), so its map
@@ -17971,7 +17971,9 @@ def scenario_mapcostskip(daemon, t):
     names = ['Rel.part%02d.rar' % (i + 1) for i in range(len(vols))]
     for name, data in zip(names, vols):
         t.write_file(os.path.join('data', tag + 'A', name), data)
-    members = [('%sA/%s' % (tag, n), n, len(d), seg, {3} if i == 1 else set())
+    # (in the third volume: past half of the download, so the damage can be projected over
+    # it and par2 counts as covering it)
+    members = [('%sA/%s' % (tag, n), n, len(d), seg, {4} if i == 2 else set())
                for i, (n, d) in enumerate(zip(names, vols))]
     _sp.run(['par2', 'create', '-q', '-q', '-s65536', '-c12', '-n1', '-a', 'Rel', 'Rel.par2'] + names,
             cwd=work, check=True, capture_output=True)

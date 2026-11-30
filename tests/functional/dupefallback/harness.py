@@ -14959,6 +14959,100 @@ def scenario_nested7zdeadouter(daemon, t):
             and whole == 0, detail)
 
 
+def _nested_7z_dead_last(daemon, t, label, donor_kind):
+    """A 7z archive (Copy, 7-Zip's own LZMA-packed header) stored in RAR5 volumes lost its
+    whole last RAR volume, which holds the end of the movie and the archive's headers; a par2
+    index gives the volume's length, no recovery. The archive does not map until its headers
+    are back: a duplicate holding the same archive gives them, proven by the download's own
+    checksums, then the archive maps to the movie, the duplicate lends the rest of the dead
+    volume, the volume is rebuilt and the extraction completes. ``donor_kind``: 'split' (the
+    same archive cut into 7z volumes of another size), 'rar' (stored in RAR volumes of
+    another size) or 'othername' (an archive of the same length around the same movie under
+    another name: its headers fail the checksums, nothing is written or borrowed)."""
+    import subprocess as _sp
+    if not generators.HAVE_7Z or not generators.HAVE_RAR:
+        return (label, None, 'SKIP: 7z/rar not installed')
+    movie = _payload(9_000_000, 14340)
+    work = t.path('data', label + 'A')
+    os.makedirs(work, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix='n7l-') as workdir:
+        whole = generators._seven_zip_pack([('movie.mkv', movie)], workdir, 'out.7z', [], method='Copy')
+    t.write_file(os.path.join('data', label + 'A', 'Rel.inner.7z'), whole)
+    _sp.run([generators.RAR_PATH, 'a', '-m0', '-ma5', '-v1000k', '-idq', 'Rel.L.rar', 'Rel.inner.7z'],
+            cwd=work, check=True, capture_output=True)
+    os.remove(os.path.join(work, 'Rel.inner.7z'))
+    names = sorted(os.listdir(work))
+    vols = [open(os.path.join(work, n), 'rb').read() for n in names]
+    members = []
+    for i, (n, v) in enumerate(zip(names, vols)):
+        parts = (len(v) + 99_999) // 100_000
+        members.append((label + 'A/' + n, n, len(v), 100_000, set(range(1, parts + 1)) if i == len(vols) - 1 else set()))
+    par = generators.par2_index(list(zip(names, vols)))
+    t.write_file(os.path.join('data', label + 'A', 'Rel.L.par2'), par)
+    members.append((label + 'A/Rel.L.par2', 'Rel.L.par2', len(par), 100_000, set()))
+    dwork = t.path('data', label + 'B')
+    os.makedirs(dwork, exist_ok=True)
+    if donor_kind == 'split':
+        for i in range(0, len(whole), 1_700_000):
+            t.write_file(os.path.join('data', label + 'B', 'Other.7z.%03d' % (i // 1_700_000 + 1)),
+                         whole[i:i + 1_700_000])
+    else:
+        inner = whole
+        if donor_kind == 'othername':
+            with tempfile.TemporaryDirectory(prefix='n7o-') as workdir:
+                inner = generators._seven_zip_pack([('movie.mkw', movie)], workdir, 'out.7z', [], method='Copy')
+            assert len(inner) == len(whole)
+        t.write_file(os.path.join('data', label + 'B', 'Other.inner.7z'), inner)
+        _sp.run([generators.RAR_PATH, 'a', '-m0', '-ma5', '-v700k', '-idq', 'Other.rar', 'Other.inner.7z'],
+                cwd=dwork, check=True, capture_output=True)
+        os.remove(os.path.join(dwork, 'Other.inner.7z'))
+    bnames = sorted(os.listdir(dwork))
+    bmembers = [('%sB/%s' % (label, n), n, os.path.getsize(os.path.join(dwork, n)), 100_000, set())
+                for n in bnames]
+    api = daemon.wait_ready()
+    # (labelled as TwinCheck labels an alt holding the same video, as in deadlastvolume: a
+    # dead last volume takes the set below critical health, and an unlabelled duplicate
+    # would be downloaded whole)
+    daemon.append(api, 'Rel' + label, build_multi_nzb(members), True, label + '-key', 100)
+    _ds_append(api, 'SameArchive', build_multi_nzb(bmembers), label + '-key', 90, paused=False,
+               params=[{'Name': k, 'Value': v} for k, v in
+                       [('DupeCopyKind', 'borrowable'), ('DupeVideo', 'same'), ('DupeKind', 'alt')]])
+    daemon.wait_history(api, 'SameArchive', timeout=60)
+    api.editqueue('GroupResume', 0, '', [g['NZBID'] for g in api.listgroups() if g['NZBName'] == 'Rel' + label])
+    h = daemon.wait_history(api, 'Rel' + label, timeout=400)
+    ok = _verify_output(t, movie, '.mkv', dirs=(('main', 'dst'), ('main', 'inter')))
+    waiting = _grep_log(t, 'its headers may lie in a dead volume')
+    borrowed = _grep_log(t, 'end header of Rel.L.part01.rar borrowed from duplicate SameArchive')
+    rebuilt = _grep_log(t, 'Dead volumes in Rel.L.part01.rar: borrowing 1 volume(s)')
+    lent = _grep_log(t, 'from duplicate SameArchive (cross-packing)')
+    whole_dl = _grep_log(t, 'Failing over ')
+    detail = 'status=%s mkv_identical=%s vols=%d waiting=%d header_borrowed=%d rebuilt=%d lent=%d failovers=%d' % (
+        h['Status'], ok, len(vols), waiting, borrowed, rebuilt, lent, whole_dl)
+    if donor_kind == 'othername':
+        # (the release's end is not asserted: a failover to that alt, downloaded whole, may still
+        # complete it)
+        return (label, waiting >= 1 and borrowed == 0 and rebuilt == 0, detail)
+    return (label, ok and h['Status'].startswith('SUCCESS') and waiting >= 1 and borrowed == 1
+            and rebuilt >= 1 and lent >= 1 and whole_dl == 0, detail)
+
+
+def scenario_nested7zdeadlast(daemon, t):
+    """Soak c11 follow-up: a dead last RAR volume holding the stored 7z's headers; the same
+    7z posted again as 7z volumes of another size gives them back and lends the rest."""
+    return _nested_7z_dead_last(daemon, t, 'nested7zdeadlast', 'split')
+
+
+def scenario_nested7zdeadlastrar(daemon, t):
+    """As nested7zdeadlast, the same 7z stored in RAR volumes of another size."""
+    return _nested_7z_dead_last(daemon, t, 'nested7zdeadlastrar', 'rar')
+
+
+def scenario_nested7zdeadlastother(daemon, t):
+    """As nested7zdeadlastrar, but the duplicate's 7z (same length) stores the movie under
+    another name: its headers fail the download's checksums and are not written."""
+    return _nested_7z_dead_last(daemon, t, 'nested7zdeadlastother', 'othername')
+
+
 def _split_dead_piece(daemon, t, label):
     import subprocess as _sp
     if not generators.HAVE_RAR:
@@ -18998,6 +19092,9 @@ SCENARIOS = {
     'headlessdonorfirst': scenario_headlessdonorfirst,
     'splitdeadpiece': scenario_splitdeadpiece,
     'nested7zdeadouter': scenario_nested7zdeadouter,
+    'nested7zdeadlast': scenario_nested7zdeadlast,
+    'nested7zdeadlastrar': scenario_nested7zdeadlastrar,
+    'nested7zdeadlastother': scenario_nested7zdeadlastother,
     'splitdeadpiecelive': scenario_splitdeadpiecelive,
     'split7zdeadvolume': scenario_split7zdeadvolume,
     'lost7zendnested': scenario_lost7zendnested,
@@ -19954,6 +20051,9 @@ SCENARIO_OPTIONS = {
     'deadvolumenestednopar': PROD_OPTIONS + ['DownloadRate=4000'],
     'deadvolumeencrypted': PROD_OPTIONS + ['DownloadRate=4000'],
     'nested7zdeadouter': PROD_OPTIONS + ['DownloadRate=4000'],
+    'nested7zdeadlast': PROD_OPTIONS + ['DownloadRate=4000'],
+    'nested7zdeadlastrar': PROD_OPTIONS + ['DownloadRate=4000'],
+    'nested7zdeadlastother': PROD_OPTIONS + ['DownloadRate=4000'],
     'failcont_twin25': PROD_OPTIONS + ['DownloadRate=4000'],
     'failcont_twin50': PROD_OPTIONS + ['DownloadRate=4000'],
     'failcont_twin90': PROD_OPTIONS + ['DownloadRate=4000'],

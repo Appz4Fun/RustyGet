@@ -2703,12 +2703,14 @@ struct DirectUnpackFeed {
     expected_volumes: u64,
 }
 
-impl crate::progressive_unpack::VolumeFeed for DirectUnpackFeed {
-    fn writes(&self) -> u64 {
-        crate::livewrite::nzb_write_count(self.nzb_id)
-    }
-
-    fn volume(&mut self, path: &std::path::Path) -> crate::progressive_unpack::VolumeView {
+impl DirectUnpackFeed {
+    /// [`VolumeFeed::volume`](crate::progressive_unpack::VolumeFeed::volume), with `on_disk`
+    /// asking whether the volume's file is in place (a test stands in for the disk).
+    fn volume_on_disk(
+        &self,
+        path: &std::path::Path,
+        on_disk: &mut dyn FnMut(&std::path::Path) -> bool,
+    ) -> crate::progressive_unpack::VolumeView {
         use crate::progressive_unpack::VolumeView;
         #[cfg(unix)]
         let full = {
@@ -2726,19 +2728,32 @@ impl crate::progressive_unpack::VolumeFeed for DirectUnpackFeed {
         {
             return VolumeView::Missing;
         }
+        // Whether nothing more can bring this volume, asked before the disk is looked at: the
+        // download moves a finished file into place before it ends, so a volume absent after
+        // the end was seen is really missing. Asked after, the last file could complete and
+        // the download end between the two looks, and a volume on disk was called missing
+        // (liveparsplitborrow soak 2026-11-30: "piece movie.mkv.006 of movie.mkv is missing"
+        // the moment the collection was downloaded, then a post-processing join).
+        // With dead files still on hold this volume may be one of them, borrowed later.
+        let nothing_more = direct_unpack_abandoned(self.nzb_id)
+            || (direct_unpack_download_finished(self.nzb_id) && !direct_unpack_has_holds(self.nzb_id));
         match direct_unpack_hole_view(&full) {
             Some(holes) if !holes.is_empty() => VolumeView::Ready { holes },
             Some(_) => VolumeView::NotYet,
-            None if path.is_file() => VolumeView::Ready { holes: Vec::new() },
-            // With dead files still on hold this volume may be one of them, borrowed later.
-            None if direct_unpack_abandoned(self.nzb_id)
-                || (direct_unpack_download_finished(self.nzb_id)
-                    && !direct_unpack_has_holds(self.nzb_id)) =>
-            {
-                VolumeView::Missing
-            }
+            None if on_disk(path) => VolumeView::Ready { holes: Vec::new() },
+            None if nothing_more => VolumeView::Missing,
             None => VolumeView::NotYet,
         }
+    }
+}
+
+impl crate::progressive_unpack::VolumeFeed for DirectUnpackFeed {
+    fn writes(&self) -> u64 {
+        crate::livewrite::nzb_write_count(self.nzb_id)
+    }
+
+    fn volume(&mut self, path: &std::path::Path) -> crate::progressive_unpack::VolumeView {
+        self.volume_on_disk(path, &mut |p| p.is_file())
     }
 
     fn expected_volumes(&self) -> u64 {
@@ -7350,6 +7365,26 @@ mod live_hold_tests {
         assert!(!super::direct_unpack_has_holds(id));
         super::direct_unpack_forget_holds(id);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_volume_finished_as_the_download_ends_is_not_called_missing() {
+        use crate::progressive_unpack::VolumeView;
+        let id = 917_312;
+        let vol = std::path::Path::new("/dl/movie.mkv.006");
+        let feed = super::DirectUnpackFeed { nzb_id: id, expected_volumes: 0 };
+        // The disk is looked at while the last file is still being written; before the next
+        // look its file is moved into place and the download ends (liveparsplitborrow soak
+        // 2026-11-30). Not on disk yet is not missing: the next look finds it.
+        let view = feed.volume_on_disk(vol, &mut |_| {
+            super::direct_unpack_mark_downloaded(id);
+            false
+        });
+        assert!(matches!(view, VolumeView::NotYet));
+        assert!(matches!(feed.volume_on_disk(vol, &mut |_| true), VolumeView::Ready { ref holes } if holes.is_empty()));
+        // Absent once the end was seen: really missing.
+        assert!(matches!(feed.volume_on_disk(vol, &mut |_| false), VolumeView::Missing));
+        super::direct_unpack_forget_holds(id);
     }
 
     #[test]

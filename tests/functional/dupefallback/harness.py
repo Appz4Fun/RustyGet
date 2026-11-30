@@ -10713,6 +10713,25 @@ def _no_post_par(t, name):
     return max(0, requested - skipped), verifying, repairing, live
 
 
+def _edge_holes_read_past(t, volumes):
+    """(skipped, patched) for the liveedgehole scenarios: the holes in <volumes> read past while
+    the set extracted, and patched from the repaired volumes. The persistent extraction (Linux)
+    notes each hole as it meets it ("movie.mkv has a hole at"); when the repair lands before the
+    extraction has finished (the extraction still behind the download on a loaded host) it
+    patches every one of them inline ("patched movie.mkv from repaired <volume> while
+    extracting", then "every hole was patched while extracting") instead of reporting them at
+    the end ("extracted past damage") and refilling them afterwards ("repaired movie.mkv from
+    the repaired volumes"). Either way each hole was read past and patched (farm-val
+    434f4a54-1796036874dzsr: the inline order failed the scenario on skipped=0 patched=0)."""
+    skipped = (_grep_log(t, 'extracted past damage in movie.mkv') +
+               _grep_log(t, 'Unrar: movie.mkv has a hole at'))
+    inline = (all(_grep_log(t, 'Unrar: patched movie.mkv from repaired %s while extracting' % v) >= 1
+                  for v in volumes)
+              and _grep_log(t, 'every hole was patched while extracting') >= 1)
+    patched = _grep_log(t, 'repaired movie.mkv from the repaired volumes') + (1 if inline else 0)
+    return skipped, patched
+
+
 def scenario_liveedgehole(daemon, t, live=False):
     """A stored rar set (no duplicate; par2 recovery only) loses an article 20 KB into
     its second volume, inside member data but within the 64 KiB that used to count as
@@ -10740,8 +10759,7 @@ def scenario_liveedgehole(daemon, t, live=False):
     h = daemon.wait_history(api, 'RelLEH', timeout=300)
     clock.close()
     ok = _verify_output(t, movie, '.mkv', dirs=(('main', 'dst'), ('main', 'inter')))
-    skipped = _grep_log(t, 'extracted past damage in movie.mkv')
-    patched = _grep_log(t, 'repaired movie.mkv from the repaired volumes')
+    skipped, patched = _edge_holes_read_past(t, ('Rel.part02.rar', 'Rel.part03.rar'))
     paused = _grep_log(t, 'Pausing direct unpack at')
     went_on = _before_download_end(clock, 'RelLEH', past)
     if live:
@@ -10795,8 +10813,7 @@ def scenario_liveedgehole5(daemon, t, live=False):
     clock.close()
     ok = _verify_output(t, movie, '.mkv', dirs=(('main', 'dst'), ('main', 'inter')))
     rebuilt = _grep_log(t, 'Rebuilt the end of Rel.part03.rar')
-    skipped = _grep_log(t, 'extracted past damage in movie.mkv')
-    patched = _grep_log(t, 'repaired movie.mkv from the repaired volumes')
+    skipped, patched = _edge_holes_read_past(t, ('Rel.part03.rar',))
     # (the volume is held while its tail is rebuilt, a moment after it finishes)
     went_on = _before_download_end(clock, 'RelLE5', past)
     if live:

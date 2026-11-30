@@ -18875,6 +18875,50 @@ def scenario_garbageconfig(daemon, t):
     return ('garbageconfig', not problems, ' '.join(problems))
 
 
+# Post-processing work (RustyGet's goal is none: live extraction and live repair run the whole
+# download). Messages only post-processing's par, unpack and repair stages print.
+_PP_PAR_WORK = ('Checking pars for ', 'Live PAR does not cover ', 'Performing full par-check for ',
+                'Requesting par-check/repair for ', 'recovering from duplicates before par-check',
+                'Performing dupe par-scan for ', 'Performing extra par-scan for ')
+_PP_UNPACK_WORK = ('unpacking all files again', 'unpacking them again', 'Not resuming direct unpack for ',
+                   'Keeping what direct unpack extracted of ', 'joining it again')
+
+
+def _pp_work(t):
+    """Post-processing par, unpack, join and repair work in the daemon log, as
+    {what: count}: empty when the download did everything live. Post-processing's own
+    extraction or join is what its unpack stage ("INFO Unpacking <name>") prints on its
+    thread; direct unpack runs on another thread."""
+    try:
+        lines = t.read_file('nzbget.log').decode(errors='replace').splitlines()
+    except Exception:
+        return {'no log': 1}
+    work = {}
+    pp_unpack_threads = set()
+    for line in lines:
+        # a debug build writes date, pid, thread, kind, message; a release build date, kind,
+        # message (no thread: any extraction after "Unpacking <name>" then counts)
+        parts = line.split('\t', 4)
+        if len(parts) < 3:
+            continue
+        kind, msg = parts[-2], parts[-1]
+        tid = parts[2] if len(parts) == 5 else ''
+        if kind == 'INFO' and msg.startswith('Unpacking ') and not msg.startswith('Unpacking into'):
+            pp_unpack_threads.add(tid)
+            continue
+        if tid in pp_unpack_threads and (msg.startswith('Unpack for ') or msg.startswith('Nothing to unpack for ')):
+            # the unpack stage ended: a later thread with this (reused) id is not it
+            pp_unpack_threads.discard(tid)
+            continue
+        found = [n.strip() for n in _PP_PAR_WORK + _PP_UNPACK_WORK if n in msg]
+        if tid in pp_unpack_threads and ('Unrar: Extracting' in msg or '7-Zip: Extracting' in msg
+                                         or 'Joining splitted file' in msg):
+            found.append('post-processing ' + msg.split(':', 1)[0].lower() + ' work')
+        for what in found:
+            work[what] = work.get(what, 0) + 1
+    return work
+
+
 def _grep_log(t, needle):
     try:
         return t.read_file('nzbget.log').decode(errors='replace').count(needle)
@@ -22056,6 +22100,13 @@ SCENARIOS = {
     'failoverlive': scenario_failoverlive,
 }
 
+# Scenarios whose download must leave post-processing nothing to par-check, repair, join or
+# extract (see _pp_work): a pass with post-processing work is a miss.
+ZERO_PP_SCENARIOS = {
+    'headlessdonorfirst', 'split7zdeadvolume', 'lost7zendnested', 'lost7zendsplit', 'lost7zendmhe',
+    'jointwosets', 'forecastwholefirst',
+}
+
 EXPECTED_HISTORY_STATUS = {
     'complementary': 'SUCCESS/HEALTH', 'cutover': 'SUCCESS/HEALTH',
     'leadswitch': 'SUCCESS/HEALTH', 'cutovertruth': 'SUCCESS/HEALTH',
@@ -22172,7 +22223,7 @@ SCENARIO_OPTIONS = {
                                    'DupeHealthMax=200'],
     # every article sampled: the split's one lost article is seen (79/80, healthy)
     'forecastwholefirst': ['HealthCheck=dupe', 'DupeArticleFallback=article', 'DupeHealthMin=200',
-                           'DupeHealthMax=200', 'ParCheck=auto', 'Unpack=yes'],
+                           'DupeHealthMax=200', 'ParCheck=auto', 'Unpack=yes', 'DirectUnpack=yes'],
     'fleetunrepairablelead': ['HealthCheck=dupe', 'DupeArticleFallback=article', 'DupeHealthMin=200',
                               'DupeHealthMax=200'],
     'fleetprimaryfirst': ['HealthCheck=dupe', 'DupeArticleFallback=article'],
@@ -22249,13 +22300,13 @@ SCENARIO_OPTIONS = {
     'streammaxrun': ['DupeArticleFallback=stream', 'ParCheck=auto', 'DupeStreamTimeout=8'],
     'streamstarved': ['DupeArticleFallback=stream', 'ParCheck=auto', 'DupeStreamTimeout=5', 'Server1.Connections=2'],
     'streamtimeout': ['DupeArticleFallback=stream', 'ParCheck=auto', 'DupeStreamTimeout=5'],
-    'headlessdonorfirst': ['DupeArticleFallback=stream', 'ParCheck=auto', 'DupeStreamTimeout=10', 'Unpack=yes'],
+    'headlessdonorfirst': ['DupeArticleFallback=stream', 'ParCheck=auto', 'DupeStreamTimeout=10', 'Unpack=yes', 'DirectUnpack=yes'],
     'splitdeadpiece': ['DupeArticleFallback=stream', 'ParCheck=auto', 'Unpack=yes'],
-    'split7zdeadvolume': ['DupeArticleFallback=stream', 'ParCheck=auto', 'Unpack=yes'],
-    'lost7zendnested': ['DupeArticleFallback=stream', 'ParCheck=auto', 'Unpack=yes'],
-    'lost7zendsplit': ['DupeArticleFallback=stream', 'ParCheck=auto', 'Unpack=yes'],
+    'split7zdeadvolume': ['DupeArticleFallback=stream', 'ParCheck=auto', 'Unpack=yes', 'DirectUnpack=yes'],
+    'lost7zendnested': ['DupeArticleFallback=stream', 'ParCheck=auto', 'Unpack=yes', 'DirectUnpack=yes'],
+    'lost7zendsplit': ['DupeArticleFallback=stream', 'ParCheck=auto', 'Unpack=yes', 'DirectUnpack=yes'],
     'lost7zendother': ['DupeArticleFallback=stream', 'ParCheck=auto', 'Unpack=yes'],
-    'lost7zendmhe': ['DupeArticleFallback=stream', 'ParCheck=auto', 'Unpack=yes'],
+    'lost7zendmhe': ['DupeArticleFallback=stream', 'ParCheck=auto', 'Unpack=yes', 'DirectUnpack=yes'],
     'lost7zendmhewrong': ['DupeArticleFallback=stream', 'ParCheck=auto', 'Unpack=yes'],
     'splitdeadpiecelive': ['DupeArticleFallback=stream', 'ParCheck=auto', 'Unpack=yes', 'DirectUnpack=yes',
                            'DownloadRate=8000'],
@@ -22430,7 +22481,7 @@ SCENARIO_OPTIONS = {
     'fleetcopy': ['DupeArticleFallback=no', 'HealthCheck=dupe'],
     'fleetmostlydead': ['DupeArticleFallback=no', 'HealthCheck=dupe'],
     'fleetpaused': ['DupeArticleFallback=no', 'HealthCheck=dupe'],
-    'jointwosets': ['Unpack=yes', UNRAR_CMD, SEVENZIP_CMD],
+    'jointwosets': ['Unpack=yes', UNRAR_CMD, SEVENZIP_CMD, 'DirectUnpack=yes'],
     'joinequalpieces': ['Unpack=yes', UNRAR_CMD, SEVENZIP_CMD, 'ParCheck=force'],
     'parscanpercent': ['ParCheck=force', 'ParScan=full'],
     'retentionnodate': ['Server1.Retention=30', 'ArticleRetries=0'],
@@ -23037,6 +23088,11 @@ def main():
                 target.forward_rpc(rpc)
             time.sleep(2)
             sc_name, passed, detail = SCENARIOS[name](daemon, target)
+            if passed and name in ZERO_PP_SCENARIOS:
+                pp = _pp_work(target)
+                if pp:
+                    passed = False
+                    detail += ' pp_work=%s' % sorted(pp.items())
             expected_status = EXPECTED_HISTORY_STATUS.get(name)
             if passed is not None and expected_status and \
                     ('status=%s' % expected_status) not in detail:

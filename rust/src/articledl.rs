@@ -2184,7 +2184,9 @@ impl RsArticleWriter {
         let Some(ref mut f) = self.out_file else {
             return false;
         };
-        let ok = f.write_bytes(buf) > 0;
+        // Every byte or a failure: a short write (a disk filling up) left part of the
+        // article out of the file, which must never count as written.
+        let ok = f.write_bytes(buf) == buf.len() as i64;
         if let Some(tee) = self.live_tee.as_mut() {
             if ok && !raw_article {
                 tee.push(buf);
@@ -2211,10 +2213,19 @@ impl RsArticleWriter {
         ok
     }
 
-    fn finish(&mut self, host: &DlHost<'_>, success: bool) {
+    /// Ends the article's writing. False when its last buffered bytes could not be written
+    /// (a full disk): the article is then not in the file, and is finished as a failed one.
+    fn finish(&mut self, host: &DlHost<'_>, success: bool) -> bool {
         // Flushed here (not on drop) so a failed last write is known: such an article is never
-        // reported to live extraction as written.
+        // reported to live extraction as written, nor counted as downloaded.
         let flushed = self.out_file.take().is_none_or(|mut f| f.flush_buf());
+        if success && !flushed {
+            host.log_nzb(
+                MK_ERROR,
+                &join_c_slices(&[b"Could not write the end of an article to ", &self.output_filename]),
+            );
+        }
+        let success = success && flushed;
 
         // Snapshots copy strings out of the queue; hold its lock so a concurrent
         // edit (for example a new dupe key) cannot free them mid-copy.
@@ -2263,7 +2274,7 @@ impl RsArticleWriter {
                 crate::parchecker::presession_drop(nzb.id, fsnap.id, &[offset]);
             }
             self.drop_cached();
-            return;
+            return flushed;
         }
         if let Some((nzb_id, file_id, size, bytes)) =
             recovery_tee.filter(|_| !has_cached && !skip_disk_write)
@@ -2309,11 +2320,11 @@ impl RsArticleWriter {
         if has_cached {
             let Some(context) = self.write_context.as_ref() else {
                 self.drop_cached();
-                return;
+                return flushed;
             };
             let Ok(_permit) = context.permit() else {
                 self.drop_cached();
-                return;
+                return flushed;
             };
             if self.article_ptr > 0 && self.article_ptr != self.cached_cap {
                 let (np, nc) = cache_realloc(self.cached_ptr, self.cached_cap, self.article_ptr);
@@ -2351,6 +2362,7 @@ impl RsArticleWriter {
                 std::ptr::null_mut(),
             );
         }
+        flushed
     }
 
     fn report_completion_status(
@@ -4312,8 +4324,10 @@ impl NzbgetRsArticleDownloader {
             self.free_connection(host, &mut w.downloaded_size, true);
             status = self.decode_check(w, host, raw_article, crc_check);
         }
-        if w.writing_started {
-            w.writer.finish(host, status == AD_FINISHED);
+        if w.writing_started && !w.writer.finish(host, status == AD_FINISHED) && status == AD_FINISHED {
+            // its last bytes are not in the file: a local write error, as a failed write
+            w.local_write_error = true;
+            status = AD_FATAL_ERROR;
         }
         if status == AD_FINISHED {
             host.log(
@@ -4659,7 +4673,7 @@ impl NzbgetRsArticleDownloader {
                 );
             }
             let written = self.write_decoded_from(w, host, &d, raw_article, skip_disk_write);
-            let status = if written {
+            let mut status = if written {
                 self.decode_check_from(w, host, &d, raw_article, crc_check)
             } else {
                 let (wst, crej) = article_dl_classify_write_failure(
@@ -4676,8 +4690,10 @@ impl NzbgetRsArticleDownloader {
                     self.count_server_article(w, srv.id, i32::from(ok), i32::from(!ok));
                 }
             }
-            if w.writing_started {
-                w.writer.finish(host, status == AD_FINISHED);
+            if w.writing_started && !w.writer.finish(host, status == AD_FINISHED) && status == AD_FINISHED {
+                // its last bytes are not in the file: a local write error, as a failed write
+                w.local_write_error = true;
+                status = AD_FATAL_ERROR;
             }
             if status == AD_FINISHED {
                 host.log(
@@ -5662,6 +5678,26 @@ impl NzbgetRsArticleDownloader {
                 AD_RETRY,
                 AD_FATAL_ERROR,
             );
+            if status == AD_FATAL_ERROR && w.local_write_error {
+                // The server's article was whole; only writing it failed (a full disk): it is
+                // downloaded again, never counted as a hole, until that happened too often.
+                let (nzb_id, file_id, part) = host.qh.with_locked_queue(|_| {
+                    let f = host.qh.file_snap(host.file_ptr);
+                    let nzb_id = if f.nzb_ptr.is_some() { host.qh.nzb_snap(f.nzb_ptr, false).id } else { 0 };
+                    (nzb_id, f.id, host.qh.article_snap(host.article_ptr).part_number)
+                });
+                if crate::queuecoord::local_write_refetch(nzb_id, file_id, part) {
+                    host.log(
+                        MK_WARNING,
+                        &join_c_slices(&[
+                            b"Could not write ",
+                            &self.info_name,
+                            b" to disk; it is downloaded again",
+                        ]),
+                    );
+                    status = AD_RETRY;
+                }
+            }
             if st_final {
                 host.log(
                     MK_DETAIL,

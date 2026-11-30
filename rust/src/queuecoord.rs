@@ -1415,6 +1415,27 @@ static LOST_REFETCHES: std::sync::Mutex<Option<std::collections::HashMap<(i32, i
     std::sync::Mutex::new(None);
 const LOST_REFETCH_TRACKED: usize = 65536;
 
+/// Article `part` of file `file_id` (download `nzb_id`) came whole from its server but could not
+/// be written into its file (a full disk; DirectWrite, no cache): true while it may be fetched
+/// again, counted with the cache's lost articles ([`MAX_LOST_REFETCHES`] times at most, so a
+/// disk that fails every write never downloads it forever); false once it counts as failed.
+pub(crate) fn local_write_refetch(nzb_id: i32, file_id: i32, part: i32) -> bool {
+    let mut g = LOST_REFETCHES.lock().unwrap_or_else(|e| e.into_inner());
+    let map = g.get_or_insert_with(Default::default);
+    if map.len() >= LOST_REFETCH_TRACKED {
+        map.clear();
+    }
+    let key = (nzb_id, file_id, part);
+    let n = map.entry(key).or_insert(0);
+    if *n < MAX_LOST_REFETCHES {
+        *n += 1;
+        true
+    } else {
+        map.remove(&key);
+        false
+    }
+}
+
 /// Articles of file `file_id` that the cache flush counted as finished but could not write
 /// (a full disk, an I/O error; `article_ptrs`): their bytes are gone, so each goes back to
 /// the queue to be downloaded again, or, when that is no longer possible, counts as failed.
@@ -9942,6 +9963,19 @@ mod tests {
         assert_eq!(lost_article_fate(10, 10, 0, true), LostArticle::Fail, "completion is decided");
         assert_eq!(lost_article_fate(5, 10, MAX_LOST_REFETCHES, true), LostArticle::Fail);
         assert_eq!(lost_article_fate(5, 10, 0, false), LostArticle::Fail, "deleted or cut over");
+    }
+
+    #[test]
+    fn an_article_that_could_not_be_written_is_fetched_again_a_bounded_number_of_times() {
+        use super::{local_write_refetch, MAX_LOST_REFETCHES};
+        // ids no other test uses
+        let (nzb, file, part) = (-7_001, -7_002, 3);
+        for _ in 0..MAX_LOST_REFETCHES {
+            assert!(local_write_refetch(nzb, file, part));
+        }
+        assert!(!local_write_refetch(nzb, file, part), "failed once lost too often");
+        assert!(local_write_refetch(nzb, file, part), "counted afresh after it failed");
+        assert!(local_write_refetch(nzb, file, part + 1), "per article");
     }
 
     #[test]

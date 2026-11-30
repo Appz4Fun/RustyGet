@@ -403,3 +403,23 @@ fn transient_failures_stand_only_over_time() {
     assert!(!transient_gave_up_at(id, &key, t0 + TRANSIENT_SPAN * 2));
     forget(id);
 }
+
+/// A member that records a BLAKE2sp only gives no CRC32 check: no verdict (the zipfast bump
+/// made such a check, whose CRC32 `matches` is never true), never "the video differs".
+#[test]
+fn member_crc_gives_no_verdict_for_a_blake2sp_only_member() {
+    use crate::rebuildproof::tests::rar5_volumes;
+    let data = b"the same video, recorded otherwise".to_vec();
+    let check = |vols: Vec<Vec<u8>>| {
+        let refs: Vec<&[u8]> = vols.iter().map(Vec::as_slice).collect();
+        let map = zipfast::map::MemberMap::from_memory(&refs, "v.part1.rar", None).unwrap();
+        crc32_check(map.member_check_by_size(data.len() as u64, None))
+    };
+    let crc = crc32fast::hash(&data);
+    let with_crc = check(rar5_volumes(&data, 10, true, None)).unwrap();
+    assert!(with_crc.matches(crc) && !with_crc.matches(crc ^ 1));
+    let both = check(rar5_volumes(&data, 10, true, Some([7; 32]))).unwrap();
+    assert!(both.matches(crc));
+    let err = check(rar5_volumes(&data, 10, false, Some([7; 32]))).unwrap_err();
+    assert_eq!(err, "its member records no CRC32 to prove the decoded output");
+}

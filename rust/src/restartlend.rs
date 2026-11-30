@@ -1009,10 +1009,24 @@ fn build_map(backup: &mut Backup<'_>, reads: &Reads) -> Result<MemberMap, String
 /// completed from other bytes (flip-continue: the download's own output to its frontier, the
 /// rest lent by range). A RAR5 AES member's CRC32 is keyed with the hash key derived from the
 /// password its nzb carries; `matches` takes the plain CRC32 of the output either way.
+///
+/// A member that records a BLAKE2sp only (RAR5 `-htb`) gives no CRC32 check: `Err`, no verdict,
+/// rather than a check whose `matches` is never true and would call the video different.
 pub fn member_crc(backup: &mut Backup<'_>, size: u64) -> Result<zipfast::map::MemberCheck, String> {
     let reads = Reads::new(backup.sizes.to_vec());
     let map = build_map(backup, &reads)?;
-    map.member_check_by_size(size, backup.password).map_err(|e| e.to_string())
+    crc32_check(map.member_check_by_size(size, backup.password))
+}
+
+/// The member check `check` when it records a CRC32 ([`member_crc`]).
+fn crc32_check(
+    check: Result<zipfast::map::MemberCheck, zipfast::map::MemberCheckError>,
+) -> Result<zipfast::map::MemberCheck, String> {
+    let check = check.map_err(|e| e.to_string())?;
+    if check.recorded_crc32().is_none() {
+        return Err("its member records no CRC32 to prove the decoded output".into());
+    }
+    Ok(check)
 }
 
 /// Polls `poll` to completion, reading what each pending read asks for in between.

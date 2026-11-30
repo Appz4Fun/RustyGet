@@ -144,6 +144,7 @@ pub mod interbudget;
 pub(crate) mod queuesubsys_host;
 pub mod sevenzraw;
 pub mod frontiercut;
+pub mod rebuildproof;
 pub mod restartlend;
 pub mod streamrepair;
 #[cfg(unix)]

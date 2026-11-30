@@ -4511,6 +4511,22 @@ impl NzbgetRsArticleDownloader {
             };
             store_tried = true;
             let from_store = stored.is_some();
+            if stored.is_none()
+                && only_server.is_none()
+                && rejected.is_empty()
+                && shared.pool.cached(&id).is_none()
+                && crate::articlefetcher::known_missing_everywhere(cstr::until_nul(&message_id))
+            {
+                host.log(
+                    MK_DETAIL,
+                    &join_c_slices(&[
+                        b"Article ",
+                        &self.info_name,
+                        b" already known missing on all servers; not asking again",
+                    ]),
+                );
+                return AD_FAILED;
+            }
             let got = match stored {
                 Some(d) => Ok(std::sync::Arc::new(d)),
                 None => shared.pool.fetch_shared(&id, &fetch_opts),
@@ -5211,6 +5227,21 @@ impl NzbgetRsArticleDownloader {
                         &join_c_slices(&[b"Not fetching ", &self.info_name, b": its download is cut at its frontier, the alt lends the rest"]),
                     );
                     status = AD_NOT_FOUND;
+                    break;
+                }
+                if want_server == 0
+                    && !has_desired_server
+                    && crate::articlefetcher::known_missing_everywhere(&w.message_id)
+                {
+                    host.log(
+                        MK_DETAIL,
+                        &join_c_slices(&[
+                            b"Article ",
+                            &self.info_name,
+                            b" already known missing on all servers; not asking again",
+                        ]),
+                    );
+                    status = AD_FAILED;
                     break;
                 }
                 if crate::articlefetcher::missing_epoch() != missing_epoch_seen {

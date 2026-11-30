@@ -1119,6 +1119,10 @@ impl ArticleFetcher {
             }
         }
         let mut result = FetchedArticle::default();
+        if known_missing_everywhere(message_id) {
+            result.not_found_430 = true;
+            return result;
+        }
         // servers this article failed on (only those: a login error or "too many
         // connections" says nothing about a server's backbone siblings) ...
         let mut failed_ptrs: Vec<ServerHandle> = Vec::new();
@@ -1402,6 +1406,10 @@ impl ArticleFetcher {
         // for later borrows). OPEN ITEM: a follower signal from nntp-rs.
         // A body already cached is taken from the cache (no flight to follow).
         let cached = shared.pool.cached(&id).is_some();
+        if only_server.is_none() && !cached && known_missing_everywhere(msg_slice) {
+            result.not_found_430 = true;
+            return result;
+        }
         // before the bad list is read: a server change in between drops what
         // this fetch would record
         let bad_epoch = bad_body_epoch();
@@ -2953,5 +2961,31 @@ mod tests {
             Some((nntp_rs::Work::Light, nntp_rs::Priority::Next))
         );
         assert!(NativeNntpHost.repair_light_host().is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn known_missing_everywhere_short_circuits_subsequent_fetches() {
+        let _held = BAD_BODY_TEST_LOCK.read().unwrap_or_else(|e| e.into_inner());
+        let (miss_port, miss_bodies) = fake_news_server(FakeCopy::Missing);
+        let shared = crate::nntprs_pool::Shared::for_test(vec![pooled_test_server(9371, miss_port, 0)]);
+        let fetcher = ArticleFetcher::new(&PooledTestHost);
+        let id = b"<pooled-known-missing-unique-9371@test>";
+
+        let first = fetcher.fetch_pooled(&shared, nntp_rs::Work::Download, nntp_rs::Priority::Next, id, None);
+        assert!(!first.success && first.not_found_430);
+        assert_eq!(miss_bodies.load(Ordering::SeqCst), 1);
+
+        // Mark missing everywhere (test pools are not installed as the global `shared()`).
+        note_missing_everywhere(id);
+        assert!(known_missing_everywhere(id));
+
+        let second = fetcher.fetch_pooled(&shared, nntp_rs::Work::Download, nntp_rs::Priority::Next, id, None);
+        assert!(!second.success && second.not_found_430);
+        assert_eq!(miss_bodies.load(Ordering::SeqCst), 1);
+
+        let direct = ArticleFetcher::new(&MockHost).fetch(id, &[]);
+        assert!(!direct.success && direct.not_found_430);
+        assert_eq!(miss_bodies.load(Ordering::SeqCst), 1);
     }
 }

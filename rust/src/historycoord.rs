@@ -1654,9 +1654,13 @@ impl HistoryCoord<'_> {
                     }
                 }
                 40 => {
+                    #[cfg(unix)]
+                    crate::articlefetcher::forget_missing_everywhere();
                     self.history_redownload(hist_ptr, hidx, kind, nzb_ptr, &hist_name, false);
                 }
                 41 => {
+                    #[cfg(unix)]
+                    crate::articlefetcher::forget_missing_everywhere();
                     self.history_retry(
                         hist_ptr,
                         hidx,

@@ -15,10 +15,19 @@
 use std::collections::HashMap;
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
-/// A cut: the alt it was made for, and the files it covers (the video's set; extras such as
+/// What cut a download at its frontier.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CutTarget {
+    /// Cut for a weak primary whose alt `alt_id` lends the rest.
+    WeakAlt(i32),
+    /// Cut for a live splice that completes the active member from another copy.
+    LiveSplice,
+}
+
+/// A cut: why it was cut, and the files it covers (the video's set; extras such as
 /// subs or a sample, which the alt does not lend, are still fetched).
 struct Cut {
-    alt: i32,
+    target: CutTarget,
     files: std::collections::HashSet<i32>,
 }
 
@@ -41,13 +50,60 @@ pub fn cut(nzb_id: i32, alt_id: i32, files: impl IntoIterator<Item = i32>) -> bo
     if set.contains_key(&nzb_id) {
         return false;
     }
-    set.insert(nzb_id, Cut { alt: alt_id, files: files.into_iter().collect() });
+    set.insert(
+        nzb_id,
+        Cut {
+            target: CutTarget::WeakAlt(alt_id),
+            files: files.into_iter().collect(),
+        },
+    );
     true
+}
+
+/// Cuts download `nzb_id`'s remaining archive volumes when a live splice begins completing the
+/// member from another copy (`files` are the remaining file IDs of the held archive set).
+/// Upgrades any existing weak cut and merges file IDs; true when `LiveSplice` newly applies or
+/// extends the cut set.
+pub fn cut_for_splice(nzb_id: i32, files: impl IntoIterator<Item = i32>) -> bool {
+    if nzb_id <= 0 {
+        return false;
+    }
+    let files: std::collections::HashSet<i32> = files.into_iter().collect();
+    if files.is_empty() {
+        return false;
+    }
+    let mut set = cut_set();
+    match set.get_mut(&nzb_id) {
+        Some(existing) => {
+            let was_splice = existing.target == CutTarget::LiveSplice;
+            existing.target = CutTarget::LiveSplice;
+            let before = existing.files.len();
+            existing.files.extend(files);
+            !was_splice || existing.files.len() > before
+        }
+        None => {
+            set.insert(
+                nzb_id,
+                Cut {
+                    target: CutTarget::LiveSplice,
+                    files,
+                },
+            );
+            true
+        }
+    }
 }
 
 /// Whether download `nzb_id` is cut.
 pub fn is_cut(nzb_id: i32) -> bool {
     cut_set().contains_key(&nzb_id)
+}
+
+/// Whether download `nzb_id` was cut specifically for a live splice.
+pub fn is_splice_cut(nzb_id: i32) -> bool {
+    cut_set()
+        .get(&nzb_id)
+        .is_some_and(|c| c.target == CutTarget::LiveSplice)
 }
 
 /// Whether file `file_id` of download `nzb_id` is cut: its articles not fetched yet are not
@@ -56,10 +112,14 @@ pub fn cuts_file(nzb_id: i32, file_id: i32) -> bool {
     cut_set().get(&nzb_id).is_some_and(|c| c.files.contains(&file_id))
 }
 
-/// The alt download `nzb_id` was cut for: only that copy keeps the cut (another backup the
-/// failover order picks later was never proven to hold the video).
+/// The alt download `nzb_id` was cut for: only that copy keeps a weak-primary cut (another copy
+/// the failover order picks later was never proven to hold the video). `None` for a live splice
+/// cut, which may take from any valid donor.
 pub fn cut_for(nzb_id: i32) -> Option<i32> {
-    cut_set().get(&nzb_id).map(|c| c.alt)
+    cut_set().get(&nzb_id).and_then(|c| match c.target {
+        CutTarget::WeakAlt(alt) => Some(alt),
+        CutTarget::LiveSplice => None,
+    })
 }
 
 /// Forgets the cut of download `nzb_id` (it left the queue, failed over, or starts over).
@@ -73,14 +133,24 @@ mod tests {
     fn a_cut_holds_until_forgotten() {
         let id = 0x7ffe_0001;
         assert!(!super::is_cut(id));
+        assert!(!super::is_splice_cut(id));
         assert!(super::cut(id, 7, [11, 12]));
         assert!(!super::cut(id, 8, [13]), "cut once");
         assert!(super::is_cut(id));
+        assert!(!super::is_splice_cut(id));
         assert!(super::cuts_file(id, 12) && !super::cuts_file(id, 13), "only the video's set");
         assert_eq!(super::cut_for(id), Some(7), "for the alt it was cut for");
+        assert!(super::cut_for_splice(id, [14]));
+        assert!(super::is_cut(id) && super::is_splice_cut(id));
+        assert_eq!(super::cut_for(id), None);
+        assert!(super::cuts_file(id, 12) && super::cuts_file(id, 14));
+        assert!(!super::cut_for_splice(id, [14]));
         super::forget(id);
         assert!(!super::is_cut(id));
+        assert!(!super::is_splice_cut(id));
         assert!(!super::cut(0, 7, [1]), "no download 0");
         assert!(!super::cut(id, 0, [1]), "no alt 0");
+        assert!(!super::cut_for_splice(0, [1]));
+        assert!(!super::cut_for_splice(id, std::iter::empty()));
     }
 }

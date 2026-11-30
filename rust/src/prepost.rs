@@ -2163,7 +2163,10 @@ impl NzbgetRsPrePostProcessor {
             // Direct unpack kept its output of the member the download died in and waits for
             // another copy's video to complete it (flip-continue): post-processing runs the repair
             // that fills it.
-            if nzb.post_info_ptr.is_some() && crate::postproc::direct_unpack_splice_pending(nzb.id) {
+            if nzb.post_info_ptr.is_some()
+                && !nzb.has_live_repair_thread
+                && crate::postproc::direct_unpack_splice_pending(nzb.id)
+            {
                 let ps = host.post_snap(nzb.post_info_ptr);
                 if ps.working && !ps.deleted && !ps.has_post_thread {
                     let mut msg = b"Direct unpack for ".to_vec();

@@ -1046,13 +1046,23 @@ lost headers are the only record of them); a compressed A's packed bytes past it
 not used (zipfast `FeedDecoder` can skip a RAR5 hole with held output, `fill_lost`, not wired
 into direct unpack).
 
-Tests: `failcont_{paesstore,paesm3,hpstore,m3store,rar4last,lzma2aes}` and `failcont_aesalt` (each reports `ratio=`, the bytes
+Tests: `failcont_{paesstore,paesm3,hpstore,m3store,rar4last,lzma2aes,splicelivepar,splicelivepar_slow,splicedeadslow}` and `failcont_aesalt` (each reports `ratio=`, the bytes
 fetched from A and B over the movie's size). A combination not continued yet asserts the
 fallback (the movie byte-identical, nothing of A or B fetched twice, the ratio at most
 `1 + die` and a little for headers); once continued (`FLIP_CONTINUE`
 in the harness) it asserts what every continuing scenario does: A's direct unpack used, no
 failover, B serving at most what lies past the frontier plus its headers and a few articles (a
 restart: its search region).
+
+Live splice protection & frontier cut (`#810` Part 1, `#811`): once held damaged volumes of an
+unrebuildable set fail to lend and par2 cannot cover them, `LiveRepairRunner::splice_live` starts
+the splice live during the download (`pp_work=0`, live PAR uninterrupted) and cuts the primary's
+remaining archive volumes via `frontiercut::cut_for_splice` so slow dead articles are dropped.
+`direct_unpack_splice_in_progress_or_placed` and `splice_covers_lost_articles` protect active
+and placed splices against premature health, dead-download, dupe-probe, par-damage, and failover
+aborts, while `should_skip_straggler_restart` and `known_missing_everywhere` short-circuits bound
+repeated asks for articles already 430 on every server. Remaining OPEN ITEMs: zero-reread
+direct-to-target splice and live split ZIP local-header splice (`#812`).
 
 ### Every donor asked at once (2026-11-29)
 

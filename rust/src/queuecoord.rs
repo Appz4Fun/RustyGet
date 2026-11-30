@@ -551,6 +551,34 @@ pub fn alt_covers_lost_articles(
         && (extracting || mostly_alive)
 }
 
+/// True when a compressed or encrypted primary whose extraction is already running can continue
+/// by a live splice from `backup_kind`: even though its own container cannot borrow holes
+/// byte-for-byte, stopping/failing over from byte zero throws away everything already unpacked.
+#[allow(clippy::too_many_arguments)]
+pub fn splice_covers_lost_articles(
+    live_borrowing: bool,
+    splice_possible: bool,
+    own_kind: crate::donorkind::DonorKind,
+    backup_kind: crate::donorkind::DonorKind,
+    own_success_articles: i32,
+    extracting: bool,
+    labelled_same_video: bool,
+    backup_mismatched: bool,
+) -> bool {
+    use crate::donorkind::DonorKind;
+    let backup_lends = matches!(
+        backup_kind,
+        DonorKind::Twin | DonorKind::Borrowable | DonorKind::EncryptedBorrowable
+    ) || labelled_same_video;
+    !backup_mismatched
+        && live_borrowing
+        && splice_possible
+        && own_kind == DonorKind::Unborrowable
+        && own_success_articles > 0
+        && extracting
+        && backup_lends
+}
+
 /// A primary whose own articles arrive at most this share (permille of those
 /// tried) is weak next to a whole copy of the same video.
 pub const WEAK_PRIMARY_PERMILLE: i32 = 900;
@@ -797,31 +825,49 @@ fn backup_continues_extraction(
     nzb: &crate::queuesubsys_host::NzbSnap,
     backup: &crate::queuesubsys_host::NzbSnap,
 ) -> bool {
+    if direct_unpack_verified(nzb.direct_unpack_status)
+        || crate::postproc::direct_unpack_splice_in_progress_or_placed(nzb.id)
+    {
+        return true;
+    }
+    let own_kind = crate::donorkind::DonorKind::from_param(
+        host.nzb_get_param(nzb.ptr, crate::donorkind::KIND_PARAM).as_deref(),
+    );
+    let backup_kind = crate::donorkind::DonorKind::from_param(
+        host.nzb_get_param(backup.ptr, crate::donorkind::KIND_PARAM).as_deref(),
+    );
+    let mismatched = backup_cannot_lend(host, nzb, backup);
+    let labelled = backup_may_lend_while_extracting(host, backup.ptr);
     // a primary cut at its frontier (`frontiercut`) has its alt lend the rest while it can
     if nzb.direct_unpack_status == DirectUnpackStatus::Running
         && crate::frontiercut::cut_for(nzb.id) == Some(backup.id)
         && live_borrowing(opts)
         && crate::restartlend::refusal(nzb.id, &backup.queued_filename).is_none()
-        && !backup_cannot_lend(host, nzb, backup)
+        && !mismatched
     {
         return true;
     }
     nzb.direct_unpack_status == DirectUnpackStatus::Running
-        && alt_covers_lost_articles(
+        && (alt_covers_lost_articles(
             true,
             live_borrowing(opts),
-            crate::donorkind::DonorKind::from_param(
-                host.nzb_get_param(nzb.ptr, crate::donorkind::KIND_PARAM).as_deref(),
-            ),
-            crate::donorkind::DonorKind::from_param(
-                host.nzb_get_param(backup.ptr, crate::donorkind::KIND_PARAM).as_deref(),
-            ),
+            own_kind,
+            backup_kind,
             0,
             borrow_underway_or_video_confirmed(host, nzb.id, backup.ptr, backup.id),
             true,
-            backup_may_lend_while_extracting(host, backup.ptr),
-            backup_cannot_lend(host, nzb, backup),
-        )
+            labelled,
+            mismatched,
+        ) || splice_covers_lost_articles(
+            live_borrowing(opts),
+            crate::prepost::splice_possible(opts, nzb),
+            own_kind,
+            backup_kind,
+            nzb.current_success_articles,
+            true,
+            labelled,
+            mismatched,
+        ))
 }
 
 /// Whether `backup_ptr` carries a label that makes keeping a running extraction for it worth it:
@@ -3019,6 +3065,62 @@ fn video_set_file_ids(host: &crate::queuesubsys_host::QueueSubsysHost, nzb_ptr: 
     video_set_pick(files.iter().map(|f| (f.id, f.filename.as_slice(), f.size)))
 }
 
+#[cfg(unix)]
+pub(crate) fn splice_cut_file_ids(
+    host: &crate::queuesubsys_host::QueueSubsysHost,
+    nzb_ptr: NzbRef,
+    held_paths: &[Vec<u8>],
+) -> Vec<i32> {
+    let files: Vec<_> = (0..host.nzb_file_len(nzb_ptr))
+        .map(|j| host.file_snap(host.nzb_file_at(nzb_ptr, j)))
+        .filter(|f| !f.par_file && !f.deleted)
+        .collect();
+    splice_cut_pick(
+        files.iter().map(|f| (f.id, f.filename.as_slice(), f.size)),
+        held_paths,
+    )
+}
+
+fn splice_cut_pick<'a>(
+    files: impl Iterator<Item = (i32, &'a [u8], i64)>,
+    held_names: &[Vec<u8>],
+) -> Vec<i32> {
+    let files: Vec<(i32, &'a [u8], i64)> = files.collect();
+    let held_stems: std::collections::HashSet<Vec<u8>> = held_names
+        .iter()
+        .filter_map(|p| {
+            let base = p
+                .rsplit(|&b| b == b'/' || b == crate::paths::PATH_SEPARATOR)
+                .next()
+                .unwrap_or(p);
+            let stem = set_stem(base);
+            (stem != base.to_ascii_lowercase()).then_some(stem)
+        })
+        .collect();
+    if held_stems.is_empty() {
+        return video_set_pick(files.into_iter());
+    }
+    let matched: Vec<i32> = files
+        .iter()
+        .filter(|(_, name, _)| held_stems.contains(&set_stem(name)))
+        .map(|(id, _, _)| *id)
+        .collect();
+    if matched.is_empty() {
+        video_set_pick(files.into_iter())
+    } else {
+        matched
+    }
+}
+
+fn should_skip_straggler_restart(
+    splice_active: bool,
+    cut_file: bool,
+    failed_run: i32,
+    known_missing: bool,
+) -> bool {
+    splice_active || cut_file || failed_run >= 4 || known_missing
+}
+
 /// Picks the video set among `(id, name, size)` files (par2 left out): the stem with the largest
 /// total size, so a sample or subs file larger than one volume cannot win over a set of many
 /// volumes. When no stem groups several files (obfuscated names, one file per stem), or the set
@@ -3701,7 +3803,12 @@ impl NzbgetRsQueueCoordinator {
             return;
         }
         let nzb = host.nzb_snap(nzb_ptr, false);
-        if nzb.deleting || nzb.parking || nzb.delete_status != DeleteStatus::None {
+        if nzb.deleting
+            || nzb.parking
+            || nzb.delete_status != DeleteStatus::None
+            || direct_unpack_verified(nzb.direct_unpack_status)
+            || crate::postproc::direct_unpack_splice_in_progress_or_placed(nzb.id)
+        {
             return;
         }
         let own_success = nzb.current_success_articles
@@ -4767,6 +4874,16 @@ impl NzbgetRsQueueCoordinator {
                     continue;
                 }
                 let nzb = host.nzb_snap(f.nzb_ptr, false);
+                if should_skip_straggler_restart(
+                    crate::postproc::direct_unpack_splice_in_progress_or_placed(nzb.id),
+                    crate::frontiercut::cuts_file(nzb.id, f.id),
+                    nzb.dupe_failed_run,
+                    crate::articlefetcher::known_missing_everywhere(
+                        &host.article_snap(ad.article_ptr).message_id,
+                    ),
+                ) {
+                    continue;
+                }
                 let Some(order) = cached_live_order(&mut orders, host, f.nzb_ptr, nzb.id) else {
                     continue;
                 };
@@ -6428,6 +6545,10 @@ impl NzbgetRsQueueCoordinator {
                 if opts.dupe_article_fallback == crate::queuesubsys_host::DAF_LIVE
                     && (more_files_queued || latest_nzb.has_unpack_thread)
                     && !latest_nzb.has_live_repair_thread
+                    && !crate::postproc::direct_unpack_was_spliced(latest_nzb.id)
+                    && !direct_unpack_verified(latest_nzb.direct_unpack_status)
+                    && !(crate::frontiercut::is_splice_cut(latest_nzb.id)
+                        && crate::frontiercut::cuts_file(latest_nzb.id, file.id))
                 {
                     host.stream_repair_start_live(nzb.ptr);
                 }
@@ -6447,6 +6568,10 @@ impl NzbgetRsQueueCoordinator {
                 && opts.dupe_article_fallback == crate::queuesubsys_host::DAF_LIVE
                 && opts.direct_unpack
                 && crate::postproc::direct_unpack_waits_on_dead_volume(nzb.id)
+                && !crate::postproc::direct_unpack_was_spliced(nzb.id)
+                && !direct_unpack_verified(host.nzb_snap(nzb.ptr, false).direct_unpack_status)
+                && !(crate::frontiercut::is_splice_cut(nzb.id)
+                    && crate::frontiercut::cuts_file(nzb.id, file.id))
             {
                 if host.nzb_snap(nzb.ptr, false).has_live_repair_thread {
                     crate::postproc::request_dead_volume_rerun(nzb.id);
@@ -7162,21 +7287,33 @@ impl NzbgetRsQueueCoordinator {
             }
             // A stretch of lost articles (whole volumes included) that a twin or a
             // borrowable alt can lend is borrowed too, keeping the extraction that runs.
+            let own_kind = crate::donorkind::DonorKind::from_param(
+                host.nzb_get_param(nzb.ptr, crate::donorkind::KIND_PARAM)
+                    .as_deref(),
+            );
+            let labelled_same_video = backup_may_lend_while_extracting(host, backup_nzb.ptr);
+            let backup_mismatched = backup_cannot_lend(host, nzb, &backup_nzb);
             let lendable =
-                alt_covers_lost_articles(
+                (alt_covers_lost_articles(
                     false,
                     live_borrowing(opts),
-                    crate::donorkind::DonorKind::from_param(
-                        host.nzb_get_param(nzb.ptr, crate::donorkind::KIND_PARAM)
-                            .as_deref(),
-                    ),
+                    own_kind,
                     backup_kind,
                     nzb.health,
                     borrow_underway_or_video_confirmed(host, nzb.id, backup_nzb.ptr, backup_nzb.id),
                     nzb.direct_unpack_status == DirectUnpackStatus::Running,
-                    backup_may_lend_while_extracting(host, backup_nzb.ptr),
-                    backup_cannot_lend(host, nzb, &backup_nzb),
-                ) && (nzb.direct_unpack_status == DirectUnpackStatus::Running
+                    labelled_same_video,
+                    backup_mismatched,
+                ) || splice_covers_lost_articles(
+                    live_borrowing(opts),
+                    crate::prepost::splice_possible(opts, nzb),
+                    own_kind,
+                    backup_kind,
+                    nzb.current_success_articles,
+                    nzb.direct_unpack_status == DirectUnpackStatus::Running,
+                    labelled_same_video,
+                    backup_mismatched,
+                )) && (nzb.direct_unpack_status == DirectUnpackStatus::Running
                     || !download_hopeless(
                         nzb.total_articles,
                         nzb.current_success_articles,
@@ -7554,6 +7691,8 @@ impl NzbgetRsQueueCoordinator {
                 return;
             }
         }
+        let labelled_same_video = backup_may_lend_while_extracting(host, backup_nzb.ptr);
+        let backup_mismatched = backup_cannot_lend(host, &nzb, &backup_nzb);
         let covers = alt_covers_lost_articles(
             dead_rate,
             live_borrowing(opts),
@@ -7562,8 +7701,17 @@ impl NzbgetRsQueueCoordinator {
             eval.projected,
             borrow_underway_or_video_confirmed(host, nzb.id, backup_nzb.ptr, backup_nzb.id),
             nzb.direct_unpack_status == DirectUnpackStatus::Running,
-            backup_may_lend_while_extracting(host, backup_nzb.ptr),
-            backup_cannot_lend(host, &nzb, &backup_nzb),
+            labelled_same_video,
+            backup_mismatched,
+        ) || splice_covers_lost_articles(
+            live_borrowing(opts),
+            crate::prepost::splice_possible(opts, &nzb),
+            own_kind,
+            backup_kind,
+            eval.own,
+            nzb.direct_unpack_status == DirectUnpackStatus::Running,
+            labelled_same_video,
+            backup_mismatched,
         );
         if !covers {
             end_unverified_keeps_of(nzb.id);
@@ -7812,6 +7960,11 @@ impl NzbgetRsQueueCoordinator {
         dq_ptr: usize,
         nzb: &crate::queuesubsys_host::NzbSnap,
     ) -> bool {
+        if direct_unpack_verified(nzb.direct_unpack_status)
+            || crate::postproc::direct_unpack_splice_in_progress_or_placed(nzb.id)
+        {
+            return false;
+        }
         let verdict = crate::dupefallback::par_damage_judge_host(host, nzb);
         let certain = verdict.certain();
         if !certain && !verdict.projected() {
@@ -7964,7 +8117,11 @@ impl NzbgetRsQueueCoordinator {
         tried: i32,
         projected: i32,
     ) -> bool {
-        if was_kept_for_borrowing(nzb.id) || crate::postproc::dead_volume_borrow_underway(nzb.id) {
+        if was_kept_for_borrowing(nzb.id)
+            || crate::postproc::dead_volume_borrow_underway(nzb.id)
+            || direct_unpack_verified(nzb.direct_unpack_status)
+            || crate::postproc::direct_unpack_splice_in_progress_or_placed(nzb.id)
+        {
             return false;
         }
         let Some((backup_hi, backup_nzb)) = crate::dupecoord::find_dupe_backup_host(
@@ -7990,23 +8147,35 @@ impl NzbgetRsQueueCoordinator {
         {
             return false;
         }
+        let own_kind = crate::donorkind::DonorKind::from_param(
+            host.nzb_get_param(nzb.ptr, crate::donorkind::KIND_PARAM)
+                .as_deref(),
+        );
         let backup_kind = crate::donorkind::DonorKind::from_param(
             host.nzb_get_param(backup_nzb.ptr, crate::donorkind::KIND_PARAM)
                 .as_deref(),
         );
+        let labelled_same_video = backup_may_lend_while_extracting(host, backup_nzb.ptr);
+        let backup_mismatched = backup_cannot_lend(host, nzb, &backup_nzb);
         if alt_covers_lost_articles(
             dead_rate,
             live_borrowing(opts),
-            crate::donorkind::DonorKind::from_param(
-                host.nzb_get_param(nzb.ptr, crate::donorkind::KIND_PARAM)
-                    .as_deref(),
-            ),
+            own_kind,
             backup_kind,
             projected,
             borrow_underway_or_video_confirmed(host, nzb.id, backup_nzb.ptr, backup_nzb.id),
             nzb.direct_unpack_status == DirectUnpackStatus::Running,
-            backup_may_lend_while_extracting(host, backup_nzb.ptr),
-            backup_cannot_lend(host, nzb, &backup_nzb),
+            labelled_same_video,
+            backup_mismatched,
+        ) || splice_covers_lost_articles(
+            live_borrowing(opts),
+            crate::prepost::splice_possible(opts, nzb),
+            own_kind,
+            backup_kind,
+            nzb.current_success_articles,
+            nzb.direct_unpack_status == DirectUnpackStatus::Running,
+            labelled_same_video,
+            backup_mismatched,
         ) {
             return false;
         }
@@ -10596,6 +10765,65 @@ mod tests {
         coord.reset_hanging_downloads(&host);
         assert!(!st.saw_non_null_strs_on_running_snap);
         assert_eq!(st.cancelled, vec![0xAD02]);
+    }
+
+    #[test]
+    fn splice_cut_pick_matches_held_archive_stem_or_falls_back_to_video_set() {
+        let pick = |held: &[&[u8]]| {
+            let h: Vec<Vec<u8>> = held.iter().map(|s| s.to_vec()).collect();
+            let mut ids = super::splice_cut_pick(
+                [
+                    (1, b"Show.part09.rar".as_slice(), 1_000_000),
+                    (2, b"Show.part10.rar".as_slice(), 1_000_000),
+                    (3, b"Subs.part01.rar".as_slice(), 500_000),
+                ]
+                .into_iter(),
+                &h,
+            );
+            ids.sort();
+            ids
+        };
+        assert_eq!(pick(&[b"/dl/Show.part08.rar"]), vec![1, 2]);
+        assert_eq!(pick(&[b"/dl/a8f3e1d2"]), vec![1, 2]);
+    }
+
+    #[test]
+    fn splice_covers_lost_articles_guards_unborrowable_extracting_primaries() {
+        use crate::donorkind::DonorKind::*;
+        assert!(super::splice_covers_lost_articles(
+            true, true, Unborrowable, Borrowable, 50, true, false, false
+        ));
+        assert!(super::splice_covers_lost_articles(
+            true, true, Unborrowable, Unknown, 1, true, true, false
+        ));
+        assert!(!super::splice_covers_lost_articles(
+            true, true, Unborrowable, Borrowable, 0, true, false, false
+        ));
+        assert!(!super::splice_covers_lost_articles(
+            true, false, Unborrowable, Borrowable, 50, true, false, false
+        ));
+        assert!(!super::splice_covers_lost_articles(
+            false, true, Unborrowable, Borrowable, 50, true, false, false
+        ));
+        assert!(!super::splice_covers_lost_articles(
+            true, true, Unborrowable, Borrowable, 50, false, false, false
+        ));
+        assert!(!super::splice_covers_lost_articles(
+            true, true, Borrowable, Borrowable, 50, true, false, false
+        ));
+        assert!(!super::splice_covers_lost_articles(
+            true, true, Unborrowable, Borrowable, 50, true, false, true
+        ));
+    }
+
+    #[test]
+    fn straggler_restart_skips_cut_splice_dead_run_or_known_missing() {
+        assert!(!super::should_skip_straggler_restart(false, false, 0, false));
+        assert!(!super::should_skip_straggler_restart(false, false, 3, false));
+        assert!(super::should_skip_straggler_restart(true, false, 0, false));
+        assert!(super::should_skip_straggler_restart(false, true, 0, false));
+        assert!(super::should_skip_straggler_restart(false, false, 4, false));
+        assert!(super::should_skip_straggler_restart(false, false, 0, true));
     }
 }
 

@@ -4173,12 +4173,43 @@ impl NzbgetRsStreamRepairCtrl {
             }
             std::thread::sleep(std::time::Duration::from_millis(100));
         };
-        // Direct unpack stands still until the member is complete: fetch at full speed.
+        // Direct unpack stands still until the member is complete: fetch at full speed, and
+        // stop fetching the primary's remaining archive volumes so slow 430s do not drag on.
+        let cut_applied = q.host.with_locked_queue(|dq_ptr| {
+            let n = q.host.queue_find_by_id(dq_ptr, id);
+            if n.is_none() {
+                return false;
+            }
+            let files = crate::queuecoord::splice_cut_file_ids(q.host, n, &held);
+            if files.is_empty() || !crate::frontiercut::cut_for_splice(id, files.iter().copied()) {
+                return false;
+            }
+            let active_len = q.host.active_downloads_len();
+            for i in 0..active_len {
+                let ad = q.host.active_download_at(i);
+                let f = q.host.file_snap(ad.file_ptr);
+                if f.nzb_ptr == n && !f.par_file && files.contains(&f.id) {
+                    q.host.ad_action(ad.ad_ptr, crate::queuesubsys_host::AD_ACT_STOP, 0);
+                }
+            }
+            true
+        });
+        if cut_applied {
+            let mut stop_msg = b"Stopping remaining volume downloads of ".to_vec();
+            stop_msg.extend_from_slice(&nzb_name);
+            stop_msg.extend_from_slice(
+                b": the live splice completes it from another copy",
+            );
+            self.print_message(q, MessageKind::Info, &stop_msg);
+        }
         self.parallel_live_fetch.store(true, Ordering::SeqCst);
         let opts = self.query_host_options();
         let workers = live_borrow_fetch_worker_count(opts.primary_connections);
         self.batch_fetcher.set_worker_count(opts.fit_workers(workers));
         let filled = self.run_splice(q, &splice);
+        if !filled {
+            crate::frontiercut::forget(id);
+        }
         crate::postproc::direct_unpack_splice_done(id, filled);
     }
 

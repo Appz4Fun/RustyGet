@@ -4592,7 +4592,16 @@ impl NzbgetRsQueueCoordinator {
             let candidates: Vec<usize> = match &u {
                 Urgent::Whole { .. } => match host.file_first_undefined_article(fp) {
                     Some((_, art)) => return Some((f, art)),
-                    None => Vec::new(),
+                    None => {
+                        if (0..n).any(|i| {
+                            let a = host.article_at(fp, i);
+                            a.status == crate::queuesubsys_host::AI_UNDEFINED
+                                && host.article_proof_held(a.ptr)
+                        }) {
+                            continue;
+                        }
+                        Vec::new()
+                    }
                 },
                 Urgent::At { offset, .. } => {
                     let known: Vec<Option<(u64, u64)>> = (0..n)
@@ -5006,6 +5015,7 @@ impl NzbgetRsQueueCoordinator {
         crate::queuesubsys_host::ArticleSnap,
     )> {
         let flen = host.nzb_file_len(nzb.ptr);
+        let mut any_held = false;
         for i in 0..flen {
             let fp = host.nzb_file_at(nzb.ptr, i);
             let mut f = host.file_snap(fp);
@@ -5013,16 +5023,20 @@ impl NzbgetRsQueueCoordinator {
                 f = self.ensure_articles_loaded(host, opts, nzb, fp);
                 if f.articles_len > 0 {
                     let a0 = host.article_at(fp, 0);
-                    if a0.status == crate::queuesubsys_host::AI_UNDEFINED
-                        && !host.article_proof_held(a0.ptr)
-                    {
-                        host.nzb_set_direct_rename_status(nzb.ptr, DirectRenameStatus::Running);
-                        return Some((f, a0));
+                    if a0.status == crate::queuesubsys_host::AI_UNDEFINED {
+                        if host.article_proof_held(a0.ptr) {
+                            any_held = true;
+                        } else {
+                            host.nzb_set_direct_rename_status(nzb.ptr, DirectRenameStatus::Running);
+                            return Some((f, a0));
+                        }
                     }
                 }
             }
         }
-        host.nzb_set_int(nzb.ptr, crate::queuesubsys_host::NZB_INT_ALL_FIRST, 1);
+        if !any_held {
+            host.nzb_set_int(nzb.ptr, crate::queuesubsys_host::NZB_INT_ALL_FIRST, 1);
+        }
         None
     }
 

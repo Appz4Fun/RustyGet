@@ -197,6 +197,8 @@ impl Article {
                 self.set_geometry(0, 0);
                 d.dupe_expected_offset = -1;
                 d.dupe_expected_end = -1;
+                d.proof_hold_deadline = 0;
+                d.proof_hold_gen = 0;
             }
         }
     }
@@ -797,6 +799,31 @@ mod tests {
         assert_eq!((ints[0], ints[1]), (42, 1));
         assert_eq!(unsafe { CStr::from_ptr(strs[0]) }.to_bytes(), b"d1@x");
         assert_eq!(host(ptr::null_mut(), addr, 3, 1, 0, ptr::null()).1[1], 0);
+        unsafe { nzbget_rs_artlist_free(list) };
+    }
+
+    #[test]
+    fn proof_hold_blocks_first_undefined_and_resets_on_retry() {
+        let list = nzbget_rs_artlist_new();
+        for part in 1..=2 {
+            host(list, 0, 11, part, 100, ptr::null());
+        }
+        let first = host(list, 0, 106, 0, 0, ptr::null()).0;
+        let second = host(list, 0, 106, 1, 0, ptr::null()).0;
+        assert_eq!(host(list, 0, 7, 0, 0, ptr::null()).0, first);
+        let a0 = unsafe { Article::from_addr(first) }.unwrap();
+        let future = crate::dupefallback::mono_now_sec() + 60;
+        let gen = crate::dupefallback::proof_gen();
+        a0.edit(ArticleEdit::ProofHold { deadline: future, gen });
+        assert!(a0.proof_held());
+        assert_eq!(host(list, 0, 7, 0, 0, ptr::null()).0, second);
+        let a1 = unsafe { Article::from_addr(second) }.unwrap();
+        a1.edit(ArticleEdit::ProofHold { deadline: future, gen });
+        assert_eq!(host(list, 0, 7, 0, 0, ptr::null()).0, 0);
+        a0.edit(ArticleEdit::ResetForRetry);
+        assert!(!a0.proof_held());
+        assert_eq!(a0.proof_hold(), (0, 0));
+        assert_eq!(host(list, 0, 7, 0, 0, ptr::null()).0, first);
         unsafe { nzbget_rs_artlist_free(list) };
     }
 

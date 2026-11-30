@@ -1479,7 +1479,7 @@ pub(crate) fn proof_required(
 /// eighth (`twinfields::middle_end`), the articles a re-RAR rewrites.
 fn unproven_header_part(part_number: i32, total: i32) -> bool {
     let n = usize::try_from(total).unwrap_or(0);
-    let idx = usize::try_from(part_number - 1).unwrap_or(0);
+    let idx = usize::try_from(part_number.saturating_sub(1)).unwrap_or(0);
     part_number <= 1 || n == 0 || idx >= crate::twinfields::middle_end(n)
 }
 
@@ -3156,6 +3156,7 @@ pub(crate) fn try_fallback_host(
     if round < 0 || (round as usize) >= sources.len() {
         if !defer
             && !twin_par
+            && opts.dupe_check
             && pinned_round == 0
             && !art.dupe_proactive
             && proof_pending_donors > 0

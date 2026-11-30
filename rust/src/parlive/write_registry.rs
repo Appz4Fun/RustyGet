@@ -318,18 +318,14 @@ impl SourceWriteContext {
             WriterIdentity::Path(path) | WriterIdentity::FileAndPath(_, path) => path,
             _ => return false,
         };
-        let Some(name) = path.file_name() else {
+        if path.file_name().is_none() {
             return false;
-        };
+        }
         let jobs = self.live_jobs();
         !jobs.is_empty()
             && jobs.into_iter().all(|id| {
-                crate::parchecker::streaming_session_on_range_replaced_by_name(
-                    id,
-                    name.as_encoded_bytes(),
-                    offset,
-                    size,
-                ) != Some(false)
+                crate::parchecker::streaming_session_on_range_replaced_at(id, path, offset, size)
+                    != Some(false)
             })
     }
     fn live_jobs(&self) -> Vec<i32> {

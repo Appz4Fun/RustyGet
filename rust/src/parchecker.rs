@@ -233,6 +233,11 @@ struct ActiveStreamingSession {
     /// par2 files whose download completed: nothing writes into them any more. A slice
     /// decode-ahead rebuilds in one of them needs no second look ([`Self::recheck_rebuilt`]).
     completed_sources: Mutex<HashSet<FileId>>,
+    /// Completed queue files live PAR could not match to a par2 file (an obfuscated name whose
+    /// first article was lost, so no 16k hash binds it): nothing of them was read. A borrowed
+    /// write that puts the first article back binds such a file by its 16k hash on disk and
+    /// replays it then ([`Self::adopt_unbound`]), instead of stopping live PAR.
+    unbound_completed: Mutex<Vec<UnboundCompletion>>,
     /// Slices decode-ahead rebuilt (file, offset, length) while their file was still being
     /// written: re-verified once the file completes, see [`Self::hand_over_rebuilt`].
     rebuilt_recheck: Mutex<Vec<(FileId, u64, u64)>>,
@@ -924,6 +929,7 @@ fn build_streaming_session_with(
         staged_due: AtomicBool::new(false),
         held_backfill: Mutex::new((Vec::new(), 0)),
         completed_sources: Mutex::new(HashSet::new()),
+        unbound_completed: Mutex::new(Vec::new()),
         rebuilt_recheck: Mutex::new(Vec::new()),
         rebuilt_files: Mutex::new(HashSet::new()),
         non_recoverable: !main.non_recoverable_file_ids.is_empty(),
@@ -1071,6 +1077,181 @@ impl ActiveStreamingSession {
             }
         }
         Ok(())
+    }
+
+    /// The par2 file whose bytes live PAR reads from `path` (noted when its queue file
+    /// bound or completed), whatever its name on disk; `None` unless exactly one is.
+    fn file_id_written_at(&self, path: &Path) -> Option<FileId> {
+        let sources = self.committed.lock().unwrap_or_else(|e| e.into_inner());
+        let mut ids = sources
+            .paths
+            .iter()
+            .filter(|(_, (known, _))| known == path)
+            .map(|(id, _)| *id);
+        let id = ids.next()?;
+        ids.next().is_none().then_some(id)
+    }
+
+    /// A rewrite of `size` bytes at `offset` reached the completed queue file at `path` that no
+    /// par2 file matched (`unbound_completed`, or its completion still queued: its first
+    /// article was lost, so no 16k hash bound it, and live PAR read nothing of it). When the file now starts with the 16k hash
+    /// of exactly one par2 file of its length, whose bytes reached live PAR from no other
+    /// file, it is that file: bound to it as its completion would have been, its arrived
+    /// articles and this rewrite read back and verified, the rest of it reported lost (a
+    /// later rewrite into it is a range replaced like any other). `None`, changing nothing,
+    /// when it is not such a file. Called under the operation lock.
+    fn adopt_unbound(
+        &self,
+        nzb_id: i32,
+        path: &Path,
+        offset: u64,
+        size: u64,
+    ) -> Result<Option<FileId>, RepairError> {
+        let known = |u: &UnboundCompletion| u.path == path;
+        // Its completion may still wait to be handed to live PAR: taken from that queue then.
+        let queued = |item: &PendingCompletedFile| {
+            item.file.nzb_id == nzb_id
+                && !item.file.par_file
+                && item.file.path == path
+                && item.generation.is_none_or(|g| g == self.generation)
+        };
+        if !self
+            .unbound_completed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(known)
+            && !COMPLETED_LIVE_FILES
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .any(queued)
+        {
+            return Ok(None);
+        }
+        let io = |source| RepairError::Io {
+            context: format!("live PAR matching {}", path.display()),
+            source,
+        };
+        let mut file = std::fs::File::open(path).map_err(io)?;
+        let length = file.metadata().map_err(io)?.len();
+        let mut head = vec![0u8; length.min(16 * 1024) as usize];
+        file.read_exact(&mut head).map_err(io)?;
+        drop(file);
+        let hint = first_article_hash16k(&head);
+        let Some(id) = live_hint_hash16k(&hint)
+            .filter(|hash| !self.shared_hash16k.contains(hash))
+            .and_then(|hash| self.session.file_id_by_hash16k(&hash))
+        else {
+            return Ok(None);
+        };
+        if self.file_lengths.get(&id) != Some(&length)
+            || self.has_written_file(&id)
+            || self
+                .completed_sources
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(&id)
+            || self
+                .queue_bindings
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .values()
+                .any(|bound| *bound == id)
+            || self
+                .session
+                .slice_states(&id)?
+                .iter()
+                .any(|state| *state != SliceState::Unarrived)
+        {
+            return Ok(None);
+        }
+        let stashed = {
+            let mut list = self
+                .unbound_completed
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            list.iter().position(known).map(|index| list.remove(index))
+        };
+        let unbound = match stashed {
+            Some(unbound) => unbound,
+            None => {
+                let mut pending = COMPLETED_LIVE_FILES
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let Some(item) = pending
+                    .iter()
+                    .position(queued)
+                    .and_then(|index| pending.remove(index))
+                else {
+                    return Ok(None);
+                };
+                drop(pending);
+                UnboundCompletion {
+                    path: item.file.path,
+                    name: item.file.name,
+                    queue_id: item.file.queued_id.and_then(|id| i32::try_from(id).ok()),
+                    successful: item.file.successful,
+                    accepted: item.file.accepted,
+                }
+            }
+        };
+        if live_source_id(self, unbound.queue_id, &unbound.name, &hint)? != id {
+            return Err(live_error("live PAR matching", "the 16k hash names another file"));
+        }
+        self.file_completed(id, path);
+        self.completed_sources
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id);
+        self.apply_target_paths()?;
+        let mut accepted = if unbound.successful {
+            vec![ByteRange::new(0, length as i64)]
+        } else {
+            unbound.accepted
+        };
+        let end = offset.saturating_add(size).min(length);
+        if offset < end {
+            accepted.push(ByteRange::new(offset as i64, (end - offset) as i64));
+        }
+        if accepted.iter().any(|range| {
+            range.offset < 0
+                || range.size < 0
+                || range
+                    .offset
+                    .checked_add(range.size)
+                    .is_none_or(|end| end as u64 > length)
+        }) {
+            return Err(live_error("live PAR matching", "invalid accepted range"));
+        }
+        let accepted = normalize_ranges(&accepted);
+        // Read back first, so a slice an arrived article only partly covers keeps those
+        // bytes; then what is still missing is lost, as at completion.
+        let mut replayed = 0;
+        reconcile_live_file(nzb_id, self, id, path, &accepted, &mut replayed)?;
+        let mut covered = 0i64;
+        for range in accepted.iter().chain(std::iter::once(&ByteRange::new(length as i64, 0))) {
+            if range.offset > covered {
+                let (_, action) = self.session.on_article_failed_permanently(
+                    &id,
+                    covered as u64,
+                    (range.offset - covered) as u64,
+                )?;
+                self.unpause(action.as_ref());
+            }
+            covered = covered.max(range.end());
+        }
+        self.recheck_rebuilt(nzb_id, id)?;
+        let message = format!(
+            "Live PAR (job {nzb_id}): {} is {} by its 16k hash now that its first article is back; read {:.1} MB of it back from disk",
+            path.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned()),
+            self.target_names
+                .get(&id)
+                .map_or_else(String::new, |name| name.display().to_string()),
+            replayed as f64 / (1024.0 * 1024.0),
+        );
+        crate::log::log_active_bytes(crate::queuesubsys_host::MK_DETAIL, message.as_bytes());
+        Ok(Some(id))
     }
 
     /// The written file of `id` is known.
@@ -4253,6 +4434,18 @@ pub(crate) fn streaming_session_claim_completion_drain(
     admitted.then(|| CompletionDrainLease { nzb_id })
 }
 
+/// A completed queue file no par2 file matched (see `ActiveStreamingSession::unbound_completed`).
+struct UnboundCompletion {
+    path: PathBuf,
+    name: Vec<u8>,
+    queue_id: Option<i32>,
+    successful: bool,
+    accepted: Vec<ByteRange>,
+}
+
+/// At most this many unmatched completed files are kept per session.
+const UNBOUND_COMPLETION_LIMIT: usize = 256;
+
 struct PendingCompletedFile {
     file: LiveCompletedFile,
     generation: Option<SessionGeneration>,
@@ -4615,6 +4808,27 @@ pub(crate) fn streaming_session_process_completed_file_with_start(
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .push_back(item);
+    } else if !item.file.par_file && matches!(result, Err(RepairError::UnknownFile(_))) {
+        // No par2 file matched it (yet): kept, without its charge, so a borrowed write that
+        // completes its first 16 KiB can still hand it to live PAR (`adopt_unbound`).
+        if let Some(entry) = active_streaming_session(nzb_id)
+            .filter(|entry| item.generation.is_none_or(|g| g == entry.generation))
+        {
+            let mut unbound = entry
+                .unbound_completed
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            unbound.retain(|known| known.path != item.file.path);
+            if unbound.len() < UNBOUND_COMPLETION_LIMIT {
+                unbound.push(UnboundCompletion {
+                    path: item.file.path.clone(),
+                    name: item.file.name.clone(),
+                    queue_id: item.file.queued_id.and_then(|id| i32::try_from(id).ok()),
+                    successful: item.file.successful,
+                    accepted: item.file.accepted.clone(),
+                });
+            }
+        }
     } else if result.is_err() && item.file.par_file {
         // Not retried: a recovery volume's kept bytes would hold their charge until the
         // session ends.
@@ -5123,11 +5337,50 @@ pub fn streaming_session_on_range_replaced_by_name(
     offset: u64,
     size: u64,
 ) -> Option<bool> {
+    on_range_replaced(nzb_id, name, None, offset, size)
+}
+
+/// [`streaming_session_on_range_replaced_by_name`] for the file at `path`: also finds a par2
+/// file whose bytes live PAR reads from `path` under another (obfuscated) name, and one it
+/// could not match before because its first article was lost, once the rewrite puts that
+/// article back ([`ActiveStreamingSession::adopt_unbound`]).
+pub fn streaming_session_on_range_replaced_at(
+    nzb_id: i32,
+    path: &Path,
+    offset: u64,
+    size: u64,
+) -> Option<bool> {
+    let Some(name) = path.file_name() else {
+        return active_streaming_session(nzb_id).map(|_| false);
+    };
+    on_range_replaced(nzb_id, name.as_encoded_bytes(), Some(path), offset, size)
+}
+
+fn on_range_replaced(
+    nzb_id: i32,
+    name: &[u8],
+    path: Option<&Path>,
+    offset: u64,
+    size: u64,
+) -> Option<bool> {
     let outcome = with_live_session(nzb_id, |entry| {
-        let id = entry
+        let known = entry
             .session
             .file_id_by_name(name)
-            .ok_or(RepairError::UnknownFile(FileId([0; 16])))?;
+            .or_else(|| path.and_then(|path| entry.file_id_written_at(path)));
+        let id = match known {
+            Some(id) => id,
+            None => {
+                let adopted = match path {
+                    Some(path) => entry.adopt_unbound(nzb_id, path, offset, size)?,
+                    None => None,
+                };
+                return match adopted {
+                    Some(_) => Ok(entry.session.diverged_slices().is_empty()),
+                    None => Err(RepairError::UnknownFile(FileId([0; 16]))),
+                };
+            }
+        };
         let outcome = entry.session.on_range_replaced(&id, offset, size, None)?;
         entry.unpause(outcome.unpause.as_ref());
         let open: Vec<String> = outcome

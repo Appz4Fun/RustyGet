@@ -15929,10 +15929,16 @@ fn repair_whole_file_with_context(
     );
     let os_path = crate::fsops::path(&file_path);
     let write_context = write_context.for_path(os_path);
-    // A whole-file recreation is an independent source replacement, including
-    // when a PAR index has not arrived yet. Preserve ordinary donor fallback.
-    write_context.invalidate_identity();
-    if std::fs::metadata(os_path).is_ok() {
+    // A whole-file recreation over a file on disk is an independent source replacement,
+    // including when a PAR index has not arrived yet. Preserve ordinary donor fallback. With
+    // nothing of the file on disk, live PAR read nothing of it: each donor write reaches a
+    // session watching the download as a replaced range it reads back and verifies
+    // (`guarded_donor_write`), so the session keeps running and proves the recreated file.
+    let on_disk = std::fs::symlink_metadata(os_path).is_ok();
+    if on_disk || !write_context.watched_by_live_par() {
+        write_context.invalidate_identity();
+    }
+    if on_disk {
         let existing = file_size_bytes(&file_path);
         if existing != decoded_file_size && existing != 0 {
             let mut msg = b"Could not recreate ".to_vec();

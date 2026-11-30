@@ -4755,9 +4755,11 @@ def scenario_wholefileretry(daemon, t):
 def scenario_wholefilepar(daemon, t):
     """Fix 2 with a real par2 index (no recovery slices, so par2 cannot
     cover a missing volume): the whole-file job counts as damage par2 can't
-    cover, stream repair runs before par-check, recreates the volume, and
-    the full par-check that follows verifies all four volumes against the
-    par2 checksums - SUCCESS/PAR only if the recreated volume is exact."""
+    cover, stream repair runs before par-check and recreates the volume. Live
+    PAR takes each recreated range in and verifies all four volumes against
+    the par2 checksums, so no par-check runs ("Skipping par-check for") -
+    SUCCESS/PAR only if the recreated volume is exact (a wrong byte leaves its
+    slice damaged and the par-check runs, which fails this scenario)."""
     members, donor_members, payloads = _wholefile_fixture(t, 'wp')
     par = generators.par2_index([(m[1], payloads[m[1]]) for m in members])
     t.write_file(os.path.join('data', 'wpA/rel.par2'), par)
@@ -4767,12 +4769,19 @@ def scenario_wholefilepar(daemon, t):
     daemon.append(api, 'RelWP', build_multi_nzb(members), False, 'wp-key', 100)
     h = daemon.wait_history(api, 'RelWP')
     recreated = _grep_log(t, 'Recreating Rel.part03.rar')
-    par_ok = _grep_log(t, 'repair not needed') + _grep_log(t, 'Repair not needed') + _grep_log(t, 'all files are correct')
     both_dirs = (('main', 'dst'), ('main', 'inter'))
     integ = all(_verify_output(t, payloads[m[1]], '.rar', dirs=both_dirs) for m in members[:4])
-    return ('wholefilepar', integ and recreated == 1 and h['ParStatus'] == 'SUCCESS',
-            'status=%s par=%s recreated_logs=%d par_ok_logs=%d integrity=%s'
-            % (h['Status'], h['ParStatus'], recreated, par_ok, integ))
+    # live PAR takes every borrowed write in (the recreated volume as replaced ranges) and
+    # verifies all four volumes against the par2 checksums, so post-processing runs no
+    # par-check: its skip line is the proof (ParStatus SUCCESS only through it)
+    skipped = _grep_log(t, 'Skipping par-check for RelWP: live PAR verified every file')
+    pp_work = (_grep_log(t, 'Checking pars for') + _grep_log(t, 'Live PAR does not cover')
+               + _grep_log(t, 'Requesting par-check/repair for') + _grep_log(t, 'Repair not needed')
+               + _live_par_stops_before_history(t, 'RelWP'))
+    return ('wholefilepar', integ and recreated == 1 and h['ParStatus'] == 'SUCCESS'
+            and skipped >= 1 and pp_work == 0,
+            'status=%s par=%s recreated_logs=%d live_par_skip=%d pp_work=%d integrity=%s'
+            % (h['Status'], h['ParStatus'], recreated, skipped, pp_work, integ))
 
 
 def scenario_wholefilefailretry(daemon, t):
@@ -5321,11 +5330,27 @@ def scenario_prodwholefileearly(daemon, t):
 def scenario_prodstream(daemon, t):
     """Stream repair under the production option set: two volumes with holes
     (one at its start, one in the middle), the byte-identical repost in
-    history; the par-check passes and unpack extracts a byte-identical
-    movie.mkv."""
+    history; live PAR verifies every borrowed write (no post-processing
+    par-check) and unpack extracts a byte-identical movie.mkv."""
     h, ok = _prod_wholefile(daemon, t, 'PS', {0: {1}, 2: {3, 4}})
-    return ('prodstream', ok and h['Status'].startswith('SUCCESS'),
-            'status=%s par=%s unpack=%s extracted_ok=%s' % (h['Status'], h['ParStatus'], h['UnpackStatus'], ok))
+    # live PAR takes every borrowed write in (v0, which lost its first article, is matched
+    # by its 16k hash once that article is back) and verifies the set: no par-check runs
+    skipped = _grep_log(t, 'Skipping par-check for RelPS: live PAR verified every file')
+    pp_work = (_grep_log(t, 'Checking pars for') + _grep_log(t, 'Live PAR does not cover')
+               + _grep_log(t, 'Requesting par-check/repair for') + _grep_log(t, 'Repair not needed')
+               + _live_par_stops_before_history(t, 'RelPS'))
+    # Until the direct rename follows a renamed file instead of stopping live PAR (pp-miss G1),
+    # a rename that lands after the session started stops it from directrenamer.rs on some
+    # runs; only then is the par-check allowed. A stop from a repair write never is.
+    log = _log_text(t)
+    ended = log.find('Collection RelPS added to history')
+    stops = re.findall(r'Live PAR \(job \d+\) stopped: (.*)', log[:ended] if ended >= 0 else log)
+    renamer_stop = sum('cancelled from src/directrenamer.rs' in why for why in stops)
+    no_pp = ((skipped >= 1 and pp_work == 0)
+             or (renamer_stop >= 1 and renamer_stop == len(stops) and _grep_log(t, 'write_registry.rs') == 0))
+    return ('prodstream', ok and h['Status'].startswith('SUCCESS') and no_pp,
+            'status=%s par=%s unpack=%s live_par_skip=%d pp_work=%d direct_rename_stop=%d extracted_ok=%s'
+            % (h['Status'], h['ParStatus'], h['UnpackStatus'], skipped, pp_work, renamer_stop, ok))
 
 
 def _prod_rar(daemon, t, tag, damage):
@@ -5660,6 +5685,13 @@ def _all_served_bytes(ids, prefix):
 
 # The repair soak's no_overdownload bound (soak.py RATIO_BOUND).
 SOAK_RATIO_BOUND = 1.25
+
+
+def _live_par_stops_before_history(t, name):
+    """Live PAR stop lines while job `name` runs (its move to history ends the session)."""
+    log = _log_text(t)
+    ended = log.find('Collection %s added to history' % name)
+    return len(re.findall(r'Live PAR \(job \d+\) stopped', log[:ended] if ended >= 0 else log))
 
 
 def _log_text(t):

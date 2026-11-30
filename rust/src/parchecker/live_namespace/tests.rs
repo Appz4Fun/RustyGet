@@ -318,3 +318,73 @@ fn rename_by_article_name_survives_a_hash_matching_no_destination() {
     let mut proof = NamespaceProof::prepare(&set, facts(vec![row(40, b"obf-a.rar", b"")])).unwrap();
     assert!(proof.bind(40, b"part40.rar", &hash_hex(9)).unwrap().is_some());
 }
+#[test]
+fn par_destination_in_a_subfolder_is_followed_by_a_direct_rename() {
+    // A par2 naming its file "Sub/dr.bin", posted as obf.bin: the direct renamer gives
+    // the queue row the relative path, and live PAR binds it to that destination.
+    let set = metadata(&[(b"Sub/dr.bin", 1)]);
+    let ids = set.main.as_ref().unwrap().recoverable_file_ids.clone();
+    let mut par = row(50, b"rel.par2", b"");
+    par.par_file = true;
+    let mut proof =
+        NamespaceProof::prepare(&set, facts(vec![row(40, b"obf.bin", b""), par])).unwrap();
+    let bound = proof.bind(40, b"Sub/dr.bin", b"").unwrap().unwrap();
+    assert_eq!(ids, vec![bound]);
+    assert!(proof.protects_leaf(b"dr.bin") && proof.protects_leaf(b"SUB"));
+    // The completed file at root/Sub/dr.bin belongs to its row.
+    let mut done = [b"Sub/dr.bin".as_slice(), b"obf.bin", b"", b""];
+    let output = "/established/téléchargements/Sub/dr.bin".as_bytes().to_vec();
+    done[3] = &output;
+    proof.begin_recheck();
+    proof.recheck_row(40, 0, done).unwrap();
+    proof.recheck_row(50, 1, [b"rel.par2", b"", b"", b""]).unwrap();
+    proof.finish_recheck().unwrap();
+    // Not anywhere else.
+    let mut proof =
+        NamespaceProof::prepare(&set, facts(vec![row(40, b"obf.bin", b"")])).unwrap();
+    proof.bind(40, b"Sub/dr.bin", b"").unwrap();
+    proof.begin_recheck();
+    let elsewhere = "/established/téléchargements/dr.bin".as_bytes().to_vec();
+    assert!(proof
+        .recheck_row(40, 0, [b"Sub/dr.bin", b"", b"", &elsewhere])
+        .is_err());
+}
+#[test]
+fn subfolder_names_that_are_unprovable_or_shadow_a_file_are_refused() {
+    for bad in [
+        b"Sub/../dr.bin".as_slice(),
+        b"Sub//dr.bin",
+        b"/dr.bin",
+        b"Sub/",
+        b"./dr.bin",
+        b"a/b/c/d/e/f/g/h/i.bin",
+    ] {
+        let set = metadata(&[(bad, 1)]);
+        assert!(
+            NamespaceProof::prepare(&set, facts(vec![row(40, b"obf.bin", b"")])).is_err(),
+            "{}",
+            String::from_utf8_lossy(bad)
+        );
+    }
+    // A file and a folder under one name, in the catalog or between it and the queue.
+    let set = metadata(&[(b"Sub", 1), (b"sub/dr.bin", 2)]);
+    assert!(NamespaceProof::prepare(&set, facts(vec![row(40, b"obf.bin", b"")])).is_err());
+    let set = metadata(&[(b"Sub/dr.bin", 1)]);
+    assert!(NamespaceProof::prepare(&set, facts(vec![row(40, b"SUB", b"")])).is_err());
+    let set = metadata(&[(b"dr.bin", 1)]);
+    assert!(NamespaceProof::prepare(&set, facts(vec![row(40, b"Dr.bin/x.bin", b"")])).is_err());
+    // A rename that would put a file where a destination's folder is, or the reverse.
+    let set = metadata(&[(b"Sub/dr.bin", 1), (b"other.bin", 2)]);
+    let mut proof = NamespaceProof::prepare(
+        &set,
+        facts(vec![row(40, b"obf.bin", b""), row(41, b"obf2.bin", b"")]),
+    )
+    .unwrap();
+    assert!(proof.bind(41, b"sub", b"").is_err());
+    let mut proof = NamespaceProof::prepare(
+        &set,
+        facts(vec![row(40, b"obf.bin", b""), row(41, b"obf2.bin", b"")]),
+    )
+    .unwrap();
+    assert!(proof.bind(41, b"other.bin/x", b"").is_err());
+}

@@ -5232,6 +5232,18 @@ def _prod_7z_set(t, tag, movie, volume_kb=1500):
     return out
 
 
+def _pp_par_work(t, name):
+    """Post-processing par work of job <name> (a par-check live PAR did not spare: its request,
+    "Checking pars", verification, extra par-scan, repair), and how often the par-check was
+    skipped. Live PAR runs for the whole download, so a post-processing par-check is a miss
+    even when it finds nothing to repair."""
+    log = t.read_file('nzbget.log').decode(errors='replace')
+    work = sum(log.count(s % name) for s in (
+        'Checking pars for %s', 'Live PAR does not cover %s', 'Requesting par-check/repair for %s',
+        'Performing extra par-scan for %s', 'Verifying %s/', 'Repairing %s/'))
+    return work, log.count('Skipping par-check for %s' % name)
+
+
 def _prod_wholefile(daemon, t, tag, damage):
     """Production options; a 4-volume store 7z of movie.mkv with a par2 index;
     the byte-identical repost under other names in history. damage:
@@ -5263,8 +5275,9 @@ def scenario_prodwholefile(daemon, t):
     """Fix 2 under the production option set (live, direct rename/unpack,
     par-rename, quick par-check, unpack, article cache, HealthCheck=dupe):
     one 7z volume missing entirely, the rest intact. The volume is recreated
-    from the proven repost, the par-check passes, and unpack extracts a
-    byte-identical movie.mkv.
+    from the proven repost, live PAR follows the direct renames of the
+    completed volumes (it no longer stops at them), the par-check passes or
+    is skipped, and unpack extracts a byte-identical movie.mkv.
 
     When direct unpack reaches the lost volume before post-processing proves
     the repost byte-identical (a loaded host: soak 20261129T235827Z), the live
@@ -5281,18 +5294,25 @@ def scenario_prodwholefile(daemon, t):
     fetched = [int(n) for n in re.findall(r'Donor DonPW article use: (\d+) article\(s\) fetched', log)]
     vol_len, donor_seg = 1_536_000, 200_000   # the lost volume; _prod_wholefile's donor article size
     vol_articles = -(-vol_len // donor_seg)
-    # Under LiveParRepair=auto a live session may verify every file first;
-    # post-processing then skips the par-check. Nothing is repaired either way.
+    # Live PAR follows the direct renames of the completed volumes (it stopped at the first
+    # one before: "cancelled from src/directrenamer.rs").
+    # OPEN ITEM: on a loaded host the recreation path can leave direct unpack waiting, and
+    # post-processing extracts (farm-val-98a5b68a-1796068472f81n): counted, not asserted.
+    # OPEN ITEM: the recreated volume's write still stops live PAR (src/parlive/
+    # write_registry.rs, the G2 fix); once that lands, require live_skip and pp_par_work == 0.
     live_skip = 'Skipping par-check for RelPW: live PAR verified every file' in log
-    no_par_repair = ((log.count('Repair not needed for RelPW') == 1 or live_skip)
-                     and 'Successfully repaired RelPW' not in log)
+    pp_work, _ = _pp_par_work(t, 'RelPW')
+    pp_extract = _pp_extractions(t, 'RelPW')
+    rename_stop = log.count('stopped: cancelled from src/directrenamer.rs')
+    no_par_repair = ((log.count('Repair not needed for RelPW') == 1 or (live_skip and pp_work == 0))
+                     and 'Successfully repaired RelPW' not in log and rename_stop == 0)
     path_ok = ((recreated == 1 and not lent_live)
                or (recreated == 0 and lent_live and len(fetched) == 1 and fetched[0] <= 2 * vol_articles))
     return ('prodwholefile', ok and path_ok and no_par_repair and h['Status'].startswith('SUCCESS'),
             'status=%s par=%s unpack=%s recreated_logs=%d lent_to_direct_unpack=%s donor_articles_fetched=%s '
-            'par_repaired=%s extracted_ok=%s'
+            'live_skip=%s pp_par_work=%d rename_stops=%d pp_extractions=%d extracted_ok=%s'
             % (h['Status'], h['ParStatus'], h['UnpackStatus'], recreated, lent_live, fetched,
-               not no_par_repair, ok))
+               live_skip, pp_work, rename_stop, pp_extract, ok))
 
 
 def scenario_prodwholefileearly(daemon, t):
@@ -5314,17 +5334,18 @@ def scenario_prodwholefileearly(daemon, t):
     lent_live = (log.count('Lost volume Rel.7z.003 of a split taken as long as its first') == 1
                  and len(re.findall(r'Recovered [0-9.]+ MB \(\d+ donor article\(s\)\) of movie\.mkv from duplicate DonPE \(cross-packing\)', log)) == 1)
     fetched = int(_params(h).get('DupeBorrowFetched', '0') or 0)
-    # LiveParRepair=auto starts a live session for the dead volume when it
-    # arms in time; it then verifies every file and post-processing skips the
-    # par-check (no "Repair not needed" line). Either way nothing is repaired.
+    # Live PAR follows the direct renames of the completed volumes and verifies every file
+    # as it downloads: post-processing skips the par-check and extracts nothing itself.
     live_skip = 'Skipping par-check for RelPE: live PAR verified every file' in log
-    no_par_repair = ((log.count('Repair not needed for RelPE') == 1 or live_skip)
-                     and 'Successfully repaired RelPE' not in log)
+    pp_work, _ = _pp_par_work(t, 'RelPE')
+    pp_extract = _pp_extractions(t, 'RelPE')
+    no_par_repair = live_skip and pp_work == 0 and 'Successfully repaired RelPE' not in log
     good = (ok and h['Status'].startswith('SUCCESS') and recreated == 0 and lent_live
-            and 0 < fetched <= 2_150_000 and no_par_repair)
+            and 0 < fetched <= 2_150_000 and no_par_repair and pp_extract == 0)
     return ('prodwholefileearly', good,
-            'status=%s recreated_logs=%d lent_to_direct_unpack=%s DupeBorrowFetched=%d par_repaired=%s extracted_ok=%s'
-            % (h['Status'], recreated, lent_live, fetched, not no_par_repair, ok))
+            'status=%s recreated_logs=%d lent_to_direct_unpack=%s DupeBorrowFetched=%d live_skip=%s '
+            'pp_par_work=%d pp_extractions=%d extracted_ok=%s'
+            % (h['Status'], recreated, lent_live, fetched, live_skip, pp_work, pp_extract, ok))
 
 
 def scenario_prodstream(daemon, t):
@@ -5400,10 +5421,25 @@ def scenario_prodrarwhole(daemon, t):
 def scenario_prodrarstream(daemon, t):
     """Stream repair on a rar set under the production option set: holes in
     the first volume's start (its rar headers) and in the middle of the third
-    while direct unpack runs; repaired, par-checked, extracted byte-identical."""
+    while direct unpack runs; repaired, par-checked (live PAR follows the
+    direct renames of completed volumes), extracted byte-identical."""
     h, ok = _prod_rar(daemon, t, 'RS', {0: {1}, 2: {3}})
-    return ('prodrarstream', ok and h['Status'].startswith('SUCCESS'),
-            'status=%s par=%s unpack=%s extracted_ok=%s' % (h['Status'], h['ParStatus'], h['UnpackStatus'], ok))
+    # Live PAR follows the direct renames of the completed volumes (it stopped at the first
+    # one before: "cancelled from src/directrenamer.rs").
+    # OPEN ITEM: the stream repair's writes still stop live PAR (src/parlive/
+    # write_registry.rs, the G2 fix); once that lands, require pp_par_work == 0 and a
+    # skipped par-check (both hold with it: farm-val-e1261b5e-17960671644y5s).
+    # OPEN ITEM: post-processing still extracts the set. The first volume lost its first
+    # article (its rar headers), so direct rename cannot name it before post-processing's
+    # par-rename and direct unpack, which waits for the repair of its damaged volumes, never
+    # resumes. Not a live PAR stop; counted, not asserted.
+    pp_work, skipped = _pp_par_work(t, 'RelRS')
+    pp_extract = _pp_extractions(t, 'RelRS')
+    rename_stop = _grep_log(t, 'stopped: cancelled from src/directrenamer.rs')
+    return ('prodrarstream', ok and h['Status'].startswith('SUCCESS') and rename_stop == 0,
+            'status=%s par=%s unpack=%s rename_stops=%d pp_par_work=%d par_check_skipped=%d pp_extractions=%d '
+            'extracted_ok=%s' % (h['Status'], h['ParStatus'], h['UnpackStatus'], rename_stop, pp_work, skipped,
+                                 pp_extract, ok))
 
 
 def _skiphole_rar(daemon, t, tag, donor, recovery, damage=None):
@@ -14280,7 +14316,13 @@ def _direct_rename_subdir(daemon, t, name):
     created "Sub" - with DirectWrite the move of the temporary file failed
     (the data stayed in <id>.out.tmp), without it the file couldn't be
     created and failed. The completed file was recorded by its base name
-    too. Now the file lands in Sub/ and the download succeeds."""
+    too. Now the file lands in Sub/ and the download succeeds.
+
+    Live PAR stopped at the subfolder ("unprovable PAR destination") and the
+    join wrote Sub/dr.bin.tmp as dr.bin.tmp in the root, so post-processing
+    ran a full par-check (and, joined, a par-scan and "repair"). Now live PAR
+    proves Sub/dr.bin, follows the rename and verifies the file: the
+    par-check is skipped."""
     data = _payload(600_000, 10609)
     par = generators.par2_index([('Sub/dr.bin', data)])
     t.write_file(os.path.join('data', 'drA/obf.bin'), data)
@@ -14295,9 +14337,15 @@ def _direct_rename_subdir(daemon, t, name):
     whole = bool(placed) and files[placed[0]] == data
     stranded = [r for r in t.find_files('main') if r.endswith('.out.tmp')]
     renamed = _grep_log(t, 'Renaming in-progress file')
-    ok = h['Status'].startswith('SUCCESS') and whole and not stranded and renamed >= 1
-    return (name, ok, 'status=%s renamed_in_progress=%d placed=%s whole=%s stranded=%s files=%s' % (
-        h['Status'], renamed, placed, whole, stranded, sorted(files)[:6]))
+    # Live PAR proves the subfolder destination, follows the rename and verifies the file as
+    # it downloads (the join writes it in Sub/, not as a namesake in the root): no
+    # post-processing par-check.
+    pp_work, skipped = _pp_par_work(t, 'RelDR')
+    ok = (h['Status'].startswith('SUCCESS') and whole and not stranded and renamed >= 1
+          and pp_work == 0 and skipped >= 1 and _grep_log(t, 'Could not move file') == 0)
+    return (name, ok, 'status=%s renamed_in_progress=%d placed=%s whole=%s stranded=%s pp_par_work=%d '
+            'par_check_skipped=%d files=%s' % (h['Status'], renamed, placed, whole, stranded, pp_work, skipped,
+                                               sorted(files)[:6]))
 
 
 def scenario_directrenamesubdir(daemon, t):

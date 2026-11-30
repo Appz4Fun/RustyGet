@@ -126,6 +126,61 @@ impl SourceRoot {
 }
 
 impl SourceRoot {
+    /// Opens `relative` below the root: a leaf as [`Self::open_leaf`] does, or a file in a
+    /// subfolder of the download folder (a par2 that names its files `Sub/name`), reached
+    /// folder by folder through directory handles (`O_DIRECTORY | O_NOFOLLOW`), so a link
+    /// never leads it out of the root. Every segment is a plain name.
+    pub fn open_relative(&self, relative: &Path, write: bool, create: bool) -> io::Result<File> {
+        let mut segments = Vec::new();
+        for component in relative.components() {
+            match component {
+                std::path::Component::Normal(segment) => segments.push(segment),
+                _ => return Err(refused()),
+            }
+        }
+        let Some((leaf, folders)) = segments.split_last() else {
+            return Err(refused());
+        };
+        if folders.is_empty() {
+            return self.open_leaf(leaf, write, create);
+        }
+        // At most 8 segments, as live PAR's namespace accepts.
+        if folders.len() > 7 {
+            return Err(refused());
+        }
+        self.is_current()?;
+        let mut directory: Option<File> = None;
+        for folder in folders {
+            let name = checked_leaf(folder)?;
+            let parent = directory.as_ref().unwrap_or(&self.directory);
+            let fd = unsafe {
+                libc::openat(
+                    parent.as_raw_fd(),
+                    name.as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                )
+            };
+            if fd < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            directory = Some(unsafe { File::from_raw_fd(fd) });
+        }
+        let leaf = checked_leaf(leaf)?;
+        let flags = libc::O_CLOEXEC
+            | libc::O_NOFOLLOW
+            | libc::O_NONBLOCK
+            | if write { libc::O_RDWR } else { libc::O_RDONLY }
+            | if create { libc::O_CREAT } else { 0 };
+        let parent = directory.as_ref().ok_or_else(refused)?;
+        let fd = unsafe { libc::openat(parent.as_raw_fd(), leaf.as_ptr(), flags, 0o666 as libc::c_uint) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let file = unsafe { File::from_raw_fd(fd) };
+        FileIdentity::of(&file)?;
+        Ok(file)
+    }
+
     /// Creates a new empty file under a unique temporary name in the root directory
     /// (`O_CREAT | O_EXCL | O_NOFOLLOW` through the directory handle) and returns it with
     /// that name. A file that turns out not to be a plain single-link file is unlinked by

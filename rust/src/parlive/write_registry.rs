@@ -71,7 +71,10 @@ impl SourceWriteContext {
     pub fn attest_existing_source(&self) -> std::io::Result<()> {
         let (context, root) = self.attested_root()?;
         let path = context.identity_path()?;
-        match root.open_leaf(path.file_name().ok_or_else(refused)?, false, false) {
+        // The file itself, also in a subfolder (a par2's `Sub/name`), never a namesake in
+        // the root.
+        let relative = path.strip_prefix(&self.root).map_err(|_| refused())?;
+        match root.open_relative(relative, false, false) {
             Ok(_) => Ok(()),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(error) => {
@@ -192,11 +195,18 @@ impl SourceWriteContext {
         let leaf = actual.file_name().ok_or_else(refused)?;
         let permit = self.attested_permit(&context, leaf, article_temp)?;
         let actual_root = if article_temp { &self.temporary.as_ref().ok_or_else(refused)?.root } else { &root };
-        let file = actual_root.open_leaf(leaf, true, create);
+        // The file itself below the root: a join into a subfolder (`Sub/name.tmp`, a par2's
+        // folder) opens it there, never a namesake in the root.
+        let relative = if article_temp {
+            std::path::Path::new(leaf)
+        } else {
+            actual.strip_prefix(&self.root).map_err(|_| refused())?
+        };
+        let file = actual_root.open_relative(relative, true, create);
         if file.is_err() {
             context.invalidate_identity();
         }
-        context.opened_leaf = actual.file_name().map(Arc::from);
+        context.opened_leaf = Some(Arc::from(relative.as_os_str()));
         context.opened_temporary = article_temp;
         Ok((file?, context, permit))
     }
@@ -205,11 +215,7 @@ impl SourceWriteContext {
         let leaf = self.opened_leaf.as_deref().or_else(|| self.identity_path().ok()?.file_name()).ok_or_else(refused)?;
         let permit = self.attested_permit(&context, leaf, self.opened_temporary)?;
         let actual_root = if self.opened_temporary { &self.temporary.as_ref().ok_or_else(refused)?.root } else { &root };
-        let actual = actual_root.open_leaf(
-            leaf,
-            false,
-            false,
-        )?;
+        let actual = actual_root.open_relative(std::path::Path::new(leaf), false, false)?;
         if FileIdentity::of(file)? != FileIdentity::of(&actual)? {
             context.invalidate_identity();
             return Err(refused());

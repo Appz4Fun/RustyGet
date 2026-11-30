@@ -233,6 +233,10 @@ impl WriteCoordinator {
         }
         Ok(())
     }
+    /// A live repair holds its write barrier (admitted, its targets open or being opened).
+    pub(crate) fn repair_pending(&self) -> bool {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).repair.is_some()
+    }
     pub(super) fn provisional_and_quiescent(&self) -> bool {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         !state.closed

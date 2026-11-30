@@ -2538,3 +2538,86 @@ fn live_queue_printed_hash_binds_an_obfuscated_file() {
     assert_eq!(streaming_session_source_length(id, b"x9q2obf", digest_order.as_bytes()), None);
     streaming_session_forget(id);
 }
+
+#[test]
+fn live_completion_follows_a_direct_rename_after_its_capture() {
+    // The completion was resolved under the queue lock under the obfuscated name; the
+    // direct renamer then moved the file to its par2 name before live PAR bound it.
+    let fx = Fixture::new();
+    let set = fx.set();
+    let id = -1909101;
+    streaming_session_start_bounded(id, &fx.0.join("testfile.par2"), &fx.0, 500 << 20).unwrap();
+    let fid = set.main.as_ref().unwrap().recoverable_file_ids[0];
+    let desc = &set.file_descs[&fid];
+    let named = fx.0.join(desc.local_name());
+    let obfuscated = fx.0.join("obfuscated.dat");
+    std::fs::rename(&named, &obfuscated).unwrap();
+    let source = LiveCompletedFile {
+        nzb_id: id,
+        base_dir: fx.0.clone(),
+        path: obfuscated.clone(),
+        name: b"obfuscated.dat".to_vec(),
+        hash16k: Vec::new(),
+        par_file: false,
+        successful: true,
+        accepted: Vec::new(),
+        queued_id: Some(77),
+    };
+    streaming_session_queue_completed_file(id, 4096, || Ok(source)).unwrap();
+    let moved = crate::parlive::with_target_naming(id, || {
+        streaming_session_follow_rename(id, 77, &desc.name, &named, || {
+            (std::fs::rename(&obfuscated, &named).is_ok(), 0)
+        })
+    });
+    assert_eq!(moved, Some((true, 0)));
+    streaming_session_process_completed_file(id, |_| Ok(()))
+        .unwrap()
+        .unwrap();
+    // Read and verified at its new name, bound to its par2 file by that name.
+    assert!(streaming_session_status(id).unwrap().verified > 0);
+    assert_eq!(
+        streaming_session_io_stats(id).unwrap().source_bytes_read,
+        desc.file_length
+    );
+    let entry = active_streaming_session(id).unwrap();
+    assert_eq!(entry.renamed_path(&fid), Some(named));
+    drop(entry);
+    streaming_session_forget(id);
+}
+
+#[test]
+fn a_repair_never_recreates_a_target_renamed_since_its_capture() {
+    let fx = Fixture::new();
+    let set = fx.set();
+    let id = -1909102;
+    let context = bound_session(&fx, &set, id);
+    let entry = active_streaming_session(id).unwrap();
+    let file_id = set.main.as_ref().unwrap().recoverable_file_ids[0];
+    let desc = &set.file_descs[&file_id];
+    // Queue file 40 is bound to the par2 file under its obfuscated name v0.
+    let gone = fx.0.join("v0");
+    std::fs::rename(fx.0.join(desc.local_name()), &gone).unwrap();
+    live_source_id(&entry, Some(40), b"v0", &queue_hash16k(&desc.hash_16k).into_bytes()).unwrap();
+    // A repair captured v0; the direct renamer then moved it to its par2 name.
+    let named = fx.0.join(desc.local_name());
+    let moved = crate::parlive::with_target_naming(id, || {
+        streaming_session_follow_rename(id, 40, &desc.name, &named, || {
+            (std::fs::rename(&gone, &named).is_ok(), 0)
+        })
+    });
+    assert_eq!(moved, Some((true, 0)));
+    let refused = open_live_repair_targets(id, &entry, &[(gone.clone(), file_id)], || false);
+    assert!(
+        matches!(&refused, Err(error) if error.to_string().contains("target renamed since capture")),
+        "{:?}",
+        refused.err()
+    );
+    assert!(!gone.exists(), "the old name is never created again");
+    assert!(repair_temps(&fx.0).is_empty());
+    // At its current path the same admission opens it.
+    assert!(open_live_repair_targets(id, &entry, &[(named.clone(), file_id)], || false).is_ok());
+    drop(entry);
+    drop(context);
+    streaming_session_forget(id);
+    crate::parlive::forget_download_writes(id);
+}

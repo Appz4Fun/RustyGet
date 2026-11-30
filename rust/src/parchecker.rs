@@ -215,6 +215,13 @@ struct ActiveStreamingSession {
     /// The par2 file each queue file resolved to (by name, 16k hash or the namespace), so a
     /// repair target still under another (obfuscated) name is admitted by its queue id.
     queue_bindings: Mutex<HashMap<i32, FileId>>,
+    /// Direct renames of completed files this session followed (each under the target
+    /// naming lock): their count, and each queue file's latest name and path (at most one
+    /// entry per queue file, 65536 in all). A completion or repair captured under the queue
+    /// lock before a rename reads them under the same lock, so it never acts on the name
+    /// the file had.
+    renames: AtomicU64,
+    renamed: Mutex<HashMap<i32, (Vec<u8>, PathBuf)>>,
     /// 16k hashes several par2 files share: a first article never binds by one of them.
     shared_hash16k: HashSet<[u8; 16]>,
     /// The whole-file read at repair end was put back (`set_trust_verified_slices(false)`):
@@ -952,6 +959,8 @@ fn build_streaming_session_with(
         committed: Mutex::new(CommittedSources::default()),
         admission_progress: AtomicU64::new(0),
         queue_bindings: Mutex::new(HashMap::new()),
+        renames: AtomicU64::new(0),
+        renamed: Mutex::new(HashMap::new()),
         shared_hash16k,
         trust_revoked: AtomicBool::new(!trust),
         recovery_tees: Mutex::new(HashMap::new()),
@@ -1290,6 +1299,19 @@ impl ActiveStreamingSession {
             .unwrap_or_else(|e| e.into_inner())
             .paths
             .contains_key(id)
+    }
+
+    /// The path a followed direct rename gave file `id`, if any.
+    fn renamed_path(&self, id: &FileId) -> Option<PathBuf> {
+        if self.renames.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        let bindings = self.queue_bindings.lock().unwrap_or_else(|e| e.into_inner());
+        let renamed = self.renamed.lock().unwrap_or_else(|e| e.into_inner());
+        bindings
+            .iter()
+            .filter(|(_, bound)| *bound == id)
+            .find_map(|(queue_id, _)| renamed.get(queue_id).map(|(_, path)| path.clone()))
     }
 
     /// An article RAM cannot take while it is still in the cache: the cache write hands it
@@ -3400,6 +3422,65 @@ pub(crate) fn streaming_session_note_file_path(
     }
 }
 
+/// The direct renamer renames completed queue file `queue_id` of job `nzb_id` in place, to
+/// `name` at `path`, by `rename` (returning whether it moved the file, and the errno). Called
+/// under the queue lock and the job's target naming lock. Without a live session it just
+/// renames. With one, it renames only while live PAR can follow: no repair holds its write
+/// barrier (its targets may be open by their old names) and no session operation runs
+/// (par-rs reads nothing by the old path meanwhile; the operation lock is only tried, never
+/// waited for, under the queue lock). Then live PAR binds the file under its new name (the
+/// namespace proof checks that it still names the same PAR destination, else the session
+/// stops) and reads, back-fills and repairs it at `path` from its next operation on; a
+/// completion or repair captured before the rename sees it ([`ActiveStreamingSession::renamed`]).
+/// `None`, having renamed nothing, when live PAR cannot follow now: the caller leaves the
+/// file under its name (post-processing's par-rename names it).
+pub(crate) fn streaming_session_follow_rename(
+    nzb_id: i32,
+    queue_id: i32,
+    name: &[u8],
+    path: &Path,
+    rename: impl FnOnce() -> (bool, i32),
+) -> Option<(bool, i32)> {
+    let Some(entry) = active_streaming_session(nzb_id) else {
+        return Some(rename());
+    };
+    if entry.writers.repair_pending() {
+        return None;
+    }
+    // A session operation (an article drain, a completion's slice) is short; wait for it a
+    // little, by trying only: an operation never waits for the queue lock held here, and
+    // if one did, the bounded wait just ends (the file keeps its name for now).
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(200);
+    let _operation = loop {
+        match entry.operation.try_lock() {
+            Ok(guard) => break guard,
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => break poisoned.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            Err(std::sync::TryLockError::WouldBlock) => return None,
+        }
+    };
+    if entry.writers.repair_pending() {
+        return None;
+    }
+    let result = rename();
+    if !result.0 {
+        return Some(result);
+    }
+    entry.renames.fetch_add(1, Ordering::AcqRel);
+    {
+        let mut renamed = entry.renamed.lock().unwrap_or_else(|e| e.into_inner());
+        if renamed.len() < 65536 || renamed.contains_key(&queue_id) {
+            renamed.insert(queue_id, (name.to_vec(), path.to_path_buf()));
+        }
+    }
+    if let Ok(id) = live_source_id(&entry, Some(queue_id), name, &[]) {
+        entry.note_written(id, path);
+    }
+    Some(result)
+}
+
 /// The article cache wrote `items` (offset, bytes) of a queue file, into its DirectWrite
 /// file when `in_file` (else into article temporaries). Live PAR takes what it still needs
 /// of them from these bytes, never from the file (see `articles_written`). No I/O; the
@@ -4727,8 +4808,25 @@ pub(crate) fn streaming_session_process_completed_file_with_start(
             return Ok(false);
         };
         let queue_id = file.queued_id.and_then(|id| i32::try_from(id).ok());
-        let id = live_source_id(&entry, queue_id, &file.name, &file.hash16k)?;
-        let stashed = entry.file_completed(id, &file.path);
+        // Under the target naming lock, so no direct rename lands between taking the
+        // file's current name (resolved under the queue lock, or renamed since) and binding
+        // it: the session never binds or reads it under a name it no longer has.
+        let (id, path, stashed) = crate::parlive::with_target_naming(nzb_id, || {
+            let (name, path) = queue_id
+                .and_then(|queue_id| {
+                    entry
+                        .renamed
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get(&queue_id)
+                        .filter(|(name, _)| *name != file.name)
+                        .cloned()
+                })
+                .unwrap_or_else(|| (file.name.clone(), file.path.clone()));
+            let id = live_source_id(&entry, queue_id, &name, &file.hash16k)?;
+            let stashed = entry.file_completed(id, &path);
+            Ok::<_, RepairError>((id, path, stashed))
+        })?;
         let length = entry.file_lengths[&id];
         if length > i64::MAX as u64 {
             return Err(live_error(
@@ -4818,7 +4916,7 @@ pub(crate) fn streaming_session_process_completed_file_with_start(
                         nzb_id,
                         held,
                         id,
-                        &file.path,
+                        &path,
                         &[ByteRange::new(offset as i64, (end - offset) as i64)],
                         &mut replayed,
                     )
@@ -5626,9 +5724,15 @@ fn reconcile_live_file(
             return Err(live_error("live PAR catch-up", "invalid accepted range"));
         }
     }
-    let mut source = std::fs::File::open(source_path).map_err(|source| RepairError::Io {
-        context: format!("opening live catch-up {}", source_path.display()),
-        source,
+    // Where the file is now: a direct rename since its completion moved it (the renamer
+    // notes the new path under the naming lock, right after the move).
+    let mut source = crate::parlive::with_target_naming(nzb_id, || {
+        let current = entry.renamed_path(&file_id);
+        let path = current.as_deref().unwrap_or(source_path);
+        std::fs::File::open(path).map_err(|source| RepairError::Io {
+            context: format!("opening live catch-up {}", path.display()),
+            source,
+        })
     })?;
     let mut outcome = ArticleOutcome::default();
     let slice_size = entry.session.slice_size();
@@ -6478,7 +6582,7 @@ fn open_live_repair_targets(
     let unproven = || live_error("live target admission", "target ownership unproven");
     // Declared before `created`, so a rollback (its drop) still runs under the lock.
     let naming = crate::parlive::target_naming_lock(nzb_id);
-    let mut naming_guard = None;
+    let naming_guard;
     let mut created = CreatedTargets {
         writers: &entry.writers,
         temps: Vec::new(),
@@ -6508,12 +6612,22 @@ fn open_live_repair_targets(
     if cancelled() {
         return Err(RepairError::Cancelled);
     }
+    // From here through naming and any rollback, no rename, link or removal in the folder
+    // (the direct renamer, file completion) can interleave. Nothing below takes the queue
+    // lock or the cache flush lock. The renamer checks for this repair's barrier under the
+    // same lock, so either it saw the barrier and did not move a target, or the rename is
+    // seen here.
+    naming_guard = naming.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((_, path, _)) = created.temps.first() {
-        // From the free-name check through naming and any rollback, no rename, link or
-        // removal in the folder (the direct renamer, file completion) can interleave.
-        // Nothing below takes the queue lock or the cache flush lock.
-        naming_guard = Some(naming.lock().unwrap_or_else(|e| e.into_inner()));
         crate::parlive::repair_root_is_current(&entry.writers, path).map_err(|_| unproven())?;
+    }
+    // A target the direct renamer moved after the capture: neither created again under the
+    // name it had nor published under it.
+    if targets
+        .iter()
+        .any(|(path, file_id)| entry.renamed_path(file_id).is_some_and(|now| now != *path))
+    {
+        return Err(live_error("live target admission", "target renamed since capture"));
     }
     created.name_all(&mut files)?;
     if cancelled() {

@@ -41,6 +41,8 @@ pub(crate) struct NamespaceProof {
     reverse_owner: Vec<Option<i32>>,
     seen: Vec<u8>,
     invalid: bool,
+    /// Some PAR destination or queue name lies in a subfolder.
+    has_folders: bool,
     // Last: the lease also owns every index and catalog allocation above.
     facts: NamespaceFacts,
 }
@@ -101,6 +103,28 @@ fn eligible_leaf(name: &[u8]) -> bool {
     true
 }
 
+/// A PAR destination may name a file in subfolders (`Sub/dr.bin`): at most this many
+/// segments, the file's included.
+const MAX_DEPTH: usize = 8;
+
+/// A PAR destination or queue name: an eligible leaf, or eligible leaves joined by `/` (a
+/// par2 that names its files in subfolders of the download folder). No empty, `.` or `..`
+/// segment, no other separator: the name has one spelling and stays below the root.
+fn eligible_path(name: &[u8]) -> bool {
+    !name.is_empty()
+        && name.len() <= 1024
+        && name.split(|&b| b == b'/').count() <= MAX_DEPTH
+        && name.split(|&b| b == b'/').all(eligible_leaf)
+}
+
+/// The folders `name` lies in, outermost first (`a`, `a/b` for `a/b/c`).
+fn folder_prefixes(name: &[u8]) -> impl Iterator<Item = &[u8]> {
+    name.iter()
+        .enumerate()
+        .filter(|&(_, &b)| b == b'/')
+        .map(move |(at, _)| &name[..at])
+}
+
 fn fact_bytes(facts: &NamespaceFacts) -> Option<usize> {
     let initial = facts
         .rows
@@ -126,6 +150,18 @@ fn output_belongs(root: &std::path::Path, row: &NamespaceRow) -> bool {
 fn output_matches(root: &std::path::Path, id: i32, name: &[u8], bytes: &[u8]) -> bool {
     if bytes.is_empty() {
         return true;
+    }
+    // A file in a subfolder is at exactly root/name, byte for byte.
+    if name.contains(&b'/') {
+        let root = root.as_os_str().as_encoded_bytes();
+        let root = root.strip_suffix(b"/").unwrap_or(root);
+        if bytes.len() == root.len() + 1 + name.len()
+            && bytes.starts_with(root)
+            && bytes[root.len()] == b'/'
+            && bytes.ends_with(name)
+        {
+            return true;
+        }
     }
     let output = crate::fsops::path(bytes);
     if output.parent() != Some(root) {
@@ -153,8 +189,45 @@ fn output_matches(root: &std::path::Path, id: i32, name: &[u8], bytes: &[u8]) ->
 
 impl NamespaceProof {
     pub(crate) fn protects_leaf(&self, name: &[u8]) -> bool {
-        self.catalog.iter().any(|entry| entry.name.eq_ignore_ascii_case(name))
-            || self.facts.rows.iter().any(|row| row.name.eq_ignore_ascii_case(name))
+        // Every segment of a name in a subfolder is protected (conservatively): its leaf,
+        // and its folders, where another job's file would stand in the folder's place.
+        let names_it = |path: &[u8]| {
+            path.split(|&b| b == b'/')
+                .any(|segment| segment.eq_ignore_ascii_case(name))
+        };
+        self.catalog.iter().any(|entry| names_it(&entry.name))
+            || self.facts.rows.iter().any(|row| names_it(&row.name))
+    }
+
+    /// Whether `name`, or a folder it lies in, is (case-insensitively) a folder of, or a
+    /// file in, the catalog or another row than `row`: a file and a folder under one name
+    /// can't both exist.
+    fn folder_conflict(&self, row: Option<usize>, name: &[u8]) -> bool {
+        // Flat names only (the common case): nothing can be a folder.
+        if !self.has_folders && !name.contains(&b'/') {
+            return false;
+        }
+        let catalog_has = |n: &[u8]| {
+            self.catalog
+                .binary_search_by(|entry| alias_cmp(&entry.name, n))
+                .is_ok()
+        };
+        let row_has = |n: &[u8]| {
+            self.facts
+                .rows
+                .iter()
+                .enumerate()
+                .any(|(i, other)| Some(i) != row && alias_cmp(&other.name, n).is_eq())
+        };
+        let below = |path: &[u8]| folder_prefixes(path).any(|folder| alias_cmp(folder, name).is_eq());
+        folder_prefixes(name).any(|folder| catalog_has(folder) || row_has(folder))
+            || self.catalog.iter().any(|entry| below(&entry.name))
+            || self
+                .facts
+                .rows
+                .iter()
+                .enumerate()
+                .any(|(i, other)| Some(i) != row && below(&other.name))
     }
     /// Compute outside the queue, before any native metadata is copied.
     pub fn catalog_required_bytes(set: &PacketSet) -> Result<usize, RepairError> {
@@ -196,7 +269,7 @@ impl NamespaceProof {
         }
         facts.rows.sort_unstable_by_key(|row| row.queue_id);
         for row in &facts.rows {
-            if row.queue_id <= 0 || row.deleted || !eligible_leaf(&row.name) {
+            if row.queue_id <= 0 || row.deleted || !eligible_path(&row.name) {
                 return Err(invalid("ambiguous queue identity"));
             }
             if !output_belongs(&facts.root, row) {
@@ -240,7 +313,7 @@ impl NamespaceProof {
                 .file_descs
                 .get(id)
                 .ok_or_else(|| invalid("missing file description"))?;
-            if desc.file_id != *id || !desc.id_consistent() || !eligible_leaf(&desc.name) {
+            if desc.file_id != *id || !desc.id_consistent() || !eligible_path(&desc.name) {
                 return Err(invalid("unprovable PAR destination"));
             }
             // Eligible ASCII names have no sanitisation or decoding ambiguity.
@@ -278,6 +351,7 @@ impl NamespaceProof {
             reverse_owner,
             seen,
             invalid: false,
+            has_folders: false,
             facts,
         };
         // An index only; no second copy of queue strings and no stable-sort scratch.
@@ -295,6 +369,30 @@ impl NamespaceProof {
         }) {
             return Err(invalid("queue paths have potential aliases"));
         }
+        // A file and a folder under one name can't both exist: no name (PAR destination
+        // or queue row) may lie in a folder that another name spells as a file.
+        let catalog_named = |n: &[u8]| {
+            proof
+                .catalog
+                .binary_search_by(|entry| alias_cmp(&entry.name, n))
+                .is_ok()
+        };
+        let row_named = |n: &[u8]| {
+            names
+                .binary_search_by(|&i| alias_cmp(&proof.facts.rows[i].name, n))
+                .is_ok()
+        };
+        if proof
+            .catalog
+            .iter()
+            .map(|entry| &entry.name[..])
+            .chain(proof.facts.rows.iter().map(|row| &row.name[..]))
+            .any(|n| folder_prefixes(n).any(|folder| catalog_named(folder) || row_named(folder)))
+        {
+            return Err(invalid("a file and a folder share a name"));
+        }
+        proof.has_folders = proof.catalog.iter().any(|entry| entry.name.contains(&b'/'))
+            || proof.facts.rows.iter().any(|row| row.name.contains(&b'/'));
         let actual = proof.allocated_bytes(names.capacity());
         if actual.is_none_or(|bytes| bytes as u64 > proof.facts.reservation.bytes()) {
             return Err(invalid("allocated metadata exceeds control reservation"));
@@ -318,7 +416,7 @@ impl NamespaceProof {
     /// source destination. Anything else still invalidates the namespace.
     /// Longer names grow the control reservation on demand.
     fn follow_rename(&mut self, row: usize, name: &[u8], hint: &[u8]) -> Result<(), RepairError> {
-        if !eligible_leaf(name) {
+        if !eligible_path(name) {
             return Err(invalid("renamed queue identity is not an eligible leaf"));
         }
         if self
@@ -329,6 +427,9 @@ impl NamespaceProof {
             .any(|(i, other)| i != row && alias_cmp(&other.name, name).is_eq())
         {
             return Err(invalid("renamed queue path aliases another row"));
+        }
+        if self.folder_conflict(Some(row), name) {
+            return Err(invalid("renamed queue path is a file and a folder"));
         }
         // By name only: a source must take exactly its PAR destination's name,
         // the path live PAR reads and repairs.
@@ -370,6 +471,7 @@ impl NamespaceProof {
         let mut renamed = reserved(name.len())?;
         renamed.extend_from_slice(name);
         let previous = std::mem::replace(&mut self.facts.rows[row].name, renamed);
+        self.has_folders |= name.contains(&b'/');
         let fits = self.allocated_bytes(0).is_some_and(|bytes| {
             let held = self.facts.reservation.bytes();
             bytes as u64 <= held || self.facts.reservation.grow(bytes as u64 - held).is_ok()

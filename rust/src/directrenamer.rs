@@ -1129,7 +1129,12 @@ fn rename_completed_files_host(
             );
         }
 
-        if rename_file_on_disk(host, nzb_ptr, &old_output_filename, &output_filename) {
+        // A data file's rename within its folder keeps live PAR running: the session
+        // follows it (`streaming_session_follow_rename`), or, while it cannot, the file keeps
+        // its name for post-processing's par-rename. A par2 file's rename, or a move into
+        // another folder, still stops it first.
+        let follow = (!cf.par_file).then_some((cf.id, new_name.as_slice()));
+        if rename_file_on_disk(host, nzb_ptr, &old_output_filename, &output_filename, follow) {
             let orig = if cf.origname.is_empty() {
                 Some(cf.filename.as_slice())
             } else {
@@ -1149,13 +1154,20 @@ fn rename_file_on_disk(
     nzb_ptr: NzbRef,
     old_full: &[u8],
     new_full: &[u8],
+    follow: Option<(i32, &[u8])>,
 ) -> bool {
     use crate::queuesubsys_host::*;
 
-    // Destructive path changes invalidate the old accumulator before any filesystem mutation.
-    crate::postproc::direct_unpack_join_live_par_repair(host.nzb_snap(nzb_ptr, false).id);
+    let nzb_id = host.nzb_snap(nzb_ptr, false).id;
     let (old_path, old_name) = crate::paths::split_path_and_filename(old_full);
     let (new_path, new_name) = crate::paths::split_path_and_filename(new_full);
+    // Live PAR follows a data file renamed in place (same folder, nothing under the new
+    // name). Any other path change invalidates the old accumulator before any filesystem
+    // mutation.
+    let follow = follow.filter(|_| old_path == new_path);
+    if follow.is_none() {
+        crate::postproc::direct_unpack_join_live_par_repair(nzb_id);
+    }
 
     if old_path != new_path {
         let mut errmsg = Vec::new();
@@ -1175,11 +1187,50 @@ fn rename_file_on_disk(
     let c_old = cstr::to_cstring(old_full);
     let c_new = cstr::to_cstring(new_full);
     // Under the download's target naming lock (see `parlive::target_naming_lock`).
-    let (moved, move_errno) =
-        crate::parlive::with_target_naming(host.nzb_snap(nzb_ptr, false).id, || {
-            let moved = crate::fsops::move_file(&c_old, &c_new);
-            (moved, std::io::Error::last_os_error().raw_os_error().unwrap_or(0))
-        });
+    let rename = || {
+        let moved = crate::fsops::move_file(&c_old, &c_new);
+        (moved, std::io::Error::last_os_error().raw_os_error().unwrap_or(0))
+    };
+    // `Some(None)`: live PAR cannot follow right now (a repair holds its targets, or a
+    // session operation stayed busy): the file keeps its name for now, and post-processing's
+    // par-rename names it, rather than live PAR being stopped for a name.
+    let followed = follow.and_then(|(file_id, queue_name)| {
+        crate::parlive::with_target_naming(nzb_id, || {
+            // Something already under the new name (a file live repair created for a
+            // target it did not know was this one): the move would replace it, so live
+            // PAR stops first, as for any destructive change. (On a case-insensitive file
+            // system a rename that only changes letter case finds the file itself here:
+            // it stops live PAR too, safely.)
+            if std::fs::symlink_metadata(crate::fsops::path(new_full)).is_ok() {
+                return None;
+            }
+            Some(crate::parchecker::streaming_session_follow_rename(
+                nzb_id,
+                file_id,
+                queue_name,
+                crate::fsops::path(new_full),
+                rename,
+            ))
+        })
+    });
+    let (moved, move_errno) = match followed {
+        Some(Some(result)) => result,
+        Some(None) => {
+            let mut msg = b"Leaving completed file ".to_vec();
+            msg.extend_from_slice(old_name);
+            msg.extend_from_slice(b" under its name for now: live PAR is busy with it (par-rename names it ");
+            msg.extend_from_slice(new_name);
+            msg.extend_from_slice(b" later)");
+            host.nzb_print_message(nzb_ptr, MK_DETAIL, &msg);
+            return false;
+        }
+        None => {
+            if follow.is_some() {
+                crate::postproc::direct_unpack_join_live_par_repair(nzb_id);
+            }
+            crate::parlive::with_target_naming(nzb_id, rename)
+        }
+    };
     if !moved {
         let errno = move_errno;
         let sys_err = crate::fsops::error_message(errno);

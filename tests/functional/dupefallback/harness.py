@@ -3816,6 +3816,81 @@ def scenario_xcrypt_encplain(daemon, t):
             'status=%s recovered=%d xpack=%d repaired=%d integ=%s'
             % (h['Status'], c['recov'], c['xpack'], c['repaired'], all(integ.values())))
 
+def _xcrypt_hp(daemon, t, tag, missing):
+    """A RAR5 store set with ENCRYPTED HEADERS (-hp, password in its nzb) of five volumes,
+    each losing the articles ``missing`` lists, repaired from the same movie posted bare.
+    Returns (history, integrity per volume, log counters)."""
+    size = 6_000_000
+    data = _payload(size, 7150)
+    password = 'target-hp B'
+    with tempfile.TemporaryDirectory(prefix='xch-') as workdir:
+        volumes = generators.rar5_store_volumes_hp('movie.mkv', data, 1_500_007, password, workdir)
+    assert len(volumes) == len(missing), len(volumes)
+    payloads, members = {}, []
+    for i, (vol, miss) in enumerate(zip(volumes, missing), 1):
+        rel = '%sA/rel.part%02d.rar' % (tag, i)
+        vname = 'Rel.part%02d.rar' % i
+        t.write_file(os.path.join('data', rel), vol)
+        payloads[vname] = vol
+        members.append((rel, vname, len(vol), 500_000, miss))
+    dp = _place_copy(t, tag + 'B', data, 'movie.mkv')
+    donor_members = [(dp, 'movie.mkv', size, 300_000, set())]
+    return _xpack_run(daemon, t, tag.capitalize(), members, donor_members, payloads,
+                      primary_password=password)
+
+
+def scenario_xcrypt_hptarget(daemon, t):
+    """The TARGET is a RAR5 store set with ENCRYPTED HEADERS (-hp), its password in its own nzb.
+    Two volumes lose a data article each; the donor is the same movie posted bare. The target's
+    headers are read with its password, the holes' plaintext is borrowed from the donor and
+    encrypted again in place: byte-identical encrypted volumes prove the round trip. (The
+    baseline the two soak r0046 scenarios below build on.)"""
+    if not generators.HAVE_RAR:
+        return ('xcrypt_hptarget', None, 'SKIP: rar not installed')
+    h, integ, c = _xcrypt_hp(daemon, t, 'xch', [set(), {2}, set(), {2}, set()])
+    ok = all(integ.values()) and c['recov'] >= 1 and c['xpack'] >= 1 and c['repaired'] >= 1
+    return ('xcrypt_hptarget', ok,
+            'status=%s recovered=%d xpack=%d repaired=%d integ=%s'
+            % (h['Status'], c['recov'], c['xpack'], c['repaired'], integ))
+
+
+def scenario_xcrypt_hpheadlost(daemon, t):
+    """Soak r0046 (c05 lost the first article of its sixth volume): an -hp target's third volume
+    loses its first article, its encrypted headers with it, so its place in the cipher stream
+    is what the other volumes leave. The second and fourth volumes' data holes are still
+    borrowed and encrypted in place (the fourth's after the unreadable volume); the third stays
+    damaged for par2 (none here), and the release is never parked as a success."""
+    if not generators.HAVE_RAR:
+        return ('xcrypt_hpheadlost', None, 'SKIP: rar not installed')
+    h, integ, c = _xcrypt_hp(daemon, t, 'xchl', [set(), {2}, {1}, {2}, set()])
+    others = [v for k, v in integ.items() if k != 'Rel.part03.rar']
+    ok = (all(others) and not integ['Rel.part03.rar'] and 'SUCCESS' not in h['Status']
+          and c['recov'] >= 2 and c['xpack'] >= 1 and c['repaired'] >= 1 and c['missing'] >= 1)
+    return ('xcrypt_hpheadlost', ok,
+            'status=%s recovered=%d xpack=%d repaired=%d missing=%d integ=%s'
+            % (h['Status'], c['recov'], c['xpack'], c['repaired'], c['missing'], integ))
+
+
+
+def scenario_xcrypt_hpendblock(daemon, t):
+    """Soak r0046 (c05 lost the last article of its eighth and fourteenth volumes): an -hp
+    target's second volume loses its last data article, and its encrypted end block with it.
+    The reader stops at that block after the member headers, which the password opened and
+    checked: the volume still maps, and its data hole is borrowed and encrypted in place. The
+    end block itself stays lost (no copy holds it; OPEN ITEM, zipfast: rebuild an encrypted RAR5
+    end block), so the volume is not whole and the release is never parked as a success."""
+    if not generators.HAVE_RAR:
+        return ('xcrypt_hpendblock', None, 'SKIP: rar not installed')
+    h, integ, c = _xcrypt_hp(daemon, t, 'xche', [set(), {3}, set(), set(), set()])
+    others = [v for k, v in integ.items() if k != 'Rel.part02.rar']
+    # (the article is not whole afterwards, so no recovered article is counted: the borrowed
+    # bytes are, in the log)
+    lent = _grep_log(t, 'of movie.mkv from duplicate DonXche (cross-packing)')
+    ok = (all(others) and not integ['Rel.part02.rar'] and 'SUCCESS' not in h['Status']
+          and lent >= 1 and c['xpack'] >= 1)
+    return ('xcrypt_hpendblock', ok,
+            'status=%s recovered=%d xpack=%d repaired=%d integ=%s'
+            % (h['Status'], c['recov'], c['xpack'], c['repaired'], integ))
 
 def _nested_archive(data):
     """movie.mkv in a store-mode rar, that rar in a stored zip, that zip in a
@@ -18812,6 +18887,9 @@ SCENARIOS = {
     'xpackcompressed': scenario_xpackcompressed,
     'xpackneg': scenario_xpackneg,
     'xcrypt_encplain': scenario_xcrypt_encplain,
+    'xcrypt_hptarget': scenario_xcrypt_hptarget,
+    'xcrypt_hpheadlost': scenario_xcrypt_hpheadlost,
+    'xcrypt_hpendblock': scenario_xcrypt_hpendblock,
     'xcrypt_enc7ztarget': scenario_xcrypt_enc7ztarget,
     'xpacknesteddonor': scenario_xpacknesteddonor,
     'xcrypt_nestedin7zenc': scenario_xcrypt_nestedin7zenc,
@@ -19221,7 +19299,7 @@ EXPECTED_HISTORY_STATUS = {
     'xpackzip': 'SUCCESS/HEALTH', 'xpack7z': 'SUCCESS/HEALTH', 'xpack7zlzma2': 'SUCCESS/HEALTH',
     'xpack7zmanyvols': 'SUCCESS/HEALTH', 'xpackrarmanyvols': 'SUCCESS/HEALTH',
     'xpacksplit': 'SUCCESS/HEALTH', 'xpackcompressed': 'SUCCESS/HEALTH',
-    'xpackneg': 'FAILURE/HEALTH', 'xcrypt_encplain': 'SUCCESS/HEALTH',
+    'xpackneg': 'FAILURE/HEALTH', 'xcrypt_encplain': 'SUCCESS/HEALTH', 'xcrypt_hptarget': 'SUCCESS/HEALTH', 'xcrypt_hpheadlost': 'FAILURE/HEALTH', 'xcrypt_hpendblock': 'FAILURE/HEALTH',
     'xcrypt_enc7ztarget': 'SUCCESS/HEALTH', 'xcrypt_enc7zdonor': 'SUCCESS/HEALTH',
     'xpacknesteddonor': 'SUCCESS/HEALTH', 'xpacknestedtarget': 'SUCCESS/HEALTH',
     'xcrypt_nestedin7zenc': 'SUCCESS/HEALTH', 'xcrypt_nestedinrarenc': 'SUCCESS/HEALTH',
@@ -19437,6 +19515,9 @@ SCENARIO_OPTIONS = {
     # outright (no daemon options matter) when the cryptography module is
     # not installed - see generators.HAVE_CRYPTO.
     'xcrypt_encplain': ['DupeArticleFallback=stream', 'ParCheck=auto'],
+    'xcrypt_hptarget': ['DupeArticleFallback=stream', 'ParCheck=auto'],
+    'xcrypt_hpheadlost': ['DupeArticleFallback=stream', 'ParCheck=auto'],
+    'xcrypt_hpendblock': ['DupeArticleFallback=stream', 'ParCheck=auto'],
     'xcrypt_enc7ztarget': ['DupeArticleFallback=stream', 'ParCheck=auto'] + _SEVENZIP_OPTION,
     'xpacknesteddonor': ['DupeArticleFallback=stream', 'ParCheck=auto'],
     'xcrypt_nestedin7zenc': ['DupeArticleFallback=stream', 'ParCheck=auto'] + _SEVENZIP_OPTION,

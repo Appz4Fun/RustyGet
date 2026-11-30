@@ -3289,9 +3289,6 @@ where
         if any_plain {
             return Err("encrypted volume geometry does not fit store mode");
         }
-        if unknown_volume >= 0 {
-            return Err("encrypted archive without crypto parameters");
-        }
         let enc_vols: Vec<usize> = (0..vol_count)
             .filter(|&i| runs[i].data_offset >= 0 && runs[i].encrypted)
             .collect();
@@ -3342,6 +3339,39 @@ where
             cipher_total = cipher_total.wrapping_add(runs[v].packed_size);
         }
         let pad = (16 - (inner_size % 16)) % 16;
+        // A volume whose headers are unreadable (its first article lost, or the whole volume)
+        // holds the rest of the one cipher stream: what the others leave of the padded inner
+        // size. Its own bytes are not mapped; the other volumes still are (the cipher stream
+        // keeps its key and IV across volumes, so their places in it hold; a hole right after
+        // it has no predecessor block and is skipped, and nothing reads across it).
+        // That rest places the volumes after it only when no other share is missing: the
+        // volumes holding the file run from the first volume without a gap but this one, and
+        // the rest is as long as another middle volume's share (the last one's is shorter),
+        // and shorter than the volume itself when it is on disk.
+        // OPEN ITEM (zipfast): RAR cipher-stream geometry kept in RustyGet.
+        let unknown_cipher = if unknown_volume >= 0 {
+            let u = unknown_volume as usize;
+            let rest = inner_size.saturating_add(pad).saturating_sub(cipher_total);
+            let lo = enc_vols[0].min(u);
+            let hi = enc_vols[enc_vols.len() - 1].max(u);
+            let contiguous = lo == 0 && (lo..=hi).all(|v| v == u || enc_vols.contains(&v));
+            let middle = |v: usize| v > lo && v < hi;
+            let max_share = enc_vols.iter().map(|&v| runs[v].packed_size).max().unwrap_or(0);
+            let peer = enc_vols.iter().find(|&&v| middle(v)).map(|&v| runs[v].packed_size);
+            let fits = match peer {
+                Some(p) if middle(u) => rest == p,
+                _ => rest <= max_share,
+            };
+            let on_disk = vol_has_source.get(u).copied().unwrap_or(0) != 0
+                && vol_source_sizes.get(u).copied().unwrap_or(0) > 0;
+            if rest <= 0 || !contiguous || !fits || (on_disk && rest >= vol_source_sizes[u]) {
+                return Err("encrypted volume geometry does not fit store mode");
+            }
+            cipher_total = cipher_total.saturating_add(rest);
+            rest
+        } else {
+            0
+        };
         if inner_size <= 0
             || cipher_total < inner_size
             || cipher_total - inner_size != pad
@@ -3354,7 +3384,14 @@ where
         let mut cipher_data_offsets = Vec::with_capacity(enc_vols.len());
         let mut cipher_sizes = Vec::with_capacity(enc_vols.len());
         let mut cipher_base: i64 = 0;
-        for &v in &enc_vols {
+        for v in 0..vol_count {
+            if v as i32 == unknown_volume {
+                cipher_base = cipher_base.wrapping_add(unknown_cipher);
+                continue;
+            }
+            if !enc_vols.contains(&v) {
+                continue;
+            }
             let plain_chunk = runs[v].packed_size.min(inner_size - cipher_base);
             if plain_chunk <= 0 {
                 return Err("encrypted volume geometry does not fit store mode");
@@ -4914,7 +4951,19 @@ impl ContentMap {
         !self.run_cryptos.is_empty()
     }
 
+    /// The length of the cipher stream the runs lie in: where the last one ends (an encrypted
+    /// RAR set with an unreadable volume has no run for that volume's share, which still
+    /// counts, see `content_mapper_build_rar_map_pick`).
     pub fn cipher_stream_size(&self) -> i64 {
+        if self.run_cryptos.len() == self.runs.len() {
+            return self
+                .runs
+                .iter()
+                .zip(&self.run_cryptos)
+                .map(|(run, rc)| run.inner_offset.saturating_add(rc.cipher_size))
+                .max()
+                .unwrap_or(0);
+        }
         let sizes: Vec<i64> = self.run_cryptos.iter().map(|rc| rc.cipher_size).collect();
         content_map_sum_cipher_sizes(&sizes)
     }
@@ -8483,8 +8532,10 @@ impl ContentMapper {
             // The reader walks every block of a volume and fails when one it cannot read
             // follows the member data, for instance the end-of-archive block in a missing last
             // article. The member headers it already checked are all the map needs, so such a
-            // volume still counts as read.
-            let parsed = parsed || (!files.is_empty() && !vol.encrypted);
+            // volume still counts as read, also with encrypted headers (`-hp`): their files are
+            // listed only once the password opened them, each header passing its checksum
+            // (soak r0046: a hole over a volume's encrypted end block left the set unmapped).
+            let parsed = parsed || !files.is_empty();
             if parsed {
                 volumes[i] = Some((vol, files));
                 if !edges_fetched {
@@ -23881,5 +23932,124 @@ mod completion_tests {
                 ..CompletionParAction::default()
             }
         );
+    }
+}
+
+#[cfg(test)]
+mod rar_cipher_gap_tests {
+    use super::*;
+
+    /// A RAR5 encrypted entry of `movie.mkv` (`size`) in volume `v`: `packed` cipher bytes at
+    /// offset 100.
+    fn entry(v: i32, size: i64, packed: i64) -> RarFileEntryInput<'static> {
+        RarFileEntryInput {
+            volume_index: v,
+            filename: b"movie.mkv",
+            size,
+            packed_size: packed,
+            data_offset: 100,
+            stored: true,
+            encrypted_data: true,
+            has_salt: false,
+            salt: [0; 8],
+            has_crypt: true,
+            crypt_version: 0,
+            crypt_kdf_count: 15,
+            crypt_salt: [7; 16],
+            crypt_iv: [9; 16],
+        }
+    }
+
+    /// Maps a five-volume set whose `shares` are the cipher bytes per volume (None: the
+    /// volume's headers are unreadable), each volume's entries from `entries_of`.
+    fn map(
+        shares: [Option<i64>; 5],
+        entries_of: impl Fn(i32, i64) -> Vec<RarFileEntryInput<'static>>,
+    ) -> Result<RarMapOutput, &'static str> {
+        let unknown = shares.iter().position(Option::is_none).map_or(-1, |u| u as i32);
+        let readable: Vec<u8> = shares.iter().map(|s| u8::from(s.is_some())).collect();
+        let entries: Vec<RarFileEntryInput<'static>> = shares
+            .iter()
+            .enumerate()
+            .filter_map(|(v, s)| s.map(|p| entries_of(v as i32, p)))
+            .flatten()
+            .collect();
+        content_mapper_build_rar_map(
+            unknown,
+            true,
+            &readable,
+            &[5; 5],
+            &[0, 1, 2, 3, 4],
+            &[1; 5],
+            &[2_000_000; 5],
+            &entries,
+            |_, _| true,
+        )
+    }
+
+    const SIZE: i64 = 4_000_000 + 5; // padded to 4_000_016
+    const MID: i64 = 1_000_000;
+
+    #[test]
+    fn an_unreadable_middle_volume_keeps_the_others_in_place() {
+        let out = map([Some(MID), Some(MID), None, Some(MID), Some(16)], |v, p| vec![entry(v, SIZE, p)])
+            .expect("maps around the unreadable volume");
+        assert!(out.encrypted);
+        let offsets: Vec<(i32, i64)> = out.runs.iter().map(|r| (r.member_index, r.inner_offset)).collect();
+        assert_eq!(offsets, vec![(0, 0), (1, MID), (3, 3 * MID), (4, 4 * MID)]);
+        assert_eq!(out.cipher_sizes, vec![MID, MID, MID, 16]);
+        // the last run's plaintext stops at the file's end
+        assert_eq!(out.runs[3].size, SIZE - 4 * MID);
+    }
+
+    #[test]
+    fn an_unreadable_first_or_last_volume_is_placed_too() {
+        let first = map([None, Some(MID), Some(MID), Some(MID), Some(16)], |v, p| vec![entry(v, SIZE, p)])
+            .expect("unreadable first volume");
+        assert_eq!(first.runs[0].inner_offset, MID);
+        let last = map([Some(MID), Some(MID), Some(MID), Some(MID), None], |v, p| vec![entry(v, SIZE, p)])
+            .expect("unreadable last volume");
+        assert_eq!(last.runs.len(), 4);
+        assert_eq!(last.runs[3].inner_offset, 3 * MID);
+    }
+
+    #[test]
+    fn a_rest_that_is_no_middle_share_is_refused() {
+        // a middle volume's share would be 1_000_016 here, unlike its neighbours'
+        let err = map([Some(MID), Some(MID), None, Some(MID), Some(0)], |v, p| {
+            if p == 0 { Vec::new() } else { vec![entry(v, SIZE, p)] }
+        });
+        assert!(err.is_err());
+    }
+
+    #[test]
+    fn a_readable_volume_without_the_file_before_the_gap_is_refused() {
+        // volume 1 lists only another file (the article with the movie's header lost): its
+        // share would be counted in the unreadable volume's, moving the volumes after it
+        let err = map([Some(MID), Some(MID), None, Some(MID), Some(16)], |v, p| {
+            if v == 1 {
+                let mut other = entry(v, 5_000, p);
+                other.filename = b"sample.mkv";
+                vec![other]
+            } else {
+                vec![entry(v, SIZE, p)]
+            }
+        });
+        assert!(err.is_err());
+    }
+
+    #[test]
+    fn the_cipher_stream_counts_the_unreadable_share() {
+        let out = map([Some(MID), Some(MID), None, Some(MID), Some(16)], |v, p| vec![entry(v, SIZE, p)]).unwrap();
+        let mut m = ContentMap::default();
+        for (i, run) in out.runs.iter().enumerate() {
+            m.runs_mut().push(*run);
+            m.run_cryptos_mut().push(RunCrypto {
+                crypto: None,
+                cipher_data_offset: out.cipher_data_offsets[i],
+                cipher_size: out.cipher_sizes[i],
+            });
+        }
+        assert_eq!(m.cipher_stream_size(), 4 * MID + 16);
     }
 }

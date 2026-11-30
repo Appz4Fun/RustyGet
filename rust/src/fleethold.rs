@@ -99,6 +99,12 @@ pub struct MemberFacts {
     /// [`crate::repaircost::files_fp_of`]; 0 none): two twins with the same
     /// one are each other's twins
     pub files_fp: u64,
+    /// donor bytes its stream repairs fetched (`DupeBorrowFetched`) and the
+    /// bytes they recovered, while it downloaded: their yield
+    /// ([`crate::repaircost::borrow_yield_permille`]) tells a borrow that
+    /// works from one that fails
+    pub borrow_fetched: i64,
+    pub borrow_recovered: i64,
     pub score: i32,
     pub id: i32,
 }
@@ -642,6 +648,11 @@ mod host {
             size: q.size,
             remaining: q.remaining_size,
             files_fp: crate::repaircost::files_fp_of(host.nzb_get_param(q.ptr, b"DupeFiles").as_deref()),
+            borrow_fetched: host
+                .nzb_get_param(q.ptr, crate::streamrepair_coord::BORROW_FETCHED_PARAM)
+                .and_then(|v| std::str::from_utf8(crate::cstr::until_nul(&v)).ok()?.trim().parse::<i64>().ok())
+                .unwrap_or(0),
+            borrow_recovered: q.dupe_recovered_bytes,
             score: q.dupe_score,
             id: q.id,
         }
@@ -694,17 +705,36 @@ mod host {
     /// The repair cost forecast line for releasing held copy `q` as its
     /// fleet's primary: every held copy of the fleet with its forecast
     /// ([`crate::repaircost::decision_line`]), so the soak can audit each
-    /// choice. None when `q` is not a held copy of a fleet that holds.
-    fn forecast_line(host: &QueueSubsysHost, dq_ptr: usize, q: &NzbSnap, why: &[u8]) -> Option<Vec<u8>> {
+    /// choice. `from` is the copy failing over, listed first as finishing it
+    /// (its own holes and the measured yield of its borrows so far). None when
+    /// `q` is not a held copy of a fleet that holds.
+    fn forecast_line(
+        host: &QueueSubsysHost,
+        dq_ptr: usize,
+        q: &NzbSnap,
+        why: &[u8],
+        from: Option<&NzbSnap>,
+    ) -> Option<Vec<u8>> {
         if !holds_in_queue(host, q) || !is_held(host, q.ptr) {
             return None;
         }
-        let ordered = held_in_order_costs_of(host, &queued_members(host, dq_ptr, &q.dupe_key), NzbRef::NONE);
-        let options: Vec<(Vec<u8>, crate::repaircost::CopyCost)> = ordered
-            .iter()
-            .filter(|(o, f, _)| f.pickable() && !is_probing(host, o.ptr))
-            .map(|(o, _, c)| (o.name.clone(), *c))
-            .collect();
+        let members = queued_members(host, dq_ptr, &q.dupe_key);
+        let ordered = held_in_order_costs_of(host, &members, NzbRef::NONE);
+        let mut options: Vec<(Vec<u8>, crate::repaircost::CopyCost)> = Vec::new();
+        if let Some(from) = from.filter(|f| f.ptr != q.ptr) {
+            let f = facts_of(host, from);
+            let others: Vec<MemberFacts> =
+                members.iter().filter(|m| m.ptr != from.ptr).map(|m| facts_of_params(host, m)).collect();
+            let mut name = b"finishing ".to_vec();
+            name.extend_from_slice(&from.name);
+            options.push((name, crate::repaircost::forecast(&f, crate::repaircost::lenders_for(&f, &others))));
+        }
+        options.extend(
+            ordered
+                .iter()
+                .filter(|(o, f, _)| f.pickable() && !is_probing(host, o.ptr))
+                .map(|(o, _, c)| (o.name.clone(), *c)),
+        );
         Some(crate::repaircost::decision_line(
             &q.dupe_key,
             &q.name,
@@ -1014,7 +1044,19 @@ mod host {
     /// as a fresh copy does (every file, then the extra par2 volumes paused
     /// again unless ParCheck is Force).
     pub(crate) fn release_host(host: &QueueSubsysHost, dq_ptr: usize, q: &NzbSnap, why: &[u8]) {
-        if let Some(line) = forecast_line(host, dq_ptr, q, why) {
+        release_host_from(host, dq_ptr, q, why, None);
+    }
+
+    /// [`release_host`] for a failover from copy `from`: its forecast line
+    /// lists finishing `from` too.
+    pub(crate) fn release_host_from(
+        host: &QueueSubsysHost,
+        dq_ptr: usize,
+        q: &NzbSnap,
+        why: &[u8],
+        from: Option<&NzbSnap>,
+    ) {
+        if let Some(line) = forecast_line(host, dq_ptr, q, why, from) {
             host.nzb_print_message(q.ptr, crate::queuesubsys_host::MK_INFO, &crate::releasename::log_name(&line));
         }
         let held_files = host.nzb_get_param(q.ptr, HELD_FILES_PARAM).map(|v| parse_held_files(&v));
@@ -1152,7 +1194,7 @@ mod host {
                 hold_host(host, dq_ptr, nzb, &why);
                 let mut msg = b"failing over from ".to_vec();
                 msg.extend_from_slice(&nzb.name);
-                release_host(host, dq_ptr, &next, &msg);
+                release_host_from(host, dq_ptr, &next, &msg, Some(nzb));
                 refresh_key_host(host, dq_ptr, &nzb.dupe_key);
                 host.dq_save_changed(dq_ptr);
                 return;

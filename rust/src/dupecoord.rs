@@ -838,7 +838,8 @@ fn return_best_dupe_host(
             }
             let mut why = b"failing over from ".to_vec();
             why.extend_from_slice(nzb_name);
-            crate::fleethold::release_host(host, dq_ptr, &backup_nzb, &why);
+            let from = host.nzb_snap(nzb_ptr, false);
+            crate::fleethold::release_host_from(host, dq_ptr, &backup_nzb, &why, Some(&from));
             crate::fleethold::refresh_key_host(host, dq_ptr, dupe_key);
             host.dq_save_changed(dq_ptr);
             return;

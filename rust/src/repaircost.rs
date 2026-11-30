@@ -97,6 +97,9 @@ pub struct CopyCost {
     /// bytes its holes cost by `path` (0 for no path)
     pub repair: i64,
     pub path: Path,
+    /// the measured yield of its borrows so far ([`borrow_yield_permille`]),
+    /// `None` not measured
+    pub borrow: Option<i64>,
 }
 
 impl CopyCost {
@@ -203,6 +206,10 @@ pub fn forecast(f: &MemberFacts, lenders: Lenders) -> CopyCost {
     let size = f.size.max(0);
     let par = f.par_size.clamp(0, size);
     let data = size - par;
+    // a copy that borrowed before (released, then held again): its own yield replaces the
+    // assumed one, and a failing borrow is no path
+    let borrow = borrow_yield_permille(f.borrow_fetched, f.borrow_recovered);
+    let failing = borrow.is_some_and(|y| y > FAILING_BORROW_PERMILLE);
     let left = if f.remaining > 0 {
         f.remaining.min(size)
     } else {
@@ -221,6 +228,7 @@ pub fn forecast(f: &MemberFacts, lenders: Lenders) -> CopyCost {
             holes: 0,
             repair: 0,
             path: Path::Unknown,
+            borrow,
         };
     };
     let holes = if miss > 0 {
@@ -234,6 +242,7 @@ pub fn forecast(f: &MemberFacts, lenders: Lenders) -> CopyCost {
             holes,
             repair: 0,
             path: Path::Whole,
+            borrow,
         };
     }
     let cost = |permille: i64| holes.saturating_mul(permille) / 1000;
@@ -244,14 +253,14 @@ pub fn forecast(f: &MemberFacts, lenders: Lenders) -> CopyCost {
         }
     };
     // in donor order: twins first, then par2, then range-lending alts
-    if f.twin && lenders.twin {
-        offer(cost(TWIN_FACTOR_PERMILLE), Path::Twin);
+    if f.twin && lenders.twin && !failing {
+        offer(cost(borrow.unwrap_or(TWIN_FACTOR_PERMILLE).max(TWIN_FACTOR_PERMILLE)), Path::Twin);
     }
     if f.par_recovery == Some(true) && par.saturating_mul(1000 - miss) / 1000 >= holes {
         offer(cost(PAR2_FACTOR_PERMILLE), Path::Par2);
     }
-    if f.ease <= 1 && !f.locked && lenders.range {
-        offer(cost(RANGE_FACTOR_PERMILLE), Path::Range);
+    if f.ease <= 1 && !f.locked && lenders.range && !failing {
+        offer(cost(borrow.unwrap_or(RANGE_FACTOR_PERMILLE)), Path::Range);
     }
     match best {
         Some((repair, path)) => CopyCost {
@@ -259,6 +268,7 @@ pub fn forecast(f: &MemberFacts, lenders: Lenders) -> CopyCost {
             holes,
             repair,
             path,
+            borrow,
         },
         // an encrypted 7-Zip: how it is packed is not known (its headers are
         // at its end), a stored one takes borrowed bytes by range; neither
@@ -269,13 +279,17 @@ pub fn forecast(f: &MemberFacts, lenders: Lenders) -> CopyCost {
         // lost (its first and last articles; OPEN ITEM, zipfast): some holes
         // may stay for par2, so neither verified nor ruled out either
         None if f.encrypted_7z
-            || (DonorKind::from_u8(f.kind) == DonorKind::EncryptedBorrowable && !f.locked && lenders.range) =>
+            || (DonorKind::from_u8(f.kind) == DonorKind::EncryptedBorrowable
+                && !f.locked
+                && lenders.range
+                && !failing) =>
         {
             CopyCost {
                 own,
                 holes,
                 repair: 0,
                 path: Path::Unknown,
+                borrow,
             }
         }
         None => CopyCost {
@@ -283,6 +297,7 @@ pub fn forecast(f: &MemberFacts, lenders: Lenders) -> CopyCost {
             holes,
             repair: 0,
             path: Path::Unverified,
+            borrow,
         },
     }
 }
@@ -358,6 +373,11 @@ pub fn option_text(name: &[u8], c: &CopyCost, rate: i64) -> Vec<u8> {
         ),
     };
     out.extend_from_slice(text.as_bytes());
+    match c.borrow {
+        Some(y) if y > FAILING_BORROW_PERMILLE => out.extend_from_slice(b", its borrows so far failing"),
+        Some(y) => out.extend_from_slice(format!(", its borrows so far x{:.1}", y as f64 / 1000.0).as_bytes()),
+        None => {}
+    }
     if c.verified() && rate > 0 {
         out.extend_from_slice(format!(", ~{} s", c.bytes() / rate).as_bytes());
     }
@@ -397,6 +417,92 @@ pub fn measured_rate() -> i64 {
     crate::statmeter::active_statmeter()
         .map_or(0, |s| s.current_download_speed())
         .max(0)
+}
+
+/// Bytes of holes a copy's own par2 recovery is taken to cost, per byte of
+/// hole, in permille, when a donor's payload map is weighed against it:
+/// recovery volumes come as whole files of whole blocks, so they cost more
+/// than the holes (conservative: a donor is skipped only when its map costs
+/// more than this).
+pub const PAR2_FETCH_PERMILLE: i64 = 2000;
+
+/// What lending into a download could save at most, for weighing a donor's
+/// payload map before it is read: `alternative` is what the download fetches
+/// instead (`Some(0)`: its par2 covers its holes, so at most the recovery
+/// for `lendable` hole bytes; `Some(n)`: a failover fetching `n` bytes;
+/// `None`: not known, no limit).
+pub fn map_savings(alternative: Option<i64>, lendable: i64) -> Option<i64> {
+    match alternative {
+        Some(0) => Some(lendable.max(0).saturating_mul(PAR2_FETCH_PERMILLE) / 1000),
+        Some(n) if n > 0 => Some(n),
+        _ => None,
+    }
+}
+
+/// The article bytes reading a donor set's payload map is expected to
+/// fetch, from what is known before any read: its format, whether its
+/// volumes are posted alike (`posted_alike`, from their article sizes), the
+/// first article of each volume (`firsts`) and the last article of the last
+/// one (`last_of_last`). A lower bound (a nested archive, a lost volume
+/// header or a cached article changes it), so a donor is never skipped on a
+/// guess that it costs more:
+///
+/// - a bare or split set needs no header: 0;
+/// - a RAR set of three or more volumes posted alike reads its first
+///   volume's first article and its last volume's edges (zipfast derives the
+///   middle ones); any other RAR set reads each volume's first article;
+/// - a ZIP reads its end record (the last article); a 7-Zip its start
+///   header (the first article) and its end header (the last article).
+pub fn map_read_estimate(
+    format: crate::streamrepair::MemberFormat,
+    posted_alike: bool,
+    firsts: &[i64],
+    last_of_last: i64,
+) -> i64 {
+    use crate::streamrepair::MemberFormat;
+    let n = firsts.len();
+    let Some(&first) = firsts.first() else { return 0 };
+    let first = first.max(0);
+    let last = last_of_last.max(0);
+    match format {
+        MemberFormat::Bare | MemberFormat::Split => 0,
+        MemberFormat::Zip => last,
+        MemberFormat::SevenZip => first.max(last).saturating_add(if n > 1 { first.min(last) } else { 0 }),
+        MemberFormat::Rar if n >= 3 && posted_alike => {
+            first.saturating_add(firsts[n - 1].max(0)).saturating_add(last)
+        }
+        MemberFormat::Rar => firsts.iter().fold(0i64, |sum, b| sum.saturating_add((*b).max(0))),
+    }
+}
+
+/// Least donor bytes a copy's borrows must have fetched before their yield
+/// (bytes fetched per byte recovered) counts.
+pub const MEASURED_BORROW_MIN: i64 = 4_000_000;
+
+/// A measured borrow fetching more than this per byte it recovered
+/// (permille) is failing: it no longer counts as a path.
+pub const FAILING_BORROW_PERMILLE: i64 = 10_000;
+
+/// Whether a copy's borrows so far are failing: [`MEASURED_BORROW_MIN`]
+/// bytes fetched at least, and more than [`FAILING_BORROW_PERMILLE`] per byte
+/// recovered.
+pub fn borrow_failing(fetched: i64, recovered: i64) -> bool {
+    borrow_yield_permille(fetched, recovered).is_some_and(|y| y > FAILING_BORROW_PERMILLE)
+}
+
+/// The measured yield of a copy's borrows so far, in donor bytes fetched per
+/// byte recovered (permille, at least 1000), from its `DupeBorrowFetched`
+/// and recovered bytes; `None` until [`MEASURED_BORROW_MIN`] bytes were
+/// fetched (too few to tell); `i64::MAX` when nothing was recovered.
+pub fn borrow_yield_permille(fetched: i64, recovered: i64) -> Option<i64> {
+    if fetched < MEASURED_BORROW_MIN {
+        return None;
+    }
+    if recovered <= 0 {
+        return Some(i64::MAX);
+    }
+    let y = (i128::from(fetched) * 1000 / i128::from(recovered)).min(i128::from(i64::MAX)) as i64;
+    Some(y.max(1000))
 }
 
 #[cfg(test)]
@@ -717,6 +823,7 @@ mod tests {
             holes: 0,
             repair: 0,
             path: Path::Whole,
+            borrow: None,
         };
         assert_eq!(cost_bucket(&c, 100_000_000), 9);
         let d = CopyCost {
@@ -724,12 +831,81 @@ mod tests {
             holes: 0,
             repair: 30_000_000,
             path: Path::Range,
+            borrow: None,
         };
         assert_eq!(cost_bucket(&d, 100_000_000), 13);
         assert_eq!(cost_bucket(&c, 0), 99_000_000);
-        let u = CopyCost { own: 1, holes: 1, repair: 0, path: Path::Unverified };
+        let u = CopyCost { own: 1, holes: 1, repair: 0, path: Path::Unverified, borrow: None };
         assert_eq!(cost_bucket(&u, 100_000_000), i64::MAX);
-        let k = CopyCost { own: 90_000_000, holes: 20_000_000, repair: 0, path: Path::Unknown };
+        let k = CopyCost { own: 90_000_000, holes: 20_000_000, repair: 0, path: Path::Unknown, borrow: None };
         assert_eq!(cost_bucket(&k, 100_000_000), 11);
+    }
+
+    #[test]
+    fn map_savings_are_the_par2_recovery_or_the_failover() {
+        assert_eq!(map_savings(Some(0), 1_000_000), Some(2_000_000));
+        assert_eq!(map_savings(Some(90_000_000), 1_000_000), Some(90_000_000));
+        assert_eq!(map_savings(None, 1_000_000), None);
+        assert_eq!(map_savings(Some(-1), 1_000_000), None);
+    }
+
+    #[test]
+    fn map_read_estimate_counts_the_headers_a_map_reads() {
+        use crate::streamrepair::MemberFormat;
+        let firsts = [750_000i64; 22];
+        // r0047 c01: 22 volumes posted alike, zipfast derives the middle ones
+        assert_eq!(map_read_estimate(MemberFormat::Rar, true, &firsts, 400_000), 1_900_000);
+        // not posted alike: every volume's first article
+        assert_eq!(map_read_estimate(MemberFormat::Rar, false, &firsts, 400_000), 16_500_000);
+        // two volumes: no middle to derive
+        assert_eq!(map_read_estimate(MemberFormat::Rar, true, &firsts[..2], 400_000), 1_500_000);
+        assert_eq!(map_read_estimate(MemberFormat::Bare, false, &firsts, 400_000), 0);
+        assert_eq!(map_read_estimate(MemberFormat::Split, true, &firsts, 400_000), 0);
+        assert_eq!(map_read_estimate(MemberFormat::Zip, true, &firsts, 400_000), 400_000);
+        assert_eq!(map_read_estimate(MemberFormat::SevenZip, true, &firsts, 400_000), 1_150_000);
+        assert_eq!(map_read_estimate(MemberFormat::SevenZip, false, &firsts[..1], 400_000), 750_000);
+        assert_eq!(map_read_estimate(MemberFormat::Rar, true, &[], 0), 0);
+    }
+
+    #[test]
+    fn borrow_yield_is_measured_once_enough_was_fetched() {
+        assert_eq!(borrow_yield_permille(3_999_999, 0), None);
+        assert_eq!(borrow_yield_permille(4_000_000, 0), Some(i64::MAX));
+        assert_eq!(borrow_yield_permille(6_000_000, 2_000_000), Some(3000));
+        // recovered more than fetched (a twin's articles kept from before): at least x1
+        assert_eq!(borrow_yield_permille(4_000_000, 8_000_000), Some(1000));
+        assert!(!borrow_failing(17_400_000, 1_800_000));
+        assert!(borrow_failing(17_400_000, 1_000_000));
+        assert!(borrow_failing(4_000_000, 0));
+        assert!(!borrow_failing(1_000_000, 0));
+    }
+
+    #[test]
+    fn a_failing_borrow_is_no_path_and_a_working_one_is_priced_by_its_yield() {
+        let f = copy(990, (99, 100), DonorKind::Borrowable, 1);
+        let lenders = Lenders { twin: false, range: true };
+        let assumed = forecast(&f, lenders);
+        assert_eq!(assumed.path, Path::Range);
+        assert_eq!(assumed.borrow, None);
+        let working = forecast(&MemberFacts { borrow_fetched: 6_000_000, borrow_recovered: 4_000_000, ..f }, lenders);
+        assert_eq!(working.path, Path::Range);
+        assert_eq!(working.borrow, Some(1500));
+        assert_eq!(working.repair, working.holes * 3 / 2);
+        assert!(working.repair < assumed.repair);
+        let failing = forecast(&MemberFacts { borrow_fetched: 20_000_000, borrow_recovered: 100_000, ..f }, lenders);
+        assert_eq!(failing.path, Path::Unverified);
+        assert!(!failing.verified());
+        let text = String::from_utf8(option_text(b"c12", &failing, 0)).unwrap();
+        assert!(text.ends_with(", its borrows so far failing"), "{text}");
+        let text = String::from_utf8(option_text(b"c12", &working, 0)).unwrap();
+        assert!(text.ends_with(", its borrows so far x1.5"), "{text}");
+        // par2 still covers a copy whose borrows fail
+        let par = MemberFacts {
+            par_size: 10_000_000,
+            par_recovery: Some(true),
+            borrow_fetched: 20_000_000,
+            ..f
+        };
+        assert_eq!(forecast(&par, lenders).path, Path::Par2);
     }
 }

@@ -11022,6 +11022,9 @@ struct DonorMapMemo {
     lzma2: std::collections::HashMap<(i32, Vec<u8>), (Lzma2Refusal, i64)>,
     /// Sets an article of which came back failed (see [`DonorSetSources::lost_article`]).
     lost: std::collections::HashSet<(i32, Vec<u8>)>,
+    /// Sets whose payload map was stopped at what lending could save then (the savings, see
+    /// [`ContentMapper`]'s callers in `process_donor`): not read again for as much or less.
+    costly: std::collections::HashMap<(i32, Vec<u8>), i64>,
 }
 
 /// More than this many sets kept (every download together) and the memo starts over.
@@ -11115,6 +11118,20 @@ pub fn forget_donor_maps(nzb_id: i32) {
     memo.lost.retain(|(id, _)| *id != nzb_id);
     memo.maps.retain(|(id, _), _| *id != nzb_id);
     memo.lzma2.retain(|(id, _), _| *id != nzb_id);
+    memo.costly.retain(|(id, _), _| *id != nzb_id);
+}
+
+/// The savings a payload map of the set was stopped at before (see [`remember_costly_map`]).
+fn remembered_costly_map(key: &(i32, Vec<u8>)) -> Option<i64> {
+    donor_map_memo().costly.get(key).copied()
+}
+
+fn remember_costly_map(key: &(i32, Vec<u8>), savings: i64) {
+    let mut memo = donor_map_memo();
+    if memo.costly.len() >= DONOR_MAP_MEMO_MAX {
+        memo.costly.clear();
+    }
+    memo.costly.insert(key.clone(), savings);
 }
 
 /// Whether a split (or bare) set of `members` (first first) has more volumes among `queued`,
@@ -11195,6 +11212,9 @@ pub struct CrossPackRepairSession {
     /// The duplicate of the next [`Self::process_donor`] call, whose maps are remembered (see
     /// [`Self::set_map_memo_donor`]); none: maps are not kept.
     memo_nzb_id: Option<i32>,
+    /// What the download fetches instead of the next donor's lending (see
+    /// [`Self::set_map_alternative`]); none: not known, a payload map is read whatever it costs.
+    map_alternative: Option<i64>,
     /// Every member's holes as the session began, for members that are no repair target too
     /// (`borrow_lost_seven_zip_ends` reads the download's own bytes around them).
     start_member_holes: Vec<Vec<NzbgetRsByteRange>>,
@@ -11481,6 +11501,7 @@ impl CrossPackRepairSession {
             media_repair_set: None,
             unsettled: Vec::new(),
             memo_nzb_id: None,
+            map_alternative: None,
             start_member_holes: member_holes.clone(),
             presized,
             dropped_placeholders: Vec::new(),
@@ -11543,6 +11564,16 @@ impl CrossPackRepairSession {
     /// [`remembered_donor_map`]), whichever download they lend to.
     pub fn set_map_memo_donor(&mut self, donor_id: i32) {
         self.memo_nzb_id = (donor_id > 0).then_some(donor_id);
+    }
+
+    /// What the download fetches instead of what the next [`Self::process_donor`] call lends
+    /// (repair cost forecast): `Some(0)` its par2 covers its holes, `Some(n)` a failover
+    /// fetching `n` bytes, `None` not known. A donor set's payload map expected to cost more
+    /// than lending could save ([`crate::repaircost::map_savings`]) is not read, and a read
+    /// that runs past it stops (soak r0047: 17.4 MB of a duplicate's volume headers read to
+    /// lend 1.8 MB that par2 covered).
+    pub fn set_map_alternative(&mut self, alternative: Option<i64>) {
+        self.map_alternative = alternative;
     }
 
     fn is_unsettled(&self, repair_set_idx: usize) -> bool {
@@ -12416,6 +12447,17 @@ impl CrossPackRepairSession {
         let mut restart_maps: Vec<Option<(ContentMap, RestartSource)>> = vec![None; donor_sets.len()];
         // sets whose restart failed on a read and is tried again: no verdict on the backup yet
         let mut restart_retry: Vec<bool> = vec![false; donor_sets.len()];
+        // What lending could save at most (repair cost forecast): every hole a map can fill,
+        // against what the download fetches instead.
+        let lendable: i64 = self
+            .repair_sets
+            .iter()
+            .filter(|r| r.map.is_some())
+            .flat_map(|r| r.inner_holes.iter())
+            .fold(0i64, |sum, h| sum.saturating_add(h.size.max(0)));
+        let map_savings = crate::repaircost::map_savings(self.map_alternative, lendable);
+        // sets not read for that: nothing else of theirs is read either this pass
+        let mut set_costly: Vec<bool> = vec![false; donor_sets.len()];
 
         for repair_set_idx in 0..self.repair_sets.len() {
             if self.repair_sets[repair_set_idx].map.is_none()
@@ -12528,9 +12570,58 @@ impl CrossPackRepairSession {
                                 && set_skips[set_index].as_ref().is_some_and(is_compressed_skip);
                         }
                     }
+                    // Repair cost forecast: a map expected to cost more than lending could save is
+                    // not read, from what is known before any read (the volumes' sizes and
+                    // articles); one stopped there before is not read again for as much or less.
+                    let mut map_cap: Option<i32> = None;
+                    if set_costly[set_index] {
+                        continue;
+                    }
+                    if let (false, Some(savings)) = (set_tried[set_index], map_savings) {
+                        let article = |m: i32, last: bool| {
+                            donor_article_sizes
+                                .get(m as usize)
+                                .and_then(|a| if last { a.last() } else { a.first() })
+                                .map_or(0, |&b| i64::from(b.max(0)))
+                        };
+                        let firsts: Vec<i64> = donor_set.members.iter().map(|&m| article(m, false)).collect();
+                        let n = donor_set.members.len();
+                        let alike = n >= 3 && donor_sources.posted_alike(&donor_set.members[..n - 1]);
+                        let last_of_last = donor_set.members.last().map_or(0, |&m| article(m, true));
+                        let estimate =
+                            crate::repaircost::map_read_estimate(donor_set.format, alike, &firsts, last_of_last);
+                        let stopped_at = memo_key.as_ref().and_then(remembered_costly_map);
+                        if estimate > savings || stopped_at.is_some_and(|at| savings <= at) {
+                            set_tried[set_index] = true;
+                            set_costly[set_index] = true;
+                            if stopped_at.is_none() {
+                                let msg = format!(
+                                    "Repair forecast: not reading the payload map of {} of copy {}: ~{:.1} MB to read, more than the {:.1} MB lending could save",
+                                    String::from_utf8_lossy(&donor_members[donor_set.members[0] as usize].name),
+                                    String::from_utf8_lossy(donor_info_name),
+                                    estimate as f64 / 1e6,
+                                    savings as f64 / 1e6
+                                )
+                                .into_bytes();
+                                if let Some(key) = memo_key.as_ref() {
+                                    remember_costly_map(key, savings);
+                                }
+                                env_cell.borrow_mut().emit_message_bytes(TargetMessageKind::Info, &msg);
+                            }
+                            continue;
+                        }
+                        // the read itself stops at the savings, whatever the estimate missed (a
+                        // lost volume header zipfast cannot derive the middle volumes without)
+                        let first = firsts.first().copied().unwrap_or(0);
+                        if first > 0 {
+                            let articles = (savings / first).saturating_add(1).min(i64::from(i32::MAX / 2));
+                            map_cap = Some(articles as i32);
+                        }
+                    }
                     if !set_tried[set_index] {
                         set_tried[set_index] = true;
-                        let mapping_budget = 8 + (donor_set.members.len() as i32) * 4;
+                        let full_budget = 8 + (donor_set.members.len() as i32) * 4;
+                        let mapping_budget = map_cap.map_or(full_budget, |cap| cap.min(full_budget));
                         donor_sources.set_fetch_budget(Some(mapping_budget));
                         match ContentMapper::build_map_with_tls(
                             &donor_members,
@@ -12546,7 +12637,7 @@ impl CrossPackRepairSession {
                             && !donor_password.is_empty()
                             && set_skips[set_index].as_ref().is_some_and(MapError::is_encrypted)
                         {
-                            let retry_budget = 8 + (donor_set.members.len() as i32) * 4;
+                            let retry_budget = mapping_budget;
                             donor_sources.set_fetch_budget(Some(retry_budget));
                             match ContentMapper::build_map_with_tls(
                                 &donor_members,
@@ -12575,6 +12666,23 @@ impl CrossPackRepairSession {
                                         .emit_message_bytes(TargetMessageKind::Info, &msg);
                                 }
                             }
+                        }
+                        // stopped at what lending could save: not read again for as much or less
+                        if let (true, Some(savings), Some(key)) = (
+                            mapping_budget < full_budget && donor_sources.budget_ran_out(),
+                            map_savings,
+                            memo_key.as_ref(),
+                        ) {
+                            remember_costly_map(key, savings);
+                            let msg = format!(
+                                "Repair forecast: stopped reading the payload map of {} of copy {} at the {:.1} MB lending could save",
+                                String::from_utf8_lossy(&donor_members[donor_set.members[0] as usize].name),
+                                String::from_utf8_lossy(donor_info_name),
+                                savings as f64 / 1e6
+                            );
+                            env_cell
+                                .borrow_mut()
+                                .emit_message_bytes(TargetMessageKind::Info, msg.as_bytes());
                         }
                         donor_sources.set_fetch_budget(None);
                         set_compressed[set_index] = set_maps[set_index].is_none()
@@ -23493,6 +23601,99 @@ mod dead_volume_fill_tests {
             self.messages.push(String::from_utf8_lossy(text).into_owned());
         }
         fn emit_extractor_log(&mut self, _: i32, _: &str) {}
+    }
+
+    /// A donor that counts what is fetched of it and serves nothing.
+    struct CountingDonor {
+        fetches: usize,
+        messages: Vec<String>,
+    }
+    impl CrossPackDonorEnv for CountingDonor {
+        fn is_stopped(&mut self) -> bool {
+            false
+        }
+        fn has_batch_fetcher(&self) -> bool {
+            false
+        }
+        fn fetch_donor_part(&mut self, _: i32, _: i32) -> Option<FetchedDonorArticle> {
+            self.fetches += 1;
+            None
+        }
+        fn begin_donor_prefetch(&mut self, _: i32, parts: &[i32]) {
+            self.fetches += parts.len();
+        }
+        fn next_donor_prefetch(&mut self) -> Option<FetchedDonorArticle> {
+            None
+        }
+        fn cancel_donor_prefetch(&mut self) {}
+        fn begin_materialize_member(&mut self, _: i32) {
+            self.fetches += 1;
+        }
+        fn next_materialize_article(&mut self) -> Option<FetchedDonorArticle> {
+            None
+        }
+        fn cancel_materialize_member(&mut self) {}
+        fn set_progress(&mut self, _: &[u8], _: i32) {}
+        fn set_materializing(&mut self, _: i32) {}
+        fn add_recovered(&mut self, _: i64, _: i32) {}
+        fn emit_message_bytes(&mut self, _: TargetMessageKind, text: &[u8]) {
+            self.messages.push(String::from_utf8_lossy(text).into_owned());
+        }
+        fn emit_extractor_log(&mut self, _: i32, _: &str) {}
+    }
+
+    /// Repair cost forecast (soak r0047: 17.4 MB of a duplicate's volume headers read to lend
+    /// 1.8 MB that par2 covered): while the download's par2 covers its holes, a duplicate whose
+    /// payload map is expected to cost more than that par2 recovery is not read at all, and the
+    /// skip is logged once; with nothing known to fall back on (`None`) it is read as before.
+    #[test]
+    fn a_donor_map_costing_more_than_lending_saves_is_not_read() {
+        let root = std::env::temp_dir().join(format!("rg-mapcost-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dl = root.join("dl");
+        std::fs::create_dir_all(&dl).unwrap();
+        let data: Vec<u8> = (0..1_000_000u64).map(|i| (i.wrapping_mul(2654435761) >> 7) as u8).collect();
+        let mut damaged = data.clone();
+        damaged[50_000..50_768].fill(0);
+        std::fs::write(dl.join("Movie.2160p.mkv"), &damaged).unwrap();
+        let dest = crate::fsops::path_to_bytes(&dl).to_vec();
+        let targets = vec![CrossPackTargetInput {
+            filename: b"Movie.2160p.mkv".to_vec(),
+            decoded_file_size: data.len() as i64,
+            encoded_size: 768,
+            patch_eligible: true,
+            holes: vec![NzbgetRsByteRange { offset: 50_000, size: 768 }],
+            all_articles_failed: false,
+        }];
+        // the duplicate: a stored RAR5 set of ten volumes, one article each
+        let vols = rar5_set("Movie.2160p.mkv", &data, 100_000);
+        let names: Vec<Vec<u8>> = (0..vols.len()).map(|i| format!("alt.part{:02}.rar", i + 1).into_bytes()).collect();
+        let name_refs: Vec<&[u8]> = names.iter().map(Vec::as_slice).collect();
+        let sizes: Vec<i64> = vols.iter().map(|v| v.len() as i64).collect();
+        let articles: Vec<Vec<i32>> = vols.iter().map(|v| vec![v.len() as i32]).collect();
+        let first_volume = vols[0].len() as i64;
+        assert!(
+            crate::repaircost::map_read_estimate(MemberFormat::Rar, true, &[first_volume; 10], first_volume)
+                > crate::repaircost::map_savings(Some(0), 768).unwrap()
+        );
+        for (alternative, read) in [(Some(0), false), (None, true), (Some(50_000_000), true)] {
+            let mut emit = |_: TargetMessageKind, _: &[u8]| {};
+            let mut session =
+                CrossPackRepairSession::new(&dest, &[b"Movie.2160p.mkv"], &targets, None, true, None, &mut emit, None)
+                    .expect("a hole to repair");
+            assert!(session.has_inner_holes());
+            session.set_map_alternative(alternative);
+            let mut env = CountingDonor { fetches: 0, messages: Vec::new() };
+            session.process_donor(b"", b"Movie.Alt", b"", &name_refs, &sizes, &articles, false, &mut env);
+            assert_eq!(env.fetches > 0, read, "{alternative:?}: {:?}", env.messages);
+            let skipped = env
+                .messages
+                .iter()
+                .filter(|m| m.starts_with("Repair forecast: not reading the payload map of alt.part01.rar"))
+                .count();
+            assert_eq!(skipped, usize::from(!read), "{alternative:?}: {:?}", env.messages);
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     struct Feed {

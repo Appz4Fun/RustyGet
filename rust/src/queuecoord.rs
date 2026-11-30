@@ -6633,10 +6633,18 @@ impl NzbgetRsQueueCoordinator {
             // A duplicate whose bytes the running extraction already patched in (a nested or
             // otherwise unlabelled alt the cross-packing repair maps by the video inside) lends:
             // the article-level count of recovered articles misses those bytes.
-            let lendable = lendable
-                || (nzb.direct_unpack_status == DirectUnpackStatus::Running
-                    && nzb.dupe_recovered_bytes > 0
-                    && !backup_cannot_lend(host, nzb, &backup_nzb));
+            // Unless those borrows are failing: fetching many times what they recover, they no
+            // longer keep the download on (repair cost forecast: finishing this copy is no
+            // longer the cheaper path).
+            let patched_in = nzb.direct_unpack_status == DirectUnpackStatus::Running
+                && nzb.dupe_recovered_bytes > 0
+                && !backup_cannot_lend(host, nzb, &backup_nzb);
+            let borrow_fetched = host
+                .nzb_get_param(nzb.ptr, crate::streamrepair_coord::BORROW_FETCHED_PARAM)
+                .and_then(|v| std::str::from_utf8(crate::cstr::until_nul(&v)).ok()?.trim().parse::<i64>().ok())
+                .unwrap_or(0);
+            let borrow_failing = crate::repaircost::borrow_failing(borrow_fetched, nzb.dupe_recovered_bytes);
+            let lendable = lendable || (patched_in && !borrow_failing);
             // An extraction direct unpack already finished and verified has nothing left to
             // lose or gain: replacing the download only downloads and extracts it again (nest3v
             // on 6790 failed over 3 s after its verified extraction).
@@ -6653,6 +6661,19 @@ impl NzbgetRsQueueCoordinator {
                 )
             {
                 note_cannot_continue(host, &opts, &nzb, &backup_nzb);
+                if patched_in && borrow_failing {
+                    let line = format!(
+                        "Repair forecast for {}: finishing it is no longer preferred: its borrows fetched {:.1} MB for {:.1} MB recovered",
+                        String::from_utf8_lossy(&nzb.name),
+                        borrow_fetched as f64 / 1e6,
+                        nzb.dupe_recovered_bytes as f64 / 1e6
+                    );
+                    host.nzb_print_message(
+                        nzb.ptr,
+                        crate::queuesubsys_host::MK_INFO,
+                        &crate::releasename::log_name(line.as_bytes()),
+                    );
+                }
                 let mut msg = b"Failing over ".to_vec();
                 msg.extend_from_slice(&nzb.name);
                 msg.extend_from_slice(b" to duplicate ");

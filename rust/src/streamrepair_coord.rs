@@ -79,6 +79,10 @@ fn live_hole_fetch_worker_count(primary_connections: i32) -> i32 {
 struct TargetSnap {
     nzb_ptr: NzbRef,
     has_par_files: bool,
+    /// its par2 files are taken to cover its damage so far (`par_cannot_cover` says no
+    /// otherwise, par checks are not manual): what a donor saves it is then at most the par2
+    /// recovery for the holes (repair cost forecast)
+    par_covers: bool,
     completed_count: usize,
     job_count: usize,
     queue_count: usize,
@@ -592,6 +596,8 @@ struct RunCounters {
     /// (`postproc::note_dead_volume_donor_confirmed_at`).
     confirmation_generation: u64,
     has_par_files: bool,
+    /// [`TargetSnap::par_covers`]
+    par_covers: bool,
     target_password: Vec<u8>,
     recovered_articles: i32,
     recovered_bytes: i64,
@@ -1085,6 +1091,17 @@ impl NzbgetRsStreamRepairCtrl {
         Some(TargetSnap {
             nzb_ptr: nzb,
             has_par_files: ns.par_size > 0,
+            par_covers: ns.par_size > 0
+                && host.opts().par_check != crate::queuesubsys_host::PC_MANUAL
+                && !crate::dupefallback::par_cannot_cover_snap(&ns, true)
+                // recovery volumes still listed by name (an index alone covers nothing)
+                && crate::fleethold::par_recovery_of(
+                    (0..host.nzb_file_len(nzb))
+                        .map(|i| host.file_snap(host.nzb_file_at(nzb, i)).filename)
+                        .collect::<Vec<_>>()
+                        .iter()
+                        .map(Vec::as_slice),
+                ) == Some(true),
             completed_count: host.nzb_completed_files_len(nzb),
             job_count: host.nzb_stream_repair_jobs_len(nzb),
             queue_count: host.queue_len(dq_ptr),
@@ -1254,6 +1271,7 @@ impl NzbgetRsStreamRepairCtrl {
         let nzb_ptr = target.nzb_ptr;
         let own_nzb_ptr = nzb_ptr;
         counters.has_par_files = target.has_par_files;
+        counters.par_covers = target.par_covers;
         let completed_count = target.completed_count;
         let job_count = target.job_count;
         let queue_count = target.queue_count;
@@ -2712,6 +2730,15 @@ impl NzbgetRsStreamRepairCtrl {
             // A splice restarts a compressed copy only when its decode can run to the end.
             session.set_donor_restartable(!donor.other_video && !(splice && donor.damaged));
             session.set_map_memo_donor(donor.id);
+            // what the download fetches instead of this donor's lending: a failover once par2
+            // failed or cannot cover, the par2 recovery while it covers, else not known
+            session.set_map_alternative(if opts.alternative_bytes > 0 {
+                Some(opts.alternative_bytes)
+            } else if counters.par_covers {
+                Some(0)
+            } else {
+                None
+            });
             session.process_donor(
                 &donor.queued_filename,
                 &donor.info_name,

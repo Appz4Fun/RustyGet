@@ -5552,6 +5552,26 @@ def _failcont_bytes(ids, prefix):
     return served, count, again, par_again
 
 
+def _all_served_bytes(ids, prefix):
+    """Every byte served for the message-ids under ``prefix``, the way the
+    repair soak counts no_overdownload (``soak.py``: all served bytes of the
+    release over the movie, at most ``RATIO_BOUND`` 1.25): repeats, par2
+    and probe reads included; an id marked ``!2`` is missing on the server
+    and serves nothing."""
+    served = 0
+    for mid in ids:
+        if not mid.startswith(prefix) or mid.endswith('!2'):
+            continue
+        m = re.search(r'\?\d+=\d+:(\d+)$', mid)
+        if m:
+            served += int(m.group(1))
+    return served
+
+
+# The repair soak's no_overdownload bound (soak.py RATIO_BOUND).
+SOAK_RATIO_BOUND = 1.25
+
+
 def _log_text(t):
     try:
         return t.read_file('nzbget.log').decode(errors='replace')
@@ -17858,10 +17878,12 @@ def scenario_forecastwholefirst(daemon, t):
     bare split led, downloaded whole, failed par-repair and failed over to
     the compressed copy: about twice the movie. The forecast finds no path
     that fills the split's hole and picks the whole copy, which needs
-    nothing: the movie once (no_overdownload: at most 1.15 times it), the
-    split's data never downloaded beyond its probe reads (at most 8 of its
-    80 articles), and a "Repair forecast"
-    line for the choice. The 97.5% health line is unchanged (both healthy)."""
+    nothing. Asserted: the soak's no_overdownload (every byte served of
+    both copies, repeats, par2 and probe reads included, at most 1.25 times
+    the movie), the data of both copies at most 1.15 times the movie (unique
+    data articles), the split's data never downloaded beyond its probe reads
+    (at most 8 of its 80 articles), and a "Repair forecast" line for the
+    choice. The 97.5% health line is unchanged (both healthy)."""
     if not generators.HAVE_RAR:
         return ('forecastwholefirst', None, 'SKIP: rar not installed')
     movie = _payload(8_000_000, 17611)
@@ -17907,15 +17929,73 @@ def scenario_forecastwholefirst(daemon, t):
     a_bytes, a_count, _, _ = _failcont_bytes(ids, 'fwA/')
     b_bytes, b_count, _, _ = _failcont_bytes(ids, 'fwB/')
     ratio = (a_bytes + b_bytes) / float(len(movie))
+    served_ratio = (_all_served_bytes(ids, 'fwA/') + _all_served_bytes(ids, 'fwB/')) / float(len(movie))
     out_ok = _verify_output(t, movie, '.mkv', dirs=(('main', 'dst'), ('main', 'inter')))
     forecast_lines = _grep_log(t, 'Repair forecast for ')
     split_led = _grep_log(t, 'Releasing ' + rel + '_1 from its fleet')
-    no_overdownload = ratio <= 1.15
-    ok = (hist.get(rel, '').startswith('SUCCESS') and out_ok and no_overdownload and
+    no_overdownload = served_ratio <= SOAK_RATIO_BOUND
+    data_once = ratio <= 1.15
+    ok = (hist.get(rel, '').startswith('SUCCESS') and out_ok and no_overdownload and data_once and
           a_count <= 8 and split_led == 0 and forecast_lines >= 1)
-    return ('forecastwholefirst', ok, 'history=%s no_overdownload=%s ratio=%.3f split_bytes=%d/%d articles '
-            'packed_bytes=%d/%d articles mkv_identical=%s split_released=%d forecast_lines=%d'
-            % (hist, no_overdownload, ratio, a_bytes, a_count, b_bytes, b_count, out_ok, split_led, forecast_lines))
+    return ('forecastwholefirst', ok, 'history=%s no_overdownload=%s served_ratio=%.3f data_once=%s data_ratio=%.3f '
+            'split_bytes=%d/%d articles packed_bytes=%d/%d articles mkv_identical=%s split_released=%d '
+            'forecast_lines=%d'
+            % (hist, no_overdownload, served_ratio, data_once, ratio, a_bytes, a_count, b_bytes, b_count, out_ok,
+               split_led, forecast_lines))
+
+
+def scenario_mapcostskip(daemon, t):
+    """Repair cost forecast, the cost of a donor's payload map (soak r0047:
+    17.4 MB of a duplicate's volume headers read to lend 1.8 MB that par2
+    covered). Production options with direct unpack: a 4-volume stored rar
+    set of movie.mkv whose second volume loses one 300 KB article, with real
+    par2 recovery that covers it; an alt in history (marked dead, so only
+    stream repair reads it) holds the same movie in 13 stored rar volumes
+    not posted alike (their articles 100 KB and 200 KB in turn), so its map
+    reads every volume's first article, about 1.9 MB, more than the 600 KB
+    the par2 recovery for the hole may cost. The alt's map is not read (a
+    "Repair forecast: not reading the payload map" line), par2 repairs the
+    volume, the extracted movie is byte-identical, and the alt serves less
+    than the hole's recovery bound (600 KB). Before, the map read every
+    volume header of the alt."""
+    import subprocess as _sp
+    tag = 'MCS'
+    seg = 300_000
+    movie = _payload(5_000_000, 17921)
+    vols = generators.rar3_store_volumes_valid('movie.mkv', movie, 1_400_000)
+    work = t.path('data', tag + 'A')
+    os.makedirs(work, exist_ok=True)
+    names = ['Rel.part%02d.rar' % (i + 1) for i in range(len(vols))]
+    for name, data in zip(names, vols):
+        t.write_file(os.path.join('data', tag + 'A', name), data)
+    members = [('%sA/%s' % (tag, n), n, len(d), seg, {3} if i == 1 else set())
+               for i, (n, d) in enumerate(zip(names, vols))]
+    _sp.run(['par2', 'create', '-q', '-q', '-s65536', '-c12', '-n1', '-a', 'Rel', 'Rel.par2'] + names,
+            cwd=work, check=True, capture_output=True)
+    for n in sorted(os.listdir(work)):
+        if n.endswith('.par2'):
+            members.append(('%sA/%s' % (tag, n), n, os.path.getsize(os.path.join(work, n)), seg, set()))
+    alt = generators.rar3_store_volumes_valid('movie.mkv', movie, 400_000)
+    alt_members = []
+    for i, data in enumerate(alt):
+        rel = '%sB/v%d' % (tag, i)
+        t.write_file(os.path.join('data', rel), data)
+        alt_members.append((rel, 'Other.part%02d.rar' % (i + 1), len(data), 100_000 if i % 2 == 0 else 200_000,
+                            set()))
+    api = daemon.wait_ready()
+    _ds_append(api, 'Don' + tag, build_multi_nzb(alt_members), tag + '-key', 50,
+               params=[{'Name': 'DupeAlive', 'Value': '0'}])
+    daemon.append(api, 'Rel' + tag, build_multi_nzb(members), False, tag + '-key', 100)
+    h = daemon.wait_history(api, 'Rel' + tag, timeout=300)
+    time.sleep(2)
+    ok = _verify_output(t, movie, '.mkv', dirs=(('main', 'dst'), ('main', 'inter')))
+    ids = _failcont_requests(t)
+    alt_served = _all_served_bytes(ids, tag + 'B/')
+    skipped = _grep_log(t, 'Repair forecast: not reading the payload map of Other.part01.rar')
+    good = (ok and h['Status'].startswith('SUCCESS') and h['ParStatus'] == 'SUCCESS' and skipped >= 1 and
+            alt_served < 2 * seg)
+    return ('mapcostskip', good, 'status=%s par=%s extracted_ok=%s alt_volumes=%d alt_served=%d map_skipped=%d' % (
+        h['Status'], h['ParStatus'], ok, len(alt), alt_served, skipped))
 
 
 def scenario_fleetprimaryfirst(daemon, t):
@@ -19537,6 +19617,7 @@ SCENARIOS = {
     'persistrestartdamaged': scenario_persistrestartdamaged,
     'rar4lzdirect': scenario_rar4lzdirect,
     'skipholepar': scenario_skipholepar,
+    'mapcostskip': scenario_mapcostskip,
     'wholefileonly': scenario_wholefileonly,
     'wholefilewrongdonor': scenario_wholefilewrongdonor,
     'wholefilenofirst': scenario_wholefilenofirst,
@@ -20144,6 +20225,7 @@ SCENARIO_OPTIONS = {
     'deadvolumetwolenders': PROD_OPTIONS + ['DownloadRate=1000'],
     'deadlastvolume': PROD_OPTIONS + ['DownloadRate=1000'],
     'skipholepar': PROD_OPTIONS + ['DownloadRate=1500'],
+    'mapcostskip': PROD_OPTIONS + ['DownloadRate=1500'],
     'persistdeadprimary': PROD_OPTIONS + ['DownloadRate=1500'],
     'persistrestart': PROD_OPTIONS + ['DownloadRate=1500'],
     'persistrestartdamaged': PROD_OPTIONS + ['DownloadRate=1500'],
@@ -20190,7 +20272,7 @@ def _promote_fallback(options, mode):
 # finished job is rightly not redone
 FALLBACK_MODE_BOUND = {'livegate', 'streamrestartcredit', 'wholefilerestart', 'wholefilestale'}
 # scenarios that read nserv's request log (nserv.log)
-CAPTURE_REQUESTS = {'repost', 'repairbudget', 'repairbudgettwin', 'repairbudgetsplit', 'repairbudgetsamesize', 'diskfullrestart', 'cachecommitfull', 'interdirbudget', 'interdirbudgetprio', 'altfetchonce', 'wholefileproofcost', 'dropnzbdir', 'fleetstaysqueued', 'fleetprimaryfirst', 'forecastwholefirst'} | {
+CAPTURE_REQUESTS = {'repost', 'repairbudget', 'repairbudgettwin', 'repairbudgetsplit', 'repairbudgetsamesize', 'diskfullrestart', 'cachecommitfull', 'interdirbudget', 'interdirbudgetprio', 'altfetchonce', 'wholefileproofcost', 'dropnzbdir', 'fleetstaysqueued', 'fleetprimaryfirst', 'forecastwholefirst', 'mapcostskip'} | {
     'failcont_twin25', 'failcont_twin50', 'failcont_twin90', 'failcont_alt25', 'failcont_alt50', 'failcont_altlive', 'failcont_alt90', 'failcont_aes25', 'failcont_aes50', 'failcont_aes90', 'failcont_compressed', 'failcont_othervideo', 'failcont_twinlabel', 'failcont_fleettwin', 'failcont_fleetalt', 'failcont_fleetaes', 'failcont_aestwin', 'failcont_aesalt', 'failcont_rar5m3', 'failcont_rar5m3aes', 'failcont_rar5m3other', 'failcont_lzma2', 'failcont_lzma2aes', 'failcont_norestart', 'weakswitchalt', 'weakswitchtwin', 'weakswitchaes', 'weakswitchm3', 'failcont_aescontainer', 'failcont_alt25busy'} | {'failcont_paesstore', 'failcont_paesm3', 'failcont_paesm3damaged', 'failcont_hpstore', 'failcont_m3store', 'failcont_rar4last', 'failcont_splicetwin', 'failcont_keepverified', 'failcont_keepheads'}
 # extra nserv arguments per scenario (-w: response latency in ms)
 SCENARIO_NSERV_ARGS = {'diskfullrestart': ['-w', '300'], 'cachecommitfull': ['-w', '100'], 'interdirbudget': ['-w', '2000'], 'interdirbudgetprio': ['-w', '2000'], 'streamtimeoutwrites': ['-w', '800'], 'fleetslowprobe': ['-x', '2000'], 'fleetprobespeed': ['-w', '300'], 'fleetprobebusy': ['-w', '300'], 'fleetprobehealthfail': ['-w', '800'], 'finaldeletemidway': ['-w', '300'], 'finaldeleterestart': ['-w', '300'], 'restartmidway': ['-w', '300'], 'xpacklatency': ['-w', '1000'], 'xpack7zmanyvols': ['-w', '300'], 'xpackrarmanyvols': ['-w', '300'], 'deadpickprobe': ['-w', '500'], 'deadpickafterreload': ['-w', '500'],

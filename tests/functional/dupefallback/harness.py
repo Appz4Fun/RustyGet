@@ -19843,6 +19843,116 @@ def scenario_slowtwin(daemon, t):
                 answered, alt_served, second_served, twin_served))
 
 
+def scenario_failcont_twindeadlast(daemon, t):
+    """Soak r0075p / r0078p (S2): the download lost articles of its last
+    volume, and its twin (first in donor order) had lost that whole volume:
+    the cross-packing pass still read the twin first (its volume headers
+    swept, its own lost copy of the holes asked of the servers, each
+    question a slow 430, "content identity not confirmed") before the alt
+    behind it, which holds the video, was asked; in the soak that used the
+    pass's whole wait up and the holes went to a par2 repair after the
+    download. Five servers (Server1 with 8 connections, four more with one
+    each), each answering a missing article after 3 s (nserv -x 3000). A
+    RAR5 store set (rar -ma5 -m0, a par2 index with no recovery blocks)
+    loses two middle articles of its last volume. Its twin (labelled `twin`,
+    the same files) lost its whole last volume. The alt (RAR5 store volumes
+    of another size, packing not known yet: `DupeCopyKind=unknown`, so it
+    comes behind the twin in every band of the donor order) holds the
+    video. A twin lends one for one (the same-bytes pass), never by
+    cross-packing a download whose volumes all arrived: the twin is not
+    cross-packed, the alt lends the holes within 3 s of the repair's start
+    ("from duplicate AltTDL" logged), no "nothing recovered" stop, no
+    par-check request, and the extracted movie is byte-identical. A repack
+    of the same video (RAR 1.5-4 store volumes under the same names, its own
+    par2 file list, so another container: AGENTS.md) is never compared
+    container byte for container byte with the download (r0075p c04: the
+    same-bytes pass sampled it, "content identity not confirmed").
+    The twin's file is not probed for its identity either (a proven twin:
+    no "content identity not confirmed" for it)."""
+    import subprocess as _sp
+    if not generators.HAVE_RAR:
+        return ('failcont_twindeadlast', None, 'SKIP: rar not installed')
+    tag = 'TDL'
+    movie = _payload(6_000_000, 23017)
+
+    def rar_set(sub, vol_kb, base):
+        work = t.path('data', sub)
+        os.makedirs(work, exist_ok=True)
+        t.write_file(os.path.join('data', sub, 'movie.mkv'), movie)
+        _sp.run([generators.RAR_PATH, 'a', '-m0', '-ma5', '-v%dk' % vol_kb, '-idq', base + '.rar', 'movie.mkv'],
+                cwd=work, check=True, capture_output=True)
+        os.remove(os.path.join(work, 'movie.mkv'))
+        return work, sorted(n for n in os.listdir(work) if n.endswith('.rar'))
+    work, names = rar_set(tag + 'A', 1100, 'Rel')
+    last = len(names) - 1
+    vols = [open(os.path.join(work, n), 'rb').read() for n in names]
+    par = generators.par2_index(list(zip(names, vols)))
+    t.write_file(os.path.join('data', tag + 'A', 'Rel.par2'), par)
+    seg = 100_000
+    # the download lost two middle articles of its last volume; the twin is the same files,
+    # its whole last volume gone
+    members = [('%sA/%s' % (tag, n), n, len(d), seg, {2, 3} if i == last else set())
+               for i, (n, d) in enumerate(zip(names, vols))]
+    members.append(('%sA/Rel.par2' % tag, 'Rel.par2', len(par), seg, set()))
+    for n, d in zip(names, vols):
+        t.write_file(os.path.join('data', tag + 'T', n), d)
+    t.write_file(os.path.join('data', tag + 'T', 'Rel.par2'), par)
+    twin_members = [('%sT/%s' % (tag, n), n, len(d), seg, set(range(1, 99)) if i == last else set())
+                    for i, (n, d) in enumerate(zip(names, vols))]
+    twin_members.append(('%sT/Rel.par2' % tag, 'Rel.par2', len(par), seg, set()))
+    bwork, bnames = rar_set(tag + 'B', 700, 'Other')
+    alt_members = [('%sB/%s' % (tag, n), n, os.path.getsize(os.path.join(bwork, n)), 100_000, set())
+                   for n in bnames]
+    # the repack: RAR 1.5-4 store volumes of the same names and its own par2 index
+    rvols = generators.rar3_store_volumes_valid('movie.mkv', movie, 1_000_000)
+    rnames = ['Rel.part%d.rar' % (i + 1) for i in range(len(rvols))]
+    rpar = generators.par2_index(list(zip(rnames, rvols)))
+    for n, d in zip(rnames, rvols):
+        t.write_file(os.path.join('data', tag + 'R', n), d)
+    t.write_file(os.path.join('data', tag + 'R', 'Rel.par2'), rpar)
+    repack_members = [('%sR/%s' % (tag, n), n, len(d), seg, set()) for n, d in zip(rnames, rvols)]
+    repack_members.append(('%sR/Rel.par2' % tag, 'Rel.par2', len(rpar), seg, set()))
+    api = daemon.wait_ready()
+    _ds_append(api, 'Repack' + tag, build_multi_nzb(repack_members), tag + '-key', 30,
+               params=[{'Name': 'DupeAlive', 'Value': '0'}, {'Name': 'DupeCopyKind', 'Value': 'unknown'}])
+    _ds_append(api, 'Alt' + tag, build_multi_nzb(alt_members), tag + '-key', 40,
+               params=[{'Name': 'DupeAlive', 'Value': '0'}, {'Name': 'DupeCopyKind', 'Value': 'unknown'}])
+    _ds_append(api, 'Twin' + tag, build_multi_nzb(twin_members), tag + '-key', 50,
+               params=[{'Name': 'DupeAlive', 'Value': '0'}, {'Name': 'DupeKind', 'Value': 'twin'}])
+    daemon.append(api, 'Rel' + tag, build_multi_nzb(members), False, tag + '-key', 100)
+    h = daemon.wait_history(api, 'Rel' + tag, timeout=300)
+    time.sleep(2)
+    ok = _verify_output(t, movie, '.mkv', dirs=(('main', 'dst'), ('main', 'inter')))
+    lent = _grep_log(t, 'from duplicate Alt' + tag)
+    stopped = _grep_log(t, 'nothing recovered for')
+    requested = _grep_log(t, 'Requesting par-check/repair for Rel' + tag)
+    spliced = _grep_log(t, 'offering it to be completed from another copy')
+    twin_probed = _grep_log(t, 'of duplicate Twin%s for Rel.part6.rar: content identity not confirmed' % tag)
+    compared = len(re.findall(r'of duplicate Repack%s for \S+: content identity not confirmed' % tag,
+                              t.read_file('nzbget.log').decode(errors='replace')))
+    log = t.read_file('nzbget.log').decode(errors='replace')
+    crosspacked_twin = len(re.findall(r'(?:Donor Twin%s article use|packing \S+ of duplicate Twin%s)' % (tag, tag), log))
+
+    def when(pattern):
+        m = re.search(r'^(\w{3} \w{3} +\d+ [\d:]+ \d{4})\t(?:\d+\t\d+\t)?\w+\t' + pattern, log, re.M)
+        return time.mktime(time.strptime(m.group(1), '%a %b %d %H:%M:%S %Y')) if m else None
+    start = when(r'(?:Starting live stream repair for|Stream-repairing|Queueing stream repair of) .*Rel')
+    lent_at = when(r'Recovered .* from duplicate Alt' + tag)
+    to_alt = lent_at - start if start is not None and lent_at is not None else None
+    for line in [l for l in log.splitlines()
+                 if 'tream repair' in l or 'uplicate' in l or 'at once' in l or 'ross-pack' in l
+                 or 'dead volume' in l][:60]:
+        print('  TDL| ' + line[:240])
+    good = (ok and h['Status'].startswith('SUCCESS') and lent >= 1 and stopped == 0 and requested == 0
+            and spliced == 0 and crosspacked_twin == 0 and to_alt is not None and to_alt <= 3 and compared == 0
+            and twin_probed == 0)
+    return ('failcont_twindeadlast', good,
+            'status=%s par=%s extracted_ok=%s vols=%d alt_lent_logs=%d stopped_logs=%d parcheck_requested=%d '
+            'spliced_logs=%d twin_crosspack_logs=%d to_alt=%s s repack_compared_logs=%d twin_probed_logs=%d' % (
+                h['Status'], h['ParStatus'], ok, len(names), lent, stopped, requested, spliced, crosspacked_twin,
+                to_alt, compared, twin_probed))
+
+
 def scenario_deadvolumenoparcheck(daemon, t):
     """Soak r0070p: direct unpack extracted every volume, a dead one read as
     borrowed, and verified each file against the archive checksums; the
@@ -21529,6 +21639,7 @@ SCENARIOS = {
     'twincounterpart': scenario_twincounterpart,
     'deadvolumenoparcheck': scenario_deadvolumenoparcheck,
     'slowtwin': scenario_slowtwin,
+    'failcont_twindeadlast': scenario_failcont_twindeadlast,
     'wholefileonly': scenario_wholefileonly,
     'wholefilewrongdonor': scenario_wholefilewrongdonor,
     'wholefilenofirst': scenario_wholefilenofirst,
@@ -22188,6 +22299,7 @@ SCENARIO_OPTIONS = {
     'twincounterpart': PROD_OPTIONS + ['DownloadRate=1500'],
     'deadvolumenoparcheck': PROD_OPTIONS + ['DownloadRate=1000'],
     'slowtwin': PROD_OPTIONS + ['DownloadRate=1500', 'DupeStreamTimeout=12', 'Server1.Connections=8'],
+    'failcont_twindeadlast': PROD_OPTIONS + ['DownloadRate=1500', 'DupeStreamTimeout=12', 'Server1.Connections=8'],
     'persistdeadprimary': PROD_OPTIONS + ['DownloadRate=1500'],
     'persistrestart': PROD_OPTIONS + ['DownloadRate=1500'],
     'persistrestartdamaged': PROD_OPTIONS + ['DownloadRate=1500'],
@@ -22234,10 +22346,10 @@ def _promote_fallback(options, mode):
 # finished job is rightly not redone
 FALLBACK_MODE_BOUND = {'livegate', 'streamrestartcredit', 'wholefilerestart', 'wholefilestale'}
 # scenarios that read nserv's request log (nserv.log)
-CAPTURE_REQUESTS = {'crcbadonce', 'crcbadtwoserver', 'crcbadpasses', 'repost', 'slowtwin', 'repairbudget', 'repairbudgettwin', 'repairbudgetsplit', 'repairbudgetsamesize', 'diskfullrestart', 'cachecommitfull', 'interdirbudget', 'interdirbudgetprio', 'altfetchonce', 'wholefileproofcost', 'dropnzbdir', 'fleetstaysqueued', 'fleetprimaryfirst', 'forecastwholefirst', 'mapcostskip'} | {
+CAPTURE_REQUESTS = {'crcbadonce', 'crcbadtwoserver', 'crcbadpasses', 'repost', 'slowtwin', 'failcont_twindeadlast', 'repairbudget', 'repairbudgettwin', 'repairbudgetsplit', 'repairbudgetsamesize', 'diskfullrestart', 'cachecommitfull', 'interdirbudget', 'interdirbudgetprio', 'altfetchonce', 'wholefileproofcost', 'dropnzbdir', 'fleetstaysqueued', 'fleetprimaryfirst', 'forecastwholefirst', 'mapcostskip'} | {
     'failcont_twin25', 'failcont_twin50', 'failcont_twin90', 'failcont_alt25', 'failcont_alt50', 'failcont_altlive', 'failcont_alt90', 'failcont_aes25', 'failcont_aes50', 'failcont_aes90', 'failcont_compressed', 'failcont_othervideo', 'failcont_twinlabel', 'failcont_fleettwin', 'failcont_fleetalt', 'failcont_fleetaes', 'failcont_aestwin', 'failcont_aesalt', 'failcont_rar5m3', 'failcont_rar5m3aes', 'failcont_rar5m3other', 'failcont_lzma2', 'failcont_lzma2aes', 'failcont_norestart', 'weakswitchalt', 'weakswitchtwin', 'weakswitchaes', 'weakswitchm3', 'failcont_aescontainer', 'failcont_alt25busy'} | {'failcont_paesstore', 'failcont_paesm3', 'failcont_paesm3damaged', 'failcont_hpstore', 'failcont_m3store', 'failcont_rar4last', 'failcont_splicetwin', 'failcont_keepverified', 'failcont_keepheads', 'failcont_heldends', 'failcont_heldlive', 'failcont_lentonce', 'failcont_splicepast', 'failcont_splicepastnp', 'failcont_splitheads', 'failcont_splicelivepar'}
 # extra nserv arguments per scenario (-w: response latency in ms)
-SCENARIO_NSERV_ARGS = {'slowtwin': ['-x', '2000'], 'diskfullrestart': ['-w', '300'], 'cachecommitfull': ['-w', '100'], 'interdirbudget': ['-w', '2000'], 'interdirbudgetprio': ['-w', '2000'], 'streamtimeoutwrites': ['-w', '800'], 'fleetslowprobe': ['-x', '2000'], 'fleetprobespeed': ['-w', '300'], 'fleetprobebusy': ['-w', '300'], 'fleetprobehealthfail': ['-w', '800'], 'finaldeletemidway': ['-w', '300'], 'finaldeleterestart': ['-w', '300'], 'restartmidway': ['-w', '300'], 'xpacklatency': ['-w', '1000'], 'xpack7zmanyvols': ['-w', '300'], 'xpackrarmanyvols': ['-w', '300'], 'deadpickprobe': ['-w', '500'], 'deadpickafterreload': ['-w', '500'],
+SCENARIO_NSERV_ARGS = {'slowtwin': ['-x', '2000'], 'failcont_twindeadlast': ['-x', '3000'], 'diskfullrestart': ['-w', '300'], 'cachecommitfull': ['-w', '100'], 'interdirbudget': ['-w', '2000'], 'interdirbudgetprio': ['-w', '2000'], 'streamtimeoutwrites': ['-w', '800'], 'fleetslowprobe': ['-x', '2000'], 'fleetprobespeed': ['-w', '300'], 'fleetprobebusy': ['-w', '300'], 'fleetprobehealthfail': ['-w', '800'], 'finaldeletemidway': ['-w', '300'], 'finaldeleterestart': ['-w', '300'], 'restartmidway': ['-w', '300'], 'xpacklatency': ['-w', '1000'], 'xpack7zmanyvols': ['-w', '300'], 'xpackrarmanyvols': ['-w', '300'], 'deadpickprobe': ['-w', '500'], 'deadpickafterreload': ['-w', '500'],
                        'deadpickpartial': ['-w', '100'], 'deadpickstray': ['-w', '500'], 'forcefailover': ['-w', '500'], 'copybackup': ['-w', '500'], 'copyoffailed': ['-w', '500'], 'deaddownloadstray2': ['-w', '300'], 'deaddownloadrestart': ['-w', '300'], 'deadbackupsonly': ['-w', '500'], 'backuporder': ['-w', '500'], 'deaddownloadlate': ['-w', '300'], 'deadpickservers': ['-w', '200'],
                        'deadpickfewservers': ['-w', '200'],
                        # a missing article answers late, so the dead volumes fail one after another and later
@@ -22450,7 +22562,7 @@ def main():
                     options += ['Server%d.Host=127.0.0.1' % number, 'Server%d.Port=1' % number,
                                 'Server%d.Connections=2' % number, 'Server%d.Level=0' % number,
                                 'Server%d.Encryption=no' % number, 'Server%d.Optional=yes' % number]
-            if name == 'slowtwin':
+            if name in ('slowtwin', 'failcont_twindeadlast'):
                 # the soak's providers: one connection each, level 1, each its own backbone
                 for number in range(2, 6):
                     options += ['Server%d.Active=yes' % number, 'Server%d.Host=127.0.0.1' % number,

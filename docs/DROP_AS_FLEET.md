@@ -1096,6 +1096,42 @@ each answering a missing article after 2 s, two stored alts with the data): the 
 3 s after the repair starts, 21 s before (the twin's dead check alone took 19 s), and the second
 alt serves no byte (farm runs `farm-val-c7dfdd86`, before, and `farm-val-87ad6f7b`, after).
 
+### A twin that lost the holes too never holds up the alts (2026-11-30)
+
+Soaks r0075p and r0078p left holes to a par repair after the download: the twin, first in
+donor order, had lost its own copy of the holes (its whole last volume), and the repair spent
+`DupeStreamTimeout` on it before the alts that held the video were asked. Four things changed:
+
+- A twin lends one for one, in the same-bytes pass: it is never cross-packed while the
+  download's volumes all arrived (a dead volume of the download, also one a live run tried
+  before, still borrows from it through the cross-packing pass, and so does a splice). Before,
+  the pass swept the twin's volume headers and asked its lost articles of every server again.
+- A proven twin's file (the same par2 file list, or TwinCheck's `twin`) is not probed for its
+  identity before it lends: its counterpart is the download's file.
+- A donor whose articles over the holes the race found gone everywhere, or left without an
+  answer (questions cancelled when the race settled, or no server could say), takes its
+  pass of the copies that lend by range or of a packing not known yet, and before the copies
+  read only extracted whole (compressed ones, or ones whose video failed a check), when holes
+  are left (`donorrace::ready_for_passes`): a twin whose question was only cancelled still comes
+  before a copy decompressed whole. Before, a cancelled question counted as an answer and the
+  donor went first.
+- Each donor has its own time budget: when nothing was recovered for `DupeStreamTimeout` and
+  another donor follows in the run (in its pass, or a later pass of the run), the repair moves
+  on ("Moving on from duplicate X: nothing recovered from it for N seconds (option
+  DupeStreamTimeout)") instead of ending the run. The last donor still ends the run as before.
+
+A copy with other par2 files (another container, its video not verified) is never compared
+container byte for container byte with the download: one with other par2 files and no `twin`
+label is cross-packed only.
+
+Tests: Rust `donorrace::tests::*` (`ready_for_passes`),
+`streamrepair_coord::tests::a_stalled_donor_gives_way_only_when_another_follows`; functional
+`failcont_twindeadlast` (a RAR5 store set losing two articles of its last volume, a twin that
+lost that whole volume, an alt of unknown packing behind it, a RAR 1.5-4 repack with its own
+par2 files, five servers answering a missing article after 3 s): the alt lends 2 s after the
+repair starts, 5 s before; the twin is neither cross-packed nor probed, the repack is never
+compared (farm runs `farm-val-a3fe108e`, before, and `farm-val-62242531`, after).
+
 ## Done when (acceptance tests)
 
 | Done when | Test |
@@ -1155,6 +1191,7 @@ alt serves no byte (farm runs `farm-val-c7dfdd86`, before, and `farm-val-87ad6f7
 | A paused server never stalls a copy's check; a sample it cut short is never dead on its few answers and is checked again after the pause. | Rust `dupesearch_nzb::tests::a_paused_server_never_stalls_a_fleet_probe`, `dupesearch_coord::tests::a_copy_a_pause_cut_short_is_checked_again_after_it` |
 | More samples before "dead". | functional `fleetslowprobe` (`DupeAliveSample` 0/N with N > 10); Playwright `fleet-downloads.js` ("dead (0/40 sampled)") |
 | A slow donor first in donor order never holds up the donors behind it: every donor is asked at once, the ones that answered with the data first. | Rust `donorrace::tests::*`; functional `slowtwin` |
+| A twin that lost its copy of the holes never holds up the alts: never cross-packed while every volume arrived, a proven twin's file not probed, a donor whose hole articles are gone or unanswered served after the cross-packing pass, each donor its own time budget; another container never compared byte for byte. | Rust `donorrace::tests::*`, `streamrepair_coord::tests::a_stalled_donor_gives_way_only_when_another_follows`; functional `failcont_twindeadlast` |
 
 Run the web UI test with `node tests/webui/dupe-group.js` (plain Node, no
 browser, no daemon) and the functional ones with

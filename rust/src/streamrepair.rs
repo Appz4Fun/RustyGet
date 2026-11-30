@@ -15983,6 +15983,7 @@ fn repair_file_with_context(
     claimed: &mut [u8],
     verified: &mut bool,
     donor_proven: bool,
+    known_twin: bool,
     cap_on_other_size: bool,
     env: &mut dyn M1DonorEnv,
     write_root: &crate::parlive::SourceWriteContext,
@@ -16059,7 +16060,7 @@ fn repair_file_with_context(
         )
     };
     // A byte-identical duplicate lends a damaged file only from its counterpart.
-    let candidates = match (!cap_on_other_size)
+    let counterpart = (!cap_on_other_size)
         .then(|| {
             let target = &targets[target_idx];
             byte_identical_counterpart(
@@ -16070,14 +16071,19 @@ fn repair_file_with_context(
                 donor_steps_hashes,
             )
         })
-        .flatten()
-    {
+        .flatten();
+    let candidates = match counterpart {
         Some(counterpart) => candidates
             .into_iter()
             .filter(|&c| c as usize == counterpart)
             .collect(),
         None => candidates,
     };
+    // A proven twin's counterpart is the download's file (the same par2 file list, or
+    // TwinCheck's twin): its identity is not probed again (soak r0078p: probing a twin's file
+    // around the holes asked the twin's lost articles of every server, and the pass's wait ran
+    // out before the alts behind it were asked).
+    let proven_counterpart = if known_twin { counterpart } else { None };
 
     let mut patched = false;
     let mut spent_fetches = false;
@@ -16116,7 +16122,7 @@ fn repair_file_with_context(
         spent_fetches = true;
         probed += 1;
 
-        let ok = {
+        let ok = proven_counterpart == Some(cand_usize) || {
             let mut batch_client = M1MemberBatchClient {
                 env,
                 donor_file_index: cand_idx,
@@ -16398,6 +16404,7 @@ pub fn process_m1_donor(
                 &mut claimed,
                 &mut verified,
                 set_proven,
+                known_twin,
                 cap_on_other_size,
                 env,
                 &write_root,

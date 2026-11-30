@@ -88,6 +88,19 @@ pub(crate) fn answered(answer: Option<&Answer>) -> bool {
     answer.is_some_and(|a| a.done || a.hole == Hole::Present)
 }
 
+/// Whether donor `i` takes its same-bytes turn ahead of the cross-packing pass: it
+/// [`answered`] with an article over the holes present, or with none to ask (it lends by
+/// another packing), or dead (its turn is skipped). A donor whose articles over the holes
+/// are gone everywhere, or got no answer (questions cancelled when the race settled, or no
+/// server could say), would spend its turn asking them again: soak r0075p / r0078p, a twin
+/// that had lost its copy of the holes too was asked again, a slow `430` from every
+/// server, before the alt that held the video. It takes its turn after the cross-packing
+/// pass, when holes are left.
+pub(crate) fn ready_for_passes(answer: Option<&Answer>) -> bool {
+    answered(answer)
+        && answer.is_some_and(|a| a.dead == Some(true) || matches!(a.hole, Hole::Present | Hole::NoKeys))
+}
+
 /// The donors' serving order (indices into the donor list, which is in donor order): by
 /// `bands` first (a donor is never promoted out of its band), then by [`class`], then in
 /// donor order.
@@ -300,9 +313,9 @@ impl Race {
         self.state.lock().unwrap_or_else(|e| e.into_inner()).get(i).cloned().flatten()
     }
 
-    /// Whether donor `i` has [`answered`].
-    pub(crate) fn has_answer(&self, i: usize) -> bool {
-        answered(self.state.lock().unwrap_or_else(|e| e.into_inner()).get(i).and_then(Option::as_ref))
+    /// Whether donor `i` is [`ready_for_passes`].
+    pub(crate) fn ready_for_passes(&self, i: usize) -> bool {
+        ready_for_passes(self.state.lock().unwrap_or_else(|e| e.into_inner()).get(i).and_then(Option::as_ref))
     }
 
     /// Cancels the STATs still open. Dead checks end at their limit.
@@ -404,6 +417,17 @@ mod tests {
         assert!(answered(early[1].as_ref()));
         assert_eq!(class(partial(Hole::NoKeys).as_ref()), class(None));
         assert!(!answered(partial(Hole::Absent).as_ref()));
+        // ahead of the cross-packing pass: only a donor that has the holes' articles, lends
+        // by another packing, or is dead; one whose copy of the holes is gone or got no
+        // answer (a cancelled question) waits for the pass after it
+        assert!(ready_for_passes(a(Hole::Present, Some(false)).as_ref()));
+        assert!(ready_for_passes(partial(Hole::Present).as_ref()));
+        assert!(ready_for_passes(a(Hole::NoKeys, None).as_ref()));
+        assert!(ready_for_passes(a(Hole::Absent, Some(true)).as_ref()));
+        assert!(!ready_for_passes(a(Hole::Absent, Some(false)).as_ref()));
+        assert!(!ready_for_passes(a(Hole::Unknown, Some(false)).as_ref()));
+        assert!(!ready_for_passes(partial(Hole::NoKeys).as_ref()));
+        assert!(!ready_for_passes(None));
         // everyone answered with the data: donor order unchanged
         let all = vec![
             a(Hole::Present, Some(false)),

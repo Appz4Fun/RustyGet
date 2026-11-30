@@ -934,6 +934,14 @@ fn keep_in(
 /// article of its volume (the ones a payload map reads: kept in the donor article store too).
 type PrefetchId = (Vec<u8>, Arc<Vec<Vec<u8>>>, bool);
 
+/// Whether the donor being read gives way to the next one: it recovered nothing for a whole
+/// `DupeStreamTimeout` (no progress, no fetch, no wait, nothing materializing) and another
+/// donor follows it. The watchdog then lets the donor loop move on instead of stopping the
+/// pass: each donor has its own wait, the pass's run cap still bounds them all.
+fn donor_gives_way(active: bool, since_last_progress_sec: i64, timeout_sec: i32, more_donors: bool) -> bool {
+    !active && more_donors && since_last_progress_sec >= i64::from(timeout_sec)
+}
+
 /// True when part `pi` of a volume of `parts` articles is its first or last (see [`PrefetchId`]).
 fn is_edge_part(pi: usize, parts: usize) -> bool {
     pi == 0 || pi + 1 == parts
@@ -1078,6 +1086,16 @@ pub struct NzbgetRsStreamRepairCtrl {
     /// stopped as "nothing recovered" and the copies behind it in donor order were never asked).
     /// A lost middle article does not count: a donor whose payload is gone still stops the pass.
     map_reads_answered: Arc<AtomicU64>,
+    /// Each donor's own time budget: a donor started (counted, so the watchdog's "nothing
+    /// recovered" wait starts over for it), whether another donor follows it in this run
+    /// (in this loop, or `donors_follow`: a later pass of the run asks more), and the
+    /// watchdog's word that it recovered nothing for a whole wait, so the loop moves on to
+    /// the next donor instead of the whole pass stopping (soak r0075p, r0078p, r0104).
+    donor_turns: Arc<AtomicU64>,
+    more_donors: Arc<AtomicBool>,
+    donors_follow: AtomicBool,
+    skip_donor: Arc<AtomicBool>,
+    turn_donor: Mutex<Vec<u8>>,
     /// Fetch workers a live repair takes once the download has nothing left to fetch (0 until
     /// a live repair runs), and when the queue was last asked (see `widen_when_drained`).
     drained_workers: AtomicI32,
@@ -1198,6 +1216,11 @@ impl NzbgetRsStreamRepairCtrl {
             fetch_stats: Mutex::new(DonorFetchStats::default()),
             borrow_fetched: Arc::new(AtomicU64::new(0)),
             map_reads_answered: Arc::new(AtomicU64::new(0)),
+            donor_turns: Arc::new(AtomicU64::new(0)),
+            more_donors: Arc::new(AtomicBool::new(false)),
+            skip_donor: Arc::new(AtomicBool::new(false)),
+            donors_follow: AtomicBool::new(false),
+            turn_donor: Mutex::new(Vec::new()),
             drained_workers: AtomicI32::new(0),
             drain_checked: Mutex::new(None),
             tls_enabled,
@@ -1621,7 +1644,11 @@ impl NzbgetRsStreamRepairCtrl {
                     queued_filename: cand.queued_filename,
                     info_name: cand.name,
                     password: cand.password,
+                    // another par2 file list proves another container (AGENTS.md): its
+                    // container bytes are never compared with this download's (soak r0075p:
+                    // the same-bytes pass sampled a RAR4 store copy against a RAR5 download)
                     other_container: cand.other_container
+                        || (files == Some(false) && !cand.twin_label)
                         || (files != Some(true) && !cand.twin_label && packings_differ(own_kind, cand.kind)),
                     same_video_label: cand.same_video_label,
                     other_video: cand.other_video,
@@ -1891,6 +1918,9 @@ impl NzbgetRsStreamRepairCtrl {
         let batch_fetched = self.batch_fetcher.fetched_counter();
         let batch_edge_misses = self.batch_fetcher.edge_misses();
         let map_reads_answered = Arc::clone(&self.map_reads_answered);
+        let donor_turns = Arc::clone(&self.donor_turns);
+        let more_donors = Arc::clone(&self.more_donors);
+        let skip_donor = Arc::clone(&self.skip_donor);
         // bytes arrived, or a volume's first or last article answered "gone everywhere" (see
         // `map_reads_answered`; a batched one counts when its answer arrives, not when the
         // reader reaches it in order behind a slower article)
@@ -1900,6 +1930,7 @@ impl NzbgetRsStreamRepairCtrl {
                 .wrapping_add(batch_fetched.load(Ordering::Relaxed))
                 .wrapping_add(map_reads_answered.load(Ordering::SeqCst))
                 .wrapping_add(batch_edge_misses.load(Ordering::SeqCst))
+                .wrapping_add(donor_turns.load(Ordering::SeqCst))
         };
         let alternative_bytes = opts.alternative_bytes;
         let stop_job = q.stop_handle();
@@ -1941,6 +1972,18 @@ impl NzbgetRsStreamRepairCtrl {
                 let fetching = cur_donor_bytes != last_donor_bytes;
                 last_donor_bytes = cur_donor_bytes;
 
+                // A donor that recovered nothing for a whole wait gives way to the next one:
+                // the pass stops only when no donor follows it.
+                let active = cur_progress != progress
+                    || waiting
+                    || fetching
+                    || materializing.load(Ordering::SeqCst) > 0;
+                if donor_gives_way(active, since_last_progress_sec, timeout, more_donors.load(Ordering::SeqCst))
+                    && !skip_donor.swap(true, Ordering::SeqCst)
+                {
+                    last_progress = now;
+                    continue;
+                }
                 let mut new_progress = progress;
                 let mut reset_last = false;
                 let stop_reason = watchdog_eval_tick(
@@ -2187,11 +2230,12 @@ impl NzbgetRsStreamRepairCtrl {
         order.into_iter().map(|i| donors[i].clone()).collect()
     }
 
-    /// The donors in serving order split into the ones the race has an answer for and the
-    /// ones it is still waiting for. The same-bytes pass ([`Self::exec_repair`]) runs over all
-    /// donors before the cross-packing pass, so a donor still out (a slow twin's dead check,
-    /// up to 20 s) would hold up every alt behind it there: it takes its same-bytes turn after
-    /// the cross-packing pass instead, when holes are left.
+    /// The donors in serving order split into the ones [`crate::donorrace::ready_for_passes`]
+    /// and the others. The same-bytes pass ([`Self::exec_repair`]) runs over all donors
+    /// before the cross-packing pass, so a donor still out (a slow twin's dead check, up to
+    /// 20 s), or one whose copy of the holes is gone or got no answer, would hold up every alt
+    /// behind it there: it takes its same-bytes turn after the cross-packing pass instead,
+    /// when holes are left.
     fn split_late_donors(&self, donors: &[DonorSource]) -> (Vec<DonorSource>, Vec<DonorSource>) {
         let g = self.donor_race.lock().unwrap_or_else(|e| e.into_inner());
         let Some((race, names)) = g.as_ref() else {
@@ -2201,8 +2245,22 @@ impl NzbgetRsStreamRepairCtrl {
             names
                 .iter()
                 .position(|n| *n == d.queued_filename)
-                .is_none_or(|i| race.has_answer(i))
+                .is_none_or(|i| race.ready_for_passes(i))
         })
+    }
+
+    /// The donors of the cross-packing pass split into the ones that lend by range or of a
+    /// packing not known yet (race bands up to 2) and the ones read only extracted whole
+    /// (compressed, or whose video failed a check: bands 3 and 4), when late donors
+    /// ([`Self::split_late_donors`]) take their same-bytes turn between the two: a twin whose
+    /// race question was cancelled still comes before a copy decompressed whole (donor
+    /// order: twins, range alts, then alts extracted whole). Without late donors one pass
+    /// takes them all.
+    fn split_extract_band(donors: &[DonorSource], late: &[DonorSource]) -> (Vec<DonorSource>, Vec<DonorSource>) {
+        if late.is_empty() {
+            return (donors.to_vec(), Vec::new());
+        }
+        donors.iter().cloned().partition(|d| d.band < 3)
     }
 
     /// The race's answer for `donor` so far ([`Self::race_donors`]), without waiting.
@@ -2322,6 +2380,38 @@ impl NzbgetRsStreamRepairCtrl {
         parsed
     }
 
+    /// `donor`'s turn begins: its own "nothing recovered" wait (see `donor_turns`); `more`
+    /// when another donor follows it in its loop (or a later pass of the run asks more,
+    /// `donors_follow`), so a stall moves on to that one.
+    fn begin_donor_turn(&self, q: JobQueue<'_>, donor: &DonorSource, more: bool, timeout: i32) {
+        self.end_donor_turns(q, timeout);
+        *self.turn_donor.lock().unwrap_or_else(|e| e.into_inner()) = donor.info_name.clone();
+        // counted first: a watchdog tick between the two sees the new turn's activity before
+        // it may let the donor give way
+        self.donor_turns.fetch_add(1, Ordering::SeqCst);
+        self.more_donors
+            .store(more || self.donors_follow.load(Ordering::SeqCst), Ordering::SeqCst);
+    }
+
+    /// The donor loop ends (or the next donor's turn begins): says so when the last donor
+    /// gave way for recovering nothing.
+    fn end_donor_turns(&self, q: JobQueue<'_>, timeout: i32) {
+        self.more_donors.store(false, Ordering::SeqCst);
+        if self.skip_donor.swap(false, Ordering::SeqCst) {
+            let name = std::mem::take(&mut *self.turn_donor.lock().unwrap_or_else(|e| e.into_inner()));
+            let mut msg = b"Moving on from duplicate ".to_vec();
+            msg.extend_from_slice(&name);
+            msg.extend_from_slice(
+                format!(
+                    ": nothing recovered from it for {} seconds (option DupeStreamTimeout)",
+                    timeout
+                )
+                .as_bytes(),
+            );
+            self.print_message(q, MessageKind::Info, &msg);
+        }
+    }
+
     fn exec_repair(
         &self,
         q: JobQueue<'_>,
@@ -2398,6 +2488,7 @@ impl NzbgetRsStreamRepairCtrl {
             if self.donor_dead(q, donor, &donor_nzb, counters) {
                 continue;
             }
+            self.begin_donor_turn(q, donor, !donors.last().is_some_and(|l| std::ptr::eq(l, donor)), opts.timeout_sec);
 
             if !self.live_mode {
                 let mut label = b"Repairing from duplicate ".to_vec();
@@ -2457,7 +2548,7 @@ impl NzbgetRsStreamRepairCtrl {
 
             impl M1DonorEnv for NativeM1Env<'_> {
                 fn is_stopped(&self) -> bool {
-                    self.ctrl.host_is_stopped(self.q)
+                    self.ctrl.host_is_stopped(self.q) || self.ctrl.skip_donor.load(Ordering::SeqCst)
                 }
 
                 fn refresh_live_target_name(&mut self, target_index: usize) -> Option<Vec<u8>> {
@@ -2553,6 +2644,7 @@ impl NzbgetRsStreamRepairCtrl {
                 target.holes = m1.holes;
             }
         }
+        self.end_donor_turns(q, opts.timeout_sec);
     }
 
     /// Runs the whole-file recreation for the dead volumes left to the borrow that it did not
@@ -2808,6 +2900,13 @@ impl NzbgetRsStreamRepairCtrl {
         }
 
         let mut tried_postings: BTreeSet<Vec<u8>> = BTreeSet::new();
+        // Holes only in volumes that arrived: a twin lends them one for one in the same-bytes
+        // pass (its container is this download's), so this pass reads nothing of it (soak
+        // r0075p, r0078p: the twin's volume headers were swept and its own lost copy of the
+        // holes asked again, until the pass's wait ran out before the alt behind it was asked).
+        // A dead volume is borrowed only here, so while one is left the twin stays (also one a
+        // live run tried before, no longer patch-eligible but still offered to the borrow).
+        let twins_lend_one_for_one = !splice && !target_inputs.iter().any(|t| t.all_articles_failed);
         // A splice restarts a compressed copy near the frontier or leaves it to the fallback,
         // which downloads it whole anyway: decompressing it whole here only spends the same.
         let allow_decompress = !self.live_mode && opts.allow_decompress_opt && !splice;
@@ -2831,6 +2930,13 @@ impl NzbgetRsStreamRepairCtrl {
             // A compressed copy lends a splice only through a restart near the frontier, which
             // a copy missing articles cannot run to the end: nothing of it is read. (A filled
             // splice waiting for a check still reads its headers: the check needs no restart.)
+            if donor.twin && twins_lend_one_for_one {
+                let mut msg = b"Not cross-packing twin ".to_vec();
+                msg.extend_from_slice(&donor.info_name);
+                msg.extend_from_slice(b": it lends one for one, in the same-bytes pass");
+                self.print_message(q, MessageKind::Detail, &msg);
+                continue;
+            }
             if splice && !awaiting_check && donor.unborrowable && donor.damaged {
                 let mut msg = b"Skipping copy ".to_vec();
                 msg.extend_from_slice(&donor.info_name);
@@ -2855,6 +2961,7 @@ impl NzbgetRsStreamRepairCtrl {
             if self.donor_dead(q, donor, &donor_nzb, counters) {
                 continue;
             }
+            self.begin_donor_turn(q, donor, !donors.last().is_some_and(|l| std::ptr::eq(l, donor)), opts.timeout_sec);
 
             let donor_file_names: Vec<&[u8]> = donor_nzb
                 .files
@@ -2915,6 +3022,7 @@ impl NzbgetRsStreamRepairCtrl {
                     let new_dead = self.ctrl.yield_for_new_dead(self.q);
                     self.ctrl.widen_when_drained(self.q);
                     self.ctrl.host_is_stopped(self.q)
+                        || self.ctrl.skip_donor.load(Ordering::SeqCst)
                         || (new_dead && self.ctrl.yield_stops_now())
                         || self.splice_id.is_some_and(crate::postproc::direct_unpack_splice_dropped)
                 }
@@ -3283,6 +3391,7 @@ impl NzbgetRsStreamRepairCtrl {
                 break;
             }
         }
+        self.end_donor_turns(q, opts.timeout_sec);
         if self.live_mode && !session.arrival_wait_targets().is_empty() {
             let mut ids = self.headers_wait.lock().unwrap_or_else(|e| e.into_inner());
             for t in session.arrival_wait_targets().iter().filter_map(|&t| targets.get(t)) {
@@ -3757,6 +3866,8 @@ impl NzbgetRsStreamRepairCtrl {
             self.compute_positional_ranks(q, &dest_dir, &mut targets, &member_names);
             let donors = self.race_donors(q, &opts, &targets, &donors, &mut counters);
             let (answered, late) = self.split_late_donors(&donors);
+            let (range_donors, whole_donors) = Self::split_extract_band(&donors, &late);
+            self.donors_follow.store(!late.is_empty() || donors.iter().any(|d| !d.twin), Ordering::SeqCst);
             self.exec_repair(
                 q,
                 &opts,
@@ -3767,7 +3878,7 @@ impl NzbgetRsStreamRepairCtrl {
                 &mut counters,
                 &[],
             );
-        
+            self.donors_follow.store(!late.is_empty() || !whole_donors.is_empty(), Ordering::SeqCst);
             let any_holes = targets.iter().any(|t| t.needs_repair());
             if any_holes && !self.host_is_stopped(q) {
                 self.exec_cross_pack_repair(
@@ -3775,15 +3886,28 @@ impl NzbgetRsStreamRepairCtrl {
                     &opts,
                     &dest_dir,
                     &mut targets,
-                    &donors,
+                    &range_donors,
                     &member_names,
                     &mut counters,
                     false,
                 );
-            
             }
+            self.donors_follow.store(!whole_donors.is_empty(), Ordering::SeqCst);
             if !late.is_empty() && targets.iter().any(|t| t.needs_repair()) && !self.host_is_stopped(q) {
                 self.exec_repair(q, &opts, &dest_dir, &mut targets, &late, &member_names, &mut counters, &[]);
+            }
+            self.donors_follow.store(false, Ordering::SeqCst);
+            if !whole_donors.is_empty() && targets.iter().any(|t| t.needs_repair()) && !self.host_is_stopped(q) {
+                self.exec_cross_pack_repair(
+                    q,
+                    &opts,
+                    &dest_dir,
+                    &mut targets,
+                    &whole_donors,
+                    &member_names,
+                    &mut counters,
+                    false,
+                );
             }
             self.restore_lost_tails(q, &dest_dir, &mut targets, &member_names);
             self.stop_watchdog(
@@ -4354,6 +4478,8 @@ impl NzbgetRsStreamRepairCtrl {
             }
             let donors = self.race_donors(q, &opts, &targets, &donors, &mut counters);
             let (answered, late) = self.split_late_donors(&donors);
+            let (range_donors, whole_donors) = Self::split_extract_band(&donors, &late);
+            self.donors_follow.store(!late.is_empty() || donors.iter().any(|d| !d.twin), Ordering::SeqCst);
             self.exec_repair(
                 q,
                 &opts,
@@ -4364,7 +4490,7 @@ impl NzbgetRsStreamRepairCtrl {
                 &mut counters,
                 &left_to_borrow,
             );
-        
+            self.donors_follow.store(!late.is_empty() || !whole_donors.is_empty(), Ordering::SeqCst);
             let any_holes = targets.iter().any(|t| t.patch_eligible && t.needs_repair());
             if any_holes && !self.host_is_stopped(q) {
                 // Live repairs fetch with a few workers so they never crowd out the download.
@@ -4384,18 +4510,35 @@ impl NzbgetRsStreamRepairCtrl {
                     &opts,
                     &dest_dir,
                     &mut targets,
-                    &donors,
+                    &range_donors,
                     &member_names,
                     &mut counters,
                     false,
                 );
-            
             }
+            self.donors_follow.store(!whole_donors.is_empty(), Ordering::SeqCst);
             if !late.is_empty()
                 && targets.iter().any(|t| t.patch_eligible && t.needs_repair())
                 && !self.host_is_stopped(q)
             {
                 self.exec_repair(q, &opts, &dest_dir, &mut targets, &late, &member_names, &mut counters, &left_to_borrow);
+            }
+            self.donors_follow.store(false, Ordering::SeqCst);
+            if !whole_donors.is_empty()
+                && targets.iter().any(|t| t.patch_eligible && t.needs_repair())
+                && !self.host_is_stopped(q)
+            {
+                self.refresh_live_names(q, &mut targets, &mut member_names);
+                self.exec_cross_pack_repair(
+                    q,
+                    &opts,
+                    &dest_dir,
+                    &mut targets,
+                    &whole_donors,
+                    &member_names,
+                    &mut counters,
+                    false,
+                );
             }
             drop(borrow_note);
             self.restore_lost_tails(q, &dest_dir, &mut targets, &member_names);
@@ -4796,6 +4939,16 @@ mod tests {
         assert!(donor_rank(false, 0, true) < donor_rank(false, 1, false));
         // a kept backup whose video failed the check goes behind the unchecked copies
         assert!(donor_rank(true, 4, true) > donor_rank(false, 5, false));
+    }
+
+    /// Each donor has its own "nothing recovered" wait: a stalled one gives way when another
+    /// donor follows it in the run, the last one stops the pass as before.
+    #[test]
+    fn a_stalled_donor_gives_way_only_when_another_follows() {
+        assert!(donor_gives_way(false, 12, 12, true));
+        assert!(!donor_gives_way(false, 11, 12, true), "its own wait is not over");
+        assert!(!donor_gives_way(true, 30, 12, true), "a donor still answering keeps its turn");
+        assert!(!donor_gives_way(false, 30, 12, false), "the last donor stops the pass as before");
     }
 
     /// Asking every donor at once serves the ones that answered with the data first only

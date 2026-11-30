@@ -181,6 +181,7 @@ fn reload_stress_child() {
                     .map(|i| BatchRequest {
                         message_id: format!("<r{batch_no}-{round}-{i}@test>").into_bytes(),
                         groups: Arc::clone(&groups),
+                        edge: false,
                     })
                     .collect();
                 pool.begin(requests);

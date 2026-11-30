@@ -19238,6 +19238,96 @@ def scenario_twincounterpart(daemon, t):
                 h['Status'], h['ParStatus'], ok, others, requested, repaired, verifying, lent))
 
 
+def scenario_slowtwin(daemon, t):
+    """Soak r0071p, the deeper cause: donors were asked one at a time, and
+    behind slow servers each question took about 22 s (five servers asked in
+    turn, real providers with one connection each answering "430" in 0.4 to
+    2.4 s), so a slow donor first in donor order used the stream repair's
+    time up before the alt behind it, which had the data, was asked. Five
+    servers here, as in the soak (Server1 with 8 connections, four more with
+    one each), every one answering a missing article only after 2 s (nserv
+    -x 2000). A 4-volume stored rar set with a par2 index (no recovery) loses
+    one middle article of its third volume. Its twin in history (labelled
+    `twin`, first in donor order) is slow: none of its articles is left, so
+    every question to it waits for five slow 430s (its dead-copy check alone
+    can take the check's whole 20 s). Two alts in history (stored, so they
+    lend by range: `DupeCopyKind=borrowable`) hold the same movie in 13
+    stored rar volumes each. Every donor is asked at once: the first alt
+    answers first and lends the article ("from duplicate AltSLT" logged)
+    within 10 s of the repair's start, whatever the twin still waits for; the
+    second alt, which answered too, serves no byte (only presence is asked of
+    a losing donor); no par-check is requested, the first alt serves no more
+    than its size, and the extracted movie is byte-identical."""
+    tag = 'SLT'
+    seg = 300_000
+    movie = _payload(5_000_000, 17981)
+    vols = generators.rar3_store_volumes_valid('movie.mkv', movie, 1_400_000)
+    names = ['Rel.part%02d.rar' % (i + 1) for i in range(len(vols))]
+    members = []
+    twin_members = []
+    for i, (name, data) in enumerate(zip(names, vols)):
+        t.write_file(os.path.join('data', tag + 'A', name), data)
+        members.append(('%sA/%s' % (tag, name), name, len(data), seg, {3} if i == 2 else set()))
+        # the twin's articles are gone everywhere (never written)
+        twin_members.append(('%sT/%s' % (tag, name), name, len(data), seg, set()))
+    par = generators.par2_index(list(zip(names, vols)))
+    t.write_file(os.path.join('data', tag + 'A', 'Rel.par2'), par)
+    members.append(('%sA/Rel.par2' % tag, 'Rel.par2', len(par), seg, set()))
+    twin_members.append(('%sT/Rel.par2' % tag, 'Rel.par2', len(par), seg, set()))
+    alt = generators.rar3_store_volumes_valid('movie.mkv', movie, 400_000)
+    alt_members = []
+    alt2_members = []
+    for i, data in enumerate(alt):
+        for sub, lst, stem in ((tag + 'B', alt_members, 'Other'), (tag + 'C', alt2_members, 'Third')):
+            rel = '%s/v%d' % (sub, i)
+            t.write_file(os.path.join('data', rel), data)
+            lst.append((rel, '%s.part%02d.rar' % (stem, i + 1), len(data), 100_000, set()))
+    api = daemon.wait_ready()
+    stored = [{'Name': 'DupeAlive', 'Value': '0'}, {'Name': 'DupeCopyKind', 'Value': 'borrowable'}]
+    _ds_append(api, 'Alt' + tag, build_multi_nzb(alt_members), tag + '-key', 40, params=stored)
+    _ds_append(api, 'Second' + tag, build_multi_nzb(alt2_members), tag + '-key', 30, params=stored)
+    _ds_append(api, 'Twin' + tag, build_multi_nzb(twin_members), tag + '-key', 50,
+               params=[{'Name': 'DupeAlive', 'Value': '0'}, {'Name': 'DupeKind', 'Value': 'twin'}])
+    daemon.append(api, 'Rel' + tag, build_multi_nzb(members), False, tag + '-key', 100)
+    h = daemon.wait_history(api, 'Rel' + tag, timeout=300)
+    time.sleep(2)
+    ok = _verify_output(t, movie, '.mkv', dirs=(('main', 'dst'), ('main', 'inter')))
+    log = t.read_file('nzbget.log').decode(errors='replace')
+
+    def when(pattern):
+        # date, then (in the current log format) the process and thread ids, then the kind
+        m = re.search(r'^(\w{3} \w{3} +\d+ [\d:]+ \d{4})\t(?:\d+\t\d+\t)?\w+\t' + pattern, log, re.M)
+        return time.mktime(time.strptime(m.group(1), '%a %b %d %H:%M:%S %Y')) if m else None
+    start = when(r'(?:Starting live stream repair for|Stream-repairing|Queueing stream repair of) .*Rel')
+    lent_at = when(r'Recovered .* from duplicate Alt' + tag)
+    to_alt = lent_at - start if start is not None and lent_at is not None else None
+    lent = _grep_log(t, 'from duplicate Alt' + tag)
+    stopped = _grep_log(t, 'nothing recovered for')
+    requested = _grep_log(t, 'Requesting par-check/repair for Rel' + tag)
+    raced = _grep_log(t, 'copies at once in')
+    # where the probes' time went (per server: the wait for a connection, then the answer)
+    probes = re.findall(r'Stream repair: article <([^>]*)> not available on (\S+) \(([\d.]+) s waiting for a '
+                        r'connection, answered in ([\d.]+) s', log)
+    waited = sum(float(p[2]) for p in probes)
+    answered = sum(float(p[3]) for p in probes)
+    # the repair timeline, for the before/after timings
+    for line in [l for l in log.splitlines()
+                 if 'tream repair' in l or 'uplicate' in l or 'at once' in l][:60]:
+        print('  SLT| ' + line[:240])
+    ids = _failcont_requests(t)
+    alt_served = _all_served_bytes(ids, tag + 'B/')
+    second_served = _all_served_bytes(ids, tag + 'C/')
+    twin_served = _all_served_bytes(ids, tag + 'T/')
+    good = (ok and h['Status'].startswith('SUCCESS') and lent >= 1 and stopped == 0 and requested == 0 and
+            to_alt is not None and to_alt <= 10 and alt_served <= sum(len(d) for d in alt) and
+            second_served == 0)
+    return ('slowtwin', good, 'status=%s par=%s extracted_ok=%s alt_lent_logs=%d to_alt=%s s raced_logs=%d '
+            'stopped_logs=%d parcheck_requested=%d probe_attempts=%d probe_wait=%.1fs probe_answer=%.1fs '
+            'alt_served=%d second_served=%d twin_requested=%d' % (
+                h['Status'], h['ParStatus'], ok, lent, to_alt, raced, stopped, requested, len(probes), waited,
+                answered, alt_served, second_served, twin_served))
+
+
 def scenario_deadvolumenoparcheck(daemon, t):
     """Soak r0070p: direct unpack extracted every volume, a dead one read as
     borrowed, and verified each file against the archive checksums; the
@@ -20912,6 +21002,7 @@ SCENARIOS = {
     'mapcostskip': scenario_mapcostskip,
     'twincounterpart': scenario_twincounterpart,
     'deadvolumenoparcheck': scenario_deadvolumenoparcheck,
+    'slowtwin': scenario_slowtwin,
     'wholefileonly': scenario_wholefileonly,
     'wholefilewrongdonor': scenario_wholefilewrongdonor,
     'wholefilenofirst': scenario_wholefilenofirst,
@@ -21559,6 +21650,7 @@ SCENARIO_OPTIONS = {
     'mapcostskip': PROD_OPTIONS + ['DownloadRate=1500', 'LiveParRepair=yes', 'ArticleCache=256', 'DirectWrite=yes'],
     'twincounterpart': PROD_OPTIONS + ['DownloadRate=1500'],
     'deadvolumenoparcheck': PROD_OPTIONS + ['DownloadRate=1000'],
+    'slowtwin': PROD_OPTIONS + ['DownloadRate=1500', 'DupeStreamTimeout=12', 'Server1.Connections=8'],
     'persistdeadprimary': PROD_OPTIONS + ['DownloadRate=1500'],
     'persistrestart': PROD_OPTIONS + ['DownloadRate=1500'],
     'persistrestartdamaged': PROD_OPTIONS + ['DownloadRate=1500'],
@@ -21605,10 +21697,10 @@ def _promote_fallback(options, mode):
 # finished job is rightly not redone
 FALLBACK_MODE_BOUND = {'livegate', 'streamrestartcredit', 'wholefilerestart', 'wholefilestale'}
 # scenarios that read nserv's request log (nserv.log)
-CAPTURE_REQUESTS = {'crcbadonce', 'crcbadtwoserver', 'crcbadpasses', 'repost', 'repairbudget', 'repairbudgettwin', 'repairbudgetsplit', 'repairbudgetsamesize', 'diskfullrestart', 'cachecommitfull', 'interdirbudget', 'interdirbudgetprio', 'altfetchonce', 'wholefileproofcost', 'dropnzbdir', 'fleetstaysqueued', 'fleetprimaryfirst', 'forecastwholefirst', 'mapcostskip'} | {
+CAPTURE_REQUESTS = {'crcbadonce', 'crcbadtwoserver', 'crcbadpasses', 'repost', 'slowtwin', 'repairbudget', 'repairbudgettwin', 'repairbudgetsplit', 'repairbudgetsamesize', 'diskfullrestart', 'cachecommitfull', 'interdirbudget', 'interdirbudgetprio', 'altfetchonce', 'wholefileproofcost', 'dropnzbdir', 'fleetstaysqueued', 'fleetprimaryfirst', 'forecastwholefirst', 'mapcostskip'} | {
     'failcont_twin25', 'failcont_twin50', 'failcont_twin90', 'failcont_alt25', 'failcont_alt50', 'failcont_altlive', 'failcont_alt90', 'failcont_aes25', 'failcont_aes50', 'failcont_aes90', 'failcont_compressed', 'failcont_othervideo', 'failcont_twinlabel', 'failcont_fleettwin', 'failcont_fleetalt', 'failcont_fleetaes', 'failcont_aestwin', 'failcont_aesalt', 'failcont_rar5m3', 'failcont_rar5m3aes', 'failcont_rar5m3other', 'failcont_lzma2', 'failcont_lzma2aes', 'failcont_norestart', 'weakswitchalt', 'weakswitchtwin', 'weakswitchaes', 'weakswitchm3', 'failcont_aescontainer', 'failcont_alt25busy'} | {'failcont_paesstore', 'failcont_paesm3', 'failcont_paesm3damaged', 'failcont_hpstore', 'failcont_m3store', 'failcont_rar4last', 'failcont_splicetwin', 'failcont_keepverified', 'failcont_keepheads', 'failcont_heldends', 'failcont_heldlive', 'failcont_lentonce', 'failcont_splicepast', 'failcont_splicepastnp'}
 # extra nserv arguments per scenario (-w: response latency in ms)
-SCENARIO_NSERV_ARGS = {'diskfullrestart': ['-w', '300'], 'cachecommitfull': ['-w', '100'], 'interdirbudget': ['-w', '2000'], 'interdirbudgetprio': ['-w', '2000'], 'streamtimeoutwrites': ['-w', '800'], 'fleetslowprobe': ['-x', '2000'], 'fleetprobespeed': ['-w', '300'], 'fleetprobebusy': ['-w', '300'], 'fleetprobehealthfail': ['-w', '800'], 'finaldeletemidway': ['-w', '300'], 'finaldeleterestart': ['-w', '300'], 'restartmidway': ['-w', '300'], 'xpacklatency': ['-w', '1000'], 'xpack7zmanyvols': ['-w', '300'], 'xpackrarmanyvols': ['-w', '300'], 'deadpickprobe': ['-w', '500'], 'deadpickafterreload': ['-w', '500'],
+SCENARIO_NSERV_ARGS = {'slowtwin': ['-x', '2000'], 'diskfullrestart': ['-w', '300'], 'cachecommitfull': ['-w', '100'], 'interdirbudget': ['-w', '2000'], 'interdirbudgetprio': ['-w', '2000'], 'streamtimeoutwrites': ['-w', '800'], 'fleetslowprobe': ['-x', '2000'], 'fleetprobespeed': ['-w', '300'], 'fleetprobebusy': ['-w', '300'], 'fleetprobehealthfail': ['-w', '800'], 'finaldeletemidway': ['-w', '300'], 'finaldeleterestart': ['-w', '300'], 'restartmidway': ['-w', '300'], 'xpacklatency': ['-w', '1000'], 'xpack7zmanyvols': ['-w', '300'], 'xpackrarmanyvols': ['-w', '300'], 'deadpickprobe': ['-w', '500'], 'deadpickafterreload': ['-w', '500'],
                        'deadpickpartial': ['-w', '100'], 'deadpickstray': ['-w', '500'], 'forcefailover': ['-w', '500'], 'copybackup': ['-w', '500'], 'copyoffailed': ['-w', '500'], 'deaddownloadstray2': ['-w', '300'], 'deaddownloadrestart': ['-w', '300'], 'deadbackupsonly': ['-w', '500'], 'backuporder': ['-w', '500'], 'deaddownloadlate': ['-w', '300'], 'deadpickservers': ['-w', '200'],
                        'deadpickfewservers': ['-w', '200'],
                        # a missing article answers late, so the dead volumes fail one after another and later
@@ -21820,6 +21912,13 @@ def main():
                     options += ['Server%d.Host=127.0.0.1' % number, 'Server%d.Port=1' % number,
                                 'Server%d.Connections=2' % number, 'Server%d.Level=0' % number,
                                 'Server%d.Encryption=no' % number, 'Server%d.Optional=yes' % number]
+            if name == 'slowtwin':
+                # the soak's providers: one connection each, level 1, each its own backbone
+                for number in range(2, 6):
+                    options += ['Server%d.Active=yes' % number, 'Server%d.Host=127.0.0.1' % number,
+                                'Server%d.Port=%d' % (number, nserv_port), 'Server%d.Connections=1' % number,
+                                'Server%d.Level=1' % number, 'Server%d.Encryption=no' % number,
+                                'Server%d.Backbone=Bone%d' % (number, number)]
             if name in ('backbonemiss', 'backendauto'):
                 bone = 'TestBone' if name == 'backbonemiss' else ''
                 for number, backbone, host in ((2, bone, '127.0.0.1'), (3, '', 'localhost')):

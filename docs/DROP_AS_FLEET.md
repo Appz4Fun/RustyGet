@@ -1054,6 +1054,48 @@ in the harness) it asserts what every continuing scenario does: A's direct unpac
 failover, B serving at most what lies past the frontier plus its headers and a few articles (a
 restart: its search region).
 
+### Every donor asked at once (2026-11-29)
+
+Soak r0071p ended in a par repair after the download: stream repair asked its donors one at a
+time, in donor order, and each question took about 22 s, so the 60 s `DupeStreamTimeout` ran out
+before the alts behind the twin were asked. Measured on the soak's servers: a missing article
+costs each real provider 0.4 to 0.55 s (xsnews about 2.4 s) per `430`, and pipelining does not
+help (30 pipelined STATs of missing articles took 12 to 16 s, xsnews 57 s); the five servers
+asked in turn give 3.5 to 5 s, so most of the 22 s was the wait for the one connection each
+provider has, held by the download and by fleet kind probes (44 s and 21 s ones ran at the same
+time). Probe lines now carry that split ("N s waiting for a connection, answered in M s").
+
+Each repair run now asks every donor at once (`donorrace.rs`, `streamrepair_coord::race_donors`),
+the first 12 in donor order, a thread each: whether it still exists (the dead-copy sample it was
+asked one at a time before) and, for a copy with the download's own files, whether it still has
+the articles over the holes (STAT on every server, each level at once, beside the dead check; an
+article found present counts at once). The donors that answered with the data are served
+first, but only within a band of the donor order (`race_band`): the copies that lend by range
+(twins, copies labelled the same video, stored and encrypted stored copies) up to the kept
+backup, then the range copies behind it, then copies of an unknown packing, then compressed
+ones, then the ones whose video already failed the dead-volume check. Within a band: an article
+over the holes present, then answered with nothing to ask (another packing), then not answered
+yet or could not tell, then every article over the holes gone, then dead; each in donor order.
+A donor that answered waits for the ones ahead of it at most 1.5 s, then the STATs still open
+are cancelled. Only presence is asked, so a losing donor downloads nothing. Nothing is recorded
+as missing everywhere from these answers (nntp-rs folds a `451` into them; only a `430` from
+every server is proof). A donor still out takes its same-bytes turn after the cross-packing
+pass (when holes are left). One already found with an article over the holes lends at once,
+alive for that run (its unfinished check never feeds the dead-volume decision); otherwise its
+dead check, still running, is waited for (up to 30 s from the race's start) instead of started
+again. Each pass after a yield asks again and cancels the earlier race's STATs, keeping the
+dead checks it finished.
+A batched first or last volume article answered gone from every server counts as donor activity
+for the stream-repair watchdog when its answer arrives, not when the reader reaches it in order
+behind a slower article (headlessdonorfirst: the watchdog idled to its 10 s limit in 10 of 32
+runs on main and 20 of 32 with the race; with arrival counting at most 6 s in 32 of 32). The run logs "Asked N copies at once in S s: ...; serving order: ...".
+
+Tests: Rust `donorrace::tests::*`, `streamrepair_coord::tests::a_donor_that_answers_first_is_promoted_only_within_its_band`;
+functional `slowtwin` (a twin first in donor order with none of its articles left, five servers
+each answering a missing article after 2 s, two stored alts with the data): the first alt lends
+3 s after the repair starts, 21 s before (the twin's dead check alone took 19 s), and the second
+alt serves no byte (farm runs `farm-val-c7dfdd86`, before, and `farm-val-87ad6f7b`, after).
+
 ## Done when (acceptance tests)
 
 | Done when | Test |
@@ -1112,6 +1154,7 @@ restart: its search region).
 | F11: a RAR set whose first article is gone is keyed from its last volume. | Rust `dupeintake::tests::a_rar_set_gets_its_key_from_the_last_volume` |
 | A paused server never stalls a copy's check; a sample it cut short is never dead on its few answers and is checked again after the pause. | Rust `dupesearch_nzb::tests::a_paused_server_never_stalls_a_fleet_probe`, `dupesearch_coord::tests::a_copy_a_pause_cut_short_is_checked_again_after_it` |
 | More samples before "dead". | functional `fleetslowprobe` (`DupeAliveSample` 0/N with N > 10); Playwright `fleet-downloads.js` ("dead (0/40 sampled)") |
+| A slow donor first in donor order never holds up the donors behind it: every donor is asked at once, the ones that answered with the data first. | Rust `donorrace::tests::*`; functional `slowtwin` |
 
 Run the web UI test with `node tests/webui/dupe-group.js` (plain Node, no
 browser, no daemon) and the functional ones with

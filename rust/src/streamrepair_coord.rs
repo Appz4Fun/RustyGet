@@ -41,6 +41,13 @@ const SLOW_REPAIR_FACTOR: i32 = 3;
 const MAX_RUN_FACTOR: i32 = 5;
 const MAX_CONNECTION_WAIT_SEC: i32 = 1800;
 const DONOR_CHECK_SEC: i32 = 20;
+/// Articles over the holes a donor is asked for when every donor is asked at once.
+const RACE_KEYS_PER_DONOR: usize = 4;
+/// Donors asked at once, the first ones in donor order (a thread each).
+const RACE_MAX_DONORS: usize = 12;
+/// How long a donor that answered with the data waits for the donors ahead of it in donor
+/// order before the repair starts on it.
+const RACE_GRACE: Duration = Duration::from_millis(1500);
 
 #[inline]
 const fn map_target_msg_kind(kind: TargetMessageKind) -> MessageKind {
@@ -323,6 +330,87 @@ impl RepairTarget {
     }
 }
 
+/// How a donor's answer reads in the race's log line ([`NzbgetRsStreamRepairCtrl::race_donors`]).
+fn race_answer_text(answer: Option<&crate::donorrace::Answer>) -> String {
+    use crate::donorrace::Hole;
+    let Some(a) = answer else {
+        return " no answer yet".to_string();
+    };
+    let secs = a.took.as_secs_f64();
+    if a.dead == Some(true) {
+        return format!(" none of {} sampled articles exists ({secs:.1} s)", a.sample_cnt);
+    }
+    match a.hole {
+        Hole::Present => format!(" has an article over the holes ({secs:.1} s)"),
+        Hole::NoKeys => format!(" answered ({secs:.1} s)"),
+        Hole::Unknown => format!(" could not tell ({secs:.1} s)"),
+        Hole::Absent => format!(" lost every article over the holes ({secs:.1} s)"),
+    }
+}
+
+/// The dead-copy check's samples of a donor (message id, groups): interior articles only, of
+/// its data files (its par2 files when it has no others), as header-only damage (a lost first
+/// article of every volume) leaves what a donor lends intact.
+fn dead_check_samples(donor_nzb: &DonorParsedNzb) -> Vec<(Vec<u8>, Vec<Vec<u8>>)> {
+    let mut selected: Vec<&DonorParsedFile> = Vec::new();
+    for pass in 0..2 {
+        if !selected.is_empty() {
+            break;
+        }
+        for df in &donor_nzb.files {
+            if df.total_articles > 0 && (pass == 1 || !df.par_file) {
+                selected.push(df);
+            }
+        }
+    }
+    let counts: Vec<usize> = selected.iter().map(|df| df.total_articles.max(0) as usize).collect();
+    interior_sample_positions(&counts, SAMPLE_COUNT)
+        .into_iter()
+        .filter_map(|(f, idx)| {
+            let df = selected[f];
+            df.article_msg_ids.get(idx).map(|id| (id.clone(), (*df.groups).clone()))
+        })
+        .collect()
+}
+
+/// The message ids a donor is asked for over the holes of `targets`, at most
+/// [`RACE_KEYS_PER_DONOR`]: for each patchable file with holes, its byte-identical
+/// counterpart's articles over them (`streamrepair::byte_identical_counterpart`). A donor
+/// with no such file is asked nothing here (it lends by another packing).
+fn hole_keys(targets: &[RepairTarget], donor_nzb: &DonorParsedNzb) -> Vec<Vec<u8>> {
+    let names: Vec<&[u8]> = donor_nzb.files.iter().map(|f| f.filename.as_slice()).collect();
+    let is_par: Vec<u8> = donor_nzb.files.iter().map(|f| u8::from(f.par_file)).collect();
+    let steps: Vec<u64> = donor_nzb.files.iter().map(|f| f.steps_hash).collect();
+    let mut keys: Vec<Vec<u8>> = Vec::new();
+    for t in targets {
+        if keys.len() >= RACE_KEYS_PER_DONOR {
+            break;
+        }
+        if !t.patch_eligible || t.decoded_file_size <= 0 || t.holes.is_empty() {
+            continue;
+        }
+        let Some(ci) =
+            crate::streamrepair::byte_identical_counterpart(&t.filename, t.steps_hash, &names, &is_par, &steps)
+        else {
+            continue;
+        };
+        let df = &donor_nzb.files[ci];
+        let holes: Vec<(i64, i64)> = t.holes.iter().map(|h| (h.offset, h.size)).collect();
+        for id in crate::donorrace::articles_over_holes(
+            &df.article_sizes,
+            &df.article_msg_ids,
+            t.decoded_file_size,
+            &holes,
+            RACE_KEYS_PER_DONOR - keys.len(),
+        ) {
+            if !keys.contains(&id) {
+                keys.push(id);
+            }
+        }
+    }
+    keys
+}
+
 #[derive(Clone, Debug)]
 struct DonorSource {
     /// The donor's NZBID: unique for the life of the process, unlike its queued nzb file's
@@ -349,6 +437,9 @@ struct DonorSource {
     /// Its par2 fingerprint (`DupeFiles`): two donors with the same known one are twins of
     /// each other ([`files_relation`]), so a video match of one stands for the other.
     files_fp: Vec<u8>,
+    /// Its band of the donor order ([`race_band`]): asking every donor at once never
+    /// serves it before a donor of an earlier band.
+    band: u8,
 }
 
 /// Whether a copy's labels say it holds the same video as the download: TwinCheck's `twin` or
@@ -463,6 +554,33 @@ fn donor_tier(twin: bool, same_video: bool, kind: crate::donorkind::DonorKind) -
 /// to fetch the movie again).
 fn donor_rank(mismatch_seen: bool, order: u8, kept: bool) -> (bool, u8, bool) {
     (mismatch_seen, if kept { order.min(1) } else { order }, kept)
+}
+
+/// The band of the donor order ([`donor_rank`]) a donor stays in when every donor is asked at
+/// once ([`NzbgetRsStreamRepairCtrl::race_donors`]): the ones that answered with the data are
+/// served first only within a band. Copies that lend by range (twins, copies labelled the
+/// same video, stored and encrypted stored copies: [`donor_tier`] 0 to 3) up to the kept
+/// backup form the first band, so a slow twin no longer holds up a stored alt behind it; the
+/// range copies behind the kept backup come next (the keep ends when nothing is borrowed
+/// within its wait, so nothing behind it goes first: soak r0042); then copies of an unknown
+/// packing, then compressed ones (they lend only through a restart or a whole decompression,
+/// bytes a range copy would not cost), then the ones whose video already failed this
+/// download's dead-volume check (`deadvolumetwolenders`). `past_kept`: the kept backup came
+/// earlier in donor order.
+fn race_band(mismatch_seen: bool, order: u8, kept: bool, past_kept: bool) -> u8 {
+    if mismatch_seen {
+        4
+    } else if kept {
+        0
+    } else if order >= 5 {
+        3
+    } else if order == 4 {
+        2
+    } else if past_kept {
+        1
+    } else {
+        0
+    }
 }
 
 /// A download in the queue or in history, by NZBID, and whether it is in history.
@@ -787,7 +905,7 @@ fn plan_prefetch(
             Some((hit, stored)) => plan.push_back(PrefetchSlot::Held(hit, stored)),
             None => {
                 plan.push_back(PrefetchSlot::Fetching(message_id.clone(), edge));
-                requests.push(BatchRequest { message_id, groups });
+                requests.push(BatchRequest { message_id, groups, edge });
             }
         }
     }
@@ -932,10 +1050,17 @@ pub struct NzbgetRsStreamRepairCtrl {
     waiting_for_connection: Arc<AtomicI32>,
     slow_reason: Arc<Mutex<Vec<u8>>>,
     watchdog_pair: Arc<(Mutex<bool>, Condvar)>,
+    /// The run's donors asked at once ([`crate::donorrace`]), with their queued nzb files'
+    /// names in the race's order: a donor's dead check is taken from it.
+    donor_race: Mutex<Option<(Arc<crate::donorrace::Race>, Vec<Vec<u8>>)>>,
+    /// Donor nzb files this run parsed, by queued file name: the race and the passes read
+    /// each once.
+    parsed_donors: Mutex<BTreeMap<Vec<u8>, Option<DonorParsedNzb>>>,
 }
 
 impl Drop for NzbgetRsStreamRepairCtrl {
     fn drop(&mut self) {
+        self.end_donor_race();
         // One repair run is over. The next run of the download (seconds later, a new controller)
         // still wants what this one fetched, so only articles past their time go.
         expire_batched();
@@ -1033,6 +1158,8 @@ impl NzbgetRsStreamRepairCtrl {
             waiting_for_connection: Arc::new(AtomicI32::new(0)),
             slow_reason: Arc::new(Mutex::new(Vec::new())),
             watchdog_pair: Arc::new((Mutex::new(false), Condvar::new())),
+            donor_race: Mutex::new(None),
+            parsed_donors: Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -1479,6 +1606,7 @@ impl NzbgetRsStreamRepairCtrl {
                 unborrowable: row.unborrowable,
                 damaged: row.damaged,
                 files_fp: row.files_fp,
+                band: 0,
             });
         }
         // Donor order (AGENTS.md): twins, then copies labelled the same video that lend by range,
@@ -1491,13 +1619,22 @@ impl NzbgetRsStreamRepairCtrl {
         let own_id = q.host.nzb_snap(nzb_ptr, false).id;
         let kept_on = crate::queuecoord::unverified_keep_backup(own_id);
         // (keys read once: another run may record a check meanwhile)
-        donors.sort_by_cached_key(|d| {
-            donor_rank(
-                crate::postproc::dead_volume_donor_mismatch_seen(own_id, &d.queued_filename),
-                d.order,
-                kept_on == Some(d.id),
-            )
-        });
+        let mut ranked: Vec<(DonorSource, bool, bool)> = donors
+            .into_iter()
+            .map(|d| {
+                let mismatch = crate::postproc::dead_volume_donor_mismatch_seen(own_id, &d.queued_filename);
+                let kept = kept_on == Some(d.id);
+                (d, mismatch, kept)
+            })
+            .collect();
+        ranked.sort_by_key(|(d, mismatch, kept)| donor_rank(*mismatch, d.order, *kept));
+        let mut past_kept = false;
+        let mut donors: Vec<DonorSource> = Vec::with_capacity(ranked.len());
+        for (mut d, mismatch, kept) in ranked {
+            d.band = race_band(mismatch, d.order, kept, past_kept);
+            past_kept |= kept;
+            donors.push(d);
+        }
 
         // A live pass with no duplicate to borrow from leaves its files
         // unattempted, so a backup added later (a fleet member, DupeWatch)
@@ -1690,14 +1827,17 @@ impl NzbgetRsStreamRepairCtrl {
         let slow_reason = Arc::clone(&self.slow_reason);
         let single_fetched = Arc::clone(&self.borrow_fetched);
         let batch_fetched = self.batch_fetcher.fetched_counter();
+        let batch_edge_misses = self.batch_fetcher.edge_misses();
         let map_reads_answered = Arc::clone(&self.map_reads_answered);
         // bytes arrived, or a volume's first or last article answered "gone everywhere" (see
-        // `map_reads_answered`)
+        // `map_reads_answered`; a batched one counts when its answer arrives, not when the
+        // reader reaches it in order behind a slower article)
         let donor_bytes = move || {
             single_fetched
                 .load(Ordering::SeqCst)
                 .wrapping_add(batch_fetched.load(Ordering::Relaxed))
                 .wrapping_add(map_reads_answered.load(Ordering::SeqCst))
+                .wrapping_add(batch_edge_misses.load(Ordering::SeqCst))
         };
         let alternative_bytes = opts.alternative_bytes;
         let stop_job = q.stop_handle();
@@ -1879,6 +2019,157 @@ impl NzbgetRsStreamRepairCtrl {
         )
     }
 
+    /// Asks every donor at once ([`crate::donorrace`]) whether it still exists and, for a
+    /// byte-identical copy, whether it still has its articles over the holes, and returns the
+    /// donors in serving order: the ones that answered with the data first (each class in
+    /// donor order). Asked one at a time, behind slow servers, each donor cost about 22 s (soak
+    /// r0071p) and the stream timeout ran out before a later donor that had the data was asked.
+    /// Only presence is asked (STAT), so a donor that loses downloads nothing; the questions
+    /// still open when the repair moves on finish in the background and their answers are used
+    /// when that donor's turn comes ([`Self::donor_dead`]).
+    fn race_donors(
+        &self,
+        q: JobQueue<'_>,
+        opts: &HostOptions,
+        targets: &[RepairTarget],
+        donors: &[DonorSource],
+        counters: &mut RunCounters,
+    ) -> Vec<DonorSource> {
+        // a pass after a yield asks again: the earlier race's STATs end now, and the dead
+        // checks it finished stand (one still running has no verdict yet, so this race asks
+        // that donor's samples again; the old check ends on its own and is not used)
+        let earlier = self.donor_race.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        self.end_donor_race();
+        let known: BTreeMap<Vec<u8>, (bool, i32)> = earlier
+            .map(|(race, names)| {
+                names
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, n)| {
+                        let a = race.peek(i)?;
+                        Some((n.clone(), (a.dead?, a.sample_cnt))).filter(|_| a.done)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        for donor in donors {
+            if let Some(&(dead, cnt)) = known.get(&donor.queued_filename) {
+                if !counters.donor_dead.contains_key(&donor.queued_filename) {
+                    self.record_donor_dead(q, donor, dead, cnt, counters);
+                }
+            }
+        }
+        if donors.len() < 2 || self.host_is_stopped(q) {
+            return donors.to_vec();
+        }
+        // the first ones in donor order, a thread each; any further ones are asked when their
+        // turn comes, as before
+        let raced = donors.len().min(RACE_MAX_DONORS);
+        let asks: Vec<crate::donorrace::Ask> = donors[..raced]
+            .iter()
+            .map(|donor| {
+                let Some(nzb) = self.parse_donor(q, &donor.queued_filename, &opts.par_ignore_ext) else {
+                    return crate::donorrace::Ask::default();
+                };
+                crate::donorrace::Ask {
+                    keys: if donor.other_container { Vec::new() } else { hole_keys(targets, &nzb) },
+                    samples: if counters.donor_dead.contains_key(&donor.queued_filename) {
+                        Vec::new()
+                    } else {
+                        dead_check_samples(&nzb)
+                    },
+                }
+            })
+            .collect();
+        let race = crate::donorrace::Race::start(asks, DONOR_CHECK_SEC);
+        *self.donor_race.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some((Arc::clone(&race), donors[..raced].iter().map(|d| d.queued_filename.clone()).collect()));
+        // waiting for answers, as a donor's dead check is: the watchdog's clock stands still
+        self.checking_donor.fetch_add(1, Ordering::SeqCst);
+        let deadline = Duration::from_secs(u64::try_from(DONOR_CHECK_SEC).unwrap_or(20) + 2);
+        let mut answers = race.wait(RACE_GRACE, deadline, &|| self.host_is_stopped(q));
+        self.checking_donor.fetch_sub(1, Ordering::SeqCst);
+        answers.resize(donors.len(), None);
+        let bands: Vec<u8> = donors.iter().map(|d| d.band).collect();
+        let order = crate::donorrace::serving_order(&answers, &bands);
+        let mut msg = format!(
+            "Asked {} copies at once in {:.1} s:",
+            raced,
+            race.started().elapsed().as_secs_f64()
+        )
+        .into_bytes();
+        for (i, (donor, answer)) in donors[..raced].iter().zip(&answers).enumerate() {
+            msg.extend_from_slice(if i == 0 { b" " } else { b"; " });
+            msg.extend_from_slice(&donor.info_name);
+            msg.extend_from_slice(race_answer_text(answer.as_ref()).as_bytes());
+        }
+        msg.extend_from_slice(b"; serving order: ");
+        for (n, &i) in order.iter().enumerate() {
+            if n > 0 {
+                msg.extend_from_slice(b", ");
+            }
+            msg.extend_from_slice(&donors[i].info_name);
+        }
+        self.print_message(q, MessageKind::Info, &msg);
+        // dead-copy verdicts already in: recorded (and a dead copy logged) now, as its turn
+        // would; the others are taken when their turn comes ([`Self::donor_dead`])
+        for (donor, answer) in donors.iter().zip(&answers) {
+            if let Some(a) = answer.as_ref().filter(|a| a.done) {
+                if let Some(dead) = a.dead {
+                    if !counters.donor_dead.contains_key(&donor.queued_filename) && !self.host_is_stopped(q) {
+                        self.record_donor_dead(q, donor, dead, a.sample_cnt, counters);
+                    }
+                }
+            }
+        }
+        order.into_iter().map(|i| donors[i].clone()).collect()
+    }
+
+    /// The donors in serving order split into the ones the race has an answer for and the
+    /// ones it is still waiting for. The same-bytes pass ([`Self::exec_repair`]) runs over all
+    /// donors before the cross-packing pass, so a donor still out (a slow twin's dead check,
+    /// up to 20 s) would hold up every alt behind it there: it takes its same-bytes turn after
+    /// the cross-packing pass instead, when holes are left.
+    fn split_late_donors(&self, donors: &[DonorSource]) -> (Vec<DonorSource>, Vec<DonorSource>) {
+        let g = self.donor_race.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((race, names)) = g.as_ref() else {
+            return (donors.to_vec(), Vec::new());
+        };
+        donors.iter().cloned().partition(|d| {
+            names
+                .iter()
+                .position(|n| *n == d.queued_filename)
+                .is_none_or(|i| race.has_answer(i))
+        })
+    }
+
+    /// The race's answer for `donor` so far ([`Self::race_donors`]), without waiting.
+    fn raced_peek(&self, donor: &DonorSource) -> Option<crate::donorrace::Answer> {
+        let g = self.donor_race.lock().unwrap_or_else(|e| e.into_inner());
+        let (race, names) = g.as_ref()?;
+        race.peek(names.iter().position(|n| *n == donor.queued_filename)?)
+    }
+
+    /// The race's answer for `donor` ([`Self::race_donors`]), waited for while it is out.
+    fn raced_answer(&self, q: JobQueue<'_>, donor: &DonorSource) -> Option<crate::donorrace::Answer> {
+        let (race, index) = {
+            let g = self.donor_race.lock().unwrap_or_else(|e| e.into_inner());
+            let (race, names) = g.as_ref()?;
+            (Arc::clone(race), names.iter().position(|n| *n == donor.queued_filename)?)
+        };
+        self.checking_donor.fetch_add(1, Ordering::SeqCst);
+        let answer = race.answer_of(index, &|| self.host_is_stopped(q));
+        self.checking_donor.fetch_sub(1, Ordering::SeqCst);
+        answer
+    }
+
+    /// The run is over: the race's questions still open are cancelled.
+    fn end_donor_race(&self) {
+        if let Some((race, _)) = self.donor_race.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            race.cancel();
+        }
+    }
+
     fn donor_dead(
         &self,
         q: JobQueue<'_>,
@@ -1890,59 +2181,64 @@ impl NzbgetRsStreamRepairCtrl {
             return cached;
         }
 
-        let mut selected: Vec<&DonorParsedFile> = Vec::new();
-        for pass in 0..2 {
-            if !selected.is_empty() {
-                break;
-            }
-            for df in &donor_nzb.files {
-                if df.total_articles > 0 && (pass == 1 || !df.par_file) {
-                    selected.push(df);
-                }
-            }
+        // found with an article over the holes while its dead check still runs: it is
+        // alive for this run, and lends at once instead of waiting for the check (whose
+        // verdict alone counts for the dead-volume decision, so none is noted here)
+        if self.raced_peek(donor).is_some_and(|a| !a.done && a.hole == crate::donorrace::Hole::Present) {
+            counters.donor_dead.insert(donor.queued_filename.clone(), false);
+            return false;
         }
-
-        // Interior articles only: header-only damage (a lost first article
-        // of every volume) leaves what a donor lends intact.
-        let counts: Vec<usize> = selected
-            .iter()
-            .map(|df| df.total_articles.max(0) as usize)
-            .collect();
-        let mut probe = NzbgetRsDupeProbe::new(0, false, 0);
-        let mut sample_cnt: i32 = 0;
-        for (f, idx) in interior_sample_positions(&counts, SAMPLE_COUNT) {
-            let df = selected[f];
-            if idx < df.article_msg_ids.len() {
-                probe.add_sample(df.article_msg_ids[idx].clone(), (*df.groups).clone());
-                sample_cnt += 1;
-            }
-        }
-
+        let samples = dead_check_samples(donor_nzb);
+        let mut sample_cnt = i32::try_from(samples.len()).unwrap_or(i32::MAX);
         let mut dead = false;
-        if sample_cnt >= MIN_ARTICLES && !self.host_is_stopped(q) {
-            self.checking_donor.fetch_add(1, Ordering::SeqCst);
-            dead = probe.check(DONOR_CHECK_SEC);
-            self.checking_donor.fetch_sub(1, Ordering::SeqCst);
-            if dead {
-                let mut msg = b"Skipping duplicate ".to_vec();
-                msg.extend_from_slice(&donor.info_name);
-                msg.extend_from_slice(
-                    format!(
-                        " for stream repair: none of {SAMPLE_COUNT} sampled articles exists on any server"
-                    )
-                    .as_bytes(),
-                );
-                self.print_message(q, MessageKind::Info, &msg);
-            }
+        // asked already with every other donor at once ([`Self::race_donors`]): its answer,
+        // waited for while it is still out, instead of asking again
+        let raced = self.raced_answer(q, donor);
+        if let Some(answer) = &raced {
+            sample_cnt = answer.sample_cnt;
         }
+        if sample_cnt >= MIN_ARTICLES && !self.host_is_stopped(q) {
+            dead = match raced.and_then(|a| a.dead) {
+                Some(d) => d,
+                None => {
+                    let mut probe = NzbgetRsDupeProbe::new(0, false, 0);
+                    for (id, groups) in samples {
+                        probe.add_sample(id, groups);
+                    }
+                    self.checking_donor.fetch_add(1, Ordering::SeqCst);
+                    let d = probe.check(DONOR_CHECK_SEC);
+                    self.checking_donor.fetch_sub(1, Ordering::SeqCst);
+                    d
+                }
+            };
+        }
+        self.record_donor_dead(q, donor, dead, sample_cnt, counters);
+        dead
+    }
 
+    /// Records a donor's dead-copy verdict for this run (logged when dead), and for the
+    /// dead-volume decision when enough articles were sampled.
+    fn record_donor_dead(
+        &self,
+        q: JobQueue<'_>,
+        donor: &DonorSource,
+        dead: bool,
+        sample_cnt: i32,
+        counters: &mut RunCounters,
+    ) {
+        if dead {
+            let mut msg = b"Skipping duplicate ".to_vec();
+            msg.extend_from_slice(&donor.info_name);
+            msg.extend_from_slice(
+                format!(" for stream repair: none of {SAMPLE_COUNT} sampled articles exists on any server")
+                    .as_bytes(),
+            );
+            self.print_message(q, MessageKind::Info, &msg);
+        }
         if sample_cnt >= MIN_ARTICLES {
             crate::postproc::note_dead_volume_donor_gone(q.nzb_id(), &donor.queued_filename, dead);
         }
-        counters
-            .donor_dead
-            .insert(donor.queued_filename.clone(), dead);
-        dead
+        counters.donor_dead.insert(donor.queued_filename.clone(), dead);
     }
 
     fn parse_donor(
@@ -1951,9 +2247,17 @@ impl NzbgetRsStreamRepairCtrl {
         queued_filename: &[u8],
         par_ignore_ext: &[u8],
     ) -> Option<DonorParsedNzb> {
-        parse_donor_nzb_file(queued_filename, par_ignore_ext, |msg| {
+        if let Some(hit) = self.parsed_donors.lock().unwrap_or_else(|e| e.into_inner()).get(queued_filename) {
+            return hit.clone();
+        }
+        let parsed = parse_donor_nzb_file(queued_filename, par_ignore_ext, |msg| {
             self.global_log(q, MessageKind::Detail, msg);
-        })
+        });
+        self.parsed_donors
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(queued_filename.to_vec(), parsed.clone());
+        parsed
     }
 
     fn exec_repair(
@@ -3347,12 +3651,14 @@ impl NzbgetRsStreamRepairCtrl {
         } else {
             let wd_handle = self.start_watchdog(q, &opts, &targets);
             self.compute_positional_ranks(q, &dest_dir, &mut targets, &member_names);
+            let donors = self.race_donors(q, &opts, &targets, &donors, &mut counters);
+            let (answered, late) = self.split_late_donors(&donors);
             self.exec_repair(
                 q,
                 &opts,
                 &dest_dir,
                 &mut targets,
-                &donors,
+                &answered,
                 &member_names,
                 &mut counters,
                 &[],
@@ -3371,6 +3677,9 @@ impl NzbgetRsStreamRepairCtrl {
                     false,
                 );
             
+            }
+            if !late.is_empty() && targets.iter().any(|t| t.needs_repair()) && !self.host_is_stopped(q) {
+                self.exec_repair(q, &opts, &dest_dir, &mut targets, &late, &member_names, &mut counters, &[]);
             }
             self.restore_lost_tails(q, &dest_dir, &mut targets, &member_names);
             self.stop_watchdog(
@@ -3939,12 +4248,14 @@ impl NzbgetRsStreamRepairCtrl {
                 g.checked = Some(std::time::Instant::now());
                 taken = g.taken.clone();
             }
+            let donors = self.race_donors(q, &opts, &targets, &donors, &mut counters);
+            let (answered, late) = self.split_late_donors(&donors);
             self.exec_repair(
                 q,
                 &opts,
                 &dest_dir,
                 &mut targets,
-                &donors,
+                &answered,
                 &member_names,
                 &mut counters,
                 &left_to_borrow,
@@ -3975,6 +4286,12 @@ impl NzbgetRsStreamRepairCtrl {
                     false,
                 );
             
+            }
+            if !late.is_empty()
+                && targets.iter().any(|t| t.patch_eligible && t.needs_repair())
+                && !self.host_is_stopped(q)
+            {
+                self.exec_repair(q, &opts, &dest_dir, &mut targets, &late, &member_names, &mut counters, &left_to_borrow);
             }
             drop(borrow_note);
             self.restore_lost_tails(q, &dest_dir, &mut targets, &member_names);
@@ -4359,6 +4676,50 @@ mod tests {
         assert!(donor_rank(false, 0, true) < donor_rank(false, 1, false));
         // a kept backup whose video failed the check goes behind the unchecked copies
         assert!(donor_rank(true, 4, true) > donor_rank(false, 5, false));
+    }
+
+    /// Asking every donor at once serves the ones that answered with the data first only
+    /// within a band of the donor order: a slow twin no longer holds up a stored copy, but
+    /// nothing goes before the kept backup (r0042), a compressed copy never before a range
+    /// copy, and a copy whose video failed the check never before an unchecked one.
+    #[test]
+    fn a_donor_that_answers_first_is_promoted_only_within_its_band() {
+        // donors in donor order: (name, mismatch seen, tier, kept)
+        let donors = [
+            ("twin", false, 0u8, false),
+            ("labelled-alt", false, 1, false),
+            ("kept-bare", false, 4, true),
+            ("stored", false, 2, false),
+            ("encrypted", false, 3, false),
+            ("unknown", false, 4, false),
+            ("compressed", false, 5, false),
+            ("mismatched", true, 1, false),
+        ];
+        let mut past_kept = false;
+        let bands: Vec<u8> = donors
+            .iter()
+            .map(|&(_, m, o, k)| {
+                let b = race_band(m, o, k, past_kept);
+                past_kept |= k;
+                b
+            })
+            .collect();
+        assert_eq!(bands, vec![0, 0, 0, 1, 1, 2, 3, 4]);
+        // with no kept backup the range copies are one band: a stored copy that answered goes
+        // before a twin still out
+        assert_eq!(race_band(false, 2, false, false), race_band(false, 0, false, false));
+        // a kept compressed copy is asked right behind the twins, so it stays in the first band
+        assert_eq!(race_band(false, 5, true, false), 0);
+        // every copy but the twin answered with nothing to ask; the twin is still out
+        use crate::donorrace::{serving_order, Answer, Hole};
+        let answer = |hole| Some(Answer { hole, dead: Some(false), sample_cnt: 10, took: Duration::ZERO, done: true });
+        let mut answers = vec![answer(Hole::NoKeys); donors.len()];
+        answers[0] = None;
+        let order: Vec<&str> = serving_order(&answers, &bands).into_iter().map(|i| donors[i].0).collect();
+        assert_eq!(
+            order,
+            ["labelled-alt", "kept-bare", "twin", "stored", "encrypted", "unknown", "compressed", "mismatched"]
+        );
     }
 
     #[test]

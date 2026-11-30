@@ -364,6 +364,12 @@ pub struct Rec {
     /// false for a connect, login or connection-limit failure, where the
     /// per-connection download never connected.
     pub connected: bool,
+    /// Time this attempt waited for its connection (from the fetch's start or the previous
+    /// attempt's end to `started`), and from `started` to its answer. A fetch walks its
+    /// servers one at a time; attempts that overlap (a pipelined batch on one connection)
+    /// share the mark, so a later one's wait reads short.
+    pub waited: std::time::Duration,
+    pub took: std::time::Duration,
 }
 
 /// Collects a fetch's server attempts (nntp-rs calls the observer on its own
@@ -397,6 +403,7 @@ impl AttemptLog {
             on_start,
             wait,
             in_hand: std::sync::Mutex::new(Vec::new()),
+            clock: std::sync::Mutex::new((std::time::Instant::now(), Vec::new())),
         })
     }
 
@@ -417,6 +424,9 @@ struct LogObserver {
     /// Per server, the attempts that have their connection (`started`) and
     /// have not reported yet (more than one in a pipelined batch).
     in_hand: std::sync::Mutex<Vec<usize>>,
+    /// When the fetch started or its last attempt ended, and per server when its attempt got
+    /// its connection: [`Rec::waited`] and [`Rec::took`].
+    clock: std::sync::Mutex<(std::time::Instant, Vec<Option<std::time::Instant>>)>,
 }
 
 #[cfg(unix)]
@@ -456,6 +466,16 @@ impl nntp_rs::Observer for LogObserver {
                 f();
             }
         }
+        let now = std::time::Instant::now();
+        let (waited, took) = self.clock.lock().map_or_default(|mut c| {
+            let started = c.1.get_mut(a.server).and_then(Option::take);
+            let r = match started {
+                Some(s) => (s.saturating_duration_since(c.0), now.saturating_duration_since(s)),
+                None => (now.saturating_duration_since(c.0), std::time::Duration::ZERO),
+            };
+            c.0 = now;
+            r
+        });
         let connected = self.in_hand.lock().is_ok_and(|mut h| match h.get_mut(a.server) {
             Some(n) if *n > 0 => {
                 *n -= 1;
@@ -472,6 +492,8 @@ impl nntp_rs::Observer for LogObserver {
                 wire_bytes: a.wire_bytes,
                 fresh: a.fresh,
                 connected,
+                waited,
+                took,
             });
         }
     }
@@ -482,6 +504,12 @@ impl nntp_rs::Observer for LogObserver {
                 h.resize(server + 1, 0);
             }
             h[server] += 1;
+        }
+        if let Ok(mut c) = self.clock.lock() {
+            if c.1.len() <= server {
+                c.1.resize(server + 1, None);
+            }
+            c.1[server].get_or_insert_with(std::time::Instant::now);
         }
         if let Some(w) = &self.wait {
             w.set_waiting(false);
@@ -1162,7 +1190,7 @@ mod tests {
         let c = std::sync::Arc::new(std::sync::atomic::AtomicI32::new(0));
         let w = WaitMark::start(std::sync::Arc::clone(&c));
         let log = AttemptLog::default();
-        let obs = LogObserver { log: log.clone(), ids: vec![3, 4], on_miss: None, on_start: None, wait: Some(w.clone()), in_hand: std::sync::Mutex::new(Vec::new()) };
+        let obs = LogObserver { log: log.clone(), ids: vec![3, 4], on_miss: None, on_start: None, wait: Some(w.clone()), in_hand: std::sync::Mutex::new(Vec::new()), clock: std::sync::Mutex::new((std::time::Instant::now(), Vec::new())) };
         obs.started(0, "<a@b>", true);
         assert_eq!(c.load(Ordering::SeqCst), 0, "a connection in hand is the server's time");
         obs.attempt(&nntp_rs::Attempt {
@@ -1405,7 +1433,17 @@ mod tests {
     }
 
     fn rec(server: usize, outcome: Seen) -> Rec {
-        Rec { server, outcome, fail: None, reply: None, wire_bytes: 0, fresh: false, connected: true }
+        Rec {
+            server,
+            outcome,
+            fail: None,
+            reply: None,
+            wire_bytes: 0,
+            fresh: false,
+            connected: true,
+            waited: std::time::Duration::ZERO,
+            took: std::time::Duration::ZERO,
+        }
     }
 
     #[test]

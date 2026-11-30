@@ -947,6 +947,10 @@ pub const ARTICLE_BATCH_MAX_BUFFERED_BYTES: i64 = 128 * 1024 * 1024;
 pub struct BatchRequest {
     pub message_id: Vec<u8>,
     pub groups: std::sync::Arc<Vec<Vec<u8>>>,
+    /// A volume's first or last article (where its archive headers lie): its answer "gone
+    /// from every server" counts as donor activity when it arrives (see
+    /// `BatchFetcherPool::edge_misses`).
+    pub edge: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -1867,6 +1871,7 @@ mod article_fetcher_tests {
             .map(|_| BatchRequest {
                 message_id: b"m".to_vec(),
                 groups: Arc::clone(&no_groups),
+                edge: false,
             })
             .collect();
         batch.begin(requests);
@@ -1904,6 +1909,7 @@ mod article_fetcher_tests {
                 .map(|i| BatchRequest {
                     message_id: format!("{i}").into_bytes(),
                     groups: Arc::clone(&no_groups),
+                    edge: false,
                 })
                 .collect();
             batch.begin(requests);
@@ -1932,6 +1938,7 @@ mod article_fetcher_tests {
                 .map(|_| BatchRequest {
                     message_id: b"m".to_vec(),
                     groups: Arc::clone(&no_groups),
+                    edge: false,
                 })
                 .collect();
             batch.begin(requests);
@@ -1963,6 +1970,7 @@ mod article_fetcher_tests {
                 .map(|_| BatchRequest {
                     message_id: b"m".to_vec(),
                     groups: Arc::clone(&no_groups),
+                    edge: false,
                 })
                 .collect();
             batch.begin(requests);
@@ -1991,6 +1999,7 @@ mod article_fetcher_tests {
                 .map(|_| BatchRequest {
                     message_id: b"m".to_vec(),
                     groups: Arc::clone(&no_groups),
+                    edge: false,
                 })
                 .collect();
             batch.begin(requests);
@@ -2022,6 +2031,7 @@ mod article_fetcher_tests {
                 .map(|i| BatchRequest {
                     message_id: format!("{i}").into_bytes(),
                     groups: Arc::clone(&no_groups),
+                    edge: false,
                 })
                 .collect();
             batch.begin(requests);
@@ -2055,6 +2065,7 @@ mod article_fetcher_tests {
                 .map(|i| BatchRequest {
                     message_id: format!("{i}").into_bytes(),
                     groups: Arc::clone(&no_groups),
+                    edge: false,
                 })
                 .collect();
             batch.begin(requests);
@@ -2092,6 +2103,7 @@ mod article_fetcher_tests {
                 .map(|_| BatchRequest {
                     message_id: b"m".to_vec(),
                     groups: Arc::clone(&no_groups),
+                    edge: false,
                 })
                 .collect();
             batch.begin(requests);
@@ -2134,6 +2146,7 @@ mod article_fetcher_tests {
             let requests = vec![BatchRequest {
                 message_id: b"m".to_vec(),
                 groups: Arc::clone(&source_groups),
+                edge: false,
             }];
             batch.begin(requests);
             drop(source_groups);

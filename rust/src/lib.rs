@@ -148,6 +148,8 @@ pub mod restartlend;
 pub mod streamrepair;
 #[cfg(unix)]
 pub(crate) mod streamrepair_coord;
+#[cfg(unix)]
+pub(crate) mod donorrace;
 pub mod xmlrpc_format;
 #[cfg(all(test, unix))]
 mod reload_ownership_tests;

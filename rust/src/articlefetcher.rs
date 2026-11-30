@@ -1400,7 +1400,18 @@ impl ArticleFetcher {
                 }
                 crate::nntprs_pool::Seen::Have => None,
             };
-            if let Some(l) = line {
+            if let Some(mut l) = line {
+                // where a slow probe's time goes: the wait for this server's connection, then
+                // its answer (soak r0071p: about 22 s per probed article across five servers)
+                l.extend_from_slice(
+                    format!(
+                        " ({:.1} s waiting for a connection, answered in {:.1} s{})",
+                        a.waited.as_secs_f64(),
+                        a.took.as_secs_f64(),
+                        if a.fresh { ", new connection" } else { "" }
+                    )
+                    .as_bytes(),
+                );
                 self.host.detail(&l);
             }
         }
@@ -1781,6 +1792,9 @@ pub struct BatchFetcherPool {
     /// Article bytes received since the last [`Self::take_fetched_bytes`], also those of a
     /// batch cancelled before they were read.
     fetched_bytes: Arc<AtomicU64>,
+    /// Batched first or last volume articles ([`BatchRequest::edge`]) answered gone from every
+    /// server, counted as each answer arrives.
+    edge_misses: Arc<AtomicU64>,
 }
 
 impl BatchFetcherPool {
@@ -1795,6 +1809,8 @@ impl BatchFetcherPool {
         let state_stop = Arc::clone(&state);
         let fetched_bytes = Arc::new(AtomicU64::new(0));
         let fetched_count = Arc::clone(&fetched_bytes);
+        let edge_misses = Arc::new(AtomicU64::new(0));
+        let edge_missed = Arc::clone(&edge_misses);
         let stop_hook: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
             if let Ok(guard) = state_stop.lock() {
                 guard.inline_fetcher.stop();
@@ -1815,6 +1831,15 @@ impl BatchFetcherPool {
                 };
                 let fetched = fetcher.fetch(&req.message_id, &req.groups);
                 fetched_count.fetch_add(fetched.data.len() as u64, Ordering::Relaxed);
+                if req.edge
+                    && !fetched.success
+                    && fetched.not_found_430
+                    && !fetched.transient
+                    && !fetched.timed_out
+                    && known_missing_everywhere(&req.message_id)
+                {
+                    edge_missed.fetch_add(1, Ordering::SeqCst);
+                }
                 Ok(BatchFetchedArticle {
                     data: fetched.data,
                     offset: fetched.offset,
@@ -1827,7 +1852,13 @@ impl BatchFetcherPool {
             },
             Some(stop_hook),
         );
-        Self { host, state, batch, fetched_bytes }
+        Self { host, state, batch, fetched_bytes, edge_misses }
+    }
+
+    /// The counter of batched edge articles answered gone everywhere
+    /// ([`BatchRequest::edge`]): a watchdog sees a donor answering through it.
+    pub fn edge_misses(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.edge_misses)
     }
 
     /// The counter of article bytes received: a watchdog sees donor bytes arrive
@@ -2377,6 +2408,8 @@ mod tests {
             wire_bytes: 0,
             fresh: false,
             connected: true,
+            waited: std::time::Duration::ZERO,
+            took: std::time::Duration::ZERO,
         };
         let crc = rec(
             Seen::Failed("article did not decode: CrcError".into()),
@@ -2515,6 +2548,8 @@ mod tests {
             wire_bytes: 1,
             fresh: false,
             connected: true,
+            waited: std::time::Duration::ZERO,
+            took: std::time::Duration::ZERO,
         };
         let epoch = bad_body_epoch();
         let mut lines = 0;
@@ -2540,6 +2575,8 @@ mod tests {
             wire_bytes: 1,
             fresh: false,
             connected: true,
+            waited: std::time::Duration::ZERO,
+            took: std::time::Duration::ZERO,
         };
         note_bad_bodies(&shared, &[rec], b"<retired-9321@x>", bad_body_epoch(), b"", b"", |_| {});
         assert!(bad_body_servers(b"<retired-9321@x>").is_empty());
@@ -2556,6 +2593,8 @@ mod tests {
             wire_bytes: 0,
             fresh: false,
             connected: true,
+            waited: std::time::Duration::ZERO,
+            took: std::time::Duration::ZERO,
         };
         // too large is final, like a bad body
         assert!(!crate::nntprs_pool::other_server_failed_passingly(&[too_large]));
@@ -2576,6 +2615,8 @@ mod tests {
             wire_bytes: 1,
             fresh: false,
             connected: true,
+            waited: std::time::Duration::ZERO,
+            took: std::time::Duration::ZERO,
         };
         assert!(!crate::nntprs_pool::unasked_server_may_return(&shared, &[asked.clone()], &[2]));
         crate::nntprs_pool::block_for_test(9333, Duration::from_secs(60));

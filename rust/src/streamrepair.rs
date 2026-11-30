@@ -10216,8 +10216,8 @@ fn presize_dead_split_pieces(
 
 /// Adds the queued volumes of a plain byte split of the download (`movie.mkv.004`, still
 /// downloading) to its set as hole-only members of their exact sizes ([`SetMember::queued`]),
-/// so the split maps its whole video: a duplicate's video of the same size matches it and
-/// lends into the volumes on disk while the others download (soak r0072p: while any volume was
+/// so the split maps its whole video: an alt or twin whose video bytes match the download's
+/// (checked through the map as always) lends into the volumes on disk while the others download (soak r0072p: while any volume was
 /// queued the set waited for its size, the backup was never asked to lend, the 60 s keep ran
 /// out and the failover fetched the release again from its first byte, 47.5 MB). Nothing is
 /// written into a queued volume: it has no repair target, and once downloaded a later pass
@@ -10236,16 +10236,16 @@ fn add_queued_split_pieces(
     // (only a split whose volumes on disk have holes: one with none has nothing to repair yet)
     for (m, holes) in set_members.iter().zip(member_holes.iter()) {
         if let Some((stem, _, false)) = split_piece_number(&m.name).filter(|_| !holes.is_empty()) {
-            if !stems.iter().any(|s| s.eq_ignore_ascii_case(stem)) {
+            if !stems.iter().any(|s| s == stem) {
                 stems.push(stem.to_vec());
             }
         }
     }
     for stem in stems {
-        // this split's volume number of `name`
+        // this split's volume number of `name` (its stem spelled alike: the set groups by it)
         let number_of = |name: &[u8]| -> Option<u32> {
             split_piece_number(name)
-                .filter(|&(s, _, seven_zip)| !seven_zip && s.eq_ignore_ascii_case(&stem))
+                .filter(|&(s, _, seven_zip)| !seven_zip && s == stem.as_slice())
                 .map(|(_, n, _)| n)
         };
         let mut numbers: Vec<u32> = set_members.iter().filter_map(|m| number_of(&m.name)).collect();
@@ -10255,7 +10255,7 @@ fn add_queued_split_pieces(
             let Some(n) = number_of(name) else {
                 continue;
             };
-            if set_members.iter().any(|m| m.name.eq_ignore_ascii_case(name)) || numbers.contains(&n) {
+            if set_members.iter().any(|m| m.name == *name) || numbers.contains(&n) {
                 continue;
             }
             match size {
@@ -11545,7 +11545,8 @@ impl CrossPackRepairSession {
     /// [`Self::new_with_dead`] told which data files are still queued, each with its exact size
     /// when one is known (an arrived article's yEnc header, or the par2 index): the queued
     /// volumes of a plain split on disk join its set as hole-only members, so its video has its
-    /// whole size and a duplicate lends past the frontier while they are still downloading (see
+    /// whole size and an alt whose video bytes match lends past the frontier while they are
+    /// still downloading (see
     /// [`add_queued_split_pieces`]).
     #[allow(clippy::too_many_arguments)]
     pub fn new_with_queued(

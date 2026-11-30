@@ -193,7 +193,6 @@ fn repeats_recent_dead_volume_line(key: i32, text: &[u8]) -> bool {
     false
 }
 
-/// True when DirectUnpack is on: only direct unpack reads a rebuilt dead volume.
 /// The files the par2 index in `dest_dir` describes, with their exact lengths: the smallest
 /// `.par2` file there (the index, read for its descriptions only), none when there is none or
 /// it cannot be read. Live, a queued split volume none of whose articles arrived yet takes
@@ -228,6 +227,7 @@ fn par2_file_lengths(dest_dir: &[u8]) -> Vec<(Vec<u8>, i64)> {
         .collect()
 }
 
+/// True when DirectUnpack is on: only direct unpack reads a rebuilt dead volume.
 fn direct_unpack_on() -> bool {
     crate::options::active_options().is_some_and(|o| o.scalars().direct_unpack != 0)
 }

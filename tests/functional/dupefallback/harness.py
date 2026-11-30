@@ -6058,6 +6058,8 @@ def _failcont(daemon, t, name, backup, die, fleet=False, twin_label='DupeCopyKin
               and b_again <= b_again_ok and b_bytes <= b_budget and backup_unpacks == 0
               and _grep_log(t, 'lent nothing within') == 0
               and _grep_log(t, 'waits for the volumes still downloading') == 0
+              # the queued volumes were mapped by their sizes (the path under test ran)
+              and _grep_log(t, 'still queued mapped by their exact sizes') >= 1
               and _grep_log(t, 'Joined movie.mkv from') >= 1)
     elif flip and not FLIP_CONTINUE.get(name):
         # OPEN ITEM (flip-continue, docs/DROP_AS_FLEET.md): the primary's own container cannot

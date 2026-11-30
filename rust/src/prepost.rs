@@ -1514,6 +1514,33 @@ impl NzbgetRsPrePostProcessor {
                 {
                     host.nzb_set_direct_unpack_status(nzb_ptr, DirectUnpackStatus::None);
                 }
+                // A delete a stop cut short (a failover parking the download, a delete by
+                // hand): its files went, but post-processing takes no queue event once stopped,
+                // so the download itself never left the queue (deaddownloadrestart soak, x86_64
+                // 87b2fba1: neither downloading nor in history after the restart). No file is
+                // left: with a delete status (a park, a dupe delete) or nothing completed (a
+                // delete by hand sets none) it leaves now, as it would have then. One whose files
+                // all completed is a finished download (below).
+                if nzb.post_info_ptr.is_none()
+                    && nzb.kind == NK_NZB
+                    && host.nzb_file_len(nzb_ptr) == 0
+                    && (nzb.delete_status != DeleteStatus::None
+                        || host.nzb_completed_files(nzb_ptr).is_empty())
+                {
+                    let mut msg = b"Collection ".to_vec();
+                    msg.extend_from_slice(&nzb.name);
+                    msg.extend_from_slice(b" deleted from queue");
+                    host.nzb_print_message(nzb_ptr, MK_INFO, &msg);
+                    self.nzb_deleted(host, dq_ptr, nzb_ptr);
+                    if host.queue_find_by_id(dq_ptr, nzb_id) != nzb_ptr {
+                        continue;
+                    }
+                    // a health failure goes through post-processing (as below)
+                    nzb = host.nzb_snap(nzb_ptr, false);
+                    if nzb.post_info_ptr.is_some() {
+                        self.queued_jobs.fetch_sub(1, Ordering::AcqRel);
+                    }
+                }
                 if nzb.post_info_ptr.is_none()
                     && nzb.kind == NK_NZB
                     && !host.nzb_completed_files(nzb_ptr).is_empty()

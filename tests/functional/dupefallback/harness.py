@@ -12589,6 +12589,75 @@ def scenario_deaddownloadrestart(daemon, t):
             % (hp['Status'], hb['Status'], rule, at_restart, failed))
 
 
+ROUNDS_DELETESTOP = 8
+
+
+def scenario_deletestoprestart(daemon, t):
+    """deaddownloadrestart soak (x86_64, 87b2fba1; six earlier kept failures look the same): the
+    stop came while a download was being deleted (an early failover parking it). Its files had
+    gone, but the stop came before the download itself left the queue (post-processing takes
+    no queue event once stopped), and after the restart it was neither downloading nor in
+    history ("timeout waiting for Primary in history"). Here a download whose articles are slow
+    to come is deleted and stopped at once, eight times: each time it is in history, deleted,
+    after the restart, never left in the queue (the delete and the stop come in either order;
+    a delete the stopping daemon no longer took deleted nothing and does not count)."""
+    stuck, refused = [], []
+    for k in range(ROUNDS_DELETESTOP):
+        # another payload each round: the same one would be skipped as a duplicate
+        data = _payload(4_000_000, 7741 + k)
+        path = _place_copy(t, 'dsA', data, filename='gone%d.bin' % k)
+        api = daemon.wait_ready()
+        name = 'Gone%d' % k
+        daemon.append(api, name, build_nzb(path, 'Gone%d.bin' % k, len(data), 100_000, set()), False, '', 0)
+        # its connections each wait for an article (each answers after 2 s): the delete has
+        # downloads in flight to cancel before the download can leave the queue
+        held = daemon.proxy.delayed
+        deadline = time.time() + 30
+        while daemon.proxy.delayed < held + 2 and time.time() < deadline:
+            time.sleep(0.02)
+        ids = [g['NZBID'] for g in api.listgroups() if g['NZBName'] == name]
+        other = daemon.api()
+        accepted = []
+
+        def delete():
+            try:
+                accepted.append(bool(other.editqueue('GroupDelete', 0, '', ids)))
+            except Exception:
+                accepted.append(False)
+
+        def stop():
+            try:
+                api.shutdown()
+            except Exception:
+                pass
+        # the delete a moment before the stop, or the stop a moment before the delete
+        first, second = (delete, stop) if k % 2 == 0 else (stop, delete)
+        runner = threading.Thread(target=first)
+        runner.start()
+        time.sleep(0.002 * (k // 2))
+        second()
+        runner.join()
+        t.procs[-1].wait(timeout=60)
+        daemon.start()
+        api = daemon.wait_ready()
+        if not accepted[0]:
+            # the stop came first and the daemon took no more calls: this round deleted
+            # nothing; it is deleted now so it does not hold up the next rounds
+            refused.append(name)
+            api.editqueue('GroupDelete', 0, '', [g['NZBID'] for g in api.listgroups() if g['NZBName'] == name])
+        deadline = time.time() + 20
+        status = None
+        while time.time() < deadline and status is None:
+            status = next((h['Status'] for h in api.history() if h.get('NZBName') == name), None)
+            time.sleep(0.3)
+        if name not in refused and not (status or '').startswith('DELETED'):
+            stuck.append('%s (status=%s queue=%s)' % (name, status, [g['NZBName'] for g in api.listgroups()]))
+    deleted = ROUNDS_DELETESTOP - len(refused)
+    ok = not stuck and deleted >= ROUNDS_DELETESTOP // 2
+    return ('deletestoprestart', ok, 'deleted_and_stopped=%d delete_refused_after_stop=%s not_deleted=%s'
+            % (deleted, refused, stuck))
+
+
 def scenario_deadbackupsonly(daemon, t):
     """R2c: every backup was found dead by a dupe tool (DupeAlive=0): none is
     fetched, the dead pick fails as before."""
@@ -21125,6 +21194,7 @@ SCENARIOS = {
     'parprojection': scenario_parprojection,
     'deaddownloadstray2': scenario_deaddownloadstray2,
     'deaddownloadrestart': scenario_deaddownloadrestart,
+    'deletestoprestart': scenario_deletestoprestart,
     'deadbackupsonly': scenario_deadbackupsonly,
     'backuporder': scenario_backuporder,
     'deaddownloadlate': scenario_deaddownloadlate,
@@ -22207,7 +22277,8 @@ _SR_SR2_LAST_HOLD = threading.Event()
 
 # scenarios with a DelayingNntpProxy in front of Server1: [(message-id marker, delay in s
 # or a threading.Event that holds the request until it is set)]
-SCENARIO_DELAY_PROXY = {'failcont_splicepast': [(b'fcahjB/Other.part%02d.rar?%d=' % (v, k), _FC_SPLICEPAST_GATE)
+SCENARIO_DELAY_PROXY = {'deletestoprestart': [(b'dsA/', 2.0)],
+                        'failcont_splicepast': [(b'fcahjB/Other.part%02d.rar?%d=' % (v, k), _FC_SPLICEPAST_GATE)
                                                for v in range(1, 16) for k in range(2, 15)],
                         'failcont_splicepastnp': [(b'fcahjB/Other.part%02d.rar?%d=' % (v, k), _FC_SPLICEPAST_GATE)
                                                  for v in range(1, 16) for k in range(2, 15)],

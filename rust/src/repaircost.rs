@@ -154,15 +154,26 @@ pub fn lends_by_range(f: &MemberFacts) -> bool {
 
 /// Whether `f` lends one for one to `target`: both are labelled twins and
 /// carry the same par2 file-list fingerprint (`DupeFiles`, the proof: the
-/// same files by their par2 lists), and `f` is measured at least
-/// [`LENDER_MIN_ALIVE_PERMILLE`] alive. A twin label alone says only that a
-/// copy has some twin, not that it is this one's.
+/// same files by their par2 lists), `f` is measured alive, and one of the
+/// two is measured at least [`LENDER_MIN_ALIVE_PERMILLE`] alive. A twin label
+/// alone says only that a copy has some twin, not that it is this one's.
+///
+/// Symmetric for a twin pair: one for one, the articles neither twin has are
+/// the same set whichever of the two downloads, so a pair either gives both
+/// copies a twin path or neither. Requiring the lender itself to be 80%
+/// alive gave a weak twin (65%) a verified path through the healthy one
+/// (94%) while the healthy one's few holes stayed "unverified", and the weak
+/// copy was chosen over it once both fingerprints were known (soak
+/// `fleetstaysqueued`: the primary flipped with the fingerprints' timing).
+/// With both verified the repair bytes decide, and the healthy copy borrows
+/// less.
 pub fn lends_as_twin(f: &MemberFacts, target: &MemberFacts) -> bool {
     f.twin
         && target.twin
         && target.files_fp != 0
         && f.files_fp == target.files_fp
-        && f.alive >= LENDER_MIN_ALIVE_PERMILLE
+        && f.alive > 0
+        && f.alive.max(target.alive) >= LENDER_MIN_ALIVE_PERMILLE
 }
 
 /// What `others` (every other copy of the fleet: held, parked or
@@ -745,6 +756,33 @@ mod tests {
             .path,
             Path::Unverified
         );
+    }
+
+    #[test]
+    fn a_twin_pair_lends_both_ways_once_one_of_them_is_a_lender() {
+        let mut healthy = copy(940, (29, 31), DonorKind::Twin, 1);
+        let mut weak = copy(650, (20, 31), DonorKind::Twin, 1);
+        healthy.files_fp = 7;
+        weak.files_fp = 7;
+        assert!(lends_as_twin(&healthy, &weak));
+        assert!(lends_as_twin(&weak, &healthy));
+        // neither 80% alive: no twin path either way
+        let mut weaker = weak;
+        weaker.alive = 700;
+        assert!(!lends_as_twin(&weak, &weaker) && !lends_as_twin(&weaker, &weak));
+        // a twin with nothing alive lends nothing
+        let mut dead = weak;
+        dead.alive = 0;
+        assert!(!lends_as_twin(&dead, &healthy));
+        // another fingerprint: no twin
+        let mut other = weak;
+        other.files_fp = 8;
+        assert!(!lends_as_twin(&other, &healthy));
+        // with both verified, the healthy copy borrows less
+        let h = forecast(&healthy, lenders_for(&healthy, [&weak]));
+        let w = forecast(&weak, lenders_for(&weak, [&healthy]));
+        assert_eq!((h.path, w.path), (Path::Twin, Path::Twin));
+        assert!(h.bytes() < w.bytes());
     }
 
     #[test]

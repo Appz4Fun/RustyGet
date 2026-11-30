@@ -2770,6 +2770,9 @@ impl NzbgetRsStreamRepairCtrl {
         // unless each of them has its exact size (they joined its set above).
         session.set_queued_members(&queued_names, &mut emit_msg);
         session.set_whole_proof(splice);
+        // what the password did to borrowed encrypted 7z headers is kept for the download's
+        // later passes
+        session.set_header_memo_download(confirmed_for);
         // Every file arrived: a held copy whose decoder cannot restart is decompressed in this
         // live pass rather than after the download (zero post-processing work).
         session.set_live_decompress(

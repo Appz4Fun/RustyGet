@@ -3473,6 +3473,7 @@ fn dead_volume_rebuilt(nzb_id: i32) -> bool {
 pub(crate) fn forget_dead_volume_verdicts(nzb_id: i32) {
     crate::restartlend::forget(nzb_id);
     crate::streamrepair::forget_donor_maps(nzb_id);
+    crate::streamrepair::forget_header_passwords(nzb_id);
     crate::frontiercut::forget(nzb_id);
     dead_volume_donor_identities().retain(|(id, _), _| *id != nzb_id);
     dead_volume_donors_gone().retain(|(id, _), _| *id != nzb_id);

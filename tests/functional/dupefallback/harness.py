@@ -15847,13 +15847,14 @@ def _lost_7z_end(daemon, t, label, donor_kind):
     one article of the second volume; no par2 recovery. ``donor_kind``: 'nested'
     (the same 7z archive stored in RAR5 volumes, soak c11), 'split' (the same
     archive cut into volumes of another size, soak c08), 'othername' (another
-    archive of the same length) or 'mhe' (as 'split', the archive's headers
-    encrypted with -mhe and the password in both NZBs)."""
+    archive of the same length), 'mhe' (as 'split', the archive's headers
+    encrypted with -mhe and the password in both NZBs) or 'mhewrong' (as 'mhe',
+    the download's NZB giving a wrong password)."""
     import subprocess as _sp
-    if not generators.HAVE_7Z or (donor_kind not in ('split', 'mhe') and not generators.HAVE_RAR):
+    if not generators.HAVE_7Z or (donor_kind not in ('split', 'mhe', 'mhewrong') and not generators.HAVE_RAR):
         return (label, None, 'SKIP: 7z/rar not installed')
     movie = _payload(9_000_000, 14320)
-    password = 'lost-end-pw' if donor_kind == 'mhe' else None
+    password = 'lost-end-pw' if donor_kind in ('mhe', 'mhewrong') else None
     extra = ['-mhe=on', '-p' + password] if password else []
     with tempfile.TemporaryDirectory(prefix='s7e-') as workdir:
         whole = generators._seven_zip_pack([('movie.mkv', movie)], workdir, 'out.7z', extra, method='Copy')
@@ -15895,7 +15896,8 @@ def _lost_7z_end(daemon, t, label, donor_kind):
                 for n in bnames]
     api = daemon.wait_ready()
     _ds_append(api, 'SameArchive', build_multi_nzb(bmembers, password=password), label + '-key', 60)
-    daemon.append(api, 'Rel' + label, build_multi_nzb(members, password=password), False, label + '-key', 100)
+    target_password = 'not-the-pw' if donor_kind == 'mhewrong' else password
+    daemon.append(api, 'Rel' + label, build_multi_nzb(members, password=target_password), False, label + '-key', 100)
     h = daemon.wait_history(api, 'Rel' + label, timeout=400)
     ok = _verify_output(t, movie, '.mkv', dirs=(('main', 'dst'), ('main', 'inter')))
     unreadable = _grep_log(t, 'archive header unreadable')
@@ -15905,6 +15907,14 @@ def _lost_7z_end(daemon, t, label, donor_kind):
     if donor_kind == 'othername':
         refused = _grep_log(t, 'end header of Rel.7z.001 borrowed')
         return (label, refused == 0 and not h['Status'].startswith('SUCCESS'), detail)
+    if donor_kind == 'mhewrong':
+        # the other copy's end header is proven by the start header's NextHeaderCRC, but the
+        # download's password does not decrypt the packed header to its 7zAES CRC32: nothing is
+        # written, and that copy is asked once, not again on every later pass
+        refused = _grep_log(t, 'end header of Rel.7z.001 borrowed')
+        asked = _grep_log(t, 'from SameArchive do not decrypt with the download')
+        detail += ' refused_borrows=%d password_fails=%d' % (refused, asked)
+        return (label, unreadable >= 1 and refused == 0 and asked == 1, detail)
     return (label, ok and h['Status'].startswith('SUCCESS') and borrowed == 1, detail)
 
 
@@ -15930,6 +15940,12 @@ def scenario_lost7zendmhe(daemon, t):
     encrypted header it points to, decrypted with the download's password and proven by the
     CRC32 its 7zAES folder keeps, are borrowed; then the set maps and the rest is borrowed."""
     return _lost_7z_end(daemon, t, 'lost7zendmhe', 'mhe')
+
+
+def scenario_lost7zendmhewrong(daemon, t):
+    """As lost7zendmhe, the download's NZB giving a wrong password: the other copy's encrypted
+    header fails its 7zAES CRC32 with it, nothing is written, and that copy is asked once."""
+    return _lost_7z_end(daemon, t, 'lost7zendmhewrong', 'mhewrong')
 
 
 def scenario_lost7zendsplit(daemon, t):
@@ -20719,6 +20735,7 @@ SCENARIOS = {
     'lost7zendsplit': scenario_lost7zendsplit,
     'lost7zendother': scenario_lost7zendother,
     'lost7zendmhe': scenario_lost7zendmhe,
+    'lost7zendmhewrong': scenario_lost7zendmhewrong,
     'streamdeaddonor': scenario_streamdeaddonor,
     'streamtwinheads': scenario_streamtwinheads,
     'streamslowprogress': scenario_streamslowprogress,
@@ -21377,6 +21394,7 @@ SCENARIO_OPTIONS = {
     'lost7zendsplit': ['DupeArticleFallback=stream', 'ParCheck=auto', 'Unpack=yes'],
     'lost7zendother': ['DupeArticleFallback=stream', 'ParCheck=auto', 'Unpack=yes'],
     'lost7zendmhe': ['DupeArticleFallback=stream', 'ParCheck=auto', 'Unpack=yes'],
+    'lost7zendmhewrong': ['DupeArticleFallback=stream', 'ParCheck=auto', 'Unpack=yes'],
     'splitdeadpiecelive': ['DupeArticleFallback=stream', 'ParCheck=auto', 'Unpack=yes', 'DirectUnpack=yes',
                            'DownloadRate=8000'],
     # liveoverlap: the DownloadRate throttle (KB/s) keeps the big FileB

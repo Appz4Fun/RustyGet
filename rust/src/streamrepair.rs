@@ -11088,6 +11088,94 @@ struct NestedHeaderWait {
 const UNWRITABLE_HEADER: &str = "a header byte it lacks lies where the repair cannot write";
 const NO_HEADER_LOST: &str = "no header byte of it is lost";
 const HEADER_NOT_READ: &str = "its headers are of a structure not read here";
+const HEADER_PASSWORD_WRONG: &str =
+    "the download's password does not decrypt its encrypted headers (wrong password, or the header is damaged)";
+
+/// What the download's NZB password did to a 7-Zip set's encrypted (`-mhe`) headers borrowed
+/// from other copies (`CrossPackRepairSession::borrow_seven_zip_end`), kept while the download
+/// is in the queue (see [`HeaderMemoOwner`]) so that a later pass neither asks a copy again nor
+/// runs the key derivation again.
+#[derive(Default)]
+struct HeaderPasswordMemo {
+    /// The copies (by queued nzb file: copies of a fleet often share the download's name)
+    /// whose packed header, with the end header proven by its CRC32, did not decrypt to the
+    /// CRC32 its 7zAES folder keeps.
+    failed_copies: Vec<Vec<u8>>,
+    /// Those of them whose own start header states the download's next header (offset, size
+    /// and CRC32): their bytes at the headers are the download's, so their failure speaks of
+    /// the password. A re-pack (another 7zAES salt and IV) fails under the right password too.
+    same_header_failures: usize,
+    /// The password does not decrypt the set's headers: it failed on the download's own packed
+    /// header (wrong, or that header damaged), or on two copies with the download's headers.
+    /// No copy is asked any more.
+    wrong: bool,
+}
+
+/// Whose [`HeaderPasswordMemo`] it is: a download (forgotten with [`forget_header_passwords`]),
+/// or a session that names no download (forgotten when it ends).
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+enum HeaderMemoOwner {
+    Download(i32),
+    Session(u64),
+}
+
+/// Keyed by its owner, the set (its first volume) and a digest of the password: a password set
+/// again on the download is tried afresh.
+type HeaderPasswordKey = (HeaderMemoOwner, Vec<u8>, u64);
+
+/// Forgets what the password of download `nzb_id` did to its 7-Zip sets' encrypted headers,
+/// with the rest of what was found of its donors (`postproc::forget_dead_volume_verdicts`): it
+/// left the queue, came back to it to start over, or its direct unpack ended (also when a fleet
+/// hold stops it mid-download: a later pass asks each copy once more). Called with the queue
+/// lock held: see the lock rule at [`header_password_memo`].
+pub fn forget_header_passwords(nzb_id: i32) {
+    header_password_memo().retain(|(owner, _, _), _| *owner != HeaderMemoOwner::Download(nzb_id));
+}
+
+type HeaderPasswordMemos = std::collections::HashMap<HeaderPasswordKey, HeaderPasswordMemo>;
+
+fn header_password_memo_mutex() -> &'static std::sync::Mutex<HeaderPasswordMemos> {
+    static MEMO: std::sync::LazyLock<std::sync::Mutex<HeaderPasswordMemos>> = std::sync::LazyLock::new(Default::default);
+    &MEMO
+}
+
+/// The memo of [`HeaderPasswordMemo`]s, locked. LOCK RULE: hold the guard only to read or
+/// change the memo, never across logging, a message to the job or any queue access. A message
+/// reaches the queue lock (live mode: `print_message`), and [`forget_header_passwords`] runs
+/// with the queue lock held (a download returned to the queue or deleted), so the two orders
+/// would deadlock.
+fn header_password_memo() -> HeaderPasswordMemoGuard {
+    let guard = header_password_memo_mutex().lock().unwrap_or_else(|e| e.into_inner());
+    HEADER_PASSWORD_MEMO_HELD.with(|held| held.set(held.get() + 1));
+    HeaderPasswordMemoGuard(guard)
+}
+
+thread_local! {
+    /// How many [`header_password_memo`] guards this thread holds (the tests check the lock
+    /// rule with it: no message is emitted while one is held).
+    static HEADER_PASSWORD_MEMO_HELD: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+struct HeaderPasswordMemoGuard(std::sync::MutexGuard<'static, HeaderPasswordMemos>);
+
+impl std::ops::Deref for HeaderPasswordMemoGuard {
+    type Target = HeaderPasswordMemos;
+    fn deref(&self) -> &HeaderPasswordMemos {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for HeaderPasswordMemoGuard {
+    fn deref_mut(&mut self) -> &mut HeaderPasswordMemos {
+        &mut self.0
+    }
+}
+
+impl Drop for HeaderPasswordMemoGuard {
+    fn drop(&mut self) {
+        HEADER_PASSWORD_MEMO_HELD.with(|held| held.set(held.get().saturating_sub(1)));
+    }
+}
 
 /// What asking one duplicate for a 7-Zip's lost end header came to
 /// (`CrossPackRepairSession::borrow_seven_zip_end`).
@@ -11326,6 +11414,9 @@ pub struct CrossPackRepairSession {
     /// The download's archive password (from its NZB), when it has one: a 7-Zip's encrypted
     /// (`-mhe`) headers borrowed from another copy are proven with it.
     target_password: Option<Vec<u8>>,
+    /// Whose memo of the password's failures on borrowed encrypted 7z headers this session
+    /// uses (see [`Self::set_header_memo_download`]).
+    header_memo_owner: HeaderMemoOwner,
     /// Dead volumes whose inner bytes are borrowed into scratch files (see `deadvolume`).
     dead_fills: Vec<DeadFill>,
     dead_nzb_id: i32,
@@ -11420,6 +11511,10 @@ impl Drop for CrossPackRepairSession {
     /// session, so a partial scratch file never reaches the completed folder. Handed-over ones
     /// belong to direct unpack, which removes them when it forgets its holds.
     fn drop(&mut self) {
+        if let HeaderMemoOwner::Session(_) = self.header_memo_owner {
+            let owner = self.header_memo_owner;
+            header_password_memo().retain(|(o, _, _), _| *o != owner);
+        }
         if !self.dead_fills.is_empty() {
             // Volumes handed over (finished or with holes) keep the borrow visible through
             // direct unpack's state.
@@ -11692,6 +11787,10 @@ impl CrossPackRepairSession {
             live_decompress: false,
             tls_enabled,
             target_password: pw.map(<[u8]>::to_vec),
+            header_memo_owner: {
+                static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+                HeaderMemoOwner::Session(NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+            },
             dead_fills,
             dead_nzb_id: dead_context.nzb_id.unwrap_or(0),
             materialize_dead: dead_context.materialize,
@@ -11775,6 +11874,20 @@ impl CrossPackRepairSession {
     /// [`remembered_donor_map`]), whichever download they lend to.
     pub fn set_map_memo_donor(&mut self, donor_id: i32) {
         self.memo_nzb_id = (donor_id > 0).then_some(donor_id);
+    }
+
+    /// Names the download (its NZBID) this session repairs: what its password did to its
+    /// 7-Zip sets' encrypted headers borrowed from copies is kept for its later passes until
+    /// [`forget_header_passwords`]. Without one it is kept for this session (the test-only FFI
+    /// session, `ffi::nzbget_rs_cross_pack_session_new`, names none).
+    pub fn set_header_memo_download(&mut self, nzb_id: Option<i32>) {
+        if let Some(id) = nzb_id.filter(|&id| id > 0) {
+            if let HeaderMemoOwner::Session(_) = self.header_memo_owner {
+                let owner = self.header_memo_owner;
+                header_password_memo().retain(|(o, _, _), _| *o != owner);
+            }
+            self.header_memo_owner = HeaderMemoOwner::Download(id);
+        }
     }
 
     /// What the download fetches instead of what the next [`Self::process_donor`] call lends
@@ -12057,6 +12170,7 @@ impl CrossPackRepairSession {
         donor_members: &[SetMember],
         donor_sets: &[MemberSet],
         donor_sources: &DonorSetSources<'_, '_>,
+        donor_queued_filename: &[u8],
         donor_info_name: &[u8],
         env_cell: &std::cell::RefCell<&mut dyn CrossPackDonorEnv>,
     ) {
@@ -12097,6 +12211,7 @@ impl CrossPackRepairSession {
                 donor_members,
                 donor_sets,
                 donor_sources,
+                donor_queued_filename,
                 donor_info_name,
                 env_cell,
             );
@@ -12161,8 +12276,9 @@ impl CrossPackRepairSession {
         for wait in std::mem::take(&mut self.nested_waits) {
             self.header_awaits_arrival = false;
             let pieces_of = |offset: i64, size: i64| wait.outer.map_from_inner(NzbgetRsByteRange { offset, size });
-            // (a stored archive in dead volumes maps only plain: its encrypted headers are not
-            // borrowed)
+            // OPEN ITEM: borrow a stored 7z's encrypted (-mhe) headers into dead RAR volumes with
+            // the download's password: `nested_dead_set_map` maps the stored archive without one,
+            // so no password is passed here and its encrypted headers are not borrowed.
             let (outcome, written) = self.borrow_seven_zip_end(
                 wait.inner_size,
                 &pieces_of,
@@ -12172,6 +12288,7 @@ impl CrossPackRepairSession {
                 donor_members,
                 donor_sets,
                 donor_sources,
+                donor_queued_filename,
                 donor_info_name,
                 env_cell,
             );
@@ -12279,6 +12396,7 @@ impl CrossPackRepairSession {
         donor_members: &[SetMember],
         donor_sets: &[MemberSet],
         donor_sources: &DonorSetSources<'_, '_>,
+        donor_queued_filename: &[u8],
         donor_info_name: &[u8],
         env_cell: &std::cell::RefCell<&mut dyn CrossPackDonorEnv>,
     ) -> (EndBorrow, i64) {
@@ -12320,9 +12438,76 @@ impl CrossPackRepairSession {
             verify_next_header, verify_next_header_with_password, CatalogueError, HeaderError, NextHeaderKind,
             StartHeader, START_HEADER_LEN,
         };
-        // zipfast takes the password as text: a password that is not UTF-8 proves no encrypted
-        // header here
+        // OPEN ITEM: needs zipfast support for a password that is not UTF-8 (zipfast's
+        // `verify_next_header_with_password` takes `&str`): with one, no encrypted header is
+        // borrowed (HEADER_NOT_READ), though RustyGet's own 7zAES keys take any bytes.
         let password = password.filter(|p| !p.is_empty()).and_then(|p| std::str::from_utf8(p).ok());
+        let memo_key: Option<HeaderPasswordKey> = password.map(|pw| {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            pw.hash(&mut h);
+            (self.header_memo_owner, first_name.to_vec(), h.finish())
+        });
+        if let Some(key) = &memo_key {
+            // (the memo's lock is held for the lookup only: see `header_password_memo`)
+            let (wrong, failed_before) = header_password_memo().get(key).map_or((false, false), |memo| {
+                (memo.wrong, memo.failed_copies.iter().any(|c| c.as_slice() == donor_queued_filename))
+            });
+            if wrong {
+                return (EndBorrow::GiveUp(HEADER_PASSWORD_WRONG), 0);
+            }
+            if failed_before {
+                // its packed header did not decrypt before: not asked again
+                return (EndBorrow::Wait, 0);
+            }
+        }
+        // Records that the password did not decrypt the set's packed header (the download's own
+        // when `own`, else this copy's, `same` when the copy's start header states the
+        // download's next header) and says so once; true once it is wrong for the set.
+        let password_failed = |own: bool, same: bool| -> bool {
+            let Some(key) = memo_key.clone() else {
+                return false;
+            };
+            // The memo is updated under its lock, which is dropped before the message is emitted
+            // (see `header_password_memo`).
+            let (wrong, was_wrong) = {
+                let mut memos = header_password_memo();
+                let memo = memos.entry(key).or_default();
+                if !own && !memo.failed_copies.iter().any(|c| c.as_slice() == donor_queued_filename) {
+                    memo.failed_copies.push(donor_queued_filename.to_vec());
+                    memo.same_header_failures += usize::from(same);
+                }
+                let was_wrong = memo.wrong;
+                memo.wrong |= own || memo.same_header_failures >= 2;
+                (memo.wrong, was_wrong)
+            };
+            let mut msg = b"Cross-packing repair: the encrypted 7z headers of ".to_vec();
+            msg.extend_from_slice(first_name);
+            if wrong {
+                if was_wrong {
+                    return true;
+                }
+                msg.extend_from_slice(if own {
+                    b" do not decrypt with the download's password (wrong password, or the header is damaged; its own packed header): no copy is asked for them"
+                        .as_slice()
+                } else {
+                    b" do not decrypt with the download's password (wrong password, or the header is damaged) from two copies with its headers: no copy is asked for them"
+                        .as_slice()
+                });
+            } else {
+                msg.extend_from_slice(b" from ");
+                msg.extend_from_slice(donor_info_name);
+                msg.extend_from_slice(if same {
+                    b" do not decrypt with the download's password (wrong password, or that copy's header is damaged): that copy is not asked again"
+                        .as_slice()
+                } else {
+                    b" do not decrypt with the download's password (that copy holds other headers): that copy is not asked again"
+                        .as_slice()
+                });
+            }
+            env_cell.borrow_mut().emit_message_bytes(TargetMessageKind::Info, &msg);
+            wrong
+        };
         let mut start = [0u8; START_HEADER_LEN];
         let mut have = [false; START_HEADER_LEN];
         read_own(&mut self.target_files, 0, &mut start, &mut have);
@@ -12563,6 +12748,20 @@ impl CrossPackRepairSession {
                     };
                     match verified {
                         Ok(_) => {}
+                        // With the end header proven by its CRC32, the password did not decrypt
+                        // the packed header to the CRC32 its 7zAES folder keeps: this copy is
+                        // not asked again, nor any once the password proves wrong for the set.
+                        Err(HeaderError::DecodedHeaderCrc { .. } | HeaderError::HeaderUndecodable) if encrypted => {
+                            // whether the copy's bytes at the headers are the download's: its
+                            // own start header states the same next header (one 32-byte read)
+                            let mut copy_start = [0u8; START_HEADER_LEN];
+                            let same = fill(offer, 0, &mut copy_start, &[false; START_HEADER_LEN])
+                                && StartHeader::parse(&copy_start).is_ok_and(|c| c.same_next_header(&start));
+                            if password_failed(false, same) {
+                                give_up = Some(HEADER_PASSWORD_WRONG);
+                            }
+                            break;
+                        }
                         // What the end header (proven by its CRC32) states can never be decoded
                         // here, from any copy: a coder or a coder graph zipfast does not decode,
                         // a decoded size over the limits.
@@ -12583,6 +12782,17 @@ impl CrossPackRepairSession {
                         Err(_) => continue,
                     }
                     found.push((packed_at, packed, packed_have));
+                } else if let Some(pw) = password.filter(|_| encrypted) {
+                    // Only the end header is borrowed: the download's own packed header tells
+                    // whether its password decrypts the headers at all.
+                    let limits = zipfast::progressive::ProgressiveLimits::default();
+                    if let Err(HeaderError::DecodedHeaderCrc { .. } | HeaderError::HeaderUndecodable) =
+                        verify_next_header_with_password(&start, &got, Some(&packed), limits, pw)
+                    {
+                        password_failed(true, false);
+                        give_up = Some(HEADER_PASSWORD_WRONG);
+                        break;
+                    }
                 }
             }
             patches = found;
@@ -12712,7 +12922,14 @@ impl CrossPackRepairSession {
 
         let env_cell = std::cell::RefCell::new(env);
         let donor_sources = DonorSetSources::new(&env_cell, donor_article_sizes.to_vec());
-        self.borrow_lost_seven_zip_ends(&donor_members, &donor_sets, &donor_sources, donor_info_name, &env_cell);
+        self.borrow_lost_seven_zip_ends(
+            &donor_members,
+            &donor_sets,
+            &donor_sources,
+            donor_queued_filename,
+            donor_info_name,
+            &env_cell,
+        );
 
         // The media payloads (largest sets) of the donor and of this release: only they are told
         // apart by size, as a sample or extras set says nothing about the video.
@@ -16421,11 +16638,11 @@ mod tests {
     }
 
     // Archives written by 7-Zip 23.01 with `-m0=Copy -pSecret1`: `he` also with `-mhe=on`.
-    const SZ_HE: &str = "377abcaf271c0004b6f2d43ab0000000000000002e00000000000000cb975426041ccf24954be508b54a6c3b949c3d9d8c78b7284e30cd97d67a61e0675bc3d25598c57a696320fb1f934ec8321442c118a6df7927424d4505e4eb332355ad20e6d69418d4d6a36f501ac368154e9433c1009cb91344c44fad3fb385b8afaae0c4d50d7bddd1f8e0c278d5f1a4532aa2be5a02b8bf471ebccdf19f6e4783ce78b16aa1f1752e8c89b4a1ce30b7ead0de0f6640f29f781c45d22e51e09442f96a4573a7343de8f10f74e231f665a8b5e917064001097000070b0100012406f1070112530fa36177ed75b5c1f9aab2f5b0143fbd650c6a0a01022eb6280000";
+    pub(super) const SZ_HE: &str = "377abcaf271c0004b6f2d43ab0000000000000002e00000000000000cb975426041ccf24954be508b54a6c3b949c3d9d8c78b7284e30cd97d67a61e0675bc3d25598c57a696320fb1f934ec8321442c118a6df7927424d4505e4eb332355ad20e6d69418d4d6a36f501ac368154e9433c1009cb91344c44fad3fb385b8afaae0c4d50d7bddd1f8e0c278d5f1a4532aa2be5a02b8bf471ebccdf19f6e4783ce78b16aa1f1752e8c89b4a1ce30b7ead0de0f6640f29f781c45d22e51e09442f96a4573a7343de8f10f74e231f665a8b5e917064001097000070b0100012406f1070112530fa36177ed75b5c1f9aab2f5b0143fbd650c6a0a01022eb6280000";
     const SZ_DATA: &str = "377abcaf271c00042be7c0c240000000000000006a00000000000000e36627d27b2fedbcd27e1f170a2725d1240202c9a2dc1c8c816972debc167e0a94ec5a7e89788623b6be42fc18f136b753907df4ebc164be0b9411aa901503d9a16b3e520104060001094000070b0100022406f1070112530f03ebd43d4eb77d163944619ceb8aab85010001000c353500080a01e2524d3e0000050119030000001115006d006f007600690065002e006d006b0076000000140a010037bf87cc7a74dd01150601002080a4810000";
     const SZ_EVEN: &str = "377abcaf271c000493f47ed130000000000000006a00000000000000cd0a16875a413a24c7f0de4fa48282bbcf0a8ea169ae0b08f02c3cc6d7705f5334d3e587db7b5a075f7d044ae28ebd5b05f0d00c0104060001093000070b0100022406f1070112530f7f9efbfccbbc9233ba0daa734b94232a010001000c303000080a01d89dc93b0000050119030000001113006500760065006e002e006d006b00760000001900140a0100febf87cc7a74dd01150601002080a4810000";
 
-    fn sz_unhex(hex: &str) -> Vec<u8> {
+    pub(super) fn sz_unhex(hex: &str) -> Vec<u8> {
         (0..hex.len() / 2)
             .map(|i| u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).unwrap())
             .collect()
@@ -25387,6 +25604,10 @@ mod seven_zip_end_give_up_tests {
     struct Env {
         donor: Vec<u8>,
         fetches: usize,
+        messages: Vec<String>,
+        /// Messages emitted while the password memo was locked (the lock rule at
+        /// `header_password_memo`).
+        under_memo_lock: usize,
     }
     impl CrossPackDonorEnv for Env {
         fn is_stopped(&mut self) -> bool {
@@ -25419,7 +25640,12 @@ mod seven_zip_end_give_up_tests {
         fn set_materializing(&mut self, _delta: i32) {}
         fn add_recovered(&mut self, _bytes: i64, _holes: i32) {}
         fn sync_target_holes(&mut self, _target_holes: &[Vec<NzbgetRsByteRange>]) {}
-        fn emit_message_bytes(&mut self, _kind: TargetMessageKind, _text: &[u8]) {}
+        fn emit_message_bytes(&mut self, _kind: TargetMessageKind, text: &[u8]) {
+            self.messages.push(String::from_utf8_lossy(text).into_owned());
+            if HEADER_PASSWORD_MEMO_HELD.with(std::cell::Cell::get) > 0 {
+                self.under_memo_lock += 1;
+            }
+        }
         fn emit_extractor_log(&mut self, _kind: i32, _text: &str) {}
     }
 
@@ -25474,12 +25700,38 @@ mod seven_zip_end_give_up_tests {
     }
 
     fn lend(s: &mut CrossPackRepairSession, archive: &[u8]) -> Env {
-        let mut env = Env { donor: archive.to_vec(), fetches: 0 };
+        lend_as(s, archive, b"Dupe")
+    }
+
+    /// [`lend`] from the copy named `info` (its queued nzb file named so too).
+    fn lend_as(s: &mut CrossPackRepairSession, archive: &[u8], info: &[u8]) -> Env {
+        lend_queued(s, archive, info, info)
+    }
+
+    /// [`lend`] from the copy named `info` queued as `queued`.
+    fn lend_queued(s: &mut CrossPackRepairSession, archive: &[u8], info: &[u8], queued: &[u8]) -> Env {
+        let mut env = Env { donor: archive.to_vec(), fetches: 0, messages: Vec::new(), under_memo_lock: 0 };
         let names: Vec<&[u8]> = vec![b"Dupe.7z"];
         let sizes = vec![archive.len() as i64];
         let articles = vec![vec![archive.len() as i32]];
-        s.process_donor(b"", b"Dupe", b"", &names, &sizes, &articles, false, &mut env);
+        s.process_donor(queued, info, b"", &names, &sizes, &articles, false, &mut env);
         env
+    }
+
+    /// [`session`] of a download whose NZB password is `password`.
+    fn session_with_password(
+        dir: &std::path::Path,
+        names: &[String],
+        targets: &[CrossPackTargetInput],
+        password: &[u8],
+    ) -> CrossPackRepairSession {
+        let dest = crate::fsops::path_to_bytes(dir).to_vec();
+        let refs: Vec<&[u8]> = names.iter().map(|n| n.as_bytes()).collect();
+        let mut emit = |_: TargetMessageKind, _: &[u8]| {};
+        let s = CrossPackRepairSession::new(&dest, &refs, targets, Some(password), true, None, &mut emit, None)
+            .expect("a set waiting for its end header keeps the session");
+        assert!(s.has_lost_seven_zip_end());
+        s
     }
 
     fn movie() -> Vec<u8> {
@@ -25953,6 +26205,153 @@ mod seven_zip_end_give_up_tests {
         let on_disk = std::fs::read(dir.join(&names[last])).unwrap();
         assert!(on_disk[at..].iter().all(|&b| b == 0), "nothing written");
         assert_eq!(lend(&mut s, &archive).fetches, 0, "no later copy is asked");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The 7zAES `-mhe` archive of `tests::SZ_HE` (password "Secret1"): its data (32..96), its
+    /// packed, encrypted header (96..208) and its end header (208..254), written as one volume
+    /// whose bytes from `lost` on are lost.
+    fn encrypted_lost_from(tag: &str, lost: usize) -> (std::path::PathBuf, Vec<u8>, Vec<String>, Vec<NzbgetRsByteRange>) {
+        let archive = super::tests::sz_unhex(super::tests::SZ_HE);
+        assert_eq!(archive.len(), 254);
+        let dir = temp_dir(tag);
+        let vols = write_split(&dir, &archive, &[(0, lost, archive.len() - lost)]);
+        let names: Vec<String> = vols.iter().map(|v| v.0.clone()).collect();
+        let hole = vec![NzbgetRsByteRange { offset: lost as i64, size: (archive.len() - lost) as i64 }];
+        (dir, archive, names, hole)
+    }
+
+    #[test]
+    fn an_encrypted_header_is_borrowed_with_the_download_s_password() {
+        let (dir, archive, names, hole) = encrypted_lost_from("mhe-right", 96);
+        let mut s = session_with_password(&dir, &names, &[target(&names[0], archive.len(), hole, true)], b"Secret1");
+        let env = lend(&mut s, &archive);
+        assert!(env.fetches >= 1, "the copy is read");
+        assert!(!s.has_lost_seven_zip_end(), "it waits no longer");
+        let on_disk = std::fs::read(dir.join(&names[0])).unwrap();
+        assert_eq!(on_disk, archive, "the packed header and the end header written back");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_wrong_password_takes_nothing_and_asks_each_copy_once() {
+        let (dir, archive, names, hole) = encrypted_lost_from("mhe-wrong", 96);
+        let mut s =
+            session_with_password(&dir, &names, &[target(&names[0], archive.len(), hole.clone(), true)], b"Secret2");
+        let env = lend_as(&mut s, &archive, b"CopyA");
+        assert!(env.fetches >= 1, "the copy is read");
+        assert!(env.messages.iter().any(|m| m.contains("from CopyA do not decrypt")), "{:?}", env.messages);
+        assert!(s.has_lost_seven_zip_end(), "another copy may still be asked");
+        assert_eq!(s.target_holes[0], hole, "the holes stay");
+        // the same copy is not asked again
+        let again = lend_as(&mut s, &archive, b"CopyA");
+        assert_eq!(again.fetches, 0, "no second ask");
+        assert!(again.messages.iter().all(|m| !m.contains("do not decrypt")), "said once");
+        // a second copy failing alike proves the password wrong for the set
+        let other = lend_as(&mut s, &archive, b"CopyB");
+        assert!(other.messages.iter().any(|m| m.contains("from two copies")), "{:?}", other.messages);
+        assert!(!s.has_lost_seven_zip_end(), "it waits no longer");
+        assert!(s.repair_sets.iter().any(|r| r.skip_reason == SEVEN_ZIP_END_NOT_LENT));
+        assert_eq!(s.target_holes[0], hole, "the holes stay");
+        let on_disk = std::fs::read(dir.join(&names[0])).unwrap();
+        assert!(on_disk[96..].iter().all(|&b| b == 0), "nothing written");
+        assert!(other.messages.iter().all(|m| !m.contains("Secret")), "the password is not logged");
+        // every message went out with the password memo unlocked (its lock rule)
+        assert_eq!(env.under_memo_lock + again.under_memo_lock + other.under_memo_lock, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_wrong_password_on_the_download_s_own_packed_header_gives_up_at_once() {
+        // only the end header lost: the download's own packed header tells the password wrong
+        let (dir, archive, names, hole) = encrypted_lost_from("mhe-own", 208);
+        let mut s =
+            session_with_password(&dir, &names, &[target(&names[0], archive.len(), hole.clone(), true)], b"Secret2");
+        let env = lend_as(&mut s, &archive, b"CopyA");
+        assert!(env.messages.iter().any(|m| m.contains("its own packed header")), "{:?}", env.messages);
+        assert!(!s.has_lost_seven_zip_end(), "it waits no longer");
+        assert_eq!(s.target_holes[0], hole, "the holes stay");
+        let on_disk = std::fs::read(dir.join(&names[0])).unwrap();
+        assert!(on_disk[208..].iter().all(|&b| b == 0), "nothing written");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The copy `archive` with its packed header (96..208) other bytes, as a re-pack under
+    /// another 7zAES salt and IV has; `own_headers` false also gives its start header another
+    /// next header (its end header is another), true keeps the download's.
+    fn repacked(archive: &[u8], seed: u8, own_headers: bool) -> Vec<u8> {
+        let mut copy = archive.to_vec();
+        for (i, b) in copy[96..208].iter_mut().enumerate() {
+            *b ^= seed.wrapping_add(i as u8) | 1;
+        }
+        if !own_headers {
+            copy[28] ^= seed;
+            let crc = crc32fast::hash(&copy[12..32]);
+            copy[8..12].copy_from_slice(&crc.to_le_bytes());
+        }
+        copy
+    }
+
+    #[test]
+    fn re_packed_alts_failing_under_the_right_password_do_not_make_it_wrong() {
+        // only the packed header lost: the download's own end header is read, so a re-packed
+        // alt of the same length is asked too, and fails under the right password
+        let (dir, archive, names, hole) = encrypted_lost_from("mhe-repack", 96);
+        let mut s =
+            session_with_password(&dir, &names, &[target(&names[0], archive.len(), hole.clone(), true)], b"Secret1");
+        for (copy, seed) in [(&b"AltB"[..], 0x11u8), (&b"AltC"[..], 0x22)] {
+            let env = lend_as(&mut s, &repacked(&archive, seed, false), copy);
+            assert!(env.messages.iter().any(|m| m.contains("that copy holds other headers")), "{:?}", env.messages);
+            assert!(s.has_lost_seven_zip_end(), "two re-packs do not make the password wrong");
+            assert_eq!(s.target_holes[0], hole, "nothing taken from {copy:?}");
+        }
+        // a later twin is still asked, and its header written
+        let twin = lend_as(&mut s, &archive, b"TwinD");
+        assert!(twin.fetches >= 1, "the twin is asked");
+        assert!(!s.has_lost_seven_zip_end(), "it waits no longer");
+        let on_disk = std::fs::read(dir.join(&names[0])).unwrap();
+        assert_eq!(on_disk, archive, "the twin's packed header written");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_damaged_copy_does_not_stop_a_good_copy_of_the_same_name() {
+        let (dir, archive, names, hole) = encrypted_lost_from("mhe-samename", 96);
+        let mut s =
+            session_with_password(&dir, &names, &[target(&names[0], archive.len(), hole.clone(), true)], b"Secret1");
+        // both copies are called "Movie" (a fleet's copies often share the download's name)
+        let bad = lend_queued(&mut s, &repacked(&archive, 0x33, true), b"Movie", b"Movie.q1.nzb");
+        assert!(bad.messages.iter().any(|m| m.contains("from Movie do not decrypt")), "{:?}", bad.messages);
+        assert!(s.has_lost_seven_zip_end());
+        assert_eq!(s.target_holes[0], hole, "nothing taken from the damaged copy");
+        let good = lend_queued(&mut s, &archive, b"Movie", b"Movie.q2.nzb");
+        assert!(good.fetches >= 1, "the good copy is asked");
+        assert!(!s.has_lost_seven_zip_end(), "it waits no longer");
+        let on_disk = std::fs::read(dir.join(&names[0])).unwrap();
+        assert_eq!(on_disk, archive, "the good copy's packed header written");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_download_s_password_memo_lasts_its_passes_and_goes_with_it() {
+        let (dir, archive, names, hole) = encrypted_lost_from("mhe-memo", 96);
+        let targets = [target(&names[0], archive.len(), hole, true)];
+        let id: i32 = 71_301;
+        let mut s = session_with_password(&dir, &names, &targets, b"Secret2");
+        s.set_header_memo_download(Some(id));
+        assert!(lend_as(&mut s, &archive, b"CopyA").fetches >= 1);
+        drop(s);
+        // the next pass of the download does not ask that copy again
+        let mut s = session_with_password(&dir, &names, &targets, b"Secret2");
+        s.set_header_memo_download(Some(id));
+        assert_eq!(lend_as(&mut s, &archive, b"CopyA").fetches, 0, "not asked on the next pass");
+        drop(s);
+        // gone with the download (or a new password): asked again
+        forget_header_passwords(id);
+        let mut s = session_with_password(&dir, &names, &targets, b"Secret2");
+        s.set_header_memo_download(Some(id));
+        assert!(lend_as(&mut s, &archive, b"CopyA").fetches >= 1, "asked again once forgotten");
+        forget_header_passwords(id);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

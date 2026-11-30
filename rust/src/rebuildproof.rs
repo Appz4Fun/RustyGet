@@ -58,8 +58,8 @@ impl<'a> Par2Slices<'a> {
 
     /// The file offsets of slice `i`.
     fn span(&self, i: u64) -> Range<u64> {
-        let start = i * self.slice_size;
-        start..(start + self.slice_size).min(self.file_len)
+        let start = i.saturating_mul(self.slice_size);
+        start..start.saturating_add(self.slice_size).min(self.file_len)
     }
 
     /// Whether `bytes` are slice `i` as par2 recorded it (zero padded to the slice size).
@@ -70,9 +70,12 @@ impl<'a> Par2Slices<'a> {
         }
         let mut md5 = Md5::new();
         md5.update(bytes);
-        let pad = (self.slice_size - (span.end - span.start)) as usize;
-        if pad > 0 {
-            md5.update(vec![0u8; pad]);
+        let mut pad = self.slice_size - (span.end - span.start);
+        const ZEROS: [u8; 4096] = [0; 4096];
+        while pad > 0 {
+            let chunk = pad.min(ZEROS.len() as u64) as usize;
+            md5.update(&ZEROS[..chunk]);
+            pad -= chunk as u64;
         }
         let digest: [u8; 16] = md5.finalize().into();
         self.slices.get(i as usize).is_some_and(|s| s.md5 == digest)

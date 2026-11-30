@@ -1007,6 +1007,8 @@ pub struct ArticleFetcher {
     stopped: AtomicBool,
     /// Reads past the download speed limit (see [`ArticleFetcher::unthrottled`]).
     unthrottled: AtomicBool,
+    /// Skips the process-wide `known_missing_everywhere` short-circuit (for failed-article recheck).
+    bypass_known_missing: AtomicBool,
     conn_ptr: Mutex<ConnHandle>,
     /// Cancels a fetch in flight through the shared pool ([`Self::stop`]).
     cancel: nntp_rs::CancelHandle,
@@ -1019,9 +1021,14 @@ impl ArticleFetcher {
             wait_counter: Mutex::new(None),
             stopped: AtomicBool::new(false),
             unthrottled: AtomicBool::new(false),
+            bypass_known_missing: AtomicBool::new(false),
             conn_ptr: Mutex::new(ConnHandle::default()),
             cancel: nntp_rs::CancelHandle::new(),
         }
+    }
+
+    pub fn set_bypass_known_missing(&self) {
+        self.bypass_known_missing.store(true, Ordering::Relaxed);
     }
 
     /// A fetcher whose reads skip the download speed limit: for the few
@@ -1119,7 +1126,9 @@ impl ArticleFetcher {
             }
         }
         let mut result = FetchedArticle::default();
-        if known_missing_everywhere(message_id) {
+        if !self.bypass_known_missing.load(Ordering::Relaxed)
+            && known_missing_everywhere(message_id)
+        {
             result.not_found_430 = true;
             return result;
         }
@@ -1406,7 +1415,11 @@ impl ArticleFetcher {
         // for later borrows). OPEN ITEM: a follower signal from nntp-rs.
         // A body already cached is taken from the cache (no flight to follow).
         let cached = shared.pool.cached(&id).is_some();
-        if only_server.is_none() && !cached && known_missing_everywhere(msg_slice) {
+        if only_server.is_none()
+            && !cached
+            && !self.bypass_known_missing.load(Ordering::Relaxed)
+            && known_missing_everywhere(msg_slice)
+        {
             result.not_found_430 = true;
             return result;
         }

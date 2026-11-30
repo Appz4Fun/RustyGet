@@ -4704,16 +4704,16 @@ impl NzbgetRsArticleDownloader {
                 w.content_rejected = crej;
                 wst
             };
+            if w.writing_started && !w.writer.finish(host, status == AD_FINISHED) && status == AD_FINISHED {
+                // its last bytes are not in the file: a local write error, as a failed write
+                w.local_write_error = true;
+                status = AD_FATAL_ERROR;
+            }
             if status != AD_FATAL_ERROR {
                 if let Some(srv) = shared.server(d.server) {
                     let ok = status == AD_FINISHED;
                     self.count_server_article(w, srv.id, i32::from(ok), i32::from(!ok));
                 }
-            }
-            if w.writing_started && !w.writer.finish(host, status == AD_FINISHED) && status == AD_FINISHED {
-                // its last bytes are not in the file: a local write error, as a failed write
-                w.local_write_error = true;
-                status = AD_FATAL_ERROR;
             }
             if status == AD_FINISHED {
                 host.log(

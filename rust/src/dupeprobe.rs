@@ -1223,9 +1223,14 @@ impl NzbgetRsDupeProbe {
     /// confirmed.
     #[cfg(unix)]
     fn confirm_found_bodies(&self) -> (i32, i32) {
+        let existing = self.found.iter().filter(|&&f| f).count() as i32;
+        if !recheck_retries(existing, self.found.len() as i32) {
+            return (0, 0);
+        }
         let fetcher = Arc::new(crate::articlefetcher::ArticleFetcher::new(crate::light_pool::light(
             &crate::articlefetcher::NativeNntpHost,
         )));
+        fetcher.set_bypass_known_missing();
         let done = Arc::new(AtomicBool::new(false));
         let deadline = std::time::Instant::now() + Duration::from_secs(RECHECK_LIMIT_SEC as u64);
         let watcher = {

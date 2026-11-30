@@ -3506,10 +3506,16 @@ fn dead_volume_rebuilt(nzb_id: i32) -> bool {
 /// Forgets what was found of the donors of download `nzb_id` and whether the queue kept it for
 /// them: it left the queue, or came back to it from history to start over.
 pub(crate) fn forget_dead_volume_verdicts(nzb_id: i32) {
+    forget_dead_volume_verdicts_with_cut(nzb_id, true);
+}
+
+fn forget_dead_volume_verdicts_with_cut(nzb_id: i32, forget_cut: bool) {
     crate::restartlend::forget(nzb_id);
     crate::streamrepair::forget_donor_maps(nzb_id);
     crate::streamrepair::forget_header_passwords(nzb_id);
-    crate::frontiercut::forget(nzb_id);
+    if forget_cut {
+        crate::frontiercut::forget(nzb_id);
+    }
     dead_volume_donor_identities().retain(|(id, _), _| *id != nzb_id);
     dead_volume_donors_gone().retain(|(id, _), _| *id != nzb_id);
     dead_volume_donor_confirmations().retain(|(id, _), _| *id != nzb_id);
@@ -4936,8 +4942,12 @@ fn kept_borrows() -> std::sync::MutexGuard<
 /// volumes: the download is done with them (it left post-processing, was deleted, or
 /// direct unpack extracted them).
 pub(crate) fn direct_unpack_forget_holds(nzb_id: i32) {
+    direct_unpack_forget_holds_with_cut(nzb_id, true);
+}
+
+fn direct_unpack_forget_holds_with_cut(nzb_id: i32, forget_cut: bool) {
     note_dead_volume_borrow(nzb_id, false);
-    forget_dead_volume_verdicts(nzb_id);
+    forget_dead_volume_verdicts_with_cut(nzb_id, forget_cut);
     // The donor articles fetched for it go too. Not when post-processing still repairs it
     // (`direct_unpack_forget_holds_keep_borrows`): its repair maps the donor again.
     crate::donorstore::forget(nzb_id);
@@ -6353,11 +6363,13 @@ impl NzbgetRsDirectUnpack {
         }
 
         let mut extracted = false;
+        let mut has_post_info = false;
         let valid_owner = host.with_locked_queue(|dq_ptr| {
             let Some(nzb) = self.find_nzb(host, dq_ptr).filter(|n| n.owned) else {
                 return false;
             };
             let nzb_ptr = nzb.ptr;
+            has_post_info = nzb.has_post_info;
 
             let processed = self.processed.load(Ordering::Acquire);
             let status = if !processed || interrupted {
@@ -6414,11 +6426,15 @@ impl NzbgetRsDirectUnpack {
             // splice mark so health/failover checks and prepost do not treat it as spliced.
             let _ = take_direct_unpack_spliced(self.nzb_id);
         }
-        if extracted || self.deleted.load(Ordering::Acquire) {
-            // Direct unpack read the borrowed dead volumes, or the download was deleted:
-            // nothing else needs them. (A stop for a failure or a hold leaves them: the
-            // download goes on to post-processing, or downloads again when released.)
+        let deleted = self.deleted.load(Ordering::Acquire);
+        if deleted || (extracted && has_post_info) {
+            // The download was deleted or already left downloading for post-processing: forget
+            // everything including any active frontier cut.
             direct_unpack_forget_holds(self.nzb_id);
+        } else if extracted {
+            // Direct unpack succeeded while cut volumes may still be draining from DownloadQueue:
+            // keep the frontier cut active until `nzb_completed` or `nzb_deleted` forgets it.
+            direct_unpack_forget_holds_with_cut(self.nzb_id, false);
         } else {
             // Post-processing repairs and unpacks the download: its borrowed dead volumes
             // are written as real volumes then, never fetched again.
@@ -7922,6 +7938,22 @@ mod dead_volume_case_tests {
         assert!(!direct_unpack_splice_in_progress_or_placed(id));
 
         direct_unpack_holds().remove(&id);
+    }
+
+    #[test]
+    fn direct_unpack_forget_holds_with_cut_preserves_splice_cut_until_completion() {
+        let id = 0x7ffe_1234;
+        crate::frontiercut::forget(id);
+        assert!(crate::frontiercut::cut_for_splice(id, [11, 12]));
+        assert!(crate::frontiercut::is_splice_cut(id));
+
+        direct_unpack_hold(id, b"/dl/Set.part05.rar");
+        direct_unpack_forget_holds_with_cut(id, false);
+        assert!(crate::frontiercut::is_splice_cut(id));
+        assert!(crate::frontiercut::cuts_file(id, 11));
+
+        direct_unpack_forget_holds(id);
+        assert!(!crate::frontiercut::is_cut(id));
     }
 }
 

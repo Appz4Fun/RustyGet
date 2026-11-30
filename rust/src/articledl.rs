@@ -5231,7 +5231,7 @@ impl NzbgetRsArticleDownloader {
                 }
                 if want_server == 0
                     && !has_desired_server
-                    && crate::articlefetcher::known_missing_everywhere(&w.message_id)
+                    && crate::articlefetcher::known_missing_everywhere(cstr::until_nul(&art.message_id))
                 {
                     host.log(
                         MK_DETAIL,

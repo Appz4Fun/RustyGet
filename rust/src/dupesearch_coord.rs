@@ -7490,6 +7490,11 @@ pub unsafe fn fleet_append(
     const MAX_PARALLEL: i32 = 16;
     const FLEET_SAMPLE_MAX: i32 = 200;
     const FINISH_RESERVE_MS: i64 = 2000;
+    // A client's fleet waits for its key until this close to its deadline: a call that
+    // finds every member queued already (a resend) answers from memory, with no fetch,
+    // check or add, so it need not give up at FINISH_RESERVE_MS while the call holding
+    // the key waits for its queue saves on a busy disk.
+    const KEY_WAIT_RESERVE_MS: i64 = 500;
     const MAX_TIMEOUT_SEC: i32 = 120;
 
     let mut timeout_sec = fleet_clamp_timeout_sec(timeout_sec_in, MAX_TIMEOUT_SEC);
@@ -7551,14 +7556,17 @@ pub unsafe fn fleet_append(
     // (DupeProbing), lets the lock go while it probes them in the background,
     // and takes it again to write what it found. A client's fleet adds its
     // copies only after the probe, so it keeps the lock throughout.
-    let key_wait_ms = (deadline_ms - donor_now_ms() - FINISH_RESERVE_MS).max(0);
+    let wait_reserve_ms = if grouped { FINISH_RESERVE_MS } else { KEY_WAIT_RESERVE_MS };
+    let key_wait_ms = (deadline_ms - donor_now_ms() - wait_reserve_ms).max(0);
     let Some(key_guard) = key_lock.try_lock_for(key_wait_ms) else {
         return emit_fleet_result(out, 0, false, b"KEY_BUSY", &[]);
     };
     // A client's fleet that got its key inside the add reserve (woken late) has no
-    // time left to fetch, check or add a copy: it answers as a key wait that ran out,
-    // and the client sends it again.
-    if !grouped && donor_now_ms() + FINISH_RESERVE_MS > deadline_ms {
+    // time left to fetch, check or add a copy: unless every member is queued already
+    // (answered from memory below), it answers as a key wait that ran out, and the
+    // client sends it again.
+    let late = !grouped && donor_now_ms() + FINISH_RESERVE_MS > deadline_ms;
+    if late && members.iter().any(|m| !m.url.is_empty()) {
         drop(key_guard);
         return emit_fleet_result(out, 0, false, b"KEY_BUSY", &[]);
     }
@@ -7787,6 +7795,15 @@ pub unsafe fn fleet_append(
     }
     // a queued copy a member is the same posting as is probed as that member
     earlier.retain(|(id, _)| !candidates.iter().any(|c| c.existing_id == *id));
+    // woken late (see above): only a resend of copies queued already is answered
+    if late
+        && candidates
+            .iter()
+            .any(|c| c.error.is_empty() && c.same_as < 0 && c.existing_id == 0)
+    {
+        drop(key_guard.take());
+        return emit_fleet_result(out, 0, false, b"KEY_BUSY", &[]);
+    }
     // only copies queued or parked as backups, and not dead, are partners;
     // the kind each one has stored is kept unless the probe knows better
     let earlier_stored = fleet_queued_kinds(
@@ -7938,8 +7955,9 @@ pub unsafe fn fleet_append(
     let mut earlier_probed: Vec<(crate::twin::Listed, crate::donorkind::Packing)> = Vec::new();
     // F2b: the par2 identity salvaged from the volumes of a copy whose index is lost
     let mut salvaged: Vec<Option<crate::twinfields::Salvaged>> = vec![None; candidates.len()];
-    // a grouped fleet probes its kinds beside its health checks, below (B1)
-    if !grouped {
+    // a grouped fleet probes its kinds beside its health checks, below (B1); a
+    // resend woken late has no time for it (its copies keep the kinds stored)
+    if !grouped && !late {
         let usable: Vec<usize> = (0..candidates.len())
             .filter(|&i| {
                 let c = &candidates[i];
@@ -7993,7 +8011,7 @@ pub unsafe fn fleet_append(
         let usable: Vec<usize> = (0..candidates.len())
             .filter(|&i| {
                 let c = &candidates[i];
-                !grouped && c.error.is_empty() && c.same_as < 0
+                !grouped && !late && c.error.is_empty() && c.same_as < 0
             })
             .collect();
         // A backup sent on its own after the fleet's first submission is opened

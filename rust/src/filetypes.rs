@@ -399,7 +399,7 @@ pub fn sniff_extension(h: &[u8]) -> &'static CStr {
     if at(h, 0, b"Rar!\x1a\x07") {
         return c".rar";
     }
-    if at(h, 0, &[b'7', b'z', 0xbc, 0xaf, 0x27, 0x1c]) {
+    if at(h, 0, &zipfast::sevenzip::header::SIGNATURE) {
         return c".7z";
     }
     if at(h, 0, &[0x1f, 0x8b, 0x08]) {

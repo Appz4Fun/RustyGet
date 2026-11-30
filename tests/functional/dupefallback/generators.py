@@ -343,10 +343,11 @@ def seven_zip_copy(files):
     header += b'\x11' + _7z_number(len(names)) + names
     header += b'\x00\x00'
     data_size = sum(len(data) for _, data in files)
+    # the start header's and the header's CRCs, as 7-Zip writes them (the files' are left out)
+    import zlib
+    start = struct.pack('<QQI', data_size, len(header), zlib.crc32(bytes(header)) & 0xffffffff)
     out = bytearray(b'7z\xbc\xaf\x27\x1c\x00\x04')
-    out += struct.pack('<I', 0)
-    out += struct.pack('<QQ', data_size, len(header))
-    out += struct.pack('<I', 0)
+    out += struct.pack('<I', zlib.crc32(start) & 0xffffffff) + start
     for _, data in files:
         out += data
     out += header

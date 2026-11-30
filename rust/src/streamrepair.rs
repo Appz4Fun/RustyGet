@@ -1191,6 +1191,12 @@ where
     Ok((inner_name, prim.uncomp_size as i64, runs))
 }
 
+// OPEN ITEM: needs zipfast support for handing back a 7z catalogue (the decoded next header's
+// folders with their coders, coder properties, 7zAES parameters, pack positions and CRCs).
+// zipfast reads and checks the start and end headers now (`seven_zip_inspect`, the end-header
+// borrow), but `verify_next_header` returns only counts, so the content map still walks the
+// catalogue itself with this reader, `parse_seven_zip_streams_info` and its own decode of an
+// encoded (LZMA, 7zAES) header.
 struct SevenZipReader<'a> {
     buf: &'a [u8],
     pos: usize,
@@ -1869,25 +1875,24 @@ where
         true
     };
 
-    const SIGNATURE: &[u8; 6] = &[b'7', b'z', 0xbc, 0xaf, 0x27, 0x1c];
-    let mut sig_hdr = [0u8; 32];
-    if total_size < 32 || !logical_read(0, &mut sig_hdr) || &sig_hdr[0..6] != SIGNATURE {
+    // The start header, read and checked (signature, version, StartHeaderCRC) by zipfast.
+    use zipfast::sevenzip::header::{HeaderError, StartHeader, START_HEADER_LEN};
+    let mut sig_hdr = [0u8; START_HEADER_LEN];
+    if total_size < START_HEADER_LEN as i64 || !logical_read(0, &mut sig_hdr) {
         return Err("not a 7z archive");
     }
-    let next_header_offset = get_le64(&sig_hdr[12..20]);
-    let next_header_size = get_le64(&sig_hdr[20..28]);
-    if next_header_size == 0
-        || next_header_size > 16 * 1024 * 1024
-        || 32u64
-            .saturating_add(next_header_offset)
-            .saturating_add(next_header_size)
-            > (total_size as u64)
-    {
-        return Err("implausible 7z header");
-    }
+    let start = match StartHeader::parse(&sig_hdr) {
+        Ok(start) => start,
+        Err(HeaderError::NotSevenZip | HeaderError::Truncated { .. }) => return Err("not a 7z archive"),
+        Err(_) => return Err("implausible 7z header"),
+    };
+    let next_header = match start.next_header_within(total_size as u64, 16 * 1024 * 1024) {
+        Ok(range) if !start.is_empty() => range,
+        _ => return Err("implausible 7z header"),
+    };
 
-    let mut header_bytes = vec![0u8; next_header_size as usize];
-    if !logical_read(32 + (next_header_offset as i64), &mut header_bytes) {
+    let mut header_bytes = vec![0u8; start.next_header_size as usize];
+    if !logical_read(next_header.start as i64, &mut header_bytes) {
         return Err("archive header unreadable");
     }
 
@@ -11226,6 +11231,9 @@ pub struct CrossPackRepairSession {
     /// See [`Self::set_live_decompress`].
     live_decompress: bool,
     tls_enabled: bool,
+    /// The download's archive password (from its NZB), when it has one: a 7-Zip's encrypted
+    /// (`-mhe`) headers borrowed from another copy are proven with it.
+    target_password: Option<Vec<u8>>,
     /// Dead volumes whose inner bytes are borrowed into scratch files (see `deadvolume`).
     dead_fills: Vec<DeadFill>,
     dead_nzb_id: i32,
@@ -11555,6 +11563,7 @@ impl CrossPackRepairSession {
             decompress_tried: std::collections::BTreeSet::new(),
             live_decompress: false,
             tls_enabled,
+            target_password: pw.map(<[u8]>::to_vec),
             dead_fills,
             dead_nzb_id: dead_context.nzb_id.unwrap_or(0),
             materialize_dead: dead_context.materialize,
@@ -11950,10 +11959,12 @@ impl CrossPackRepairSession {
                     .collect()
             };
             let first_name = self.set_members[members[0] as usize].name.clone();
+            let password = self.target_password.clone();
             let (outcome, written) = self.borrow_seven_zip_end(
                 total,
                 &pieces_of,
                 false,
+                password.as_deref(),
                 &first_name,
                 donor_members,
                 donor_sets,
@@ -11975,14 +11986,21 @@ impl CrossPackRepairSession {
                 members.iter().map(|&m| self.set_members[m as usize].clone()).collect();
             let disk = DiskSourceSet::with_callbacks(&self.dest_dir, &sub_members, None, None);
             let holed = HoledSourceSet::new(&disk, &holes);
+            // (mapped with the download's password, as when the session started: a stored 7zAES
+            // archive maps as its cipher runs)
+            let pw = self.target_password.clone();
             let plain = |r: &RepairSetData| {
                 r.map.as_ref().is_none_or(|m| {
-                    m.plain_layers.is_empty() && m.run_layers.is_empty() && m.run_cryptos().is_empty()
+                    m.plain_layers.is_empty()
+                        && m.run_layers.is_empty()
+                        && (pw.is_some() || m.run_cryptos().is_empty())
                 })
             };
             let mut main = None;
             let mut extra = Vec::new();
-            for mut r in ContentMapper::build_repair_sets_with_tls(&sub_members, &holes, &holed, None, self.tls_enabled) {
+            for mut r in
+                ContentMapper::build_repair_sets_with_tls(&sub_members, &holes, &holed, pw.as_deref(), self.tls_enabled)
+            {
                 if !plain(&r) {
                     continue;
                 }
@@ -12015,10 +12033,13 @@ impl CrossPackRepairSession {
         for wait in std::mem::take(&mut self.nested_waits) {
             self.header_awaits_arrival = false;
             let pieces_of = |offset: i64, size: i64| wait.outer.map_from_inner(NzbgetRsByteRange { offset, size });
+            // (a stored archive in dead volumes maps only plain: its encrypted headers are not
+            // borrowed)
             let (outcome, written) = self.borrow_seven_zip_end(
                 wait.inner_size,
                 &pieces_of,
                 wait.arriving,
+                None,
                 &wait.first_volume,
                 donor_members,
                 donor_sets,
@@ -12125,6 +12146,7 @@ impl CrossPackRepairSession {
         total: i64,
         pieces_of: &dyn Fn(i64, i64) -> Vec<NzbgetRsMemberRange>,
         arriving: bool,
+        password: Option<&[u8]>,
         first_name: &[u8],
         donor_members: &[SetMember],
         donor_sets: &[MemberSet],
@@ -12166,25 +12188,28 @@ impl CrossPackRepairSession {
                 at += len;
             }
         };
-        let mut start = [0u8; 32];
-        let mut have = [false; 32];
+        use zipfast::sevenzip::header::{
+            verify_next_header, verify_next_header_with_password, CatalogueError, HeaderError, NextHeaderKind,
+            StartHeader, START_HEADER_LEN,
+        };
+        // zipfast takes the password as text: a password that is not UTF-8 proves no encrypted
+        // header here
+        let password = password.filter(|p| !p.is_empty()).and_then(|p| std::str::from_utf8(p).ok());
+        let mut start = [0u8; START_HEADER_LEN];
+        let mut have = [false; START_HEADER_LEN];
         read_own(&mut self.target_files, 0, &mut start, &mut have);
-        const SIGNATURE: &[u8; 6] = &[b'7', b'z', 0xbc, 0xaf, 0x27, 0x1c];
-        if have.iter().any(|h| !h)
-            || &start[..6] != SIGNATURE
-            || crc32fast::hash(&start[12..32]) != get_le32(&start[8..12])
-        {
-            return (EndBorrow::GiveUp("its start header is not readable"), 0);
-        }
-        let next_offset = get_le64(&start[12..20]) as i64;
-        let next_size = get_le64(&start[20..28]) as i64;
-        let next_crc = get_le32(&start[28..32]);
-        let end_at = 32i64.saturating_add(next_offset);
+        // signature, version and StartHeaderCRC, checked by zipfast
+        let start = match StartHeader::parse(&start) {
+            Ok(start) if have.iter().all(|&h| h) => start,
+            _ => return (EndBorrow::GiveUp("its start header is not readable"), 0),
+        };
         // the end header closes the archive
-        if next_offset < 0 || next_size <= 0 || next_size > MAX_BORROW || end_at.saturating_add(next_size) != total {
-            return (EndBorrow::GiveUp("its start header does not point to an end header closing it"), 0);
-        }
-        let mut end = vec![0u8; next_size as usize];
+        let end_range = match start.next_header_within(total.max(0) as u64, MAX_BORROW as u64) {
+            Ok(range) if !start.is_empty() && range.end == total as u64 => range,
+            _ => return (EndBorrow::GiveUp("its start header does not point to an end header closing it"), 0),
+        };
+        let end_at = end_range.start as i64;
+        let mut end = vec![0u8; start.next_header_size as usize];
         let mut end_have = vec![false; end.len()];
         read_own(&mut self.target_files, end_at, &mut end, &mut end_have);
         // Whether every byte `have` lacks of the archive at `offset` lies in a volume this
@@ -12221,39 +12246,42 @@ impl CrossPackRepairSession {
             }
             return (EndBorrow::GiveUp(UNWRITABLE_HEADER), 0);
         }
-        // The packed header an encoded end header points to: its streams, coder, place and
-        // length. `None` for a structure not read here.
-        let packed_header = |got: &[u8]| {
-            let mut reader = SevenZipReader::new(got.get(1..)?);
-            let mut streams = SevenZipStreams::default();
-            if !parse_seven_zip_streams_info(&mut reader, &mut streams)
-                || streams.pack_sizes.len() != 1
-                || streams.folder_coder.len() != 1
-                || streams.folder_has_aes.first() == Some(&true)
-            {
-                return None;
+        // The packed header an end header that passed zipfast's length and CRC check points to:
+        // `Ok(None)` for a plain end header, else its place, its length, whether the end header
+        // keeps the CRC32 of the decoded header and whether it is encrypted. `Err` for a
+        // structure not read here (an encrypted packed header without the download's password,
+        // one over `MAX_BORROW`).
+        let packed_header = |kind: NextHeaderKind| -> Result<Option<(i64, i64, bool, bool)>, &'static str> {
+            match kind {
+                NextHeaderKind::Plain => Ok(None),
+                NextHeaderKind::Encoded(e) => {
+                    // zipfast keeps it between the start header and the end header
+                    let len = e.packed.end - e.packed.start;
+                    if (e.encrypted && password.is_none()) || len == 0 || len > MAX_BORROW as u64 {
+                        return Err(HEADER_NOT_READ);
+                    }
+                    Ok(Some((e.packed.start as i64, len as i64, e.unpacked_crc.is_some(), e.encrypted)))
+                }
+                _ => Err(HEADER_NOT_READ),
             }
-            let coder = streams.folder_coder[0];
-            let packed_at = 32i64.saturating_add(streams.pack_pos as i64);
-            let packed_len = streams.pack_sizes[0] as i64;
-            if (coder != SZ_CODER_COPY && coder != SZ_CODER_LZMA)
-                || streams.pack_pos > i64::MAX as u64
-                || packed_len <= 0
-                || packed_len > MAX_BORROW
-                || packed_at.saturating_add(packed_len) > end_at
-            {
-                return None;
-            }
-            Some((streams, coder, packed_at, packed_len))
         };
         // Nothing of the headers lost (the archive does not map for another reason): no
         // duplicate is asked.
         if end_have.iter().all(|&h| h) {
-            if end.first() != Some(&0x17) {
-                return (EndBorrow::GiveUp(NO_HEADER_LOST), 0);
-            }
-            let Some((_, _, packed_at, packed_len)) = packed_header(&end) else {
-                return (EndBorrow::GiveUp(HEADER_NOT_READ), 0);
+            let kind = match start.check_next_header(&end) {
+                Ok(kind) => kind,
+                // damaged or of another kind, but not lost
+                Err(
+                    HeaderError::NextHeaderCrc { .. }
+                    | HeaderError::NextHeaderLength { .. }
+                    | HeaderError::UnknownNextHeader { .. },
+                ) => return (EndBorrow::GiveUp(NO_HEADER_LOST), 0),
+                Err(_) => return (EndBorrow::GiveUp(HEADER_NOT_READ), 0),
+            };
+            let (packed_at, packed_len) = match packed_header(kind) {
+                Ok(None) => return (EndBorrow::GiveUp(NO_HEADER_LOST), 0),
+                Ok(Some((at, len, _, _))) => (at, len),
+                Err(why) => return (EndBorrow::GiveUp(why), 0),
             };
             let mut packed = vec![0u8; packed_len as usize];
             let mut packed_have = vec![false; packed.len()];
@@ -12359,16 +12387,28 @@ impl CrossPackRepairSession {
         let mut give_up: Option<&'static str> = None;
         for offer in 0..direct.len() + offers.len() {
             let mut got = end.clone();
-            if !fill(offer, end_at, &mut got, &end_have) || crc32fast::hash(&got) != next_crc {
+            if !fill(offer, end_at, &mut got, &end_have) {
                 continue;
             }
-            let mut found = vec![(end_at, got.clone(), end_have.clone())];
-            if got.first() == Some(&0x17) {
-                // An encoded header: the header itself lies packed in front of it.
-                let Some((streams, coder, packed_at, packed_len)) = packed_header(&got) else {
+            // proven by the NextHeaderCRC the start header keeps (zipfast)
+            let kind = match start.check_next_header(&got) {
+                Ok(kind) => kind,
+                Err(HeaderError::NextHeaderCrc { .. } | HeaderError::NextHeaderLength { .. }) => continue,
+                Err(_) => {
                     give_up = Some(HEADER_NOT_READ);
                     break;
-                };
+                }
+            };
+            let mut found = vec![(end_at, got.clone(), end_have.clone())];
+            let packed = match packed_header(kind) {
+                Ok(packed) => packed,
+                Err(why) => {
+                    give_up = Some(why);
+                    break;
+                }
+            };
+            if let Some((packed_at, packed_len, has_crc, encrypted)) = packed {
+                // An encoded header: the header itself lies packed in front of it.
                 let mut packed = vec![0u8; packed_len as usize];
                 let mut packed_have = vec![false; packed.len()];
                 read_own(&mut self.target_files, packed_at, &mut packed, &mut packed_have);
@@ -12378,27 +12418,41 @@ impl CrossPackRepairSession {
                 }
                 if packed_have.iter().any(|h| !h) {
                     // proven only by the CRC32 the end header keeps of the header
-                    let Some(crc) = streams.folder_crcs.first().copied().flatten() else {
+                    if !has_crc {
                         give_up = Some(HEADER_NOT_READ);
                         break;
-                    };
+                    }
                     if !fill(offer, packed_at, &mut packed, &packed_have) {
                         continue;
                     }
-                    let plain = if coder == SZ_CODER_COPY {
-                        Some(packed.clone())
-                    } else {
-                        let props = streams.folder_props.first().cloned().unwrap_or_default();
-                        let unpack = streams.folder_unpack_sizes.first().copied().unwrap_or(0);
-                        props
-                            .first()
-                            .and_then(|&b| crate::archive_native::lzma::Props::from_byte(b))
-                            .filter(|_| props.len() == 5 && unpack > 0 && unpack <= 64 * 1024 * 1024)
-                            .map(|p| crate::archive_native::lzma::lzma(&packed, p, Some(unpack), unpack as usize).0)
-                            .filter(|plain| plain.len() as u64 == unpack)
+                    // zipfast decrypts it with the download's password when it is encrypted,
+                    // decodes it (64 MiB at most), checks that CRC32 and parses the catalogue.
+                    // Only a header it verifies whole is written.
+                    let limits = zipfast::progressive::ProgressiveLimits::default();
+                    let verified = match password.filter(|_| encrypted) {
+                        Some(pw) => verify_next_header_with_password(&start, &got, Some(&packed), limits, pw),
+                        None => verify_next_header(&start, &got, Some(&packed), limits),
                     };
-                    if plain.is_none_or(|plain| crc32fast::hash(&plain) != crc) {
-                        continue;
+                    match verified {
+                        Ok(_) => {}
+                        // What the end header (proven by its CRC32) states can never be decoded
+                        // here, from any copy: a coder or a coder graph zipfast does not decode,
+                        // a decoded size over the limits.
+                        Err(
+                            HeaderError::DecodedHeaderTooLarge { .. }
+                            | HeaderError::EncryptedHeader
+                            | HeaderError::MissingDecodedCrc
+                            | HeaderError::Catalogue(CatalogueError::Unsupported(_) | CatalogueError::Limit { .. }),
+                        ) => {
+                            give_up = Some(HEADER_NOT_READ);
+                            break;
+                        }
+                        // OPEN ITEM: needs zipfast to report a failure before the decoded
+                        // header's CRC32 is checked apart from one after it (zipfast#357,
+                        // https://github.com/Appz4Fun/zipfast/issues/357): a malformed
+                        // catalogue may be this copy's bad bytes or the archive's own, so the
+                        // next copy is asked. Nothing unproven is written either way.
+                        Err(_) => continue,
                     }
                     found.push((packed_at, packed, packed_have));
                 }
@@ -18264,12 +18318,16 @@ mod tests {
         wrap_7z_header(&header, &data)
     }
 
+    /// The start header (StartHeaderCRC and NextHeaderCRC set, as 7-Zip writes them), `data`,
+    /// then the next header `header`.
     fn wrap_7z_header(header: &[u8], data: &[u8]) -> Vec<u8> {
         let mut out = vec![b'7', b'z', 0xbc, 0xaf, 0x27, 0x1c, 0, 4];
-        cm_put_le32(&mut out, 0);
-        out.extend_from_slice(&(data.len() as u64).to_le_bytes());
-        out.extend_from_slice(&(header.len() as u64).to_le_bytes());
-        cm_put_le32(&mut out, 0);
+        let mut start = Vec::with_capacity(20);
+        start.extend_from_slice(&(data.len() as u64).to_le_bytes());
+        start.extend_from_slice(&(header.len() as u64).to_le_bytes());
+        cm_put_le32(&mut start, crc32fast::hash(header));
+        cm_put_le32(&mut out, crc32fast::hash(&start));
+        out.extend_from_slice(&start);
         out.extend_from_slice(data);
         out.extend_from_slice(header);
         out
@@ -25241,7 +25299,7 @@ mod seven_zip_end_give_up_tests {
     }
 
     /// `data` followed by an encoded end header (0x17) whose packed header comes in two
-    /// streams: a structure the borrow does not read.
+    /// streams, the folder reading the first.
     fn seven_zip_two_stream_header(data: &[u8]) -> Vec<u8> {
         let mut h = vec![0x17, 0x06];
         number(&mut h, 0);
@@ -25256,14 +25314,19 @@ mod seven_zip_end_give_up_tests {
         h.extend_from_slice(&[0x01, 0x00, 0x0c]);
         number(&mut h, 32);
         h.extend_from_slice(&[0x00, 0x00]);
+        seven_zip_with_end_header(data, &h)
+    }
+
+    /// `data` followed by the end header `h`, the start header's checksums set.
+    fn seven_zip_with_end_header(data: &[u8], h: &[u8]) -> Vec<u8> {
         let mut out = vec![b'7', b'z', 0xbc, 0xaf, 0x27, 0x1c, 0, 4, 0, 0, 0, 0];
         out.extend_from_slice(&(data.len() as u64).to_le_bytes());
         out.extend_from_slice(&(h.len() as u64).to_le_bytes());
-        out.extend_from_slice(&crc32fast::hash(&h).to_le_bytes());
+        out.extend_from_slice(&crc32fast::hash(h).to_le_bytes());
         let start_crc = crc32fast::hash(&out[12..32]);
         out[8..12].copy_from_slice(&start_crc.to_le_bytes());
         out.extend_from_slice(data);
-        out.extend_from_slice(&h);
+        out.extend_from_slice(h);
         out
     }
 
@@ -25271,6 +25334,12 @@ mod seven_zip_end_give_up_tests {
     /// encoded end header (0x17) pointing to it with its CRC32. Returns the archive and where
     /// the packed header lies.
     fn seven_zip_encoded_header(data: &[u8]) -> (Vec<u8>, usize, usize) {
+        seven_zip_encoded_header_coded(data, 0x00)
+    }
+
+    /// [`seven_zip_encoded_header`] with the packed header's coder id `coder` (one byte; 0x00
+    /// is the copy coder).
+    fn seven_zip_encoded_header_coded(data: &[u8], coder: u8) -> (Vec<u8>, usize, usize) {
         let plain = seven_zip("movie.mkv", data);
         let packed = plain[32 + data.len()..].to_vec();
         let mut e = vec![0x17, 0x06];
@@ -25282,7 +25351,7 @@ mod seven_zip_end_give_up_tests {
         number(&mut e, 1);
         e.push(0x00);
         number(&mut e, 1);
-        e.extend_from_slice(&[0x01, 0x00, 0x0c]);
+        e.extend_from_slice(&[0x01, coder, 0x0c]);
         number(&mut e, packed.len() as u64);
         e.extend_from_slice(&[0x0a, 0x01]);
         e.extend_from_slice(&crc32fast::hash(&packed).to_le_bytes());
@@ -25319,7 +25388,9 @@ mod seven_zip_end_give_up_tests {
     #[test]
     fn an_end_header_of_a_structure_not_read_is_given_up_after_one_copy() {
         let dir = temp_dir("structure");
-        let archive = seven_zip_two_stream_header(&movie());
+        // an encoded end header cut short in its pack sizes (its CRC32 set): zipfast reads it
+        // as malformed
+        let archive = seven_zip_with_end_header(&movie(), &[0x17, 0x06, 0x00, 0x02, 0x09, 0x10]);
         let last = archive.len() / VOL;
         let tail = archive.len() % VOL;
         let vols = write_split(&dir, &archive, &[(last, tail - 32, 32)]);
@@ -25334,6 +25405,30 @@ mod seven_zip_end_give_up_tests {
         assert_eq!(lend(&mut s, &archive).fetches, 0, "a second copy is not read");
         let on_disk = std::fs::read(dir.join(&names[last])).unwrap();
         assert!(on_disk[tail - 32..].iter().all(|&b| b == 0), "nothing written");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_end_header_proven_by_its_crc_is_written_back_though_its_set_does_not_map() {
+        let dir = temp_dir("twostream");
+        // zipfast reads this encoded header's layout (one folder on the first of two streams);
+        // the content map does not
+        let archive = seven_zip_two_stream_header(&movie());
+        let last = archive.len() / VOL;
+        let tail = archive.len() % VOL;
+        let vols = write_split(&dir, &archive, &[(last, tail - 32, 32)]);
+        let names: Vec<String> = vols.iter().map(|v| v.0.clone()).collect();
+        let hole = vec![NzbgetRsByteRange { offset: (tail - 32) as i64, size: 32 }];
+        let mut s = session(&dir, &names, &[target(&names[last], tail, hole, true)]);
+        let _ = lend(&mut s, &archive);
+        assert!(!s.has_lost_seven_zip_end());
+        assert!(s.repair_sets.iter().any(|r| r.skip_reason == SEVEN_ZIP_END_NOT_LENT));
+        assert_eq!(lend(&mut s, &archive).fetches, 0, "a second copy is not read");
+        let on_disk = std::fs::read(dir.join(&names[last])).unwrap();
+        // the end header (19 bytes) is written; the movie's bytes in the hole are not headers
+        let end_len = 19;
+        assert_eq!(&on_disk[tail - end_len..], &archive[archive.len() - end_len..], "the archive's own end header");
+        assert!(on_disk[tail - 32..tail - end_len].iter().all(|&b| b == 0), "no data bytes written");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -25520,6 +25615,136 @@ mod seven_zip_end_give_up_tests {
             .find(|r| r.skip_reason == DEAD_VOLUME_SET)
             .expect("the set maps to the video");
         assert_eq!(set.map.as_ref().map(|m| m.inner_name_bytes().to_vec()), Some(b"movie.mkv".to_vec()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// What `seven_zip_inspect` says of `archive` read whole from memory.
+    fn inspect(archive: &[u8]) -> Result<SevenZipInspect, &'static str> {
+        seven_zip_inspect(
+            &[0],
+            &[archive.len() as i64],
+            |_, offset, buf: &mut [u8]| {
+                let from = offset as usize;
+                archive.get(from..from + buf.len()).map(|b| buf.copy_from_slice(b)).is_some()
+            },
+            false,
+            None,
+            &mut LayerPick::default(),
+        )
+    }
+
+    /// `archive` with its start header's fields from `edit` and StartHeaderCRC set again.
+    fn resealed(archive: &[u8], edit: impl FnOnce(&mut [u8])) -> Vec<u8> {
+        let mut out = archive.to_vec();
+        edit(&mut out);
+        let crc = crc32fast::hash(&out[12..32]);
+        out[8..12].copy_from_slice(&crc.to_le_bytes());
+        out
+    }
+
+    #[test]
+    fn the_start_header_is_read_and_checked_by_zipfast() {
+        let archive = seven_zip("movie.mkv", &movie());
+        assert!(matches!(inspect(&archive), Ok(SevenZipInspect::CopyRuns(..))), "a whole archive maps");
+        // not 7z, or shorter than a start header
+        assert_eq!(inspect(&archive[..31]).err(), Some("not a 7z archive"));
+        let mut foreign = archive.clone();
+        foreign[1] = b'Z';
+        assert_eq!(inspect(&foreign).err(), Some("not a 7z archive"));
+        // a damaged StartHeaderCRC, or a damaged field it covers
+        for at in [8, 12, 28] {
+            let mut bad = archive.clone();
+            bad[at] ^= 1;
+            assert_eq!(inspect(&bad).err(), Some("implausible 7z header"), "byte {at}");
+        }
+        // a major version zipfast does not read
+        let mut v1 = archive.clone();
+        v1[6] = 1;
+        assert_eq!(inspect(&v1).err(), Some("implausible 7z header"));
+        // no end header, one past the archive's end, one over 16 MiB, an offset overflowing
+        let len = archive.len() as u64;
+        for (offset, size) in [(0u64, 0u64), (len - 32, 64), (0, 17 << 20), (u64::MAX - 8, 16)] {
+            let r = resealed(&archive, |h| {
+                h[12..20].copy_from_slice(&offset.to_le_bytes());
+                h[20..28].copy_from_slice(&size.to_le_bytes());
+            });
+            assert_eq!(inspect(&r).err(), Some("implausible 7z header"), "offset {offset} size {size}");
+        }
+        // a start header pointing into a part not on disk
+        let short = &archive[..archive.len() - 1];
+        assert_eq!(inspect(short).err(), Some("implausible 7z header"));
+    }
+
+    #[test]
+    fn a_lost_encoded_end_header_and_its_packed_header_are_borrowed_once_zipfast_proves_them() {
+        let dir = temp_dir("encoded");
+        let (archive, packed_at, _) = seven_zip_encoded_header(&movie());
+        let last = archive.len() / VOL;
+        let tail = archive.len() % VOL;
+        assert_eq!(packed_at / VOL, last, "the packed header lies in the last volume");
+        let at = packed_at % VOL;
+        // the packed header and the end header both lost
+        let vols = write_split(&dir, &archive, &[(last, at, tail - at)]);
+        let names: Vec<String> = vols.iter().map(|v| v.0.clone()).collect();
+        let hole = vec![NzbgetRsByteRange { offset: at as i64, size: (tail - at) as i64 }];
+        let mut s = session(&dir, &names, &[target(&names[last], tail, hole, true)]);
+        let env = lend(&mut s, &archive);
+        assert!(env.fetches >= 1, "the copy is read");
+        assert!(!s.has_lost_seven_zip_end(), "it waits no longer");
+        let on_disk = std::fs::read(dir.join(&names[last])).unwrap();
+        assert_eq!(&on_disk[at..], &archive[last * VOL + at..], "both headers written back");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_copy_whose_packed_header_fails_its_crc_writes_nothing() {
+        let dir = temp_dir("badpacked");
+        let (archive, packed_at, packed_len) = seven_zip_encoded_header(&movie());
+        let last = archive.len() / VOL;
+        let tail = archive.len() % VOL;
+        let at = packed_at % VOL;
+        let vols = write_split(&dir, &archive, &[(last, at, tail - at)]);
+        let names: Vec<String> = vols.iter().map(|v| v.0.clone()).collect();
+        let hole = vec![NzbgetRsByteRange { offset: at as i64, size: (tail - at) as i64 }];
+        let mut s = session(&dir, &names, &[target(&names[last], tail, hole, true)]);
+        // the copy's end header is the archive's own (its NextHeaderCRC passes); a byte of its
+        // packed header is damaged, so the decoded header's CRC32 fails
+        let mut damaged = archive.clone();
+        damaged[packed_at + packed_len / 2] ^= 0x40;
+        let env = lend(&mut s, &damaged);
+        assert!(env.fetches >= 1, "the copy is read");
+        assert!(s.has_lost_seven_zip_end(), "another copy may still give the headers back");
+        let on_disk = std::fs::read(dir.join(&names[last])).unwrap();
+        assert!(on_disk[at..].iter().all(|&b| b == 0), "nothing written");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_packed_header_of_a_coder_zipfast_does_not_decode_takes_nothing_from_a_copy() {
+        let dir = temp_dir("coder");
+        // the packed header's coder (0x7f) is none zipfast decodes; the end header is the
+        // archive's own (its NextHeaderCRC passes), but the copy's packed header is garbage
+        let (archive, packed_at, packed_len) = seven_zip_encoded_header_coded(&movie(), 0x7f);
+        let last = archive.len() / VOL;
+        let tail = archive.len() % VOL;
+        assert_eq!(packed_at / VOL, last, "the packed header lies in the last volume");
+        let at = packed_at % VOL;
+        let vols = write_split(&dir, &archive, &[(last, at, tail - at)]);
+        let names: Vec<String> = vols.iter().map(|v| v.0.clone()).collect();
+        let hole = vec![NzbgetRsByteRange { offset: at as i64, size: (tail - at) as i64 }];
+        let mut s = session(&dir, &names, &[target(&names[last], tail, hole.clone(), true)]);
+        let mut garbage = archive.clone();
+        for (i, b) in garbage[packed_at..packed_at + packed_len].iter_mut().enumerate() {
+            *b = (i as u8).wrapping_mul(37) ^ 0x5a;
+        }
+        let env = lend(&mut s, &garbage);
+        assert!(env.fetches >= 1, "the copy is read");
+        assert!(!s.has_lost_seven_zip_end(), "given up: no copy's packed header can be decoded");
+        assert!(s.repair_sets.iter().any(|r| r.skip_reason == SEVEN_ZIP_END_NOT_LENT));
+        assert_eq!(s.target_holes[0], hole, "the holes stay");
+        let on_disk = std::fs::read(dir.join(&names[last])).unwrap();
+        assert!(on_disk[at..].iter().all(|&b| b == 0), "nothing written");
+        assert_eq!(lend(&mut s, &archive).fetches, 0, "no later copy is asked");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

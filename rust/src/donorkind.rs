@@ -389,7 +389,7 @@ pub fn packing_of_head(data: &[u8], name: &[u8], password: Option<&[u8]>) -> Pac
     if data.starts_with(b"PK\x03\x04") {
         return zip_packing(data);
     }
-    if data.starts_with(&[b'7', b'z', 0xbc, 0xaf, 0x27, 0x1c]) {
+    if data.starts_with(&zipfast::sevenzip::header::SIGNATURE) {
         // A 7-Zip's headers are at its end, so the head cannot tell how it is
         // packed. A password in the nzb means an encrypted one: stream repair
         // has to decrypt and decompress the whole archive to borrow from it,

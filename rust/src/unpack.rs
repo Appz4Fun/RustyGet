@@ -963,7 +963,7 @@ pub fn can_extract_with_zipfast(path: &std::path::Path) -> bool {
         use std::io::Read;
         let mut head = [0u8; 512];
         let n = file.read(&mut head).unwrap_or(0);
-        if n >= 6 && head[..6] == [b'7', b'z', 0xbc, 0xaf, 0x27, 0x1c] {
+        if n >= 6 && head[..6] == zipfast::sevenzip::header::SIGNATURE {
             return true;
         }
         if n >= 7 && &head[..6] == b"Rar!\x1a\x07" {
@@ -1091,7 +1091,7 @@ where
         use std::io::Read;
         let mut sig = [0u8; 8];
         let n = f.read(&mut sig).unwrap_or(0);
-        if n >= 6 && sig[..6] == [b'7', b'z', 0xbc, 0xaf, 0x27, 0x1c] {
+        if n >= 6 && sig[..6] == zipfast::sevenzip::header::SIGNATURE {
             let mut tracking_cb = |kind: i32, msg: &str| {
                 if overwrite_mode != 0 && kind == 4 {
                     record_extracted_path_from_msg(output_dir, msg, extracted_paths);
@@ -1371,7 +1371,7 @@ fn is_nested_extractable_archive(path: &std::path::Path) -> bool {
         use std::io::Read;
         let mut sig = [0u8; 8];
         let n = f.read(&mut sig).unwrap_or(0);
-        if n >= 6 && sig[..6] == [b'7', b'z', 0xbc, 0xaf, 0x27, 0x1c] {
+        if n >= 6 && sig[..6] == zipfast::sevenzip::header::SIGNATURE {
             return true;
         }
         if n >= 7 && &sig[..6] == b"Rar!\x1a\x07" && detect_rar_signature(&sig[..n.min(8)]) != 0 {

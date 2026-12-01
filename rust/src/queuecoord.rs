@@ -953,6 +953,18 @@ static PROBE_HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool
 
 static KEPT_FOR_BORROWING: std::sync::Mutex<Option<std::collections::HashSet<i32>>> =
     std::sync::Mutex::new(None);
+static KEPT_FOR_BORROWING_LOGGED: std::sync::Mutex<Option<std::collections::HashSet<i32>>> =
+    std::sync::Mutex::new(None);
+
+/// Clears the keep-for-borrowing marker and its log-once bit for `nzb_id`.
+fn clear_kept_for_borrowing(nzb_id: i32) {
+    if let Some(g) = KEPT_FOR_BORROWING.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        g.remove(&nzb_id);
+    }
+    if let Some(g) = KEPT_FOR_BORROWING_LOGGED.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        g.remove(&nzb_id);
+    }
+}
 
 /// (download, backup) pairs already told they cannot lend (see [`backup_cannot_lend`]).
 static TOLD_CANNOT_LEND: std::sync::Mutex<Option<std::collections::HashSet<(i32, i32)>>> =
@@ -960,9 +972,7 @@ static TOLD_CANNOT_LEND: std::sync::Mutex<Option<std::collections::HashSet<(i32,
 
 /// Forgets that download `nzb_id` was kept for borrowing and what it was told of its backups.
 pub(crate) fn forget_kept_for_borrowing(nzb_id: i32) {
-    if let Some(g) = KEPT_FOR_BORROWING.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-        g.remove(&nzb_id);
-    }
+    clear_kept_for_borrowing(nzb_id);
     if let Some(g) = TOLD_CANNOT_LEND.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
         g.retain(|&(id, _)| id != nzb_id);
     }
@@ -1109,9 +1119,16 @@ fn end_unverified_keep(nzb_id: i32, backup_id: i32) {
     }
 }
 
-/// Logs "keeping for borrowing" once per download.
-fn note_kept_for_borrowing(nzb_id: i32) -> bool {
+/// Marks download `nzb_id` kept for borrowing without suppressing the "Keeping" log line.
+fn mark_kept_for_borrowing(nzb_id: i32) {
     let mut g = KEPT_FOR_BORROWING.lock().unwrap_or_else(|e| e.into_inner());
+    g.get_or_insert_with(Default::default).insert(nzb_id);
+}
+
+/// Logs "keeping for borrowing" once per download and ensures it is marked kept.
+fn note_kept_for_borrowing(nzb_id: i32) -> bool {
+    mark_kept_for_borrowing(nzb_id);
+    let mut g = KEPT_FOR_BORROWING_LOGGED.lock().unwrap_or_else(|e| e.into_inner());
     g.get_or_insert_with(Default::default).insert(nzb_id)
 }
 
@@ -7676,13 +7693,7 @@ impl NzbgetRsQueueCoordinator {
                 if backup_cannot_lend(host, &nzb, &backup_nzb)
                     && !crate::dupecoord::locked_host(host, backup_nzb.ptr)
                 {
-                    if let Some(g) = KEPT_FOR_BORROWING
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .as_mut()
-                    {
-                        g.remove(&nzb.id);
-                    }
+                    clear_kept_for_borrowing(nzb.id);
                     note_cannot_continue(host, &opts, &nzb, &backup_nzb);
                     let mut msg = b"Failing over ".to_vec();
                     msg.extend_from_slice(&nzb.name);
@@ -7980,9 +7991,7 @@ impl NzbgetRsQueueCoordinator {
             // kept on a backup that lent nothing and whose video was never verified: the wait
             // is over, and the dead-download check below fails it over as it would have
             if was_kept_for_borrowing(nzb.id) {
-                if let Some(g) = KEPT_FOR_BORROWING.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-                    g.remove(&nzb.id);
-                }
+                clear_kept_for_borrowing(nzb.id);
                 end_unverified_keep(nzb.id, backup_nzb.id);
                 let mut msg = b"No longer keeping ".to_vec();
                 msg.extend_from_slice(&nzb.name);
@@ -8271,6 +8280,7 @@ impl NzbgetRsQueueCoordinator {
         }
         // A running extraction is kept: the backup lends what par2 cannot repair.
         if backup_continues_extraction(host, opts, nzb, &backup_nzb) {
+            mark_kept_for_borrowing(nzb.id);
             return true;
         }
         let backup_alive = backup_alive_permille(host, backup_nzb.ptr);
@@ -10654,6 +10664,20 @@ mod tests {
         assert!(!was_kept_for_borrowing(id));
         assert!(!TOLD_CANNOT_LEND.lock().unwrap().as_ref().is_some_and(|g| g.contains(&(id, 7))));
         assert!(note_kept_for_borrowing(id)); // a new stay in the queue says it again
+        forget_kept_for_borrowing(id);
+    }
+
+    #[test]
+    fn mark_kept_for_borrowing_does_not_suppress_keeping_log() {
+        let id = -5_220_006;
+        forget_kept_for_borrowing(id);
+        mark_kept_for_borrowing(id);
+        assert!(was_kept_for_borrowing(id));
+        assert!(note_kept_for_borrowing(id));
+        assert!(!note_kept_for_borrowing(id));
+        clear_kept_for_borrowing(id);
+        assert!(!was_kept_for_borrowing(id));
+        assert!(note_kept_for_borrowing(id));
         forget_kept_for_borrowing(id);
     }
 

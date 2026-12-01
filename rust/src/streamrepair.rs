@@ -9358,11 +9358,12 @@ fn holes_form_one_run(holes: &[crate::dupefallback::NzbgetRsByteRange]) -> bool 
 }
 
 /// The decision of [`CrossPackRepairSession::dying_at_frontier`]: the download is `kept` for
-/// borrowing and its lost video bytes `holes` form one run reaching `arrived_end`, the end of
-/// what arrived of it.
+/// borrowing and its lost video bytes `holes` form one run reaching `arrived_end` (within
+/// [`ONE_TAIL_GAP`], so a tiny surviving final volume or tail article past the dead run does
+/// not stop a restart).
 fn holes_die_at_frontier(kept: bool, holes: &[crate::dupefallback::NzbgetRsByteRange], arrived_end: i64) -> bool {
     let hole_end = holes.iter().map(|h| h.offset + h.size).max().unwrap_or(0);
-    kept && holes_form_one_run(holes) && hole_end >= arrived_end
+    kept && holes_form_one_run(holes) && hole_end.saturating_add(ONE_TAIL_GAP) >= arrived_end
 }
 
 /// Whether an earlier run's restart outcome for this download is reused: `restart_from` is the
@@ -11649,6 +11650,10 @@ pub struct CrossPackRepairSession {
     /// The repair targets of sets that wait for a volume still to arrive to hold their 7-Zip's
     /// headers: the live repair takes their files again once it comes (soak c11).
     arrival_wait_targets: Vec<usize>,
+    /// True when a compressed restart was skipped live only because the download was not yet
+    /// kept for borrowing (`queuecoord::was_kept_for_borrowing`), so the live pass should not
+    /// retire damaged volumes before a restart can run.
+    restart_wait_kept: bool,
 }
 
 /// What live stream repair knows about the download beyond its repair jobs.
@@ -12019,6 +12024,7 @@ impl CrossPackRepairSession {
             nested_waits,
             header_awaits_arrival: false,
             arrival_wait_targets: Vec::new(),
+            restart_wait_kept: false,
         };
         // A volume that lost only its headers has nothing left to borrow: rebuilt now. Extraction
         // need not wait while the other dead volumes are borrowed: they are handed over now,
@@ -13082,6 +13088,12 @@ impl CrossPackRepairSession {
         &self.arrival_wait_targets
     }
 
+    /// True when the last [`Self::process_donor`] call skipped restarting a compressed donor live
+    /// only because the download had not yet been marked kept for borrowing.
+    pub fn restart_waiting_kept(&self) -> bool {
+        self.restart_wait_kept
+    }
+
     /// Once no 7-Zip set waits for its end header any more and nothing of the download maps,
     /// the files made for its lost split volumes are removed, as they are when the session
     /// does not start ([`Self::new_with_dead`]), and their targets are reported
@@ -13119,6 +13131,7 @@ impl CrossPackRepairSession {
         self.donor_differed = false;
         self.video_confirmed = false;
         self.donor_compressed = false;
+        self.restart_wait_kept = false;
         {
             let mut label = b"Cross-packing repair from duplicate ".to_vec();
             label.extend_from_slice(donor_info_name);
@@ -13171,6 +13184,9 @@ impl CrossPackRepairSession {
         // sets whose restart was refused for good (no restart point inside the member): only
         // decompressing them from their start lends (see [`Self::set_live_decompress`])
         let mut restart_refused: Vec<bool> = vec![false; donor_sets.len()];
+        // sets whose restart was refused for lack of any integrity proof: never decompress whole
+        // either, since whole-alt lending cannot prove an unproven member.
+        let mut restart_no_proof: Vec<bool> = vec![false; donor_sets.len()];
         // What lending could save at most (repair cost forecast): every hole a map can fill,
         // against what the download fetches instead.
         let lendable: i64 = self
@@ -13272,6 +13288,8 @@ impl CrossPackRepairSession {
                             set_compressed[set_index] = earlier.is_err();
                             restart_refused[set_index] =
                                 earlier.as_ref().is_err_and(|why| crate::restartlend::starts_only_at_start(why));
+                            restart_no_proof[set_index] =
+                                earlier.as_ref().is_err_and(|why| crate::restartlend::refused_no_proof(why));
                             if let Ok(r) = earlier {
                                 restart_maps[set_index] = self.restart_map(repair_set_idx, r);
                                 set_compressed[set_index] = restart_maps[set_index].is_none();
@@ -13498,26 +13516,51 @@ impl CrossPackRepairSession {
                         let waiting = self.restart_owner() > 0
                             && crate::restartlend::transient_waiting(self.restart_owner(), &restart_key);
                         restart_retry[set_index] |= waiting;
-                        if !allow_decompress
-                            && set_maps[set_index].is_none()
+                        let tail_reached_frontier = self.repair_sets[repair_set_idx]
+                            .map
+                            .as_ref()
+                            .is_some_and(|map| {
+                                let arrived_end = map.runs().iter().map(|r| r.inner_offset + r.size).max().unwrap_or(0);
+                                holes_die_at_frontier(true, &self.repair_sets[repair_set_idx].inner_holes, arrived_end)
+                            });
+                        let first_hole = self.repair_sets[repair_set_idx]
+                            .inner_holes
+                            .iter()
+                            .map(|h| h.offset)
+                            .min()
+                            .unwrap_or(0);
+                        let tail_restart = self.has_pending_dead_fills()
+                            || self.dying_at_frontier(repair_set_idx)
+                            || crate::frontiercut::is_cut(self.restart_owner())
+                            || self.splice_nzb_id > 0
+                            || (allow_decompress && first_hole > 0 && tail_reached_frontier);
+                        let can_restart_now = set_maps[set_index].is_none()
                             && compressed_layer
                             && self.restart_owner() > 0
                             && self.is_video_set(repair_set_idx)
+                            && self.donor_restartable
+                            && crate::restartlend::earlier(self.restart_owner(), &restart_key)
+                                .as_ref()
+                                .is_none_or(|e| {
+                                    allow_decompress
+                                        && e.as_ref().is_err_and(|why| {
+                                            !crate::restartlend::starts_only_at_start(why)
+                                        })
+                                })
+                            && !waiting
+                            && !env_cell.borrow_mut().is_stopped();
+                        if !allow_decompress && can_restart_now && !tail_restart && tail_reached_frontier {
+                            self.restart_wait_kept = true;
+                        }
+                        if can_restart_now
                             // only for dead volumes (a dead tail): scattered holes are left to
                             // donors that lend by range, which a restart from the first hole
                             // would read nearly whole for (donor order: twins, range alts, then
                             // restarted or whole alts)
                             // (or a primary cut at its frontier for its alt: everything past
-                            // the cut is a dead tail, holes before it come from the same decode)
-                            && (self.has_pending_dead_fills()
-                                || self.dying_at_frontier(repair_set_idx)
-                                || crate::frontiercut::is_cut(self.restart_owner())
-                                // a splice target: everything past the frontier is missing
-                                || self.splice_nzb_id > 0)
-                            && self.donor_restartable
-                            && crate::restartlend::earlier(self.restart_owner(), &restart_key).is_none()
-                            && !waiting
-                            && !env_cell.borrow_mut().is_stopped()
+                            // the cut is a dead tail, holes before it come from the same decode;
+                            // after the download ends too when the remaining tail reaches the end)
+                            && tail_restart
                         {
                             // a pass yielding for a newly dead volume waits for the restart to
                             // finish (its reads would fail half way and be fetched again)
@@ -13579,6 +13622,8 @@ impl CrossPackRepairSession {
                             });
                             restart_refused[set_index] = !restart_retry[set_index]
                                 && result.as_ref().is_err_and(|why| crate::restartlend::starts_only_at_start(why));
+                            restart_no_proof[set_index] = !restart_retry[set_index]
+                                && result.as_ref().is_err_and(|why| crate::restartlend::refused_no_proof(why));
                             if !restart_retry[set_index] {
                                 crate::restartlend::keep(self.restart_owner(), &restart_key, result);
                             }
@@ -13599,8 +13644,9 @@ impl CrossPackRepairSession {
                             && restart_maps[set_index].is_none()
                             && live_key.as_ref().is_some_and(|k| !donor_map_memo().decompressed.contains(k));
                         let decompress_now = allow_decompress || decompress_live;
-                        let mut can_decompress =
-                            decompress_now && ContentMapper::is_compressible_archive(donor_set);
+                        let mut can_decompress = !restart_no_proof[set_index]
+                            && decompress_now
+                            && ContentMapper::is_compressible_archive(donor_set);
                         // Extracting it whole stops at its first missing article: one that a
                         // read of it found missing (this pass, or an earlier one) means the
                         // whole download would be for nothing (soak r0002: 40 and 47 MB of two
@@ -16947,6 +16993,10 @@ mod tests {
         assert!(!holes_die_at_frontier(true, &[r(10 * MB, MB)], 50 * MB));
         // Two runs more than a MiB apart are no tail, even when the second reaches the end.
         assert!(!holes_die_at_frontier(true, &[r(10 * MB, MB), r(45 * MB, 5 * MB)], 50 * MB));
+        // A surviving small final volume or tail article within ONE_TAIL_GAP still counts as a
+        // tail at the frontier; anything past ONE_TAIL_GAP does not.
+        assert!(holes_die_at_frontier(true, &[r(40 * MB, 10 * MB - ONE_TAIL_GAP)], 50 * MB));
+        assert!(!holes_die_at_frontier(true, &[r(40 * MB, 10 * MB - ONE_TAIL_GAP - 1)], 50 * MB));
         // No holes: nothing to restart for.
         assert!(!holes_die_at_frontier(true, &[], 50 * MB));
     }

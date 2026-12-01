@@ -3450,6 +3450,14 @@ impl NzbgetRsStreamRepairCtrl {
                 }
             }
         }
+        if self.live_mode && session.restart_waiting_kept() {
+            let mut ids = self.headers_wait.lock().unwrap_or_else(|e| e.into_inner());
+            for t in targets.iter().filter(|t| t.needs_repair()) {
+                if !ids.contains(&t.file_id) {
+                    ids.push(t.file_id);
+                }
+            }
+        }
         // A lost split volume's file removed again (its set borrowed nothing) is the file of
         // which nothing arrived it was: a later pass gives it a file again.
         for &t in session.dropped_placeholders() {

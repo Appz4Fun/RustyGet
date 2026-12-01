@@ -261,10 +261,18 @@ const PREFETCH_WINDOW: u64 = 16 << 20;
 /// Why a backup whose member has no restart point inside it is refused ([`restart`]): only
 /// decompressing it from its start lends.
 const STARTS_ONLY_AT_START: &str = "restarts only at its start (no restart point inside it)";
+/// Why a member with no checksum and no covering par2 set is refused: neither restarting nor
+/// decompressing whole may lend unproven bytes.
+pub(crate) const NO_INTEGRITY_PROOF: &str = "no integrity proof covers the decoded output";
 
 /// Whether [`restart`]'s refusal `why` is that its member restarts only at its start.
 pub fn starts_only_at_start(why: &str) -> bool {
     why.ends_with(STARTS_ONLY_AT_START)
+}
+
+/// Whether [`restart`]'s refusal `why` is that no checksum or par2 set proves the output.
+pub fn refused_no_proof(why: &str) -> bool {
+    why.ends_with(NO_INTEGRITY_PROOF)
 }
 
 pub fn restart(

@@ -581,6 +581,75 @@ def par2_index(files, slice_size=65536, creator=b'dupefallback harness', pad=200
     return out
 
 
+def strip_rar5_file_crc32(vol):
+    """Strips FHFL_CRC32 (0x04) and its 4-byte CRC32 from every RAR5 HEAD_FILE block
+    in a ``-qo-`` RAR5 volume and recomputes each modified block's header CRC32."""
+    sig = b'Rar!\x1a\x07\x01\x00'
+    if not vol.startswith(sig):
+        raise ValueError('not a RAR5 volume')
+
+    def get_vint(buf, pos):
+        val, shift = 0, 0
+        while True:
+            b = buf[pos]
+            pos += 1
+            val |= (b & 0x7f) << shift
+            if not (b & 0x80):
+                return val, pos
+            shift += 7
+
+    def put_vint(val):
+        out = bytearray()
+        while True:
+            b = val & 0x7f
+            val >>= 7
+            if val:
+                b |= 0x80
+            out.append(b)
+            if not val:
+                return bytes(out)
+
+    out = bytearray(sig)
+    at = len(sig)
+    while at < len(vol):
+        crc_start = at
+        at += 4
+        head_size, at = get_vint(vol, at)
+        body_start = at
+        body_end = body_start + head_size
+        body = vol[body_start:body_end]
+        bc = 0
+        kind, bc = get_vint(body, bc)
+        hflags, bc = get_vint(body, bc)
+        if hflags & 0x01:
+            _, bc = get_vint(body, bc)
+        data_size, bc = get_vint(body, bc) if (hflags & 0x02) else (0, bc)
+        if kind == 2:
+            prefix_len = bc
+            fflags, bc = get_vint(body, bc)
+            if fflags & 0x04:
+                unp, bc = get_vint(body, bc)
+                attr, bc = get_vint(body, bc)
+                mtime = b''
+                if fflags & 0x02:
+                    mtime = body[bc:bc + 4]
+                    bc += 4
+                bc += 4  # skip CRC32
+                new_body = (body[:prefix_len] + put_vint(fflags & ~0x04)
+                            + put_vint(unp) + put_vint(attr) + mtime + body[bc:])
+                size_and_body = put_vint(len(new_body)) + new_body
+                hcrc = zlib.crc32(size_and_body) & 0xffffffff
+                out.extend(struct.pack('<I', hcrc))
+                out.extend(size_and_body)
+            else:
+                out.extend(vol[crc_start:body_end])
+        else:
+            out.extend(vol[crc_start:body_end])
+        out.extend(vol[body_end:body_end + data_size])
+        at = body_end + data_size
+    return bytes(out)
+
+
 def rar3_store_volumes_valid(inner_name, data, volume_size):
     """RAR3 store-mode volumes with real header and file CRCs (unrar-verifiable).
     Non-final parts carry the CRC of their own data, the final part the CRC of the whole file."""

@@ -100,6 +100,19 @@ fn run(
     frontier: u64,
     scratch: &Path,
 ) -> (Result<Restarted, String>, u64) {
+    run_with(vols, password, movie, frontier, scratch, None, false)
+}
+
+/// [`run`] with the par2 proofs a hashless member may use: `backup_par2` and `target_par2`.
+fn run_with(
+    vols: &[(String, Vec<u8>)],
+    password: Option<&str>,
+    movie: &[u8],
+    frontier: u64,
+    scratch: &Path,
+    backup_par2: Option<&[u8]>,
+    target_par2: bool,
+) -> (Result<Restarted, String>, u64) {
     let sizes: Vec<u64> = vols.iter().map(|(_, v)| v.len() as u64).collect();
     let mut read_bytes = 0u64;
     let mut read = |volume: u32, offset: u64, buf: &mut [u8]| -> bool {
@@ -129,14 +142,161 @@ fn run(
         read: &mut read,
         prefetch: &mut |_: &[(u32, u64, u64)]| {},
     };
+    let mut backup_par2_fn = || {
+        let volumes: Vec<(&[u8], u64)> = vols
+            .iter()
+            .map(|(n, v)| (n.as_bytes(), v.len() as u64))
+            .collect();
+        match backup_par2 {
+            Some(data) => Par2Set::new(data, &volumes),
+            None => Err("it has no par2".into()),
+        }
+    };
     let r = restart(
         &mut backup,
         movie.len() as u64,
         frontier,
         &mut known,
         scratch,
+        Proofs {
+            backup_par2: &mut backup_par2_fn,
+            target_par2: if target_par2 {
+                Ok(())
+            } else {
+                Err("no download par2".into())
+            },
+        },
     );
     (r, read_bytes)
+}
+
+fn par2_of(vols: &[(String, Vec<u8>)], slice: usize) -> Vec<u8> {
+    let files: Vec<(&[u8], &[u8])> = vols.iter().map(|(n, v)| (n.as_bytes(), v.as_slice())).collect();
+    par_rs::create::create_in_memory(&files, slice, &[], par_rs::Kernel::detect())
+        .expect("par2 made")
+        .0
+}
+
+fn read_vint(src: &[u8], pos: &mut usize) -> u64 {
+    let mut val = 0u64;
+    for shift in (0..70).step_by(7) {
+        let b = src[*pos];
+        *pos += 1;
+        val |= u64::from(b & 0x7f) << shift;
+        if b & 0x80 == 0 {
+            return val;
+        }
+    }
+    panic!("vint overflow");
+}
+
+fn put_vint(dst: &mut Vec<u8>, mut val: u64) {
+    loop {
+        let mut b = (val & 0x7f) as u8;
+        val >>= 7;
+        if val != 0 {
+            b |= 0x80;
+        }
+        dst.push(b);
+        if val == 0 {
+            break;
+        }
+    }
+}
+
+/// Strips `FHFL_CRC32` (0x04) and its 4-byte CRC32 field from every RAR5 `HEAD_FILE` block in
+/// `vol` (created with `-qo-`) and recomputes each modified block's header CRC32.
+fn strip_rar5_file_crc32(vol: &[u8]) -> Vec<u8> {
+    const SIG: &[u8; 8] = b"Rar!\x1a\x07\x01\x00";
+    assert!(vol.starts_with(SIG));
+    let mut out = Vec::with_capacity(vol.len());
+    out.extend_from_slice(SIG);
+    let mut at = 8usize;
+    while at < vol.len() {
+        let crc_start = at;
+        at += 4; // head_crc
+        let size_start = at;
+        let head_size = read_vint(vol, &mut at) as usize;
+        let body_start = at;
+        let body_end = body_start + head_size;
+        let body = &vol[body_start..body_end];
+        let mut bc = 0usize;
+        let kind = read_vint(body, &mut bc);
+        let hflags = read_vint(body, &mut bc);
+        let _extra_size = if hflags & 0x01 != 0 {
+            read_vint(body, &mut bc) as usize
+        } else {
+            0
+        };
+        let data_size = if hflags & 0x02 != 0 {
+            read_vint(body, &mut bc) as usize
+        } else {
+            0
+        };
+        if kind == 2 {
+            let prefix_len = bc;
+            let fflags = read_vint(body, &mut bc);
+            if fflags & 0x04 != 0 {
+                let unp = read_vint(body, &mut bc);
+                let attr = read_vint(body, &mut bc);
+                let mut mtime = [0u8; 4];
+                let has_mtime = fflags & 0x02 != 0;
+                if has_mtime {
+                    mtime.copy_from_slice(&body[bc..bc + 4]);
+                    bc += 4;
+                }
+                bc += 4; // skip stored CRC32
+                let mut new_body = Vec::with_capacity(body.len());
+                new_body.extend_from_slice(&body[..prefix_len]);
+                put_vint(&mut new_body, fflags & !0x04);
+                put_vint(&mut new_body, unp);
+                put_vint(&mut new_body, attr);
+                if has_mtime {
+                    new_body.extend_from_slice(&mtime);
+                }
+                new_body.extend_from_slice(&body[bc..]);
+                let mut size_and_body = Vec::new();
+                put_vint(&mut size_and_body, new_body.len() as u64);
+                size_and_body.extend_from_slice(&new_body);
+                let hcrc = zipfast::crc32::hash(&size_and_body);
+                out.extend_from_slice(&hcrc.to_le_bytes());
+                out.extend_from_slice(&size_and_body);
+            } else {
+                out.extend_from_slice(&vol[crc_start..body_end]);
+            }
+        } else {
+            let _ = size_start;
+            out.extend_from_slice(&vol[crc_start..body_end]);
+        }
+        out.extend_from_slice(&vol[body_end..body_end + data_size]);
+        at = body_end + data_size;
+    }
+    out
+}
+
+fn rar5_no_crc_volumes(fx: &Fixture, rar: &Path, movie: &[u8]) -> Vec<(String, Vec<u8>)> {
+    std::fs::write(fx.dir.join("movie.mkv"), movie).unwrap();
+    assert!(std::process::Command::new(rar)
+        .args([
+            "a",
+            "-idq",
+            "-m3",
+            "-ma5",
+            "-qo-",
+            "-md1m",
+            "-v1000000b",
+            "nocrc.rar",
+            "movie.mkv",
+        ])
+        .current_dir(&fx.dir)
+        .status()
+        .unwrap()
+        .success());
+    std::fs::remove_file(fx.dir.join("movie.mkv")).unwrap();
+    fx.volumes("nocrc.part")
+        .into_iter()
+        .map(|(n, v)| (n, strip_rar5_file_crc32(&v)))
+        .collect()
 }
 
 fn check_decoded(r: &Restarted, movie: &[u8], frontier: u64) {
@@ -493,4 +653,211 @@ fn rar5_blake2sp_bad_known_prefix_is_refused() {
     let why = r.expect_err("corrupted prefix must fail BLAKE2sp");
     assert!(why.contains("BLAKE2sp"), "{why}");
     assert!(fx.volumes(".rg-restart").is_empty());
+}
+
+#[test]
+fn a_member_with_no_crc_and_no_par2_is_refused() {
+    let Some(rar) = tool(&["rar"]) else { return };
+    let fx = Fixture::new("nocrc-none");
+    let movie = payload(4_000_000, 41);
+    let vols = rar5_no_crc_volumes(&fx, &rar, &movie);
+    let (r, _) = run(&vols, None, &movie, 3_000_000, &fx.dir);
+    let why = r.expect_err("no checksum and no par2: refused");
+    assert!(refused_no_proof(&why), "{why}");
+    assert!(!transient(&why), "a verdict, not transient: {why}");
+    assert!(
+        !transient(&format!(
+            "slice 0 still has an uncovered hole (0..10): {NO_INTEGRITY_PROOF}"
+        )),
+        "uncovered target hole inside NO_INTEGRITY_PROOF must not look transient"
+    );
+    assert!(fx.volumes(".rg-restart").is_empty());
+}
+
+#[test]
+fn a_member_with_no_crc_is_proven_by_the_alts_par2_and_the_overlap() {
+    let Some(rar) = tool(&["rar"]) else { return };
+    let fx = Fixture::new("nocrc-backup");
+    let movie = payload(4_000_000, 43);
+    let vols = rar5_no_crc_volumes(&fx, &rar, &movie);
+    let par2 = par2_of(&vols, 65_536);
+    let frontier = 3_000_000;
+    let (r, read) = run_with(&vols, None, &movie, frontier, &fx.dir, Some(&par2), false);
+    let r = r.expect("restarted");
+    check_decoded(&r, &movie, frontier);
+    match r.proof {
+        Proof::BackupPar2Overlap { slices, overlap } => {
+            assert!(slices > 0);
+            assert!(overlap >= MIN_OVERLAP && overlap == frontier - r.from);
+        }
+        other => panic!("unexpected proof {other:?}"),
+    }
+    assert!(r.proof.describe().contains("backup par2 plus overlap"));
+    assert!(!r.proof.needs_target_par2());
+    assert!(r.fetched <= read + 128 * 1024);
+}
+
+#[test]
+fn a_member_with_no_crc_is_refused_when_backup_par2_fails_a_data_slice() {
+    let Some(rar) = tool(&["rar"]) else { return };
+    let fx = Fixture::new("nocrc-bad-data");
+    let movie = payload(4_000_000, 49);
+    let vols = rar5_no_crc_volumes(&fx, &rar, &movie);
+    let mut spoof_vols = vols.clone();
+    // Corrupt the last volume well inside packed data so PAR2 fails that slice.
+    let last_idx = spoof_vols.len() - 1;
+    let mid = spoof_vols[last_idx].1.len() / 2;
+    spoof_vols[last_idx].1[mid] ^= 0xff;
+    let par2 = par2_of(&spoof_vols, 65_536);
+    let (r, _) = run_with(&vols, None, &movie, 3_000_000, &fx.dir, Some(&par2), false);
+    let why = r.expect_err("data slice mismatch must fail permanently");
+    assert!(why.contains("fails") || why.contains("fail"), "{why}");
+    assert!(!transient(&why), "{why}");
+    assert!(fx.volumes(".rg-restart").is_empty());
+}
+
+#[test]
+fn a_member_with_no_crc_is_refused_when_backup_par2_fails_a_header_slice() {
+    let Some(rar) = tool(&["rar"]) else { return };
+    let fx = Fixture::new("nocrc-bad-hdr");
+    let movie = payload(4_000_000, 51);
+    let vols = rar5_no_crc_volumes(&fx, &rar, &movie);
+    let mut spoof_vols = vols.clone();
+    // Corrupt byte 16 of volume 0 (inside the MainHeader / FileHeader slice build_map read,
+    // not re-read during decode). SliceGuard::verify_held must catch it before decoding!
+    spoof_vols[0].1[16] ^= 0x55;
+    let par2 = par2_of(&spoof_vols, 65_536);
+    let (r, _) = run_with(&vols, None, &movie, 3_000_000, &fx.dir, Some(&par2), false);
+    let why = r.expect_err("header slice mismatch must fail before decode");
+    assert!(why.contains("fail"), "{why}");
+    assert!(!transient(&why), "{why}");
+    assert!(fx.volumes(".rg-restart").is_empty());
+}
+
+#[test]
+fn a_member_with_no_crc_is_refused_when_overlap_is_all_zero_or_too_short() {
+    let fx = Fixture::new("nocrc-zero-overlap");
+    let zeros = vec![0u8; 1 << 20];
+    let mut out = OutputFile::create(&fx.dir.join("ov.out")).unwrap();
+    out.put(&zeros[..256 << 10]).unwrap();
+    out.finish(256 << 10).unwrap();
+    let mut known_zero = |_: u64, buf: &mut [u8]| -> bool {
+        buf.fill(0);
+        true
+    };
+    let why_zero = overlap_matches(&mut out, &mut known_zero, 1_000_000, 1_256_000)
+        .expect_err("all-zero overlap must be refused");
+    assert!(why_zero.contains("no varied data"), "{why_zero}");
+
+    let mut out_short = OutputFile::create(&fx.dir.join("short.out")).unwrap();
+    let varied = payload(MIN_OVERLAP as usize, 53);
+    out_short.put(&varied[..4096]).unwrap();
+    out_short.finish(4096).unwrap();
+    let mut known_varied = |off: u64, buf: &mut [u8]| -> bool {
+        let a = (off - 100_000) as usize;
+        buf.copy_from_slice(&varied[a..a + buf.len()]);
+        true
+    };
+    let why_short = overlap_matches(&mut out_short, &mut known_varied, 100_000, 104_096)
+        .expect_err("overlap < MIN_OVERLAP must be refused");
+    assert!(why_short.contains("need at least"), "{why_short}");
+}
+
+#[test]
+fn a_member_with_no_crc_is_proven_by_the_downloads_par2() {
+    let Some(rar) = tool(&["rar"]) else { return };
+    let fx = Fixture::new("nocrc-target");
+    let movie = payload(4_000_000, 59);
+    let vols = rar5_no_crc_volumes(&fx, &rar, &movie);
+    let frontier = 3_000_000;
+    let (r, _) = run_with(&vols, None, &movie, frontier, &fx.dir, None, true);
+    let r = r.expect("restarted under target par2");
+    check_decoded(&r, &movie, frontier);
+    match r.proof {
+        Proof::TargetPar2 { overlap } => assert!(overlap >= MIN_OVERLAP && overlap == frontier - r.from),
+        other => panic!("unexpected proof {other:?}"),
+    }
+    assert!(r.proof.needs_target_par2());
+    assert!(r.proof.describe().contains("target par2"));
+}
+
+#[test]
+fn a_member_with_crc_does_not_use_backup_par2() {
+    let Some(rar) = tool(&["rar"]) else { return };
+    let fx = Fixture::new("crc-ignores-par2");
+    let movie = payload(3_000_000, 61);
+    std::fs::write(fx.dir.join("movie.mkv"), &movie).unwrap();
+    assert!(std::process::Command::new(rar)
+        .args(["a", "-idq", "-m3", "-ma5", "-md1m", "-v1000000b", "out.rar", "movie.mkv"])
+        .current_dir(&fx.dir)
+        .status()
+        .unwrap()
+        .success());
+    std::fs::remove_file(fx.dir.join("movie.mkv")).unwrap();
+    let vols = fx.volumes("out.part");
+    let mut bad = vols.clone();
+    for (_, v) in &mut bad {
+        v.iter_mut().for_each(|b| *b = !*b);
+    }
+    let par2 = par2_of(&bad, 65_536);
+    let (r, read) = run_with(&vols, None, &movie, 2_000_000, &fx.dir, Some(&par2), false);
+    let r = r.expect("CRC32 suffices");
+    assert_eq!(r.proof, Proof::Crc);
+    assert_eq!(r.fetched, read);
+}
+
+/// Removes the 6-byte `ID_CRC` (`0x0a 0x01 <crc32>`) property inside `UnpackInfo` (`0x07`) of an
+/// uncompressed-header (`-mhc=off`) 1-file 7z archive and recomputes NextHeaderCRC & StartHeaderCRC
+/// so zipfast parses it as a genuinely hashless LZMA2 folder (`MemberCheckError::NoChecksum`).
+fn strip_7z_unpack_crc(archive: &[u8]) -> Option<Vec<u8>> {
+    if archive.len() < 32 || !archive.starts_with(b"7z\xbc\xaf\x27\x1c") {
+        return None;
+    }
+    let next_off = u64::from_le_bytes(archive[12..20].try_into().ok()?) as usize;
+    let next_size = u64::from_le_bytes(archive[20..28].try_into().ok()?) as usize;
+    let body_end = 32usize.checked_add(next_off)?;
+    let hdr_end = body_end.checked_add(next_size)?;
+    let hdr = archive.get(body_end..hdr_end)?;
+    // Uncompressed Header starts with 0x01, MainStreamsInfo 0x04, ..., UnpackInfo 0x07.
+    let unpack_pos = hdr.windows(2).position(|w| w == [0x07, 0x0b])?;
+    let rel = &hdr[unpack_pos..];
+    // Find [0x0a, 0x01, crc(4), 0x00] terminating UnpackInfo.
+    let crc_rel = rel.windows(7).position(|w| w[0] == 0x0a && w[1] == 0x01 && w[6] == 0x00)?;
+    let cut = unpack_pos + crc_rel;
+    let mut new_hdr = Vec::with_capacity(hdr.len() - 6);
+    new_hdr.extend_from_slice(&hdr[..cut]);
+    new_hdr.extend_from_slice(&hdr[cut + 6..]);
+    let mut out = Vec::with_capacity(archive.len() - 6);
+    out.extend_from_slice(&archive[..body_end]);
+    out.extend_from_slice(&new_hdr);
+    out[20..28].copy_from_slice(&(new_hdr.len() as u64).to_le_bytes());
+    let next_crc = zipfast::crc32::hash(&new_hdr);
+    out[28..32].copy_from_slice(&next_crc.to_le_bytes());
+    let start_crc = zipfast::crc32::hash(&out[12..32]);
+    out[8..12].copy_from_slice(&start_crc.to_le_bytes());
+    Some(out)
+}
+
+#[test]
+fn lzma2_hashless_member_refuses_backup_only_par2() {
+    let Some(sevenz) = tool(&["7z", "7zz"]) else { return };
+    let fx = Fixture::new("lzma2-hashless-bp");
+    let movie = payload(2_000_000, 67);
+    std::fs::write(fx.dir.join("movie.mkv"), &movie).unwrap();
+    assert!(std::process::Command::new(&sevenz)
+        .args(["a", "-bd", "-mhc=off", "-m0=LZMA2:d=1m", "out.7z", "movie.mkv"])
+        .current_dir(&fx.dir)
+        .status()
+        .unwrap()
+        .success());
+    std::fs::remove_file(fx.dir.join("movie.mkv")).unwrap();
+    let raw = std::fs::read(fx.dir.join("out.7z")).unwrap();
+    let hashless = strip_7z_unpack_crc(&raw).expect("stripped 7z UnpackInfo ID_CRC");
+    let vols = vec![("out.7z.001".to_string(), hashless)];
+    let par2 = par2_of(&vols, 65_536);
+    let (r, _) = run_with(&vols, None, &movie, 1_500_000, &fx.dir, Some(&par2), false);
+    let why = r.expect_err("hashless LZMA2 must refuse backup-only par2");
+    assert!(why.contains("LZMA2"), "{why}");
+    assert!(refused_no_proof(&why), "{why}");
+    assert!(!transient(&why), "{why}");
 }

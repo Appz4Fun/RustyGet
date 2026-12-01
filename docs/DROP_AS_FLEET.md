@@ -812,14 +812,31 @@ Now zipfast restarts its decoder near the frontier (`rust/src/restartlend.rs`,
   to its end (`FetchFrom` and `NeedMore` handled); the download's output is
   the dictionary. zipfast decodes that rest in one buffer, so a rest over
   768 MB packed and unpacked falls back;
-- before anything is lent, the whole member is proven by its CRC32 (keyed
-  under RAR5 AES): the download's own output before the restart and the
-  decoded rest together. The decoded rest is kept in a scratch file beside the
-  download and mapped as a bare file by `ContentMapper::build_map_with_tls`,
-  so the dead-volume borrow lends the video's bytes from it exactly as from a
-  stored alt (the output decoded again between the restart and the frontier
-  is what its check compares). Each restart is tried once per download and
-  backup set; later borrow runs lend from the same scratch file.
+- before anything is lent, the decoded output is proven by the member's
+  CRC32 or BLAKE2sp digest (keyed under RAR5 `-hp`/`-p`, streamed across
+  the download's own prefix before the restart and the decoded rest so `-htb`
+  restarts directly at wire cost too), or for a genuinely hashless member by
+  par2 (`restartlend::Proof`):
+  - backup par2 plus overlap: the alt's own `.par2` verifies every packed
+    byte read (both the header slices read while mapping and every packed
+    slice fed to the decoder), the RAR5 restart uses `Seed::HeldPlaintext {
+    strict: true }` (widening once to `Seed::Checked` up to 16 MiB dict),
+    LZMA2 is refused under backup-only par2, and at least 16 KiB of varied
+    output decoded again before the frontier matches the download's own;
+  - target par2: decoupled from `LiveParRepair=yes`, loads `.par2` directly
+    from the destination directory (refusing dead-volume scratch files and
+    splices) and pre-verifies every touched slice in memory (intact disk
+    bytes + donor overlay + any verified sibling container end-block) BEFORE
+    writing a byte to disk;
+  - with none of these, lending is refused (`no integrity proof covers the
+    decoded output`) in both `restartlend` and whole-archive decompression
+    (`failcont_m3htb`, `failcont_m3htbnone`, `failcont_nocrc_bp`,
+    `failcont_nocrc_tp`, `failcont_nocrc_none`, `restartlend` unit tests).
+  The decoded rest is kept in a scratch file beside the download and mapped as
+  a bare file by `ContentMapper::build_map_with_tls`, so the dead-volume
+  borrow lends the video's bytes from it exactly as from a stored alt. Each
+  restart is tried once per download and backup set; later borrow runs lend
+  from the same scratch file.
 
 7zAES over LZMA2 restarts the same way (zipfast #352): the chunk headers are
 walked through the password (`Lzma2IndexBuilder::for_folder_decrypted`), the

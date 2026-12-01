@@ -9206,6 +9206,158 @@ impl ContentSourceSet for DiskSourceSet<'_> {
     }
 }
 
+/// The alt's par2 slice checksums for the volumes of `donor_set` (the backup par2 proof),
+/// trying its `.par2` index first, then its smallest recovery volumes (up to 8 candidates) until
+/// one covers every volume of `donor_set` at its exact size.
+fn backup_par2_of(
+    donor_members: &[SetMember],
+    donor_set: &MemberSet,
+    donor_sources: &DonorSetSources<'_, '_>,
+) -> Result<crate::restartlend::Par2Set, String> {
+    let mut candidates: Vec<(usize, &SetMember)> = donor_members
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| {
+            ends_with_par2_ci(&m.name)
+                && m.size > 0
+                && u64::try_from(m.size).is_ok_and(|n| n <= crate::restartlend::MAX_PAR2_FILE)
+        })
+        .collect();
+    if candidates.is_empty() {
+        return Err("it has no par2".into());
+    }
+    candidates.sort_by_key(|(_, m)| (par_rs::filenames::volume_range(&m.name).is_some(), m.size));
+    let volumes: Vec<(&[u8], u64)> = donor_set
+        .members
+        .iter()
+        .filter_map(|&m| donor_members.get(m as usize))
+        .map(|d| (d.name.as_slice(), u64::try_from(d.size).unwrap_or(0)))
+        .collect();
+    let mut last_err: Option<String> = None;
+    for (index, member) in candidates.into_iter().take(8) {
+        let mut data = vec![0u8; usize::try_from(member.size).unwrap_or(0)];
+        let read = i32::try_from(index)
+            .ok()
+            .and_then(|m| donor_sources.get_source(m))
+            .is_some_and(|s| s.read(0, &mut data).is_ok());
+        if !read {
+            last_err.get_or_insert_with(|| {
+                format!("its par2 {} was not read", String::from_utf8_lossy(&member.name))
+            });
+            continue;
+        }
+        match crate::restartlend::Par2Set::new(&data, &volumes) {
+            Ok(par2) => return Ok(par2),
+            Err(why) => last_err = Some(why),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| "it has no par2 covering its volumes".into()))
+}
+
+struct PlannedMemberWrite {
+    member_index: i32,
+    member_offset: i64,
+    size: i64,
+    inner_offset: i64,
+}
+
+fn plan_target_writes(
+    map: &ContentMap,
+    inner_holes: &[NzbgetRsByteRange],
+    member_targets: &[i32],
+    target_holes: &[Vec<NzbgetRsByteRange>],
+) -> Result<Vec<PlannedMemberWrite>, String> {
+    let mut planned = Vec::new();
+    for &hole in inner_holes {
+        let h_end = range_end(hole);
+        for run in map.runs() {
+            let r_end = run.inner_offset.saturating_add(run.size);
+            let from = hole.offset.max(run.inner_offset);
+            let to = h_end.min(r_end);
+            if from < to {
+                let m_off = run.member_offset + (from - run.inner_offset);
+                let piece_len = to - from;
+                let target_idx = usize::try_from(run.member_index)
+                    .ok()
+                    .and_then(|m| member_targets.get(m))
+                    .copied()
+                    .filter(|&t| t >= 0 && (t as usize) < target_holes.len())
+                    .ok_or_else(|| "a lent range does not map to a target file".to_string())?;
+                let piece_range = NzbgetRsByteRange {
+                    offset: m_off,
+                    size: piece_len,
+                };
+                let mut uncovered = vec![piece_range];
+                for &th in &target_holes[target_idx as usize] {
+                    uncovered = subtract_covered(&uncovered, th);
+                }
+                if !uncovered.is_empty() {
+                    return Err("a planned write lies outside captured target holes".into());
+                }
+                planned.push(PlannedMemberWrite {
+                    member_index: run.member_index,
+                    member_offset: m_off,
+                    size: piece_len,
+                    inner_offset: from,
+                });
+            }
+        }
+    }
+    if planned.is_empty() {
+        return Err("nothing to lend into the download's files".into());
+    }
+    Ok(planned)
+}
+
+fn map_data_ends(map: &ContentMap) -> std::collections::BTreeMap<i32, i64> {
+    let mut data_end = std::collections::BTreeMap::<i32, i64>::new();
+    for run in map.runs() {
+        let end = run.member_offset + run.size;
+        let e = data_end.entry(run.member_index).or_insert(0);
+        *e = (*e).max(end);
+    }
+    data_end
+}
+
+fn map_last_member(map: &ContentMap) -> (i32, i64) {
+    let mut last_member = -1i32;
+    let mut last_inner = -1i64;
+    for run in map.runs() {
+        if run.inner_offset + run.size > last_inner {
+            last_inner = run.inner_offset + run.size;
+            last_member = run.member_index;
+        }
+    }
+    (last_member, last_inner)
+}
+
+fn validate_slice_holes(
+    member_name: &[u8],
+    remaining: &[NzbgetRsByteRange],
+    s_start: i64,
+    s_end: i64,
+    data_end: i64,
+    tail_allowed: bool,
+    slice_idx: usize,
+) -> Result<bool, String> {
+    let mut has_tail_hole = false;
+    for h in remaining {
+        let ov_from = h.offset.max(s_start);
+        let ov_to = range_end(*h).min(s_end);
+        if ov_from < ov_to {
+            if tail_allowed && ov_from >= data_end {
+                has_tail_hole = true;
+            } else {
+                return Err(format!(
+                    "slice {slice_idx} of {} still has an uncovered hole ({ov_from}..{ov_to})",
+                    String::from_utf8_lossy(member_name)
+                ));
+            }
+        }
+    }
+    Ok(has_tail_hole)
+}
+
 fn guarded_donor_write(
     file: &mut std::fs::File,
     context: &crate::parlive::SourceWriteContext,
@@ -13752,21 +13904,17 @@ impl CrossPackRepairSession {
                         &mut target_adapter,
                     )
                 };
-                // A restarted set's output is proven already: the whole member's CRC32 matched
-                // the download's own bytes before the restart with the decoded rest, so its video
-                // is the download's (a check of a dead-volume set, with none of the download's
-                // bytes around its holes, cannot tell more). A copy decompressed whole (from 0)
-                // was checked against the download's video before it was kept, and its
-                // extraction checked the member's CRC32. A check that differs still refuses.
+                // A restarted set's output is proven already by its member CRC32, BLAKE2sp,
+                // backup par2 + overlap, or pre-write target par2 verification below.
                 let check = match (check, &restart_maps[set_index]) {
                     (DonorCheck::Inconclusive, Some(_)) if self.repair_sets[repair_set_idx].want.is_none() => {
                         DonorCheck::Same
                     }
                     (c, _) => c,
                 };
-                self.note_donor_identity(repair_set_idx, check);
                 let verified = self.donor_accepted(repair_set_idx, check);
                 if !verified {
+                    self.note_donor_identity(repair_set_idx, check);
                     let first_donor_name = &donor_members[donor_set.members[0] as usize].name;
                     let inner_name = self.repair_sets[repair_set_idx]
                         .map
@@ -13784,6 +13932,50 @@ impl CrossPackRepairSession {
                         .emit_message_bytes(TargetMessageKind::Info, &msg);
                     continue;
                 }
+                // A restart proven by target par2 pre-verifies every touched slice in memory
+                // BEFORE recording donor identity or touching disk.
+                if let Some((_, decoded)) = &restart_maps[set_index] {
+                    if decoded.0.proof.needs_target_par2() {
+                        let par2_ok = match self.target_par2_set(repair_set_idx) {
+                            Ok(par2) => {
+                                let mut read_donor = |inner_at: i64, dst: &mut [u8]| -> bool {
+                                    let len = i64::try_from(dst.len()).unwrap_or(0);
+                                    let mut tmp = Vec::new();
+                                    let ok = donor_map
+                                        .read_donor_inner(
+                                            donor_reads,
+                                            NzbgetRsByteRange { offset: inner_at, size: len },
+                                            &mut tmp,
+                                        )
+                                        .is_ok()
+                                        && tmp.len() == dst.len();
+                                    if ok {
+                                        dst.copy_from_slice(&tmp);
+                                    }
+                                    ok
+                                };
+                                self.verify_target_par2_slices(
+                                    repair_set_idx,
+                                    &par2,
+                                    &mut read_donor,
+                                    &env_cell,
+                                )
+                            }
+                            Err(why) => Err(why),
+                        };
+                        if let Err(why) = par2_ok {
+                            let mut msg = b"Not lending the restarted video of backup ".to_vec();
+                            msg.extend_from_slice(donor_info_name);
+                            msg.extend_from_slice(b" now: its proof is the download's par2, and ");
+                            msg.extend_from_slice(why.as_bytes());
+                            env_cell
+                                .borrow_mut()
+                                .emit_message_bytes(TargetMessageKind::Info, &msg);
+                            continue;
+                        }
+                    }
+                }
+                self.note_donor_identity(repair_set_idx, check);
                 if self
                     .prepare_splice_tail_if_needed(
                         repair_set_idx,
@@ -13966,19 +14158,14 @@ impl CrossPackRepairSession {
         }
     }
 
-    fn donor_member_check(
-        &self,
-        target: usize,
+    fn with_donor_backup<R>(
         donor_members: &[SetMember],
         donor_set: &MemberSet,
         donor_sources: &DonorSetSources<'_, '_>,
         donor_password: &[u8],
-    ) -> Result<zipfast::map::MemberCheck, String> {
-        let target_map = self.repair_sets[target]
-            .map
-            .as_ref()
-            .ok_or_else(|| "the download's video is not mapped".to_string())?;
-        let size = u64::try_from(target_map.inner_size()).unwrap_or(0);
+        fetch_budget: Option<i32>,
+        f: impl FnOnce(&mut crate::restartlend::Backup<'_>) -> R,
+    ) -> R {
         let sizes: Vec<u64> = donor_set
             .members
             .iter()
@@ -14006,19 +14193,38 @@ impl CrossPackRepairSession {
                 .collect();
             donor_sources.prefetch_member_ranges(&by_member);
         };
-        donor_sources.set_fetch_budget(Some(8 + (donor_set.members.len() as i32) * 4));
-        let want = crate::restartlend::member_crc(
-            &mut crate::restartlend::Backup {
-                first_name: &first_name,
-                sizes: &sizes,
-                password: password.as_deref(),
-                read: &mut read,
-                prefetch: &mut prefetch,
-            },
-            size,
-        );
-        donor_sources.set_fetch_budget(None);
-        want
+        donor_sources.set_fetch_budget(fetch_budget);
+        let mut backup = crate::restartlend::Backup {
+            first_name: &first_name,
+            sizes: &sizes,
+            password: password.as_deref(),
+            read: &mut read,
+            prefetch: &mut prefetch,
+        };
+        let res = f(&mut backup);
+        if fetch_budget.is_some() {
+            donor_sources.set_fetch_budget(None);
+        }
+        res
+    }
+
+    fn donor_member_check(
+        &self,
+        target: usize,
+        donor_members: &[SetMember],
+        donor_set: &MemberSet,
+        donor_sources: &DonorSetSources<'_, '_>,
+        donor_password: &[u8],
+    ) -> Result<zipfast::map::MemberCheck, String> {
+        let target_map = self.repair_sets[target]
+            .map
+            .as_ref()
+            .ok_or_else(|| "the download's video is not mapped".to_string())?;
+        let size = u64::try_from(target_map.inner_size()).unwrap_or(0);
+        let budget = Some(8 + (donor_set.members.len() as i32) * 4);
+        Self::with_donor_backup(donor_members, donor_set, donor_sources, donor_password, budget, |b| {
+            crate::restartlend::member_crc(b, size)
+        })
     }
 
     fn flush_splice_sink_or_restore(
@@ -14149,20 +14355,13 @@ impl CrossPackRepairSession {
                         if plain_crc.is_none() && plain_b2.is_none() {
                             return Ok(Ok(match_msg));
                         }
-                        if want.recorded_blake2sp().is_none() {
-                            return Ok(match plain_crc {
-                                Some(crc) => {
-                                    if want.matches(crc) {
-                                        Ok(match_msg)
-                                    } else {
-                                        Err("the completed video does not match the CRC32 of the copy's member".into())
-                                    }
-                                }
-                                None => Ok(match_msg),
-                            });
-                        } else if let Some(b2) = plain_b2 {
-                            return Ok(if want.verify(plain_crc, Some(&b2)) {
+                        let have_crc = want.recorded_crc32().is_none() || plain_crc.is_some();
+                        let have_b2 = want.recorded_blake2sp().is_none() || plain_b2.is_some();
+                        if have_crc && have_b2 {
+                            return Ok(if want.verify(plain_crc, plain_b2.as_ref()) {
                                 Ok(match_msg)
+                            } else if want.recorded_blake2sp().is_none() {
+                                Err("the completed video does not match the CRC32 of the copy's member".into())
                             } else {
                                 Err("the completed video does not match the checksum of the copy's member".into())
                             });
@@ -14257,6 +14456,8 @@ impl CrossPackRepairSession {
             .map(|d| d.name.clone())
             .unwrap_or_default();
         let password = (!donor_password.is_empty()).then(|| String::from_utf8_lossy(donor_password).into_owned());
+        let target_par2 = self.target_par2_set(repair_set_idx).map(|_| ());
+        let mut backup_par2 = || backup_par2_of(donor_members, donor_set, donor_sources);
         let mut read = |volume: u32, offset: u64, buf: &mut [u8]| -> bool {
             let Some(&member) = donor_set.members.get(volume as usize) else {
                 return false;
@@ -14326,7 +14527,385 @@ impl CrossPackRepairSession {
             &mut known,
             crate::fsops::path(&self.dest_dir),
             Some(&mut prefix_crc_fn),
+            crate::restartlend::Proofs {
+                backup_par2: &mut backup_par2,
+                target_par2,
+            },
         )
+    }
+
+    /// Resolves the download's own `.par2` set directly from `self.dest_dir` (decoupled from
+    /// `LiveParRepair=yes`) and verifies that every planned lent byte lands in mapped, non-dead
+    /// files whose touched PAR2 slices leave no uncovered holes (except a trailing container
+    /// end-block `<= 4096` B that intact siblings verify alongside the PAR2 slice).
+    fn target_par2_set(&self, repair_set_idx: usize) -> Result<crate::restartlend::Par2Set, String> {
+        if self.has_pending_dead_fills() {
+            return Err("lost volumes are rebuilt beside the download, outside its par2 set".into());
+        }
+        if self.splice_nzb_id > 0 || self.target_files.splice_sink.is_some() {
+            return Err("spliced output lies outside the download's par2 set".into());
+        }
+        let set = self
+            .repair_sets
+            .get(repair_set_idx)
+            .ok_or_else(|| "no such set".to_string())?;
+        let map = set
+            .map
+            .as_ref()
+            .ok_or_else(|| "the download's video is not mapped".to_string())?;
+        let planned = plan_target_writes(map, &set.inner_holes, &self.member_targets, &self.target_holes)?;
+        let mut required = Vec::new();
+        for w in &planned {
+            let Ok(m) = usize::try_from(w.member_index) else {
+                return Err("invalid target member index".into());
+            };
+            if self.dead_fills.iter().any(|d| d.member == w.member_index) {
+                return Err("lost volumes are rebuilt beside the download, outside its par2 set".into());
+            }
+            if !self.set_members.get(m).is_some_and(|sm| sm.size > 0) {
+                return Err("a touched target member has unknown length".into());
+            }
+            if !required.contains(&m) {
+                required.push(m);
+            }
+        }
+        let mut par2_files: Vec<(Vec<u8>, std::path::PathBuf, u64)> = std::fs::read_dir(crate::fsops::path(&self.dest_dir))
+            .map_err(|_| "its destination folder could not be read for par2 files".to_string())?
+            .filter_map(|e| e.ok())
+            .filter_map(|e| {
+                let name = e.file_name();
+                let bytes = name.as_encoded_bytes();
+                let meta = e.metadata().ok()?;
+                if meta.is_file()
+                    && ends_with_par2_ci(bytes)
+                    && meta.len() > 0
+                    && meta.len() <= crate::restartlend::MAX_PAR2_FILE
+                {
+                    Some((bytes.to_vec(), e.path(), meta.len()))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        if par2_files.is_empty() {
+            return Err("the download has no par2 in its folder".into());
+        }
+        par2_files.sort_by_key(|(name, _, len)| (par_rs::filenames::volume_range(name).is_some(), *len));
+        let all_members: Vec<(&[u8], u64)> = self
+            .set_members
+            .iter()
+            .map(|m| (m.name.as_slice(), u64::try_from(m.size).unwrap_or(0)))
+            .collect();
+        let mut found: Option<crate::restartlend::Par2Set> = None;
+        let mut last_err: Option<String> = None;
+        for (_, path, _) in par2_files.into_iter().take(16) {
+            let Ok(data) = std::fs::read(&path) else {
+                continue;
+            };
+            match crate::restartlend::Par2Set::new_for_indices(&data, &all_members, &required) {
+                Ok(p) => {
+                    found = Some(p);
+                    break;
+                }
+                Err(why) => last_err = Some(why),
+            }
+        }
+        let par2 = found.ok_or_else(|| {
+            last_err.unwrap_or_else(|| "none of the download's par2 files cover its video volumes".into())
+        })?;
+        let data_end = map_data_ends(map);
+        let bs = par2.block_size();
+        for &m in &required {
+            let target_idx = self.member_targets[m] as usize;
+            let Some((spec, _)) = par2.volume(m as u32) else {
+                return Err(format!(
+                    "{} has no slice checksums in the download's par2",
+                    String::from_utf8_lossy(&self.set_members[m].name)
+                ));
+            };
+            let mut remaining = self.target_holes[target_idx].clone();
+            let m_i32 = m as i32;
+            for w in planned.iter().filter(|w| w.member_index == m_i32) {
+                remaining = subtract_covered(
+                    &remaining,
+                    NzbgetRsByteRange { offset: w.member_offset, size: w.size },
+                );
+            }
+            let end = data_end.get(&m_i32).copied().unwrap_or(spec.size as i64);
+            let spec_len = i64::try_from(spec.size).unwrap_or(i64::MAX);
+            let tail_allowed = !map.encrypted() && spec_len > end && spec_len - end <= 4096;
+            for w in planned.iter().filter(|w| w.member_index == m_i32) {
+                let k0 = (w.member_offset as u64) / bs;
+                let k1 = (w.member_offset as u64 + w.size as u64 - 1) / bs;
+                for k in k0..=k1 {
+                    let s_start = (k * bs) as i64;
+                    let s_end = ((k + 1) * bs).min(spec.size) as i64;
+                    validate_slice_holes(
+                        &self.set_members[m].name,
+                        &remaining,
+                        s_start,
+                        s_end,
+                        end,
+                        tail_allowed,
+                        k as usize,
+                    )?;
+                }
+            }
+        }
+        Ok(par2)
+    }
+
+    /// Pre-verifies every PAR2 slice touched by lending `self.repair_sets[repair_set_idx]` in
+    /// memory (intact disk bytes + donor overlay + any verified sibling container end-block)
+    /// BEFORE any lent byte is written to disk.
+    fn verify_target_par2_slices(
+        &mut self,
+        repair_set_idx: usize,
+        par2: &crate::restartlend::Par2Set,
+        read_donor_inner: &mut dyn FnMut(i64, &mut [u8]) -> bool,
+        env_cell: &std::cell::RefCell<&mut dyn CrossPackDonorEnv>,
+    ) -> Result<usize, String> {
+        let map = self
+            .repair_sets
+            .get(repair_set_idx)
+            .and_then(|s| s.map.clone())
+            .ok_or_else(|| "the download's video is not mapped".to_string())?;
+        let holes = self.repair_sets[repair_set_idx].inner_holes.clone();
+        let members = self.repair_sets[repair_set_idx].set.members.clone();
+        let planned = plan_target_writes(&map, &holes, &self.member_targets, &self.target_holes)?;
+        let data_end = map_data_ends(&map);
+        let (last_member, last_inner) = map_last_member(&map);
+        let final_member = if last_inner >= map.inner_size() {
+            *members.last().unwrap_or(&-1)
+        } else {
+            -1
+        };
+        let mut by_member: std::collections::BTreeMap<i32, Vec<&PlannedMemberWrite>> =
+            std::collections::BTreeMap::new();
+        for w in &planned {
+            by_member.entry(w.member_index).or_default().push(w);
+        }
+        let bs = par2.block_size();
+        let mut verified_slices = 0usize;
+        for (m, writes) in by_member {
+            let m_usize = usize::try_from(m).map_err(|_| "invalid member index".to_string())?;
+            let target_idx = self
+                .member_targets
+                .get(m_usize)
+                .copied()
+                .filter(|&t| t >= 0 && (t as usize) < self.target_holes.len())
+                .ok_or_else(|| "a touched member is not mapped to a target file".to_string())?
+                as usize;
+            let spec = par2
+                .volume(m as u32)
+                .map(|(s, _)| s.clone())
+                .ok_or_else(|| {
+                    format!(
+                        "{} is missing from the download's par2",
+                        String::from_utf8_lossy(&self.set_members[m_usize].name)
+                    )
+                })?;
+            let existing_holes = self.target_holes[target_idx].clone();
+            let mut remaining = existing_holes.clone();
+            for w in &writes {
+                remaining = subtract_covered(
+                    &remaining,
+                    NzbgetRsByteRange { offset: w.member_offset, size: w.size },
+                );
+            }
+            let end = data_end.get(&m).copied().unwrap_or(spec.size as i64);
+            let spec_len = i64::try_from(spec.size).unwrap_or(i64::MAX);
+            let tail_allowed = !map.encrypted() && spec_len > end && spec_len - end <= 4096;
+            let mut touched: std::collections::BTreeSet<usize> = std::collections::BTreeSet::new();
+            for w in &writes {
+                let k0 = ((w.member_offset as u64) / bs) as usize;
+                let k1 = ((w.member_offset as u64 + w.size as u64 - 1) / bs) as usize;
+                for k in k0..=k1 {
+                    touched.insert(k);
+                }
+            }
+            for k in touched {
+                let want = spec.slices.get(k).ok_or_else(|| {
+                    format!(
+                        "slice {k} out of range for {}",
+                        String::from_utf8_lossy(&self.set_members[m_usize].name)
+                    )
+                })?;
+                let s_start = (k as i64) * (bs as i64);
+                let s_end = (((k as u64) + 1) * bs).min(spec.size) as i64;
+                let has_tail_hole = validate_slice_holes(
+                    &self.set_members[m_usize].name,
+                    &remaining,
+                    s_start,
+                    s_end,
+                    end,
+                    tail_allowed,
+                    k,
+                )?;
+                let mut slice_buf = vec![0u8; (s_end - s_start) as usize];
+                let mut disk_ranges = vec![NzbgetRsByteRange {
+                    offset: s_start,
+                    size: s_end - s_start,
+                }];
+                for &th in &existing_holes {
+                    disk_ranges = subtract_covered(&disk_ranges, th);
+                }
+                {
+                    let mut adapter = DiskTargetFileSetAdapter {
+                        files: &mut self.target_files,
+                        members: &self.set_members,
+                        env: env_cell,
+                    };
+                    for dr in disk_ranges {
+                        let dst = &mut slice_buf[(dr.offset - s_start) as usize..(range_end(dr) - s_start) as usize];
+                        adapter.read_file(m, dr.offset, dst).map_err(|_| {
+                            format!(
+                                "could not read {} at {} for target par2 check",
+                                String::from_utf8_lossy(&self.set_members[m_usize].name),
+                                dr.offset
+                            )
+                        })?;
+                    }
+                }
+                for w in &writes {
+                    let ov_from = w.member_offset.max(s_start);
+                    let ov_to = (w.member_offset + w.size).min(s_end);
+                    if ov_from < ov_to {
+                        let inner_at = w.inner_offset + (ov_from - w.member_offset);
+                        let dst = &mut slice_buf[(ov_from - s_start) as usize..(ov_to - s_start) as usize];
+                        if !read_donor_inner(inner_at, dst) {
+                            return Err("could not read donor output for target par2 check".into());
+                        }
+                    }
+                }
+                let matched = if !has_tail_hole {
+                    par2.slice_matches(want, &slice_buf)
+                } else {
+                    let (middle_tail, final_tail) = self
+                        .sibling_container_tail_pair(
+                            &members,
+                            &data_end,
+                            last_member,
+                            final_member,
+                            m,
+                            env_cell,
+                        )
+                        .ok_or_else(|| {
+                            format!(
+                                "slice {k} of {} has an unverified container tail",
+                                String::from_utf8_lossy(&self.set_members[m_usize].name)
+                            )
+                        })?;
+                    let t_from = end.max(s_start);
+                    let t_to = spec_len.min(s_end);
+                    let overlay_and_check = |tail: &[u8]| -> bool {
+                        let mut trial = slice_buf.clone();
+                        trial[(t_from - s_start) as usize..(t_to - s_start) as usize]
+                            .copy_from_slice(&tail[(t_from - end) as usize..(t_to - end) as usize]);
+                        par2.slice_matches(want, &trial)
+                    };
+                    if m == final_member {
+                        final_tail.as_deref().is_some_and(overlay_and_check)
+                    } else if m != last_member {
+                        overlay_and_check(&middle_tail)
+                    } else {
+                        overlay_and_check(&middle_tail)
+                            || final_tail.as_deref().is_some_and(overlay_and_check)
+                    }
+                };
+                if !matched {
+                    return Err(format!(
+                        "slice {k} of {} fails the download's par2 before writing",
+                        String::from_utf8_lossy(&self.set_members[m_usize].name)
+                    ));
+                }
+                verified_slices += 1;
+            }
+        }
+        Ok(verified_slices)
+    }
+
+    fn check_decompress_proof_before_download(
+        &self,
+        repair_set_idx: usize,
+        donor_members: &[SetMember],
+        donor_set: &MemberSet,
+        donor_sources: &DonorSetSources<'_, '_>,
+        donor_password: &[u8],
+    ) -> Result<(), String> {
+        let Some(target_map) = self
+            .repair_sets
+            .get(repair_set_idx)
+            .and_then(|s| s.map.as_ref())
+        else {
+            return Ok(());
+        };
+        let size = u64::try_from(target_map.inner_size()).unwrap_or(0);
+        let budget = Some(8 + (donor_set.members.len() as i32) * 4);
+        let kind = Self::with_donor_backup(donor_members, donor_set, donor_sources, donor_password, budget, |b| {
+            crate::restartlend::member_check_kind(b, size)
+        });
+        if matches!(kind, Ok(crate::restartlend::MemberChecksumKind::None))
+            && backup_par2_of(donor_members, donor_set, donor_sources).is_err()
+            && self.target_par2_set(repair_set_idx).is_err()
+        {
+            return Err(crate::restartlend::NO_INTEGRITY_PROOF.into());
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prove_decompressed_donor(
+        &self,
+        repair_set_idx: usize,
+        donor_members: &[SetMember],
+        donor_set: &MemberSet,
+        donor_sources: &DonorSetSources<'_, '_>,
+        donor_password: &[u8],
+        temp_dir: &[u8],
+        inner_size: u64,
+    ) -> Result<(crate::restartlend::Proof, Option<crate::restartlend::Par2Set>), String> {
+        let vol_paths: Vec<std::path::PathBuf> = donor_set
+            .members
+            .iter()
+            .filter_map(|&m| donor_members.get(m as usize))
+            .map(|m| {
+                let bytes = crate::artwritercore::article_writer_format_dest_file_path(
+                    temp_dir,
+                    std::path::MAIN_SEPARATOR as u8,
+                    &m.name,
+                );
+                crate::fsops::path(&bytes).to_path_buf()
+            })
+            .collect();
+        let first_name = donor_members
+            .get(donor_set.members[0] as usize)
+            .map(|d| d.name.as_slice())
+            .unwrap_or(&[]);
+        let password =
+            (!donor_password.is_empty()).then(|| String::from_utf8_lossy(donor_password).into_owned());
+        match crate::restartlend::member_check_local(
+            first_name,
+            &vol_paths,
+            password.as_deref(),
+            inner_size,
+        ) {
+            Ok(crate::restartlend::MemberChecksumKind::Crc) => {
+                return Ok((crate::restartlend::Proof::Crc, None));
+            }
+            Ok(crate::restartlend::MemberChecksumKind::Blake2sp) => {
+                return Ok((crate::restartlend::Proof::Blake2sp, None));
+            }
+            Ok(crate::restartlend::MemberChecksumKind::None) | Err(_) => {}
+        }
+        if let Ok(par2) = backup_par2_of(donor_members, donor_set, donor_sources) {
+            let slices = par2.verify_files_on_disk(&vol_paths)?;
+            return Ok((crate::restartlend::Proof::BackupPar2Overlap { slices, overlap: 0 }, None));
+        }
+        if let Ok(tp) = self.target_par2_set(repair_set_idx) {
+            return Ok((crate::restartlend::Proof::TargetPar2 { overlap: 0 }, Some(tp)));
+        }
+        Err(crate::restartlend::NO_INTEGRITY_PROOF.into())
     }
 
     /// The decoded output of a restart as a donor set: a bare file, mapped by
@@ -15196,6 +15775,76 @@ impl CrossPackRepairSession {
         }
     }
 
+    fn sibling_container_tail_pair(
+        &mut self,
+        members: &[i32],
+        data_end: &std::collections::BTreeMap<i32, i64>,
+        last_member: i32,
+        final_member: i32,
+        target_member: i32,
+        env_cell: &std::cell::RefCell<&mut dyn CrossPackDonorEnv>,
+    ) -> Option<(Vec<u8>, Option<Vec<u8>>)> {
+        if members.len() < 3 {
+            return None;
+        }
+        if target_member == last_member && final_member != -1 && target_member != final_member {
+            return None;
+        }
+        let size = self.set_members.get(target_member as usize)?.size;
+        let end = *data_end.get(&target_member)?;
+        if size <= end || size - end > 4096 {
+            return None;
+        }
+        let tail_len = size - end;
+        let has_holes = |this: &Self, m: i32| {
+            this.member_targets
+                .get(m as usize)
+                .filter(|&&t| t >= 0)
+                .and_then(|&t| this.target_holes.get(t as usize))
+                .is_some_and(|h| !h.is_empty())
+        };
+        let mut reference: Option<Vec<u8>> = None;
+        let mut agree = false;
+        for &other in members {
+            if other == target_member
+                || other == last_member
+                || other == final_member
+                || has_holes(self, other)
+            {
+                continue;
+            }
+            let o_size = self.set_members.get(other as usize).map_or(0, |sm| sm.size);
+            let Some(&o_end) = data_end.get(&other) else {
+                continue;
+            };
+            if o_size <= o_end || o_size - o_end != tail_len {
+                continue;
+            }
+            let mut buf = vec![0u8; tail_len as usize];
+            let read = {
+                let mut adapter = DiskTargetFileSetAdapter {
+                    files: &mut self.target_files,
+                    members: &self.set_members,
+                    env: env_cell,
+                };
+                adapter.read_file(other, o_end, &mut buf).is_ok()
+            };
+            if !read {
+                continue;
+            }
+            match &reference {
+                None => reference = Some(buf),
+                Some(r) => {
+                    agree = *r == buf;
+                    break;
+                }
+            }
+        }
+        let middle = reference.filter(|_| agree)?;
+        let final_blk = final_end_block(&middle);
+        Some((middle, final_blk))
+    }
+
     fn rebuild_container_tails(
         &mut self,
         env_cell: &std::cell::RefCell<&mut dyn CrossPackDonorEnv>,
@@ -15211,101 +15860,45 @@ impl CrossPackRepairSession {
             if members.len() < 3 {
                 continue;
             }
-            // Where each member's data ends, and which member holds the end of the inner file.
-            let mut data_end = std::collections::BTreeMap::<i32, i64>::new();
-            let mut last_member = -1i32;
-            let mut last_inner = -1i64;
-            for run in map.runs() {
-                let end = run.member_offset + run.size;
-                let e = data_end.entry(run.member_index).or_insert(0);
-                *e = (*e).max(end);
-                if run.inner_offset + run.size > last_inner {
-                    last_inner = run.inner_offset + run.size;
-                    last_member = run.member_index;
-                }
-            }
-            // The archive's last volume is the last member of the set (they are in data
-            // order), which is not where the mapped file ends when other files follow it.
-            // A map of the volumes on disk so far (the set still downloading) does not reach the
-            // end of the inner file: its last member is not the archive's last volume.
+            let data_end = map_data_ends(&map);
+            let (last_member, last_inner) = map_last_member(&map);
             let final_member = if last_inner >= map.inner_size() {
                 *members.last().unwrap_or(&-1)
             } else {
                 -1
             };
-            let tail_of = |this: &Self, m: i32| -> Option<(i64, i64)> {
-                let size = this.set_members.get(m as usize)?.size;
-                let end = *data_end.get(&m)?;
-                (size > end && size - end <= 4096).then_some((end, size - end))
-            };
-            let holes_of = |this: &Self, m: i32| -> Vec<NzbgetRsByteRange> {
-                this.member_targets
+            for &m in &members {
+                let holes = self
+                    .member_targets
                     .get(m as usize)
                     .filter(|&&t| t >= 0)
-                    .and_then(|&t| this.target_holes.get(t as usize))
+                    .and_then(|&t| self.target_holes.get(t as usize))
                     .cloned()
-                    .unwrap_or_default()
-            };
-            for &m in &members {
-                let holes = holes_of(self, m);
-                let Some((tail_at, tail_len)) = tail_of(self, m) else {
+                    .unwrap_or_default();
+                let Some(&tail_at) = data_end.get(&m) else {
                     continue;
                 };
                 if holes.is_empty() || holes.iter().any(|h| h.offset < tail_at) {
                     continue;
                 }
-                if m == last_member && m != final_member {
-                    // More of the archive follows the mapped file in this volume or a later
-                    // one: what trails its data here is not just an end block.
-                    continue;
-                }
-                // Two other intact, non-final volumes with the same tail bytes.
-                let mut reference: Option<Vec<u8>> = None;
-                let mut agree = false;
-                for &other in &members {
-                    if other == m
-                        || other == last_member
-                        || other == final_member
-                        || !holes_of(self, other).is_empty()
-                    {
-                        continue;
-                    }
-                    let Some((o_at, o_len)) = tail_of(self, other) else {
-                        continue;
-                    };
-                    if o_len != tail_len {
-                        continue;
-                    }
-                    let mut buf = vec![0u8; o_len as usize];
-                    let read = {
-                        let mut adapter = DiskTargetFileSetAdapter {
-                            files: &mut self.target_files,
-                            members: &self.set_members,
-                            env: env_cell,
-                        };
-                        adapter.read_file(other, o_at, &mut buf).is_ok()
-                    };
-                    if !read {
-                        continue;
-                    }
-                    match &reference {
-                        None => reference = Some(buf),
-                        Some(r) => {
-                            agree = *r == buf;
-                            break;
-                        }
-                    }
-                }
-                let Some(mut tail) = reference.filter(|_| agree) else {
+                let Some((middle, final_blk)) = self.sibling_container_tail_pair(
+                    &members,
+                    &data_end,
+                    last_member,
+                    final_member,
+                    m,
+                    env_cell,
+                ) else {
                     continue;
                 };
-                if m == final_member {
-                    // The final volume's end block says "no volume follows".
-                    match final_end_block(&tail) {
-                        Some(last_tail) => tail = last_tail,
-                        None => continue,
-                    }
-                }
+                let tail = if m == final_member {
+                    let Some(last_tail) = final_blk else {
+                        continue;
+                    };
+                    last_tail
+                } else {
+                    middle
+                };
                 let written = {
                     let mut adapter = DiskTargetFileSetAdapter {
                         files: &mut self.target_files,
@@ -15647,6 +16240,25 @@ impl CrossPackRepairSession {
             return (false, None);
         };
 
+        if let Err(why) = self.check_decompress_proof_before_download(
+            repair_set_idx,
+            donor_members,
+            donor_set,
+            donor_sources,
+            donor_password,
+        ) {
+            let mut msg = b"Skipping decompression of ".to_vec();
+            msg.extend_from_slice(set_name);
+            msg.extend_from_slice(b" of duplicate ");
+            msg.extend_from_slice(donor_info_name);
+            msg.extend_from_slice(b": ");
+            msg.extend_from_slice(why.as_bytes());
+            env_cell
+                .borrow_mut()
+                .emit_message_bytes(TargetMessageKind::Info, &msg);
+            return (false, None);
+        }
+
         let mut temp_dir: Vec<u8>;
         let mut suffix: i32 = 0;
         loop {
@@ -15865,9 +16477,9 @@ impl CrossPackRepairSession {
                 &mut target_adapter,
             )
         };
-        self.note_donor_identity(repair_set_idx, check);
         let verified = self.donor_accepted(repair_set_idx, check);
         if !verified {
+            self.note_donor_identity(repair_set_idx, check);
             let mut msg = b"Skipping decompression of ".to_vec();
             msg.extend_from_slice(set_name);
             msg.extend_from_slice(b" of duplicate ");
@@ -15881,6 +16493,53 @@ impl CrossPackRepairSession {
             return (false, None);
         }
 
+        let (whole_proof, target_par2_opt) = match self.prove_decompressed_donor(
+            repair_set_idx,
+            donor_members,
+            donor_set,
+            donor_sources,
+            donor_password,
+            &temp_dir,
+            u64::try_from(inner_size).unwrap_or(0),
+        ) {
+            Ok(p) => p,
+            Err(why) => {
+                let mut msg = b"Skipping decompression of ".to_vec();
+                msg.extend_from_slice(set_name);
+                msg.extend_from_slice(b" of duplicate ");
+                msg.extend_from_slice(donor_info_name);
+                msg.extend_from_slice(b": ");
+                msg.extend_from_slice(why.as_bytes());
+                env_cell
+                    .borrow_mut()
+                    .emit_message_bytes(TargetMessageKind::Info, &msg);
+                return (false, None);
+            }
+        };
+
+        if let Some(target_par2) = &target_par2_opt {
+            if !keep {
+                if let Err(why) = self.verify_target_par2_slices(
+                    repair_set_idx,
+                    target_par2,
+                    &mut |at, dst| donor_source.read(at, dst).is_ok(),
+                    env_cell,
+                ) {
+                    let mut msg = b"Skipping decompression of ".to_vec();
+                    msg.extend_from_slice(set_name);
+                    msg.extend_from_slice(b" of duplicate ");
+                    msg.extend_from_slice(donor_info_name);
+                    msg.extend_from_slice(b": ");
+                    msg.extend_from_slice(why.as_bytes());
+                    env_cell
+                        .borrow_mut()
+                        .emit_message_bytes(TargetMessageKind::Info, &msg);
+                    return (false, None);
+                }
+            }
+        }
+        self.note_donor_identity(repair_set_idx, check);
+
         if keep {
             drop(donor_source);
             // out of the scratch folder (removed as this returns), named as a restart's output
@@ -15892,7 +16551,7 @@ impl CrossPackRepairSession {
                     u64::try_from(inner_size).unwrap_or(0),
                     u64::try_from(total_bytes).unwrap_or(0),
                     started.elapsed(),
-                    crate::restartlend::Proof::Crc,
+                    whole_proof,
                 )
                 .ok()
             });
@@ -24188,7 +24847,7 @@ mod dead_volume_fill_tests {
         out
     }
     /// A stored RAR5 set of `data` in volumes of `chunk` part bytes.
-    fn rar5_set(name: &str, data: &[u8], chunk: usize) -> Vec<Vec<u8>> {
+    pub(super) fn rar5_set(name: &str, data: &[u8], chunk: usize) -> Vec<Vec<u8>> {
         let parts: Vec<&[u8]> = data.chunks(chunk).collect();
         let n = parts.len();
         parts.iter().enumerate().map(|(i, part)| rar5_volume(name, data, i, n, part)).collect()
@@ -24890,9 +25549,9 @@ mod dead_volume_fill_tests {
         assert!(!alone_ends[last] && alone_ends[last - 1], "{alone_ends:?}");
     }
 
-    struct BareDonor {
-        bytes: Vec<u8>,
-        messages: Vec<String>,
+    pub(super) struct BareDonor {
+        pub(super) bytes: Vec<u8>,
+        pub(super) messages: Vec<String>,
     }
     impl CrossPackDonorEnv for BareDonor {
         fn is_stopped(&mut self) -> bool {
@@ -27345,5 +28004,182 @@ mod splice_sink_safety_tests {
         assert!(!none_sized && whole.is_none());
         assert_eq!(prepare_calls.load(Ordering::SeqCst), 0);
         assert!(needs_abandon.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn target_par2_pre_verify_passes_and_rejects_corrupt_or_uncovered_before_write() {
+        let root = std::env::temp_dir().join(format!("rg-tp-preverify-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dl = root.join("dl");
+        std::fs::create_dir_all(&dl).unwrap();
+        let data: Vec<u8> = (0..600_000u64).map(|i| (i.wrapping_mul(2654435761) >> 11) as u8).collect();
+        let vols = dead_volume_fill_tests::rar5_set("Movie.2160p.mkv", &data, 200_000);
+        let name = |i: usize| format!("Target.part{:02}.rar", i + 1);
+        let par_names: Vec<Vec<u8>> = (0..vols.len()).map(|i| name(i).into_bytes()).collect();
+        let par_files: Vec<(&[u8], &[u8])> = par_names
+            .iter()
+            .zip(&vols)
+            .map(|(n, v)| (n.as_slice(), v.as_slice()))
+            .collect();
+        let par_bytes = par_rs::create::create_in_memory(&par_files, 65_536, &[], par_rs::Kernel::detect())
+            .expect("par2")
+            .0;
+        std::fs::write(dl.join("Target.par2"), &par_bytes).unwrap();
+        let hole = NzbgetRsByteRange { offset: 30_000, size: 70_000 };
+        let holed = 1usize;
+        for (i, v) in vols.iter().enumerate() {
+            let mut buf = v.clone();
+            if i == holed {
+                buf[hole.offset as usize..(hole.offset + hole.size) as usize].fill(0);
+            }
+            std::fs::write(dl.join(name(i)), buf).unwrap();
+        }
+        let dest = crate::fsops::path_to_bytes(&dl).to_vec();
+        let names: Vec<Vec<u8>> = (0..vols.len()).map(|i| name(i).into_bytes()).collect();
+        let name_refs: Vec<&[u8]> = names.iter().map(|n| n.as_slice()).collect();
+        let targets = vec![CrossPackTargetInput {
+            filename: name(holed).into_bytes(),
+            decoded_file_size: vols[holed].len() as i64,
+            encoded_size: hole.size,
+            patch_eligible: true,
+            holes: vec![hole],
+            all_articles_failed: false,
+        }];
+        let mut init = Vec::new();
+        let mut emit = |_: TargetMessageKind, m: &[u8]| init.push(String::from_utf8_lossy(m).into_owned());
+        let mut s = CrossPackRepairSession::new_with_dead(
+            &dest,
+            &name_refs,
+            &targets,
+            None,
+            true,
+            None,
+            &mut emit,
+            None,
+            DeadVolumeContext { pending_data_files: Some(1), nzb_id: Some(-900_001), materialize: false, live: true },
+        )
+        .expect("session created");
+
+        let mut env = dead_volume_fill_tests::BareDonor { bytes: data.clone(), messages: Vec::new() };
+        let env_cell: std::cell::RefCell<&mut dyn CrossPackDonorEnv> = std::cell::RefCell::new(&mut env);
+        let tp = s.target_par2_set(0).expect("decoupled target par2 resolved from dest_dir");
+
+        // 1. Corrupt donor byte in a touched slice must be rejected BEFORE any write.
+        let before_disk = std::fs::read(dl.join(name(holed))).unwrap();
+        let before_holes = s.target_holes.clone();
+        let mut corrupt = data.clone();
+        corrupt[250_000] ^= 0xff;
+        let err = s
+            .verify_target_par2_slices(
+                0,
+                &tp,
+                &mut |at, dst| {
+                    let a = at as usize;
+                    dst.copy_from_slice(&corrupt[a..a + dst.len()]);
+                    true
+                },
+                &env_cell,
+            )
+            .expect_err("corrupt donor must fail pre-write slice verification");
+        assert!(err.contains("fails the download's par2"), "{err}");
+        assert_eq!(std::fs::read(dl.join(name(holed))).unwrap(), before_disk, "nothing written");
+        assert_eq!(s.target_holes, before_holes, "target_holes unchanged");
+
+        // 2. Valid donor bytes must verify every touched slice in memory.
+        let verified = s
+            .verify_target_par2_slices(
+                0,
+                &tp,
+                &mut |at, dst| {
+                    let a = at as usize;
+                    dst.copy_from_slice(&data[a..a + dst.len()]);
+                    true
+                },
+                &env_cell,
+            )
+            .expect("valid donor passes target par2");
+        assert!(verified >= 2);
+
+        // 3. Uncovered non-tail hole overlapping a touched slice must be refused before decode/write.
+        s.target_holes[0] = vec![NzbgetRsByteRange { offset: 20_000, size: 100 }, hole];
+        let uncov = s.target_par2_set(0).expect_err("uncovered non-tail hole must be refused");
+        assert!(uncov.contains("uncovered hole"), "{uncov}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn target_par2_pre_verify_verifies_dead_tail_with_sibling_end_block() {
+        let root = std::env::temp_dir().join(format!("rg-tp-tail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dl = root.join("dl");
+        std::fs::create_dir_all(&dl).unwrap();
+        let data: Vec<u8> = (0..1_000_000u64).map(|i| (i.wrapping_mul(2654435761) >> 13) as u8).collect();
+        let vols = dead_volume_fill_tests::rar5_set("Movie.2160p.mkv", &data, 200_000);
+        let name = |i: usize| format!("Tail.part{:02}.rar", i + 1);
+        let par_names: Vec<Vec<u8>> = (0..vols.len()).map(|i| name(i).into_bytes()).collect();
+        let par_files: Vec<(&[u8], &[u8])> = par_names
+            .iter()
+            .zip(&vols)
+            .map(|(n, v)| (n.as_slice(), v.as_slice()))
+            .collect();
+        let par_bytes = par_rs::create::create_in_memory(&par_files, 65_536, &[], par_rs::Kernel::detect())
+            .expect("par2")
+            .0;
+        std::fs::write(dl.join("Tail.par2"), &par_bytes).unwrap();
+        // Vol 3 (of 5): head (0..20_000) intact, rest (20_000..len) missing including ENDARC tail.
+        let holed = 3usize;
+        let hole = NzbgetRsByteRange {
+            offset: 20_000,
+            size: (vols[holed].len() - 20_000) as i64,
+        };
+        for (i, v) in vols.iter().enumerate() {
+            let mut buf = v.clone();
+            if i == holed {
+                buf[hole.offset as usize..].fill(0);
+            }
+            std::fs::write(dl.join(name(i)), buf).unwrap();
+        }
+        let dest = crate::fsops::path_to_bytes(&dl).to_vec();
+        let names: Vec<Vec<u8>> = (0..vols.len()).map(|i| name(i).into_bytes()).collect();
+        let name_refs: Vec<&[u8]> = names.iter().map(|n| n.as_slice()).collect();
+        let targets = vec![CrossPackTargetInput {
+            filename: name(holed).into_bytes(),
+            decoded_file_size: vols[holed].len() as i64,
+            encoded_size: hole.size,
+            patch_eligible: true,
+            holes: vec![hole],
+            all_articles_failed: false,
+        }];
+        let mut init = Vec::new();
+        let mut emit = |_: TargetMessageKind, m: &[u8]| init.push(String::from_utf8_lossy(m).into_owned());
+        let mut s = CrossPackRepairSession::new_with_dead(
+            &dest,
+            &name_refs,
+            &targets,
+            None,
+            true,
+            None,
+            &mut emit,
+            None,
+            DeadVolumeContext { pending_data_files: Some(1), nzb_id: Some(-900_002), materialize: false, live: true },
+        )
+        .expect("session created");
+        let mut env = dead_volume_fill_tests::BareDonor { bytes: data.clone(), messages: Vec::new() };
+        let env_cell: std::cell::RefCell<&mut dyn CrossPackDonorEnv> = std::cell::RefCell::new(&mut env);
+        let tp = s.target_par2_set(0).expect("tail ENDARC hole allowed for sibling verification");
+        let verified = s
+            .verify_target_par2_slices(
+                0,
+                &tp,
+                &mut |at, dst| {
+                    let a = at as usize;
+                    dst.copy_from_slice(&data[a..a + dst.len()]);
+                    true
+                },
+                &env_cell,
+            )
+            .expect("dead-tail slice verified via sibling end-block + par2");
+        assert!(verified >= 2);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

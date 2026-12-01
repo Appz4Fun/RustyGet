@@ -20274,6 +20274,74 @@ def scenario_slowtwin(daemon, t):
                 answered, alt_served, second_served, twin_served))
 
 
+def scenario_twinbeforealt(daemon, t):
+    """AGENTS.md donor order (#819): twins form band 0 ahead of range-lending alts
+    (band 1). Primary stored RAR loses two holes in its third volume ({2, 4}).
+    Twin (DupeKind=twin, different segmentation seg=150_000) holds hole 1 and lacks
+    hole 2 ({7, 8}); DelayProxy delays Twin requests by 0.4 s (< 1.5 s race grace).
+    Two stored alts (DupeCopyKind=borrowable) hold both holes with 0 s delay.
+    Assert Twin fills hole 1, Alt fills only hole 2, Second serves nothing, pp_work=0,
+    and output is byte-exact."""
+    tag = 'TBA'
+    seg = 300_000
+    movie = _payload(5_000_000, 18307)
+    vols = generators.rar3_store_volumes_valid('movie.mkv', movie, 1_400_000)
+    names = ['Rel.part%02d.rar' % (i + 1) for i in range(len(vols))]
+    members = []
+    twin_members = []
+    for i, (name, data) in enumerate(zip(names, vols)):
+        t.write_file(os.path.join('data', tag + 'A', name), data)
+        t.write_file(os.path.join('data', tag + 'T', name), data)
+        members.append(('%sA/%s' % (tag, name), name, len(data), seg, {2, 4} if i == 2 else set()))
+        # Different segmentation forces stream-repair donor race; articles 7-8 cover hole 2 (900k..1200k).
+        twin_members.append(('%sT/%s' % (tag, name), name, len(data), 150_000, {7, 8} if i == 2 else set()))
+    par = generators.par2_index(list(zip(names, vols)))
+    t.write_file(os.path.join('data', tag + 'A', 'Rel.par2'), par)
+    t.write_file(os.path.join('data', tag + 'T', 'Rel.par2'), par)
+    members.append(('%sA/Rel.par2' % tag, 'Rel.par2', len(par), seg, set()))
+    twin_members.append(('%sT/Rel.par2' % tag, 'Rel.par2', len(par), 150_000, set()))
+    alt = generators.rar3_store_volumes_valid('movie.mkv', movie, 400_000)
+    alt_members = []
+    alt2_members = []
+    for i, data in enumerate(alt):
+        for sub, lst, stem in ((tag + 'B', alt_members, 'Other'), (tag + 'C', alt2_members, 'Third')):
+            rel = '%s/v%d' % (sub, i)
+            t.write_file(os.path.join('data', rel), data)
+            lst.append((rel, '%s.part%02d.rar' % (stem, i + 1), len(data), 100_000, set()))
+    api = daemon.wait_ready()
+    stored = [{'Name': 'DupeAlive', 'Value': '0'}, {'Name': 'DupeCopyKind', 'Value': 'borrowable'}]
+    _ds_append(api, 'Alt' + tag, build_multi_nzb(alt_members), tag + '-key', 40, params=stored)
+    _ds_append(api, 'Second' + tag, build_multi_nzb(alt2_members), tag + '-key', 30, params=stored)
+    _ds_append(api, 'Twin' + tag, build_multi_nzb(twin_members), tag + '-key', 50,
+               params=[{'Name': 'DupeAlive', 'Value': '0'}, {'Name': 'DupeKind', 'Value': 'twin'}])
+    daemon.append(api, 'Rel' + tag, build_multi_nzb(members), False, tag + '-key', 100)
+    h = daemon.wait_history(api, 'Rel' + tag, timeout=300)
+    time.sleep(2)
+    ok = _verify_output(t, movie, '.mkv', dirs=(('main', 'dst'), ('main', 'inter')))
+    log = t.read_file('nzbget.log').decode(errors='replace')
+    for line in [l for l in log.splitlines()
+                 if 'tream repair' in l or 'uplicate' in l or 'at once' in l][:60]:
+        print('  TBA| ' + line[:240])
+    twin_first = len(re.findall(r'serving order: Twin%s,' % tag, log))
+    alt_first = len(re.findall(r'serving order: (?:Alt|Second)%s,' % tag, log))
+    twin_lent = (_grep_log(t, 'from duplicate Twin' + tag)
+                 + _grep_log(t, 'Recovered 1 of 2 missing article(s) of Rel.part03.rar from duplicate collections'))
+    alt_lent = _grep_log(t, 'from duplicate Alt' + tag)
+    requested = _grep_log(t, 'Requesting par-check/repair for Rel' + tag)
+    ids = _failcont_requests(t)
+    twin_served = _all_served_bytes(ids, tag + 'T/')
+    alt_served = _all_served_bytes(ids, tag + 'B/')
+    second_served = _all_served_bytes(ids, tag + 'C/')
+    good = (ok and h['Status'].startswith('SUCCESS') and twin_first >= 1 and alt_first == 0
+            and twin_lent >= 1 and alt_lent >= 1
+            and twin_served > 0 and alt_served > 0 and alt_served <= sum(len(d) for d in alt) // 2 + 200_000
+            and second_served == 0 and requested == 0)
+    return ('twinbeforealt', good, 'status=%s par=%s extracted_ok=%s twin_first=%d alt_first=%d twin_lent=%d '
+            'alt_lent=%d twin_served=%d alt_served=%d second_served=%d parcheck=%d' % (
+                h['Status'], h['ParStatus'], ok, twin_first, alt_first, twin_lent, alt_lent,
+                twin_served, alt_served, second_served, requested))
+
+
 def scenario_failcont_twindeadlast(daemon, t):
     """Soak r0075p / r0078p (S2): the download lost articles of its last
     volume, and its twin (first in donor order) had lost that whole volume:
@@ -22177,6 +22245,7 @@ SCENARIOS = {
     'twincounterpart': scenario_twincounterpart,
     'deadvolumenoparcheck': scenario_deadvolumenoparcheck,
     'slowtwin': scenario_slowtwin,
+    'twinbeforealt': scenario_twinbeforealt,
     'failcont_twindeadlast': scenario_failcont_twindeadlast,
     'failcont_repairprio': scenario_failcont_repairprio,
     'wholefileonly': scenario_wholefileonly,
@@ -22191,7 +22260,7 @@ SCENARIOS = {
 # extract (see _pp_work): a pass with post-processing work is a miss.
 ZERO_PP_SCENARIOS = {
     'headlessdonorfirst', 'split7zdeadvolume', 'lost7zendnested', 'lost7zendsplit', 'lost7zendmhe',
-    'jointwosets', 'forecastwholefirst',
+    'jointwosets', 'forecastwholefirst', 'twinbeforealt',
 }
 
 EXPECTED_HISTORY_STATUS = {
@@ -22851,6 +22920,7 @@ SCENARIO_OPTIONS = {
     'twincounterpart': PROD_OPTIONS + ['DownloadRate=1500'],
     'deadvolumenoparcheck': PROD_OPTIONS + ['DownloadRate=1000'],
     'slowtwin': PROD_OPTIONS + ['DownloadRate=1500', 'DupeStreamTimeout=12', 'Server1.Connections=8'],
+    'twinbeforealt': PROD_OPTIONS + ['DownloadRate=1500', 'DupeStreamTimeout=12'],
     'failcont_twindeadlast': PROD_OPTIONS + ['DownloadRate=1500', 'DupeStreamTimeout=12', 'Server1.Connections=8'],
     'failcont_repairprio': PROD_OPTIONS + ['DupeStreamTimeout=20', 'Server1.Connections=1', 'LightConnections=0'],
     'persistdeadprimary': PROD_OPTIONS + ['DownloadRate=1500'],
@@ -22899,7 +22969,7 @@ def _promote_fallback(options, mode):
 # finished job is rightly not redone
 FALLBACK_MODE_BOUND = {'livegate', 'streamrestartcredit', 'wholefilerestart', 'wholefilestale'}
 # scenarios that read nserv's request log (nserv.log)
-CAPTURE_REQUESTS = {'crcbadonce', 'crcbadtwoserver', 'crcbadpasses', 'repost', 'slowtwin', 'failcont_twindeadlast', 'repairbudget', 'repairbudgettwin', 'repairbudgetsplit', 'repairbudgetsamesize', 'diskfullrestart', 'cachecommitfull', 'interdirbudget', 'interdirbudgetprio', 'altfetchonce', 'wholefileproofcost', 'dropnzbdir', 'fleetstaysqueued', 'fleetprimaryfirst', 'forecastwholefirst', 'mapcostskip'} | {
+CAPTURE_REQUESTS = {'crcbadonce', 'crcbadtwoserver', 'crcbadpasses', 'repost', 'slowtwin', 'twinbeforealt', 'failcont_twindeadlast', 'repairbudget', 'repairbudgettwin', 'repairbudgetsplit', 'repairbudgetsamesize', 'diskfullrestart', 'cachecommitfull', 'interdirbudget', 'interdirbudgetprio', 'altfetchonce', 'wholefileproofcost', 'dropnzbdir', 'fleetstaysqueued', 'fleetprimaryfirst', 'forecastwholefirst', 'mapcostskip'} | {
     'failcont_twin25', 'failcont_twin50', 'failcont_twin90', 'failcont_alt25', 'failcont_alt50', 'failcont_altlive', 'failcont_alt90', 'failcont_aes25', 'failcont_aes50', 'failcont_aes90', 'failcont_compressed', 'failcont_othervideo', 'failcont_twinlabel', 'failcont_fleettwin', 'failcont_fleetalt', 'failcont_fleetaes', 'failcont_aestwin', 'failcont_aesalt', 'failcont_rar5m3', 'failcont_rar5m3aes', 'failcont_rar5m3other', 'failcont_lzma2', 'failcont_lzma2aes', 'failcont_norestart', 'weakswitchalt', 'weakswitchtwin', 'weakswitchaes', 'weakswitchm3', 'failcont_aescontainer', 'failcont_alt25busy'} | {'failcont_paesstore', 'failcont_paesm3', 'failcont_paesm3damaged', 'failcont_hpstore', 'failcont_m3store', 'failcont_rar4last', 'failcont_splicetwin', 'failcont_keepverified', 'failcont_keepheads', 'failcont_heldends', 'failcont_heldlive', 'failcont_lentonce', 'failcont_splicepast', 'failcont_splicepastnp', 'failcont_splitheads', 'failcont_splicelivepar', 'failcont_splicelivepar_slow', 'failcont_splicedeadslow'}
 # extra nserv arguments per scenario (-w: response latency in ms)
 SCENARIO_NSERV_ARGS = {'slowtwin': ['-x', '2000'], 'fleetstaysqueued': ['-w', '300'], 'failcont_twindeadlast': ['-x', '3000'], 'diskfullrestart': ['-w', '300'], 'cachecommitfull': ['-w', '100'], 'interdirbudget': ['-w', '2000'], 'interdirbudgetprio': ['-w', '2000'], 'streamtimeoutwrites': ['-w', '800'], 'fleetslowprobe': ['-x', '2000'], 'fleetprobespeed': ['-w', '300'], 'fleetprobebusy': ['-w', '300'], 'fleetprobehealthfail': ['-w', '800'], 'finaldeletemidway': ['-w', '300'], 'finaldeleterestart': ['-w', '300'], 'restartmidway': ['-w', '300'], 'xpacklatency': ['-w', '1000'], 'xpack7zmanyvols': ['-w', '300'], 'xpackrarmanyvols': ['-w', '300'], 'deadpickprobe': ['-w', '500'], 'deadpickafterreload': ['-w', '500'],
@@ -22945,6 +23015,7 @@ _SR_SR2_LAST_HOLD = threading.Event()
 # scenarios with a DelayingNntpProxy in front of Server1: [(message-id marker, delay in s
 # or a threading.Event that holds the request until it is set)]
 SCENARIO_DELAY_PROXY = {'deletestoprestart': [(b'dsA/', 2.0)],
+                        'twinbeforealt': [(b'TBAT/', 0.4)],
                         'failcont_splicepast': [(b'fcahjB/Other.part%02d.rar?%d=' % (v, k), _FC_SPLICEPAST_GATE)
                                                for v in range(1, 16) for k in range(2, 15)],
                         'failcont_splicepastnp': [(b'fcahjB/Other.part%02d.rar?%d=' % (v, k), _FC_SPLICEPAST_GATE)

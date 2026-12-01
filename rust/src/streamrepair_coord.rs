@@ -618,10 +618,14 @@ fn donor_rank(mismatch_seen: bool, order: u8, kept: bool) -> (bool, u8, bool) {
 
 /// The band of the donor order ([`donor_rank`]) a donor stays in when every donor is asked at
 /// once ([`NzbgetRsStreamRepairCtrl::race_donors`]): the ones that answered with the data are
-/// served first only within a band. Copies that lend by range (twins, copies labelled the
-/// same video, stored and encrypted stored copies: [`donor_tier`] 0 to 3) up to the kept
-/// backup form the first band, so a slow twin no longer holds up a stored alt behind it; the
-/// range copies behind the kept backup come next (the keep ends when nothing is borrowed
+/// served first only within a band. Twins ([`donor_tier`] 0) are a band of their own, first
+/// (AGENTS.md: twins, then alts that lend by range, then alts extracted whole): an alt that
+/// answered first waits for a twin still out only up to the race's grace
+/// ([`crate::donorrace::settled`]) and is never served before it; a twin whose copy of the
+/// holes is gone or got no answer still takes its same-bytes turn late
+/// ([`crate::donorrace::ready_for_passes`]). The other copies that lend by range (copies
+/// labelled the same video, stored and encrypted stored copies: tiers 1 to 3) up to the
+/// kept backup form the next band; the range copies behind the kept backup come next (the keep ends when nothing is borrowed
 /// within its wait, so nothing behind it goes first: soak r0042); then copies of an unknown
 /// packing, then compressed ones (they lend only through a restart or a whole decompression,
 /// bytes a range copy would not cost), then the ones whose video already failed this
@@ -629,17 +633,19 @@ fn donor_rank(mismatch_seen: bool, order: u8, kept: bool) -> (bool, u8, bool) {
 /// earlier in donor order.
 fn race_band(mismatch_seen: bool, order: u8, kept: bool, past_kept: bool) -> u8 {
     if mismatch_seen {
-        4
+        5
+    } else if order == 0 {
+        0
     } else if kept {
-        0
-    } else if order >= 5 {
-        3
-    } else if order == 4 {
-        2
-    } else if past_kept {
         1
+    } else if order >= 5 {
+        4
+    } else if order == 4 {
+        3
+    } else if past_kept {
+        2
     } else {
-        0
+        1
     }
 }
 
@@ -2264,8 +2270,8 @@ impl NzbgetRsStreamRepairCtrl {
     }
 
     /// The donors of the cross-packing pass split into the ones that lend by range or of a
-    /// packing not known yet (race bands up to 2) and the ones read only extracted whole
-    /// (compressed, or whose video failed a check: bands 3 and 4), when late donors
+    /// packing not known yet (race bands up to 3) and the ones read only extracted whole
+    /// (compressed, or whose video failed a check: bands 4 and 5), when late donors
     /// ([`Self::split_late_donors`]) take their same-bytes turn between the two: a twin whose
     /// race question was cancelled still comes before a copy decompressed whole (donor
     /// order: twins, range alts, then alts extracted whole). Without late donors one pass
@@ -2274,7 +2280,7 @@ impl NzbgetRsStreamRepairCtrl {
         if late.is_empty() {
             return (donors.to_vec(), Vec::new());
         }
-        donors.iter().cloned().partition(|d| d.band < 3)
+        donors.iter().cloned().partition(|d| d.band < 4)
     }
 
     /// The race's answer for `donor` so far ([`Self::race_donors`]), without waiting.
@@ -5224,13 +5230,17 @@ mod tests {
                 b
             })
             .collect();
-        assert_eq!(bands, vec![0, 0, 0, 1, 1, 2, 3, 4]);
-        // with no kept backup the range copies are one band: a stored copy that answered goes
-        // before a twin still out
-        assert_eq!(race_band(false, 2, false, false), race_band(false, 0, false, false));
+        assert_eq!(bands, vec![0, 1, 1, 2, 2, 3, 4, 5]);
+        // twins are a band of their own: a stored copy that answered never goes before a twin
+        // still out (AGENTS.md donor order), even with no kept backup
+        assert!(race_band(false, 2, false, false) > race_band(false, 0, false, false));
+        // a kept twin stays among the twins
+        assert_eq!(race_band(false, 0, true, false), 0);
         // a kept compressed copy is asked right behind the twins, so it stays in the first band
-        assert_eq!(race_band(false, 5, true, false), 0);
-        // every copy but the twin answered with nothing to ask; the twin is still out
+        // of alts
+        assert_eq!(race_band(false, 5, true, false), 1);
+        // every copy but the twin answered with nothing to ask; the twin is still out: it stays
+        // first
         use crate::donorrace::{serving_order, Answer, Hole};
         let answer = |hole| Some(Answer { hole, dead: Some(false), sample_cnt: 10, took: Duration::ZERO, done: true });
         let mut answers = vec![answer(Hole::NoKeys); donors.len()];
@@ -5238,8 +5248,53 @@ mod tests {
         let order: Vec<&str> = serving_order(&answers, &bands).into_iter().map(|i| donors[i].0).collect();
         assert_eq!(
             order,
-            ["labelled-alt", "kept-bare", "twin", "stored", "encrypted", "unknown", "compressed", "mismatched"]
+            ["twin", "labelled-alt", "kept-bare", "stored", "encrypted", "unknown", "compressed", "mismatched"]
         );
+    }
+
+    #[test]
+    fn twin_band_waits_within_grace_and_absent_twin_yields_to_range_alt() {
+        use std::time::Instant;
+        use crate::donorrace::{ready_for_passes, serving_order, settled, Answer, Hole};
+
+        let grace = Duration::from_millis(1500);
+        let t0 = Instant::now();
+        let bands = [race_band(false, 0, false, false), race_band(false, 2, false, false)];
+        assert_eq!(bands, [0, 1]);
+
+        let ans_alt_fast = Some(Answer {
+            hole: Hole::Present,
+            dead: Some(false),
+            sample_cnt: 10,
+            took: Duration::from_millis(20),
+            done: true,
+        });
+        let ans_twin_delayed = Some(Answer {
+            hole: Hole::Present,
+            dead: Some(false),
+            sample_cnt: 10,
+            took: Duration::from_millis(400),
+            done: true,
+        });
+
+        // Before the twin answers, the fast alt holds the race open until grace or twin reply.
+        assert!(!settled(&[None, ans_alt_fast.clone()], Some(t0), grace, t0 + Duration::from_millis(400)));
+        // Once the twin answers within grace, it stays ahead of the alt regardless of answer order.
+        let both = [ans_twin_delayed, ans_alt_fast.clone()];
+        assert!(settled(&both, Some(t0), grace, t0 + Duration::from_millis(400)));
+        assert_eq!(serving_order(&both, &bands), vec![0, 1]);
+
+        // When the twin lacks the hole articles (`Hole::Absent`), the twin yields its ahead-of-alt
+        // pass (`ready_for_passes == false`) so the alt serves without waiting.
+        let twin_absent = Some(Answer {
+            hole: Hole::Absent,
+            dead: Some(false),
+            sample_cnt: 10,
+            took: Duration::from_millis(250),
+            done: true,
+        });
+        assert!(!ready_for_passes(twin_absent.as_ref()));
+        assert!(ready_for_passes(ans_alt_fast.as_ref()));
     }
 
     #[test]

@@ -1098,9 +1098,11 @@ the first 12 in donor order, a thread each: whether it still exists (the dead-co
 asked one at a time before) and, for a copy with the download's own files, whether it still has
 the articles over the holes (STAT on every server, each level at once, beside the dead check; an
 article found present counts at once). The donors that answered with the data are served
-first, but only within a band of the donor order (`race_band`): the copies that lend by range
-(twins, copies labelled the same video, stored and encrypted stored copies) up to the kept
-backup, then the range copies behind it, then copies of an unknown packing, then compressed
+first, but only within a band of the donor order (`race_band`): twins, a band of their own
+(AGENTS.md: twins first; until 2026-11-30 they shared the next band, so an alt that answered
+first could rank ahead of a twin still out), then the other copies that lend by range (copies
+labelled the same video, stored and encrypted stored copies) up to the kept backup, then the
+range copies behind it, then copies of an unknown packing, then compressed
 ones, then the ones whose video already failed the dead-volume check. Within a band: an article
 over the holes present, then answered with nothing to ask (another packing), then not answered
 yet or could not tell, then every article over the holes gone, then dead; each in donor order.

@@ -4354,19 +4354,24 @@ impl NzbgetRsArticleDownloader {
         job: PooledJob,
     ) -> i32 {
         let opts = crate::options::active_options();
-        let (raw_article, crc_check, opt_skip_write) = match opts.as_deref() {
+        let (raw_article, crc_check, opt_skip_write, ext_cleanup_disk) = match opts.as_deref() {
             Some(o) => {
                 let s = o.scalars();
-                (s.raw_article != 0, s.crc_check != 0, s.skip_write != 0)
+                (
+                    s.raw_article != 0,
+                    s.crc_check != 0,
+                    s.skip_write != 0,
+                    o.str_bytes(crate::options::OptStr::ExtCleanupDisk).to_vec(),
+                )
             }
-            None => (false, true, false),
+            None => (false, true, false, Vec::new()),
         };
         drop(opts);
-        let (nzb_skip, art) = host.qh.with_locked_queue(|_| {
+        let (nzb_skip, file_name, art) = host.qh.with_locked_queue(|_| {
             let fsnap = host.qh.file_snap(host.file_ptr);
             let nzb_skip =
                 fsnap.nzb_ptr.is_some() && host.qh.nzb_snap(fsnap.nzb_ptr, false).skip_disk_write;
-            (nzb_skip, host.qh.article_snap(host.article_ptr))
+            (nzb_skip, fsnap.filename, host.qh.article_snap(host.article_ptr))
         });
         let skip_disk_write = nzb_skip || opt_skip_write;
         let message_id = art.message_id;
@@ -4421,6 +4426,9 @@ impl NzbgetRsArticleDownloader {
                 }
             }
         }
+        let is_side_file = !raw_article
+            && only_server.is_none()
+            && crate::queuecoord::is_side_file(&file_name, &ext_cleanup_disk);
         let posted = (job.file_time > 0)
             .then(|| std::time::UNIX_EPOCH + std::time::Duration::from_secs(job.file_time as u64));
         // servers whose copy was rejected: the next request skips them
@@ -4546,7 +4554,7 @@ impl NzbgetRsArticleDownloader {
                 None => shared.pool.fetch_shared(&id, &fetch_opts),
             };
             let recs = attempts.take();
-            self.log_attempts(w, host, shared, &recs, &mut noted_backbones);
+            self.log_attempts(w, host, shared, posted, &recs, &mut noted_backbones);
             // a body that did not decode: stream repair and the dupe fetches
             // do not ask that server for this article again
             crate::articlefetcher::note_bad_bodies(
@@ -4583,13 +4591,15 @@ impl NzbgetRsArticleDownloader {
                         && rejected.is_empty()
                         && only_server.is_none()
                         && crate::nntprs_pool::shared().is_some_and(|now| std::ptr::eq(&*now, &*shared))
-                        && crate::nntprs_pool::missing_everywhere(shared, &recs)
+                        && crate::nntprs_pool::missing_everywhere_for(shared, &id, posted, &recs)
                     {
                         crate::articlefetcher::note_missing_everywhere_since(&w.message_id, missing_epoch);
                     }
                     return AD_FAILED;
                 }
-                Err(nntp_rs::Error::Unavailable) if crate::nntprs_pool::missing_on_usable(shared, &recs) => {
+                Err(nntp_rs::Error::Unavailable)
+                    if crate::nntprs_pool::missing_on_usable_for(shared, &id, posted, &recs) =>
+                {
                     // every server switched on said 430 or 451; the switched-off ones
                     // were never asked (as before), so the article is not found here
                     host.log(
@@ -4602,7 +4612,9 @@ impl NzbgetRsArticleDownloader {
                     if e.is_retryable()
                         && rejected.is_empty()
                         && only_server.is_none()
-                        && crate::nntprs_pool::missing_on_all_but_refusing(shared, &recs) =>
+                        && crate::nntprs_pool::missing_on_all_but_refusing_for(
+                            shared, &id, posted, &recs,
+                        ) =>
                 {
                     // every server that can deliver said 430 (or 451); the only ones
                     // left refuse logins: failed now, not after every retry (a
@@ -4646,19 +4658,26 @@ impl NzbgetRsArticleDownloader {
                     continue;
                 }
                 Err(e) if e.is_retryable() && !matches!(e, nntp_rs::Error::Decode(_)) => {
+                    let (max_retries, base_interval) =
+                        effective_transient_limits(is_side_file, job.retries, job.interval_sec);
                     transient_errors += 1;
-                    if transient_errors >= job.retries.max(1) {
+                    if transient_errors >= max_retries {
                         transient_exhausted = true;
                         break;
                     }
-                    let mut interval = job.interval_sec.max(0);
+                    let max_wait = if is_side_file {
+                        SIDE_FILE_MAX_RETRY_INTERVAL_SEC
+                    } else {
+                        crate::nntp::TransientRetries::MAX_INTERVAL_SEC
+                    };
+                    let mut interval = base_interval;
                     for _ in 1..transient_errors {
-                        if interval >= crate::nntp::TransientRetries::MAX_INTERVAL_SEC {
+                        if interval >= max_wait {
                             break;
                         }
                         interval = interval.saturating_mul(2);
                     }
-                    let interval = interval.min(crate::nntp::TransientRetries::MAX_INTERVAL_SEC);
+                    let interval = interval.min(max_wait);
                     let mut waited = 0;
                     while waited < interval * 10 && !host.is_stopped() {
                         sleep_ms(100);
@@ -4762,11 +4781,13 @@ impl NzbgetRsArticleDownloader {
         w: &mut DlWorker,
         host: &DlHost,
         shared: &crate::nntprs_pool::Shared,
+        posted: Option<std::time::SystemTime>,
         attempts: &[crate::nntprs_pool::Rec],
         noted_backbones: &mut Vec<i32>,
     ) {
         use crate::nntp::article_dl_classify_attempt_stat;
         use crate::nntprs_pool::{FailKind, Seen};
+        let young = crate::nntprs_pool::is_young(shared, posted);
         for a in attempts {
             let conn_name = shared.conn_name(a.server);
             let Some(srv) = shared.server(a.server) else {
@@ -4803,7 +4824,7 @@ impl NzbgetRsArticleDownloader {
                         ]),
                     );
                     let backbone = srv.group();
-                    if backbone > 0 && !noted_backbones.contains(&backbone) {
+                    if backbone > 0 && !young && !noted_backbones.contains(&backbone) {
                         noted_backbones.push(backbone);
                         let name = crate::backbones::name_of(backbone).unwrap_or_default();
                         host.log(
@@ -6245,6 +6266,38 @@ mod tests {
         ] {
             assert_eq!(output_follow(out, old, &f), None);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn side_file_transient_retry_limits_are_bounded() {
+        assert_eq!(effective_transient_limits(false, 10, 10), (10, 10));
+        assert_eq!(effective_transient_limits(false, 0, -1), (1, 0));
+        assert_eq!(
+            effective_transient_limits(true, 10, 10),
+            (SIDE_FILE_MAX_RETRIES, SIDE_FILE_MAX_RETRY_INTERVAL_SEC)
+        );
+        assert_eq!(effective_transient_limits(true, 1, 2), (1, 2));
+        assert_eq!(effective_transient_limits(true, 0, -5), (1, 0));
+    }
+}
+
+/// Informational side files (`.nfo`, `.sfv`, ...) are never repaired by par2 or
+/// duplicates; cap their transient-error retries so one dead side file cannot
+/// hold back an already-extracted release for minutes.
+#[cfg(unix)]
+const SIDE_FILE_MAX_RETRIES: i32 = 2;
+#[cfg(unix)]
+const SIDE_FILE_MAX_RETRY_INTERVAL_SEC: i32 = 5;
+
+#[cfg(unix)]
+fn effective_transient_limits(is_side_file: bool, retries: i32, interval_sec: i32) -> (i32, i32) {
+    let r = retries.max(1);
+    let i = interval_sec.max(0);
+    if is_side_file {
+        (r.min(SIDE_FILE_MAX_RETRIES), i.min(SIDE_FILE_MAX_RETRY_INTERVAL_SEC))
+    } else {
+        (r, i)
     }
 }
 

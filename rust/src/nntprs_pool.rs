@@ -583,46 +583,85 @@ impl WaitMark {
     }
 }
 
-/// Whether a fetch that ended in "not found" proves the article missing on
-/// every server, as the per-server download required: every server that
-/// could be asked (active, with connections, not blocked) answered 430
-/// itself, or shares a backbone with one that did and keeps articles no
-/// longer (`crate::nntp::backbone_miss_covers`); and no attempt failed any
-/// other way. A server passed over for retention or because it was blocked
-/// leaves the question open.
+/// Whether an article posted at `posted` is still propagating according to
+/// `shared`'s availability cache (`young_age`).
 #[cfg(unix)]
-pub fn missing_everywhere(shared: &Shared, recs: &[Rec]) -> bool {
-    if recs.is_empty() || recs.iter().any(|r| r.outcome != Seen::Missing) {
+pub fn is_young(shared: &Shared, posted: Option<std::time::SystemTime>) -> bool {
+    let young_age = shared.pool.pool().availability().config().young_age;
+    posted
+        .and_then(|t| t.elapsed().ok())
+        .is_some_and(|age| age < young_age)
+}
+
+#[cfg(unix)]
+fn cached_missing_context(
+    shared: &Shared,
+    id: &str,
+    posted: Option<std::time::SystemTime>,
+) -> (nntp_rs::availability::Known, nntp_rs::backend::BackendView, bool) {
+    let pool = shared.pool.pool();
+    let avail = pool.availability();
+    let known = nntp_rs::proto::command::normalize_message_id(id)
+        .map_or_else(|_| Default::default(), |norm| avail.lookup(avail.key(&norm)));
+    let view = pool.backend_view();
+    let young = is_young(shared, posted);
+    (known, view, young)
+}
+
+#[cfg(unix)]
+fn cached_rules_out(
+    i: usize,
+    known: &nntp_rs::availability::Known,
+    view: &nntp_rs::backend::BackendView,
+    young: bool,
+) -> bool {
+    if i >= nntp_rs::availability::MAX_SLOTS {
         return false;
     }
-    let pool = crate::net::active_server_pool();
-    let misses: Vec<crate::nntp::BackboneMiss> = recs
-        .iter()
-        .filter_map(|r| shared.server(r.server))
-        .map(|s| crate::nntp::BackboneMiss { group: s.group(), retention: s.retention })
-        .collect();
-    shared.servers.iter().enumerate().all(|(i, s)| {
-        let usable = s.active.load(Ordering::SeqCst) && s.max_connections > 0;
-        if !usable {
-            return false; // never asked: it may have it
-        }
-        if pool.as_ref().is_some_and(|p| p.is_server_blocked(s)) {
-            return false;
-        }
-        recs.iter().any(|r| r.server == i)
-            || misses.iter().any(|m| crate::nntp::backbone_miss_covers(m, s.group(), s.retention))
+    let rule_bits = if !young {
+        view.ruled_out_by.get(i).copied().unwrap_or(0)
+    } else {
+        0
+    };
+    known.rules_out(i, rule_bits)
+}
+
+/// Whether any active server with connections has a cached 430 miss (directly or via backbone).
+#[cfg(unix)]
+fn any_usable_cached_miss(
+    shared: &Shared,
+    known: &nntp_rs::availability::Known,
+    view: &nntp_rs::backend::BackendView,
+    young: bool,
+) -> bool {
+    shared.servers.iter().enumerate().any(|(i, s)| {
+        s.active.load(Ordering::SeqCst)
+            && s.max_connections > 0
+            && cached_rules_out(i, known, view, young)
     })
 }
 
-/// Whether every server that is switched on and has connections answered 430
-/// or 451 for the article (itself, or through its backbone), and no attempt
-/// failed any other way: not found for this fetch, as the per-server download
-/// took a 451. nntp-rs ends such a walk with `Unavailable` when a server
-/// is switched off (it might have the article); RustyGet never asked a
-/// switched-off server, so for it the article is not found.
+/// Shared evaluation for [`missing_everywhere_for`] and [`missing_on_usable_for`].
 #[cfg(unix)]
-pub fn missing_on_usable(shared: &Shared, recs: &[Rec]) -> bool {
-    if recs.is_empty() || recs.iter().any(|r| !matches!(r.outcome, Seen::Missing | Seen::Removed)) {
+fn missing_with_cache(
+    shared: &Shared,
+    recs: &[Rec],
+    known: &nntp_rs::availability::Known,
+    view: &nntp_rs::backend::BackendView,
+    young: bool,
+    allow_removed: bool,
+    allow_unusable: bool,
+) -> bool {
+    let outcome_ok = |o: &Seen| {
+        if allow_removed {
+            matches!(o, Seen::Missing | Seen::Removed)
+        } else {
+            *o == Seen::Missing
+        }
+    };
+    if (recs.is_empty() && !any_usable_cached_miss(shared, known, view, young))
+        || recs.iter().any(|r| !outcome_ok(&r.outcome))
+    {
         return false;
     }
     let pool = crate::net::active_server_pool();
@@ -634,14 +673,68 @@ pub fn missing_on_usable(shared: &Shared, recs: &[Rec]) -> bool {
     shared.servers.iter().enumerate().all(|(i, s)| {
         let usable = s.active.load(Ordering::SeqCst) && s.max_connections > 0;
         if !usable {
-            return true;
+            return allow_unusable;
         }
         if pool.as_ref().is_some_and(|p| p.is_server_blocked(s)) {
             return false;
         }
         recs.iter().any(|r| r.server == i)
-            || misses.iter().any(|m| crate::nntp::backbone_miss_covers(m, s.group(), s.retention))
+            || cached_rules_out(i, known, view, young)
+            || (!young
+                && misses
+                    .iter()
+                    .any(|m| crate::nntp::backbone_miss_covers(m, s.group(), s.retention)))
     })
+}
+
+/// Whether a fetch that ended in "not found" proves the article missing on
+/// every server, as the per-server download required: every server that
+/// could be asked (active, with connections, not blocked) answered 430
+/// itself (in `recs` or `shared`'s availability cache for `id`), or shares
+/// a non-young backbone miss with one that did
+/// (`crate::nntp::backbone_miss_covers` / cached backend view); and no attempt
+/// failed any other way. A server passed over for retention or because it was
+/// blocked leaves the question open.
+#[cfg(unix)]
+pub fn missing_everywhere_for(
+    shared: &Shared,
+    id: &str,
+    posted: Option<std::time::SystemTime>,
+    recs: &[Rec],
+) -> bool {
+    let (known, view, young) = cached_missing_context(shared, id, posted);
+    missing_with_cache(shared, recs, &known, &view, young, false, false)
+}
+
+/// Same as [`missing_everywhere_for`], judged from `recs` alone without looking up
+/// cached misses by message id.
+#[cfg(unix)]
+pub fn missing_everywhere(shared: &Shared, recs: &[Rec]) -> bool {
+    let view = shared.pool.pool().backend_view();
+    missing_with_cache(shared, recs, &Default::default(), &view, false, false, false)
+}
+
+/// Whether every server that is switched on and has connections answered 430
+/// or 451 for the article (in `recs`, `shared`'s availability cache for `id`,
+/// or through a non-young backbone miss), and no attempt failed any other way:
+/// not found for this fetch, as the per-server download took a 451.
+#[cfg(unix)]
+pub fn missing_on_usable_for(
+    shared: &Shared,
+    id: &str,
+    posted: Option<std::time::SystemTime>,
+    recs: &[Rec],
+) -> bool {
+    let (known, view, young) = cached_missing_context(shared, id, posted);
+    missing_with_cache(shared, recs, &known, &view, young, true, true)
+}
+
+/// Same as [`missing_on_usable_for`], judged from `recs` alone without looking
+/// up cached misses by message id.
+#[cfg(unix)]
+pub fn missing_on_usable(shared: &Shared, recs: &[Rec]) -> bool {
+    let view = shared.pool.pool().backend_view();
+    missing_with_cache(shared, recs, &Default::default(), &view, false, true, true)
 }
 
 /// Whether every server that is switched on and has connections is among
@@ -746,24 +839,18 @@ fn refused_login_lately(id: i32) -> bool {
         .is_ok_and(|r| r.iter().any(|e| e.0 == id && now.saturating_duration_since(e.1) < AUTH_REFUSAL_MEMORY))
 }
 
-/// Whether a fetch that ended in a temporary error has in fact found the
-/// article missing on every server that can deliver one: at least one server
-/// answered 430, every other server that is switched on answered 430 or 451
-/// itself or shares a backbone with one that answered 430
-/// (`crate::nntp::backbone_miss_covers`), or refuses logins (this attempt's
-/// login was refused, or one was within [`AUTH_REFUSAL_MEMORY`]). A server
-/// with a broken account never answers, so waiting for it only kept such an
-/// article "not downloaded yet" for every retry (e.g. when every other server
-/// answered 430 within a second, the one refusing logins held the article four
-/// held the article four minutes, and live PAR kept its recovery volumes
-/// paused meanwhile). Any other failure (a timeout, a full connection limit, a
-/// server blocked because it could not be reached) still holds the article for
-/// the usual retries: that server may have it. Not proof for
-/// [`missing_everywhere`]: the refusing server was never asked.
+/// Shared evaluation for [`missing_on_all_but_refusing_for`] and [`missing_on_all_but_refusing`].
 #[cfg(unix)]
-pub fn missing_on_all_but_refusing(shared: &Shared, recs: &[Rec]) -> bool {
+fn missing_on_all_but_refusing_with_cache(
+    shared: &Shared,
+    recs: &[Rec],
+    known: &nntp_rs::availability::Known,
+    view: &nntp_rs::backend::BackendView,
+    young: bool,
+) -> bool {
     let auth_refused = |r: &Rec| matches!(r.outcome, Seen::Failed(_)) && r.fail == Some(FailKind::Auth);
-    if !recs.iter().any(|r| r.outcome == Seen::Missing)
+    if (!recs.iter().any(|r| r.outcome == Seen::Missing)
+        && !any_usable_cached_miss(shared, known, view, young))
         || recs.iter().any(|r| !matches!(r.outcome, Seen::Missing | Seen::Removed) && !auth_refused(r))
     {
         return false;
@@ -778,9 +865,41 @@ pub fn missing_on_all_but_refusing(shared: &Shared, recs: &[Rec]) -> bool {
         let usable = s.active.load(Ordering::SeqCst) && s.max_connections > 0;
         !usable
             || recs.iter().any(|r| r.server == i)
-            || misses.iter().any(|m| crate::nntp::backbone_miss_covers(m, s.group(), s.retention))
+            || cached_rules_out(i, known, view, young)
+            || (!young
+                && misses
+                    .iter()
+                    .any(|m| crate::nntp::backbone_miss_covers(m, s.group(), s.retention)))
             || refused_login_lately(s.id)
     })
+}
+
+/// Whether a fetch that ended in a temporary error has in fact found the
+/// article missing on every server that can deliver one: at least one server
+/// answered 430 (in `recs` or `shared`'s availability cache for `id`), every
+/// other server that is switched on answered 430 or 451 (itself, cached, or
+/// through a non-young backbone miss), or refuses logins (this attempt's login
+/// was refused, or one was within [`AUTH_REFUSAL_MEMORY`]). Any other failure
+/// in `recs` (e.g. a timeout, connection limit, or unreachable backend) still
+/// holds the article for retries. Not proof for [`missing_everywhere_for`]:
+/// the refusing server was never asked.
+#[cfg(unix)]
+pub fn missing_on_all_but_refusing_for(
+    shared: &Shared,
+    id: &str,
+    posted: Option<std::time::SystemTime>,
+    recs: &[Rec],
+) -> bool {
+    let (known, view, young) = cached_missing_context(shared, id, posted);
+    missing_on_all_but_refusing_with_cache(shared, recs, &known, &view, young)
+}
+
+/// Same as [`missing_on_all_but_refusing_for`], judged from `recs` alone
+/// without looking up cached misses by message id.
+#[cfg(unix)]
+pub fn missing_on_all_but_refusing(shared: &Shared, recs: &[Rec]) -> bool {
+    let view = shared.pool.pool().backend_view();
+    missing_on_all_but_refusing_with_cache(shared, recs, &Default::default(), &view, false)
 }
 
 /// Whether nntp-rs holds the server `id` blocked now because it could not
@@ -1588,5 +1707,93 @@ mod tests {
         assert!(!server_config(&srv(1, true, 0, 0), 0).active);
         assert!(!server_config(&srv(1, false, 4, 0), 0).active);
         assert!(server_config(&srv(1, true, 4, 0), 0).active);
+    }
+
+    #[test]
+    fn is_young_respects_availability_young_age() {
+        let sh = shared_of(vec![srv(-9210, true, 2, 0)]);
+        assert!(!is_young(&sh, None));
+        assert!(is_young(&sh, Some(std::time::SystemTime::now())));
+        let future = std::time::SystemTime::now() + Duration::from_secs(3600);
+        assert!(!is_young(&sh, Some(future)));
+        let old = std::time::SystemTime::now() - Duration::from_secs(7 * 3600);
+        assert!(!is_young(&sh, Some(old)));
+    }
+
+    #[test]
+    fn missing_checks_honor_cached_pool_availability() {
+        let srv_host = |id: i32, host: &[u8]| {
+            std::sync::Arc::new(RsNewsServer::new(
+                id, true, host, host, 119, 0, b"", b"", false, false, b"", 2, 0, 0, 0, false, 2,
+            ))
+        };
+        // servers 0 & 1 share host (hence same backend identity), server 2 is a separate host (refusing auth).
+        let sh = shared_of(vec![
+            srv_host(-9211, b"news-a.example.test"),
+            srv_host(-9212, b"news-a.example.test"),
+            srv_host(-9213, b"news-c.example.test"),
+        ]);
+        let refused = |server| Rec {
+            fail: Some(FailKind::Auth),
+            connected: false,
+            ..rec(server, Seen::Failed("auth".into()))
+        };
+        let avail = sh.pool.pool().availability();
+        let view = sh.pool.pool().backend_view();
+        assert_eq!(view.slot_of[0], view.slot_of[1]);
+        assert_ne!(view.slot_of[0], view.slot_of[2]);
+        let old = Some(std::time::SystemTime::now() - Duration::from_secs(7 * 3600));
+        let young_now = Some(std::time::SystemTime::now());
+
+        let id_cached = "<cached-miss-1@x>";
+        let key = avail.key(id_cached);
+        avail.record_missing(key, 0, view.slot_of[0], false);
+        note_block(-9213, Duration::from_secs(1), true);
+
+        // Cached 430 on server 0 + fresh 430 on server 1 + refusing auth on server 2.
+        assert!(missing_on_all_but_refusing_for(&sh, id_cached, old, &[rec(1, Seen::Missing), refused(2)]));
+        // Cached 430 on server 0 + recent auth refusal on server 2 + fresh 430 on server 1 (`recs` omits 0 & 2).
+        assert!(missing_on_all_but_refusing_for(&sh, id_cached, old, &[rec(1, Seen::Missing)]));
+        // Transient error on server 1 still holds for retries even if server 0 is cached.
+        assert!(!missing_on_all_but_refusing_for(
+            &sh,
+            id_cached,
+            old,
+            &[rec(1, Seen::Failed("502 limit".into()))]
+        ));
+
+        // When every non-refusing server is cached, even an empty `recs` resolves.
+        let id_both = "<cached-miss-2@x>";
+        let key_both = avail.key(id_both);
+        avail.record_missing(key_both, 0, view.slot_of[0], false);
+        avail.record_missing(key_both, 1, view.slot_of[1], false);
+        assert!(missing_on_all_but_refusing_for(&sh, id_both, old, &[]));
+        // If server 2 did not refuse logins (timeout / unreachable instead), do not treat as all-missing.
+        note_block(-9213, Duration::from_secs(30), false);
+        assert!(!missing_on_all_but_refusing_for(&sh, id_both, old, &[]));
+
+        // All servers cached missing -> missing_on_usable_for and missing_everywhere_for hold.
+        let sh_all = shared_of(vec![
+            srv_host(-9214, b"news-a.example.test"),
+            srv_host(-9215, b"news-a.example.test"),
+            srv_host(-9216, b"news-c.example.test"),
+        ]);
+        let av_all = sh_all.pool.pool().availability();
+        let vw_all = sh_all.pool.pool().backend_view();
+        let id_all = "<cached-miss-3@x>";
+        let k_all = av_all.key(id_all);
+        av_all.record_missing(k_all, 0, vw_all.slot_of[0], false);
+        av_all.record_missing(k_all, 2, vw_all.slot_of[2], false);
+        // Old post: server 0's cached miss also covers server 1 via backbone identity.
+        assert!(missing_on_usable_for(&sh_all, id_all, old, &[rec(2, Seen::Missing)]));
+        assert!(missing_everywhere_for(&sh_all, id_all, old, &[]));
+
+        // Young post: server 0's cached young miss does NOT rule out sibling server 1 across backbone.
+        let id_young = "<cached-miss-young@x>";
+        let k_young = av_all.key(id_young);
+        av_all.record_missing(k_young, 0, vw_all.slot_of[0], true);
+        av_all.record_missing(k_young, 2, vw_all.slot_of[2], true);
+        assert!(!missing_on_usable_for(&sh_all, id_young, young_now, &[rec(2, Seen::Missing)]));
+        assert!(!missing_everywhere_for(&sh_all, id_young, young_now, &[rec(2, Seen::Missing)]));
     }
 }

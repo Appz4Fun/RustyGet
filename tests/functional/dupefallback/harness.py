@@ -13767,12 +13767,26 @@ def scenario_quotafutureday(daemon, t):
     api = daemon.wait_ready()
     daemon.append(api, 'RelQF1', build_nzb(pp, 'first.bin', len(data), 100_000, set()), False, 'qf-key1', 100)
     daemon.wait_history(api, 'RelQF1', timeout=60)
+    stats = t.path('main', 'queue', 'stats')
+    # Volume stats are saved by the periodic service tick, not at exit: shutting down
+    # right after the download can leave no file yet (~1 in 8 on macOS). Wait for a day slot.
+    day_now = int(time.time()) // 86400
+    deadline = time.time() + 60
+    while time.time() < deadline:
+        try:
+            with open(stats) as fh:
+                content = fh.read()
+            if any(re.match(r'^(\d+),(-?\d+),(-?\d+),(-?\d+)$', ln) and abs(int(ln.split(',')[0]) - day_now) <= 2
+                   for ln in content.split('\n')):
+                break
+        except OSError:
+            pass
+        time.sleep(0.5)
     try:
         api.shutdown()
     except Exception:
         pass
     t.procs[-1].wait(timeout=60)
-    stats = t.path('main', 'queue', 'stats')
     today = int(time.time()) // 86400
     lines = open(stats).read().split('\n')
     moved = 0

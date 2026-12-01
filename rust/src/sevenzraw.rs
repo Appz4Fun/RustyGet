@@ -144,7 +144,6 @@ pub struct Lzma2RawSource<'a> {
     layout: Lzma2RawLayout,
     read_packed: Box<dyn Fn(i64, &mut [u8]) -> bool + 'a>,
     syncs: RefCell<Vec<SyncPoint>>,
-    packed_bytes_read: RefCell<i64>,
 }
 
 impl<'a> Lzma2RawSource<'a> {
@@ -156,21 +155,11 @@ impl<'a> Lzma2RawSource<'a> {
             layout,
             read_packed,
             syncs: RefCell::new(Vec::new()),
-            packed_bytes_read: RefCell::new(0),
         }
     }
 
     pub fn inner_size(&self) -> i64 {
         self.layout.inner_size
-    }
-
-    /// Packed bytes fetched so far (a measure of what the borrow cost).
-    pub fn packed_bytes_read(&self) -> i64 {
-        *self.packed_bytes_read.borrow()
-    }
-
-    pub fn sync_count(&self) -> usize {
-        self.syncs.borrow().len()
     }
 
     fn read_packed_clamped(&self, offset: i64, len: usize) -> Option<Vec<u8>> {
@@ -182,7 +171,6 @@ impl<'a> Lzma2RawSource<'a> {
         if !(self.read_packed)(offset, &mut buf) {
             return None;
         }
-        *self.packed_bytes_read.borrow_mut() += len as i64;
         Some(buf)
     }
 

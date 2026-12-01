@@ -32,6 +32,13 @@ this project. Human instructions and current coordination ownership take priorit
 - The agent that opens a PR owns delivery through fixes, review, integration,
   redeployment, and verification. Do not leave deployment to a central redeployer
   or report the work complete at merge.
+- Include visual evidence in PR descriptions when practical: screenshots,
+  diagrams, and especially animated GIFs demonstrating behavior or workflows
+  are strongly recommended, though optional for non-UI PRs. Store PR media in
+  a PR-specific subfolder on the orphan `pr-assets` branch rather than
+  creating per-PR asset branches or committing review media to `main`, and
+  embed it via
+  `https://raw.githubusercontent.com/Appz4Fun/RustyGet/pr-assets/<folder>/<file>`.
 - Fix actionable review findings and request review again after changes. Pull in
   the actual upstream default, resolve conflicts, and repeat affected validation
   and review. Before a signed squash merge into the default branch, require g2g
@@ -178,6 +185,11 @@ Read [the WebUI procedures](docs/WEBUI_AGENT_PROCEDURES.md) for tested commands.
   Wait for asynchronous content and verify the actual active-tab viewport.
   Full-page capture does not expand internally scrolling content; inspect the
   final row/option as well as the first screen.
+- Pull requests that modify the WebUI must attach sanitized screenshots (and
+  animated GIFs for interactive flows or state transitions are strongly
+  recommended) under a PR-specific subfolder on the orphan `pr-assets` branch
+  and embed those `raw.githubusercontent.com` URLs in the PR description. Do
+  not create separate per-PR screenshot branches.
 - Track picture dimensions/hashes and every relevant UI/config source asset.
   Keep accessible full-size links and complete print pictures. Validate the
   locked site build, links, and prose before claiming publication.

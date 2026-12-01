@@ -5903,9 +5903,12 @@ def _failcont(daemon, t, name, backup, die, fleet=False, twin_label='DupeCopyKin
         dead = {p for p in range(2 if heads_kept else 1, parts + 1) if base + (p - 1) * seg + seg > cut}
         members.append((rel, vname, len(data), seg, dead))
         base += len(data)
-    par = generators.par2_index(list(zip(names, vols)))
-    t.write_file(os.path.join('data', '%sA/Show.par2' % tag), par)
-    members.append(('%sA/Show.par2' % tag, 'Show.par2', len(par), seg, set()))
+    if backup != 'm3htbnone':
+        par = generators.par2_index(list(zip(names, vols)))
+        t.write_file(os.path.join('data', '%sA/Show.par2' % tag), par)
+        members.append(('%sA/Show.par2' % tag, 'Show.par2', len(par), seg, set()))
+    else:
+        par = b''
     labels = []
     if backup in ('twin', 'aestwin'):
         # a repost: the same files under the same names
@@ -5948,6 +5951,7 @@ def _failcont(daemon, t, name, backup, die, fleet=False, twin_label='DupeCopyKin
                     f.write(movie)
                 import subprocess as _sp
                 _sp.run([generators.RAR_PATH, 'a', '-idq', '-m3', '-ma5', '-v5000000b']
+                        + (['-htb'] if backup in ('m3htb', 'm3htbnone') else [])
                         + (['-hp' + password] if backup == 'rar5m3aes' else []) + ['out.rar', 'movie.mkv'],
                         cwd=workdir, check=True, capture_output=True)
                 outs = sorted((n for n in os.listdir(workdir) if n.startswith('out')),
@@ -5958,7 +5962,7 @@ def _failcont(daemon, t, name, backup, die, fleet=False, twin_label='DupeCopyKin
         if backup in ('aes', 'aesalt'):
             labels = [('DupeCopyKind', 'borrowable-encrypted'), ('DupeLocked', 'yes'), ('DupeVideo', 'same'),
                       ('DupeKind', 'alt')]
-        elif backup in ('rar5m3', 'rar5m3aes'):
+        elif backup in ('rar5m3', 'rar5m3aes', 'm3htb', 'm3htbnone'):
             # no DupeKind (TwinCheck without par2 leaves none): the intake's verdict alone
             labels = [('DupeCopyKind', 'unborrowable'), ('DupeVideo', 'same')]
         elif backup == 'rar5m3other':
@@ -6106,7 +6110,7 @@ def _failcont(daemon, t, name, backup, die, fleet=False, twin_label='DupeCopyKin
         # (OPEN ITEM: a twin's map is the backup's, its header articles need not be fetched
         # again)
         b_budget += header_articles * donor_seg
-    if backup in ('rar5m3', 'rar5m3aes'):
+    if backup in ('rar5m3', 'rar5m3aes', 'm3htb', 'm3htbnone'):
         # a restart lands at a block start before the frontier: the plan fetches from the
         # estimate less a search region (zipfast SEED_SEARCH, 2 MiB) and a block
         b_budget += 3_000_000
@@ -6120,7 +6124,7 @@ def _failcont(daemon, t, name, backup, die, fleet=False, twin_label='DupeCopyKin
     # may sample one of its volumes of about a damaged volume's size; a sample batch it cancels
     # drops the articles in flight, which the borrow then fetches again (two at most here).
     # A restarted (compressed) alt is read by its decoder only: never twice.
-    b_again_ok = 0 if backup in ('twin', 'aestwin', 'rar5m3', 'rar5m3aes', 'lzma2', 'lzma2aes') else 2
+    b_again_ok = 0 if backup in ('twin', 'aestwin', 'rar5m3', 'rar5m3aes', 'm3htb', 'm3htbnone', 'lzma2', 'lzma2aes') else 2
     # downloaded / payload: 1.0 is the movie once; a fallback that downloads the backup whole
     # after the primary died at `die` comes to about 1 + die
     ratio = (a_bytes + b_bytes + c_bytes) / float(len(movie))
@@ -6330,6 +6334,16 @@ def _failcont(daemon, t, name, backup, die, fleet=False, twin_label='DupeCopyKin
             # volumes
             ok = (ok and _grep_log(t, 'direct unpack reads on past its lost data') >= 1
                   and _grep_log(t, 'Leaving dead volume') == 0)
+        if backup in ('m3htb', 'm3htbnone'):
+            pp_work = (_grep_log(t, 'Checking pars for Primary') + _grep_log(t, 'Not resuming direct unpack')
+                       + _grep_log(t, 'post-processing completes it from another copy')
+                       + _grep_log(t, 'still missing after stream repair')
+                       + _grep_log(t, 'recovering from duplicates before par-check')
+                       + _grep_log(t, 'Requesting par-check/repair for Primary'))
+            ok = (ok and pp_work == 0
+                  and _grep_log(t, 'Restarted the RAR5 decoder of backup Backup') >= 1
+                  and _grep_log(t, 'member BLAKE2sp matches') >= 1
+                  and _grep_log(t, 'whole for movie.mkv') == 0)
         if backup in ('lzma2', 'lzma2aes'):
             # the alt's LZMA2 decoder was restarted near the frontier (under 7zAES: from the
             # decrypted chunks), never extracted from the folder's start
@@ -6709,6 +6723,17 @@ def scenario_failcont_rar5m3(daemon, t):
 
 def scenario_failcont_rar5m3aes(daemon, t):
     return _failcont(daemon, t, 'failcont_rar5m3aes', 'rar5m3aes', 0.50)
+
+
+def scenario_failcont_m3htb(daemon, t):
+    """Issue #817: primary stored RAR dies at 50%; alt RAR5 -m3 -htb (BLAKE2sp only, no CRC32)
+    proves its restarted output directly via BLAKE2sp and continues Primary with zero pp_work."""
+    return _failcont(daemon, t, 'failcont_m3htb', 'm3htb', 0.50)
+
+
+def scenario_failcont_m3htbnone(daemon, t):
+    """failcont_m3htb with neither primary par2 nor backup par2: BLAKE2sp alone proves it."""
+    return _failcont(daemon, t, 'failcont_m3htbnone', 'm3htbnone', 0.50)
 
 
 def _rar5_volumes_args(inner_name, data, volume_size, args, workdir):
@@ -7096,9 +7121,12 @@ def scenario_failcont_aescontainer(daemon, t):
             dead = {p for p in range(2, parts) if (p + i) % 7 == 0} if i < first_dead // 2 else set()
             holes += len(dead)
         members.append((rel, vname, len(data), vseg, dead))
-    par = generators.par2_index(list(zip(names, vols)))
-    t.write_file(os.path.join('data', '%sA/Show.par2' % tag), par)
-    members.append(('%sA/Show.par2' % tag, 'Show.par2', len(par), seg, set()))
+    if backup != 'm3htbnone':
+        par = generators.par2_index(list(zip(names, vols)))
+        t.write_file(os.path.join('data', '%sA/Show.par2' % tag), par)
+        members.append(('%sA/Show.par2' % tag, 'Show.par2', len(par), seg, set()))
+    else:
+        par = b''
     donor_vols = [('DRRut.part%02d.rar' % (i + 1), d) for i, d in enumerate(enc)]
     donor_members = []
     for vname, data in donor_vols:
@@ -16749,9 +16777,12 @@ def _promoted_backup(daemon, t, name, tag, holes, cut, seg=50_000):
         members.append((rel, vname, len(data), seg, dead))
         base += len(data)
     # an index only: no recovery block, par-repair can fix nothing
-    par = generators.par2_index(list(zip(names, vols)))
-    t.write_file(os.path.join('data', '%sA/Show.par2' % tag), par)
-    members.append(('%sA/Show.par2' % tag, 'Show.par2', len(par), seg, set()))
+    if backup != 'm3htbnone':
+        par = generators.par2_index(list(zip(names, vols)))
+        t.write_file(os.path.join('data', '%sA/Show.par2' % tag), par)
+        members.append(('%sA/Show.par2' % tag, 'Show.par2', len(par), seg, set()))
+    else:
+        par = b''
     with tempfile.TemporaryDirectory(prefix='pb-') as workdir:
         with open(os.path.join(workdir, 'movie.mkv'), 'wb') as f:
             f.write(movie)
@@ -22177,6 +22208,8 @@ SCENARIOS = {
     'failcont_rar5m3': scenario_failcont_rar5m3,
     'failcont_rar5m3other': scenario_failcont_rar5m3other,
     'failcont_rar5m3aes': scenario_failcont_rar5m3aes,
+    'failcont_m3htb': scenario_failcont_m3htb,
+    'failcont_m3htbnone': scenario_failcont_m3htbnone,
     'failcont_paesstore': scenario_failcont_paesstore,
     'failcont_paesm3': scenario_failcont_paesm3,
     'failcont_paesm3damaged': scenario_failcont_paesm3damaged,
@@ -22850,6 +22883,8 @@ SCENARIO_OPTIONS = {
     'failcont_rar5m3': PROD_OPTIONS + ['DownloadRate=4000'],
     'failcont_rar5m3other': PROD_OPTIONS + ['DownloadRate=4000'],
     'failcont_rar5m3aes': PROD_OPTIONS + ['DownloadRate=4000'],
+    'failcont_m3htb': PROD_OPTIONS + ['DownloadRate=4000'],
+    'failcont_m3htbnone': PROD_OPTIONS + ['DownloadRate=4000'],
     'failcont_paesstore': PROD_OPTIONS + ['DownloadRate=4000'],
     'failcont_paesm3': PROD_OPTIONS + ['DownloadRate=4000'],
     'failcont_paesm3damaged': PROD_OPTIONS + ['DownloadRate=4000'],
@@ -22970,7 +23005,7 @@ def _promote_fallback(options, mode):
 FALLBACK_MODE_BOUND = {'livegate', 'streamrestartcredit', 'wholefilerestart', 'wholefilestale'}
 # scenarios that read nserv's request log (nserv.log)
 CAPTURE_REQUESTS = {'crcbadonce', 'crcbadtwoserver', 'crcbadpasses', 'repost', 'slowtwin', 'twinbeforealt', 'failcont_twindeadlast', 'repairbudget', 'repairbudgettwin', 'repairbudgetsplit', 'repairbudgetsamesize', 'diskfullrestart', 'cachecommitfull', 'interdirbudget', 'interdirbudgetprio', 'altfetchonce', 'wholefileproofcost', 'dropnzbdir', 'fleetstaysqueued', 'fleetprimaryfirst', 'forecastwholefirst', 'mapcostskip'} | {
-    'failcont_twin25', 'failcont_twin50', 'failcont_twin90', 'failcont_alt25', 'failcont_alt50', 'failcont_altlive', 'failcont_alt90', 'failcont_aes25', 'failcont_aes50', 'failcont_aes90', 'failcont_compressed', 'failcont_othervideo', 'failcont_twinlabel', 'failcont_fleettwin', 'failcont_fleetalt', 'failcont_fleetaes', 'failcont_aestwin', 'failcont_aesalt', 'failcont_rar5m3', 'failcont_rar5m3aes', 'failcont_rar5m3other', 'failcont_lzma2', 'failcont_lzma2aes', 'failcont_norestart', 'weakswitchalt', 'weakswitchtwin', 'weakswitchaes', 'weakswitchm3', 'failcont_aescontainer', 'failcont_alt25busy'} | {'failcont_paesstore', 'failcont_paesm3', 'failcont_paesm3damaged', 'failcont_hpstore', 'failcont_m3store', 'failcont_rar4last', 'failcont_splicetwin', 'failcont_keepverified', 'failcont_keepheads', 'failcont_heldends', 'failcont_heldlive', 'failcont_lentonce', 'failcont_splicepast', 'failcont_splicepastnp', 'failcont_splitheads', 'failcont_splicelivepar', 'failcont_splicelivepar_slow', 'failcont_splicedeadslow'}
+    'failcont_twin25', 'failcont_twin50', 'failcont_twin90', 'failcont_alt25', 'failcont_alt50', 'failcont_altlive', 'failcont_alt90', 'failcont_aes25', 'failcont_aes50', 'failcont_aes90', 'failcont_compressed', 'failcont_othervideo', 'failcont_twinlabel', 'failcont_fleettwin', 'failcont_fleetalt', 'failcont_fleetaes', 'failcont_aestwin', 'failcont_aesalt', 'failcont_rar5m3', 'failcont_rar5m3aes', 'failcont_rar5m3other', 'failcont_m3htb', 'failcont_m3htbnone', 'failcont_lzma2', 'failcont_lzma2aes', 'failcont_norestart', 'weakswitchalt', 'weakswitchtwin', 'weakswitchaes', 'weakswitchm3', 'failcont_aescontainer', 'failcont_alt25busy'} | {'failcont_paesstore', 'failcont_paesm3', 'failcont_paesm3damaged', 'failcont_hpstore', 'failcont_m3store', 'failcont_rar4last', 'failcont_splicetwin', 'failcont_keepverified', 'failcont_keepheads', 'failcont_heldends', 'failcont_heldlive', 'failcont_lentonce', 'failcont_splicepast', 'failcont_splicepastnp', 'failcont_splitheads', 'failcont_splicelivepar', 'failcont_splicelivepar_slow', 'failcont_splicedeadslow'}
 # extra nserv arguments per scenario (-w: response latency in ms)
 SCENARIO_NSERV_ARGS = {'slowtwin': ['-x', '2000'], 'fleetstaysqueued': ['-w', '300'], 'failcont_twindeadlast': ['-x', '3000'], 'diskfullrestart': ['-w', '300'], 'cachecommitfull': ['-w', '100'], 'interdirbudget': ['-w', '2000'], 'interdirbudgetprio': ['-w', '2000'], 'streamtimeoutwrites': ['-w', '800'], 'fleetslowprobe': ['-x', '2000'], 'fleetprobespeed': ['-w', '300'], 'fleetprobebusy': ['-w', '300'], 'fleetprobehealthfail': ['-w', '800'], 'finaldeletemidway': ['-w', '300'], 'finaldeleterestart': ['-w', '300'], 'restartmidway': ['-w', '300'], 'xpacklatency': ['-w', '1000'], 'xpack7zmanyvols': ['-w', '300'], 'xpackrarmanyvols': ['-w', '300'], 'deadpickprobe': ['-w', '500'], 'deadpickafterreload': ['-w', '500'],
                        'deadpickpartial': ['-w', '100'], 'deadpickstray': ['-w', '500'], 'forcefailover': ['-w', '500'], 'copybackup': ['-w', '500'], 'copyoffailed': ['-w', '500'], 'deaddownloadstray2': ['-w', '300'], 'deaddownloadrestart': ['-w', '300'], 'deadbackupsonly': ['-w', '500'], 'backuporder': ['-w', '500'], 'deaddownloadlate': ['-w', '300'], 'deadpickservers': ['-w', '200'],

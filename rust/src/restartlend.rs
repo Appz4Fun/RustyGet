@@ -78,10 +78,33 @@ pub struct Restarted {
     pub fetched: u64,
     /// "RAR5" or "LZMA2".
     pub layer: &'static str,
-    /// Whether decoding alone proved the window (RAR5 `Rar5Resume::checked`); the CRC32 proved it either way.
+    /// Whether decoding alone proved the window (RAR5 `Rar5Resume::checked`); the CRC32 or
+    /// BLAKE2sp proved it either way.
     pub window_checked: bool,
-    /// From the first read of the backup to the CRC32 proven.
+    /// From the first read of the backup to the output proven.
     pub elapsed: Duration,
+    /// What proved the decoded output.
+    pub proof: Proof,
+}
+
+/// What proves a restart's or whole-archive extraction's decoded output.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Proof {
+    /// The member's CRC32: the download's own output before the restart and the decoded rest.
+    Crc,
+    /// The member's BLAKE2sp digest: streamed over the download's own output before the restart
+    /// and the decoded rest (plain or RAR5 password-keyed).
+    Blake2sp,
+}
+
+impl Proof {
+    /// The proof in words for the log.
+    pub fn describe(&self) -> String {
+        match *self {
+            Proof::Crc => "member CRC32 matches".into(),
+            Proof::Blake2sp => "member BLAKE2sp matches".into(),
+        }
+    }
 }
 
 impl Restarted {
@@ -106,7 +129,13 @@ impl Restarted {
     /// extracted by a live pass once the download's holes were final): kept like a restart's
     /// output, so every later borrow run lends from it and nothing is read again. The file at
     /// `path` goes with the last holder.
-    pub fn whole(path: PathBuf, size: u64, fetched: u64, elapsed: Duration) -> std::io::Result<Self> {
+    pub fn whole(
+        path: PathBuf,
+        size: u64,
+        fetched: u64,
+        elapsed: Duration,
+        proof: Proof,
+    ) -> std::io::Result<Self> {
         let file = match File::open(&path) {
             Ok(f) => f,
             Err(e) => {
@@ -114,7 +143,17 @@ impl Restarted {
                 return Err(e);
             }
         };
-        Ok(Restarted { file: Mutex::new(file), path, from: 0, size, fetched, layer: "whole", window_checked: false, elapsed })
+        Ok(Restarted {
+            file: Mutex::new(file),
+            path,
+            from: 0,
+            size,
+            fetched,
+            layer: "whole",
+            window_checked: false,
+            elapsed,
+            proof,
+        })
     }
 }
 
@@ -337,12 +376,12 @@ pub fn restart_with_prefix_crc(
                 }),
                 Some(pw),
             ) => {
-                let (key, hash_key) =
+                let (key, _) =
                     zipfast::crypto::derive_rar5_key_and_hash_key(pw, *kdf_count, salt, *check)
                         .ok_or_else(|| {
                             "its password does not open its compressed member".to_string()
                         })?;
-                Some(Cbc { key, hash_key, iv: *iv })
+                Some(Cbc { key, iv: *iv })
             }
             (Some(zipfast::map::CipherParams::Rar5 { .. }), None) => {
                 return Err(
@@ -361,20 +400,20 @@ pub fn restart_with_prefix_crc(
     };
     let keyed = member.checks.as_ref().is_some_and(|c| c.keyed);
     if keyed && cipher.is_none() {
-        return Err("its member's CRC32 is keyed with a password it was not opened with".into());
+        return Err("its member's checksum is keyed with a password it was not opened with".into());
     }
-    let want_crc = member
-        .checks
-        .as_ref()
-        .and_then(|c| c.crc32)
-        .or_else(|| {
-            member
-                .folder
-                .and_then(|slot| map.folders.get(slot.index as usize))
-                .filter(|f| f.members == 1)
-                .and_then(|f| f.crc32)
-        })
-        .ok_or_else(|| "its member records no CRC32 to prove the decoded output".to_string())?;
+    let check = map.member_check(index, backup.password).map_err(|e| match e {
+        zipfast::map::MemberCheckError::WrongPassword => {
+            "its password does not open its compressed member".to_string()
+        }
+        zipfast::map::MemberCheckError::PasswordRequired => {
+            "its compressed member is encrypted and its nzb carries no password".to_string()
+        }
+        zipfast::map::MemberCheckError::NoChecksum => {
+            "its member records no CRC32 to prove the decoded output".to_string()
+        }
+        other => format!("its member records no checksum to prove the decoded output ({other})"),
+    })?;
     if frontier == 0 || frontier >= size {
         return Err("nothing before the frontier to restart from".into());
     }
@@ -408,20 +447,40 @@ pub fn restart_with_prefix_crc(
     let decoded_crc = out
         .finish(size - from)
         .map_err(|e| format!("its scratch file failed: {e}"))?;
-    // The member's CRC32: the download's own output before the restart, then the decoded rest.
-    let prefix_crc = prefix_crc
-        .and_then(|f| f(from, known))
-        .or_else(|| crc_of_known(known, from))
-        .ok_or_else(|| "the download's own output could not be read".to_string())?;
-    let crc = zipfast::crc32::combine(prefix_crc, decoded_crc, size - from);
-    // a RAR5 AES member keeps its CRC32 keyed with the password's hash key
-    let crc = match (&cipher, keyed) {
-        (Some(c), true) => zipfast::crypto::rar5_tweak_crc32(crc, &c.hash_key),
-        _ => crc,
+    let proof = if check.recorded_blake2sp().is_some() {
+        let mut b2 = zipfast::blake2sp::Blake2sp::new();
+        let mut crc_prefix = check
+            .recorded_crc32()
+            .is_some()
+            .then(zipfast::crc32::Hasher::new);
+        if !feed_known(known, from, |chunk| {
+            b2.update(chunk);
+            if let Some(h) = crc_prefix.as_mut() {
+                h.update(chunk);
+            }
+        }) {
+            return Err("the download's own output could not be read".into());
+        }
+        out.feed_all(size - from, |chunk| b2.update(chunk))
+            .map_err(|e| format!("its scratch file failed: {e}"))?;
+        let plain_b2 = b2.finish();
+        let plain_crc =
+            crc_prefix.map(|h| zipfast::crc32::combine(h.finalize(), decoded_crc, size - from));
+        if !check.verify(plain_crc, Some(&plain_b2)) {
+            return Err("the output decoded from the restart failed the member's BLAKE2sp".into());
+        }
+        Proof::Blake2sp
+    } else {
+        let prefix_crc = prefix_crc
+            .and_then(|f| f(from, known))
+            .or_else(|| crc_of_known(known, from))
+            .ok_or_else(|| "the download's own output could not be read".to_string())?;
+        let crc = zipfast::crc32::combine(prefix_crc, decoded_crc, size - from);
+        if !check.matches(crc) {
+            return Err("the output decoded from the restart failed the member's CRC32".into());
+        }
+        Proof::Crc
     };
-    if crc != want_crc {
-        return Err("the output decoded from the restart failed the member's CRC32".into());
-    }
     let fetched = reads.fetched();
     Ok(Restarted {
         file: Mutex::new(
@@ -439,6 +498,7 @@ pub fn restart_with_prefix_crc(
         },
         window_checked,
         elapsed: started.elapsed(),
+        proof,
     })
 }
 
@@ -449,20 +509,29 @@ pub(crate) fn scratch_path(dir: &Path) -> PathBuf {
     dir.join(format!(".rg-restart-{}-{n}.out", std::process::id()))
 }
 
-/// The CRC32 of the download's output `0..len`, read in pieces.
-fn crc_of_known(known: &mut dyn FnMut(u64, &mut [u8]) -> bool, len: u64) -> Option<u32> {
-    let mut hasher = zipfast::crc32::Hasher::new();
+/// Streams `0..len` of the download's output to `sink` in pieces; false if any piece could not be read.
+fn feed_known(
+    known: &mut dyn FnMut(u64, &mut [u8]) -> bool,
+    len: u64,
+    mut sink: impl FnMut(&[u8]),
+) -> bool {
     let mut buf = vec![0u8; FEED_CHUNK.min(len as usize).max(1)];
     let mut at = 0u64;
     while at < len {
         let n = ((len - at) as usize).min(buf.len());
         if !known(at, &mut buf[..n]) {
-            return None;
+            return false;
         }
-        hasher.update(&buf[..n]);
+        sink(&buf[..n]);
         at += n as u64;
     }
-    Some(hasher.finalize())
+    true
+}
+
+/// The CRC32 of the download's output `0..len`, read in pieces.
+fn crc_of_known(known: &mut dyn FnMut(u64, &mut [u8]) -> bool, len: u64) -> Option<u32> {
+    let mut hasher = zipfast::crc32::Hasher::new();
+    feed_known(known, len, |chunk| hasher.update(chunk)).then(|| hasher.finalize())
 }
 
 /// The decoded output as it is written: in order, hashed on the way.
@@ -524,6 +593,26 @@ impl OutputFile {
             ));
         }
         Ok(self.hasher.clone().finalize())
+    }
+
+    /// Streams `0..len` from the flushed scratch file to `sink`.
+    fn feed_all(&mut self, len: u64, mut sink: impl FnMut(&[u8])) -> std::io::Result<()> {
+        use std::io::Read;
+        let file = self
+            .writer
+            .as_mut()
+            .ok_or(std::io::ErrorKind::BrokenPipe)?
+            .get_mut();
+        file.seek(SeekFrom::Start(0))?;
+        let mut buf = vec![0u8; FEED_CHUNK.min(len as usize).max(1)];
+        let mut at = 0u64;
+        while at < len {
+            let n = ((len - at) as usize).min(buf.len());
+            file.read_exact(&mut buf[..n])?;
+            sink(&buf[..n]);
+            at += n as u64;
+        }
+        Ok(())
     }
 
     fn into_file(mut self) -> Option<File> {
@@ -613,10 +702,9 @@ fn read_known(
     Ok(buf)
 }
 
-/// A RAR5 AES member's data key and IV, and the hash key its CRC32 is keyed with.
+/// A RAR5 AES member's data key and IV.
 struct Cbc {
     key: [u8; 32],
-    hash_key: [u8; 32],
     iv: [u8; 16],
 }
 
@@ -1028,29 +1116,17 @@ fn build_map(backup: &mut Backup<'_>, reads: &Reads) -> Result<MemberMap, String
         .map_err(|e| format!("its headers could not be mapped: {e}"))
 }
 
-/// The check the backup's member of `size` bytes records for its whole output, read from its
-/// headers alone (zipfast `MemberMap::member_check_by_size`), as a check of the same video
-/// completed from other bytes (flip-continue: the download's own output to its frontier, the
-/// rest lent by range). A RAR5 AES member's CRC32 is keyed with the hash key derived from the
-/// password its nzb carries; `matches` takes the plain CRC32 of the output either way.
-///
-/// A member that records a BLAKE2sp only (RAR5 `-htb`) gives no CRC32 check: `Err`, no verdict,
-/// rather than a check whose `matches` is never true and would call the video different.
+/// The check the backup's member of `size` bytes records for its whole output (CRC32,
+/// BLAKE2sp, or both), read from its headers alone (zipfast `MemberMap::member_check_by_size`),
+/// as a check of the same video completed from other bytes (flip-continue: the download's own
+/// output to its frontier, the rest lent by range). A RAR5 AES member's recorded checksums are
+/// keyed with the hash key derived from the password its nzb carries; `MemberCheck` takes the
+/// plain digest either way.
 pub fn member_crc(backup: &mut Backup<'_>, size: u64) -> Result<zipfast::map::MemberCheck, String> {
     let reads = Reads::new(backup.sizes.to_vec());
     let map = build_map(backup, &reads)?;
-    crc32_check(map.member_check_by_size(size, backup.password))
-}
-
-/// The member check `check` when it records a CRC32 ([`member_crc`]).
-fn crc32_check(
-    check: Result<zipfast::map::MemberCheck, zipfast::map::MemberCheckError>,
-) -> Result<zipfast::map::MemberCheck, String> {
-    let check = check.map_err(|e| e.to_string())?;
-    if check.recorded_crc32().is_none() {
-        return Err("its member records no CRC32 to prove the decoded output".into());
-    }
-    Ok(check)
+    map.member_check_by_size(size, backup.password)
+        .map_err(|e| e.to_string())
 }
 
 /// Polls `poll` to completion, reading what each pending read asks for in between.

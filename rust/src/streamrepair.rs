@@ -13591,7 +13591,7 @@ impl CrossPackRepairSession {
                                     msg.extend_from_slice(donor_info_name);
                                     msg.extend_from_slice(
                                         format!(
-                                            " at {} (frontier {}): read {:.1} MB of it, decoded {:.1} MB, member CRC32 matches, {} ms",
+                                            " at {} (frontier {}): read {:.1} MB of it, decoded {:.1} MB, {}, {} ms",
                                             r.from,
                                             self.repair_sets[repair_set_idx]
                                                 .inner_holes
@@ -13601,6 +13601,7 @@ impl CrossPackRepairSession {
                                                 .unwrap_or(0),
                                             r.fetched as f64 / 1e6,
                                             (r.size - r.from) as f64 / 1e6,
+                                            r.proof.describe(),
                                             r.elapsed.as_millis()
                                         )
                                         .as_bytes(),
@@ -13916,7 +13917,7 @@ impl CrossPackRepairSession {
             (self.whole_proof, self.whole_proven, donor_media, target_media)
         {
             if self.repair_sets[target].inner_holes.is_empty() {
-                let verdict = self.prove_whole(
+                let verdict = self.prove_whole_described(
                     target,
                     &donor_members,
                     &donor_sets[media],
@@ -13927,7 +13928,7 @@ impl CrossPackRepairSession {
                 let mut msg = b"Whole-file check of the video completed from ".to_vec();
                 msg.extend_from_slice(donor_info_name);
                 match &verdict {
-                    Ok(Ok(())) => msg.extend_from_slice(b": its CRC32 matches the member of the alt"),
+                    Ok(Ok(desc)) => msg.extend_from_slice(desc.as_bytes()),
                     Ok(Err(why)) => {
                         msg.extend_from_slice(b" failed: ");
                         msg.extend_from_slice(why.as_bytes());
@@ -13940,7 +13941,7 @@ impl CrossPackRepairSession {
                     }
                 }
                 env_cell.borrow_mut().emit_message_bytes(
-                    if matches!(verdict, Ok(Ok(()))) {
+                    if matches!(verdict, Ok(Ok(_))) {
                         TargetMessageKind::Info
                     } else {
                         TargetMessageKind::Warning
@@ -14088,6 +14089,7 @@ impl CrossPackRepairSession {
     /// password); `Ok(Err)`: refused (it differs, or the copy's set holds other files, which the
     /// download's dead volumes may hold too and a splice of one file does not restore).
     #[allow(clippy::too_many_arguments)]
+    #[cfg(test)]
     fn prove_whole(
         &mut self,
         target: usize,
@@ -14097,6 +14099,26 @@ impl CrossPackRepairSession {
         donor_password: &[u8],
         env_cell: &std::cell::RefCell<&mut dyn CrossPackDonorEnv>,
     ) -> Result<Result<(), String>, String> {
+        self.prove_whole_described(
+            target,
+            donor_members,
+            donor_set,
+            donor_sources,
+            donor_password,
+            env_cell,
+        )
+        .map(|r| r.map(|_| ()))
+    }
+
+    fn prove_whole_described(
+        &mut self,
+        target: usize,
+        donor_members: &[SetMember],
+        donor_set: &MemberSet,
+        donor_sources: &DonorSetSources<'_, '_>,
+        donor_password: &[u8],
+        env_cell: &std::cell::RefCell<&mut dyn CrossPackDonorEnv>,
+    ) -> Result<Result<&'static str, String>, String> {
         let target_map = self.repair_sets[target]
             .map
             .clone()
@@ -14108,6 +14130,11 @@ impl CrossPackRepairSession {
             donor_sources,
             donor_password,
         )?;
+        let match_msg = if want.recorded_blake2sp().is_some() {
+            ": its BLAKE2sp matches the member of the alt"
+        } else {
+            ": its CRC32 matches the member of the alt"
+        };
         if want.others() > 0 {
             return Ok(Err(format!(
                 "its set holds {} other file(s); the download's lost volumes may too",
@@ -14120,22 +14147,22 @@ impl CrossPackRepairSession {
                     Err(why) => return Ok(Err(why)),
                     Ok((plain_crc, plain_b2)) => {
                         if plain_crc.is_none() && plain_b2.is_none() {
-                            return Ok(Ok(()));
+                            return Ok(Ok(match_msg));
                         }
                         if want.recorded_blake2sp().is_none() {
                             return Ok(match plain_crc {
                                 Some(crc) => {
                                     if want.matches(crc) {
-                                        Ok(())
+                                        Ok(match_msg)
                                     } else {
                                         Err("the completed video does not match the CRC32 of the copy's member".into())
                                     }
                                 }
-                                None => Ok(()),
+                                None => Ok(match_msg),
                             });
                         } else if let Some(b2) = plain_b2 {
                             return Ok(if want.verify(plain_crc, Some(&b2)) {
-                                Ok(())
+                                Ok(match_msg)
                             } else {
                                 Err("the completed video does not match the checksum of the copy's member".into())
                             });
@@ -14148,7 +14175,7 @@ impl CrossPackRepairSession {
             if let Some(ledger) = &self.target_files.splice_ledger {
                 if let Some(crc) = ledger.lock().unwrap_or_else(|e| e.into_inner()).whole_crc() {
                     return Ok(if want.matches(crc) {
-                        Ok(())
+                        Ok(match_msg)
                     } else {
                         Err("the completed video does not match the CRC32 of the copy's member".into())
                     });
@@ -14160,7 +14187,10 @@ impl CrossPackRepairSession {
             members: &self.set_members,
             env: env_cell,
         };
-        let mut hasher = crc32fast::Hasher::new();
+        let want_crc = want.recorded_crc32().is_some();
+        let want_b2 = want.recorded_blake2sp().is_some();
+        let mut crc_hasher = want_crc.then(crc32fast::Hasher::new);
+        let mut b2_hasher = want_b2.then(zipfast::blake2sp::Blake2sp::new);
         let mut buf = vec![0u8; 1 << 20];
         let mut at = 0i64;
         let total = target_map.inner_size();
@@ -14172,14 +14202,21 @@ impl CrossPackRepairSession {
                 adapter
                     .read_file(piece.member_index, piece.offset, dst)
                     .map_err(|e| format!("the completed video could not be read: {e}"))?;
-                hasher.update(dst);
+                if let Some(h) = crc_hasher.as_mut() {
+                    h.update(dst);
+                }
+                if let Some(h) = b2_hasher.as_mut() {
+                    h.update(dst);
+                }
             }
             at += len;
         }
-        if want.matches(hasher.finalize()) {
-            Ok(Ok(()))
+        let plain_crc = crc_hasher.map(|h| h.finalize());
+        let plain_b2 = b2_hasher.map(|h| h.finish());
+        if want.verify(plain_crc, plain_b2.as_ref()) {
+            Ok(Ok(match_msg))
         } else {
-            Ok(Err("the completed video does not match the CRC32 of the copy's member".into()))
+            Ok(Err("the completed video does not match the checksum of the copy's member".into()))
         }
     }
 
@@ -15855,6 +15892,7 @@ impl CrossPackRepairSession {
                     u64::try_from(inner_size).unwrap_or(0),
                     u64::try_from(total_bytes).unwrap_or(0),
                     started.elapsed(),
+                    crate::restartlend::Proof::Crc,
                 )
                 .ok()
             });

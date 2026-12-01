@@ -404,22 +404,93 @@ fn transient_failures_stand_only_over_time() {
     forget(id);
 }
 
-/// A member that records a BLAKE2sp only gives no CRC32 check: no verdict (the zipfast bump
-/// made such a check, whose CRC32 `matches` is never true), never "the video differs".
+/// [`member_crc`] returns a [`zipfast::map::MemberCheck`] for CRC32, BLAKE2sp, or both
+/// (never calling a BLAKE2sp-only member unreadable or another video).
 #[test]
-fn member_crc_gives_no_verdict_for_a_blake2sp_only_member() {
+fn member_crc_accepts_blake2sp_and_verifies() {
     use crate::rebuildproof::tests::rar5_volumes;
     let data = b"the same video, recorded otherwise".to_vec();
     let check = |vols: Vec<Vec<u8>>| {
         let refs: Vec<&[u8]> = vols.iter().map(Vec::as_slice).collect();
         let map = zipfast::map::MemberMap::from_memory(&refs, "v.part1.rar", None).unwrap();
-        crc32_check(map.member_check_by_size(data.len() as u64, None))
+        map.member_check_by_size(data.len() as u64, None)
+            .map_err(|e| e.to_string())
     };
     let crc = crc32fast::hash(&data);
+    let mut b2 = zipfast::blake2sp::Blake2sp::new();
+    b2.update(&data);
+    let digest = b2.finish();
     let with_crc = check(rar5_volumes(&data, 10, true, None)).unwrap();
     assert!(with_crc.matches(crc) && !with_crc.matches(crc ^ 1));
-    let both = check(rar5_volumes(&data, 10, true, Some([7; 32]))).unwrap();
-    assert!(both.matches(crc));
-    let err = check(rar5_volumes(&data, 10, false, Some([7; 32]))).unwrap_err();
-    assert_eq!(err, "its member records no CRC32 to prove the decoded output");
+    let both = check(rar5_volumes(&data, 10, true, Some(digest))).unwrap();
+    assert!(both.verify(Some(crc), Some(&digest)));
+    let blake_only = check(rar5_volumes(&data, 10, false, Some(digest))).unwrap();
+    assert!(blake_only.recorded_crc32().is_none());
+    assert!(blake_only.matches_blake2sp(&digest));
+    assert!(blake_only.verify(None, Some(&digest)));
+    assert!(!blake_only.verify(None, Some(&[digest[0] ^ 1; 32])));
+}
+
+fn rar5_htb_volumes(fx: &Fixture, rar: &Path, movie: &[u8], password: Option<&str>) -> Vec<(String, Vec<u8>)> {
+    std::fs::write(fx.dir.join("movie.mkv"), movie).unwrap();
+    let mut args = vec!["a", "-idq", "-m3", "-ma5", "-htb", "-md1m", "-v1000000b"];
+    let pw_flag;
+    if let Some(pw) = password {
+        pw_flag = format!("-hp{pw}");
+        args.push(&pw_flag);
+    }
+    args.extend(["out.rar", "movie.mkv"]);
+    assert!(std::process::Command::new(rar)
+        .args(args)
+        .current_dir(&fx.dir)
+        .status()
+        .unwrap()
+        .success());
+    std::fs::remove_file(fx.dir.join("movie.mkv")).unwrap();
+    fx.volumes("out.part")
+}
+
+#[test]
+fn rar5_compressed_blake2sp_backup_restarts_and_proves() {
+    let Some(rar) = tool(&["rar"]) else { return };
+    let fx = Fixture::new("rar5-htb");
+    let movie = payload(6_000_000, 41);
+    let vols = rar5_htb_volumes(&fx, &rar, &movie, None);
+    let total: u64 = vols.iter().map(|(_, v)| v.len() as u64).sum();
+    let frontier = 4_500_000;
+    let (r, read) = run(&vols, None, &movie, frontier, &fx.dir);
+    let r = r.expect("restarted via BLAKE2sp");
+    assert_eq!(r.proof, Proof::Blake2sp);
+    assert!(r.proof.describe().contains("BLAKE2sp"));
+    check_decoded(&r, &movie, frontier);
+    assert!(read <= total / 4 + 3_000_000 && read < total, "read {read} of {total}");
+}
+
+#[test]
+fn rar5_compressed_encrypted_blake2sp_backup_restarts_keyed() {
+    let Some(rar) = tool(&["rar"]) else { return };
+    let fx = Fixture::new("rar5-hp-htb");
+    let movie = payload(6_000_000, 43);
+    let vols = rar5_htb_volumes(&fx, &rar, &movie, Some("htb-pw-9"));
+    let total: u64 = vols.iter().map(|(_, v)| v.len() as u64).sum();
+    let frontier = 4_500_000;
+    let (r, read) = run(&vols, Some("htb-pw-9"), &movie, frontier, &fx.dir);
+    let r = r.expect("restarted via keyed BLAKE2sp");
+    assert_eq!(r.proof, Proof::Blake2sp);
+    check_decoded(&r, &movie, frontier);
+    assert!(read <= total / 4 + 3_000_000 && read < total, "read {read} of {total}");
+}
+
+#[test]
+fn rar5_blake2sp_bad_known_prefix_is_refused() {
+    let Some(rar) = tool(&["rar"]) else { return };
+    let fx = Fixture::new("rar5-htb-bad");
+    let movie = payload(4_000_000, 47);
+    let vols = rar5_htb_volumes(&fx, &rar, &movie, None);
+    let mut bad_movie = movie.clone();
+    bad_movie[123] ^= 1;
+    let (r, _) = run(&vols, None, &bad_movie, 3_000_000, &fx.dir);
+    let why = r.expect_err("corrupted prefix must fail BLAKE2sp");
+    assert!(why.contains("BLAKE2sp"), "{why}");
+    assert!(fx.volumes(".rg-restart").is_empty());
 }

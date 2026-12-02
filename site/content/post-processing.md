@@ -17,7 +17,7 @@ lede = "After the last article arrives, RustyGet checks the files, repairs damag
 <li><strong>Unpack nested archives and clean up.</strong> Archives inside archives are extracted too, permissions are normalized, and archives and par2 files are deleted.</li>
 </ol>
 
-`PostStrategy` controls how many downloads can be in these steps at once: `sequential`, `balanced` (the template's value), `aggressive`, or `rocket`.
+`PostStrategy` controls how many downloads can be in these steps at once: `sequential` (downloads and post-processes one item at a time, holding new downloads until post-processing finishes so disk I/O is dedicated to that release), `balanced` (the template's value), `aggressive`, or `rocket` (which keep downloading while post-processing runs).
 
 ## Health check
 

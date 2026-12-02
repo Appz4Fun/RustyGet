@@ -21772,9 +21772,106 @@ def scenario_corruptpartdurar5(daemon, t):
     return _corrupt_part_run(daemon, t, 'corruptpartdurar5', 'cpd5', rar5=True)
 
 
+def scenario_sequentialpost(daemon, t):
+    """Under PostStrategy=sequential (even with Par/Unpack/ScriptPauseQueue=no),
+    a queued NZB must not start downloading before an earlier NZB finishes both
+    downloading and post-processing, while extra PAR2 recovery files still download."""
+    data1 = _payload(1_500_000, 441122)
+    vols1 = generators.rar3_store_volumes('seqone.bin', data1, 600_000)
+    members1 = []
+    for i, vol in enumerate(vols1, 1):
+        rel = 'seq1/seq1.part%02d.rar' % i
+        t.write_file(os.path.join('data', rel), vol)
+        members1.append((rel, 'Seq1.part%02d.rar' % i, len(vol), 200_000, set()))
+
+    pc_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', 'testdata', 'parchecker')
+    members2 = []
+    for fname in ['testfile.dat', 'testfile.nfo', 'testfile.par2', 'testfile.vol00+1.PAR2']:
+        raw = open(os.path.join(pc_dir, fname), 'rb').read()
+        rel = 'seq2/' + fname
+        t.write_file(os.path.join('data', rel), raw)
+        members2.append((rel, fname, len(raw), 60_000, set()))
+
+    api = daemon.wait_ready()
+    daemon.append(api, 'SeqOne', build_multi_nzb(members1), False, 'seq-one-key', 100)
+    daemon.append(api, 'SeqTwo', build_multi_nzb(members2), False, 'seq-two-key', 100)
+
+    h1 = daemon.wait_history(api, 'SeqOne', timeout=180)
+    h2 = daemon.wait_history(api, 'SeqTwo', timeout=180)
+    log_text = t.read_file('nzbget.log').decode(errors='replace')
+    lines = log_text.splitlines()
+
+    def first_idx(needle):
+        for idx, line in enumerate(lines):
+            if needle in line:
+                return idx
+        return -1
+
+    seq1_pp_done = first_idx('Unpausing download after post-processing')
+    seq1_unpacked = first_idx('Unpack for SeqOne successful')
+    seq2_first_dl = first_idx('Downloading SeqTwo/')
+    pause_logs = log_text.count('Pausing download before post-processing')
+    if not (h1['Status'].startswith('SUCCESS') and h2['Status'].startswith('SUCCESS')
+            and pause_logs >= 1 and seq1_unpacked >= 0 and seq1_pp_done >= 0
+            and seq2_first_dl > seq1_unpacked and seq2_first_dl > seq1_pp_done):
+        return ('sequentialpost', False,
+                'partA status=(%s,%s) pauses=%d seq1_unpacked=%d seq1_pp_done=%d seq2_first_dl=%d' % (
+                    h1['Status'], h2['Status'], pause_logs, seq1_unpacked, seq1_pp_done, seq2_first_dl))
+
+    # Part B: a damaged archive that unpack-fails and pulls extra PAR2 blocks under Sequential
+    pc2_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', 'testdata', 'parchecker2')
+    members_rep = []
+    for fname in ['testfile.7z.001', 'testfile.7z.002', 'testfile.7z.003',
+                  'testfile.7z.par2', 'testfile.7z.vol0+1.PAR2',
+                  'testfile.7z.vol1+2.PAR2', 'testfile.7z.vol3+3.PAR2']:
+        raw = bytearray(open(os.path.join(pc2_dir, fname), 'rb').read())
+        if fname == 'testfile.7z.001':
+            raw[len(raw) // 2] ^= 0xFF
+        rel = 'seqrep/' + fname
+        t.write_file(os.path.join('data', rel), bytes(raw))
+        members_rep.append((rel, fname, len(raw), 25_000 if fname == 'testfile.7z.001' else 500_000, set()))
+    members_after = [m[:5] for m in _rarrenamer_members(t, 'seqafter', ['testfile3'])]
+
+    log_offset = len(lines)
+    daemon.append(api, 'SeqRepair', build_multi_nzb(members_rep), False, 'seq-rep-key', 100)
+    daemon.append(api, 'SeqAfterRepair', build_multi_nzb(members_after), False, 'seq-after-key', 100)
+    h3 = daemon.wait_history(api, 'SeqRepair', timeout=180)
+    h4 = daemon.wait_history(api, 'SeqAfterRepair', timeout=180)
+    lines2 = t.read_file('nzbget.log').decode(errors='replace').splitlines()[log_offset:]
+
+    def first_idx2_after(needle, start=0):
+        if start < 0:
+            return -1
+        for idx in range(start, len(lines2)):
+            if needle in lines2[idx]:
+                return idx
+        return -1
+
+    rep_added = first_idx2_after('Adding collection SeqRepair.nzb to queue', 0)
+    rep_pause = first_idx2_after('Pausing download before post-processing', rep_added)
+    vol_dl = first_idx2_after('Successfully downloaded SeqRepair/testfile.7z.vol', rep_added)
+    rep_unpacked = first_idx2_after('Unpack for SeqRepair successful', rep_pause)
+    rep_unpause = first_idx2_after('Unpausing download after post-processing', rep_pause)
+    after_dl = first_idx2_after('Downloading SeqAfterRepair/', rep_added)
+    repaired = (
+        h3['ParStatus'] == 'SUCCESS'
+        or 'repaired 4 slice(s) live' in '\n'.join(lines2[max(0, rep_added):])
+    )
+    ok = (h3['Status'] == 'SUCCESS/UNPACK' and repaired
+          and h4['Status'] == 'SUCCESS/UNPACK'
+          and rep_added >= 0 and rep_pause > rep_added
+          and vol_dl > rep_added and rep_unpacked > vol_dl
+          and rep_unpacked > rep_pause
+          and rep_unpause > rep_unpacked and after_dl > rep_unpause)
+    return ('sequentialpost', ok,
+            'partB rep=%s(par=%s) after=%s rep_pause=%d vol_dl=%d rep_unpacked=%d rep_unpause=%d after_dl=%d' % (
+                h3['Status'], h3['ParStatus'], h4['Status'], rep_pause, vol_dl, rep_unpacked, rep_unpause, after_dl))
+
+
 SCENARIOS = {
     'corruptpartdu': scenario_corruptpartdu,
     'corruptpartdurar5': scenario_corruptpartdurar5,
+    'sequentialpost': scenario_sequentialpost,
     'dropnzbdir': scenario_dropnzbdir,
     'fleetprimaryease': scenario_fleetprimaryease,
     'dropdune': scenario_dropdune,
@@ -22522,6 +22619,9 @@ SCENARIO_OPTIONS = {
     'streamdeaddonor': ['DupeArticleFallback=stream', 'ParCheck=auto'],
     'streamtwinheads': ['DupeArticleFallback=stream', 'ParCheck=auto'],
     'rejectnextserver': ['DupeArticleFallback=article', 'ArticleRetries=0'],
+    'sequentialpost': ['PostStrategy=sequential', 'ParPauseQueue=no', 'UnpackPauseQueue=no',
+                       'ScriptPauseQueue=no', 'DirectUnpack=no', 'Unpack=yes', 'ParCheck=auto',
+                       'ParRepair=yes', 'Server1.Connections=4'],
     'backbonemiss': ['DupeCheck=no', 'ArticleRetries=0', 'DetailTarget=log', 'Server1.Backbone=TestBone'],
     'backendauto': ['DupeCheck=no', 'ArticleRetries=0', 'DetailTarget=log'],
     'nzbgapborrow': ['DupeArticleFallback=article'],

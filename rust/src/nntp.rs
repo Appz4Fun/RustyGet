@@ -41,12 +41,13 @@ pub unsafe trait Io {
 }
 
 /// The login state NntpConnection keeps.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Auth {
     pub error: bool,
     pub rejected: bool,
     /// the connection closed or timed out during the login (no answer at all)
     pub dropped: bool,
+    pub greeting: String,
 }
 
 /// BString<1024>'s capacity: 1023 bytes and the NUL.
@@ -257,7 +258,9 @@ pub unsafe fn request(
     auth: &mut Auth,
     req: *const c_char,
 ) -> Result<*mut c_char, Abort> {
-    *auth = Auth::default();
+    auth.error = false;
+    auth.rejected = false;
+    auth.dropped = false;
     // Borrow only during the write: a read may change both contents and length.
     io.write_line(unsafe { CStr::from_ptr(req) })?;
     let answer = io.read_line()?;
@@ -283,6 +286,7 @@ pub unsafe fn request(
 /// NntpConnection::Connect after the socket connected: 0 connected, 1 the
 /// greeting failed (the C++ disconnects), 2 the login failed.
 pub fn handshake(io: &mut dyn Io, auth: &mut Auth) -> Result<i32, Abort> {
+    auth.greeting.clear();
     let answer = io.read_line()?;
     if answer.is_null() {
         report_answer(
@@ -297,6 +301,7 @@ pub fn handshake(io: &mut dyn Io, auth: &mut Auth) -> Result<i32, Abort> {
         report_answer(io, b"Connection to %s (%s) failed: %s", Some(bytes))?;
         return Ok(1);
     }
+    auth.greeting = String::from_utf8_lossy(bytes).trim().to_owned();
     if !io.user().is_empty() && !io.password().is_empty() && !authenticate(io, auth)? {
         return Ok(2);
     }

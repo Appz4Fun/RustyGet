@@ -4452,13 +4452,18 @@ pub(crate) unsafe fn nzbget_rs_serverpool_test(
             .get_mut()
             .nntp_connect(&srv.user, &srv.password, &srv.name, &srv.host);
     if ok {
+        let session = conn.session.get_mut();
+        crate::backbones::remember_greeting(
+            &String::from_utf8_lossy(srv.host.to_bytes()),
+            &session.nntp_auth.greeting,
+        );
         let mut id = String::with_capacity(48);
         while id.len() < 30 {
             use std::fmt::Write as _;
             let _ = write!(id, "{}", libc::rand());
         }
         let req = bytes_to_cstring(format!("ARTICLE <{id}@nzbget.com>\r\n").as_bytes());
-        let resp = conn.session.get_mut().nntp_request(
+        let resp = session.nntp_request(
             req.as_ptr(),
             &srv.user,
             &srv.password,

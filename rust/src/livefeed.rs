@@ -10,9 +10,8 @@
 //!   once the bytes holding their headers are written: the start of the first volume and the
 //!   directory at the end of the last one, both read while the download writes them (the
 //!   articles holding the directory are asked for first, `crate::liveorder`). Volumes not
-//!   downloaded yet stand in with the first volume's
-//!   length (7-Zip and `split` cut every volume but the last to one size); each is checked when
-//!   it arrives.
+//!   downloaded yet stand in with the preceding known volume's length (covering both uniform
+//!   splits and multi-size `7z -v` splits); each is checked when it arrives.
 //! - Every member then gets a feed decoder writing straight into its output file. The decoders
 //!   run again as each volume completes. A damaged volume's lost ranges are holes: read past
 //!   where the member's layer allows, and filled when a repair releases the volume.
@@ -366,6 +365,9 @@ impl<'f> Volumes<'f> {
         want: Option<u64>,
     ) -> Option<Arc<crate::livewrite::LiveVolume>> {
         if let Some((live, _)) = &self.live[i] {
+            if want.is_some_and(|w| w != live.size()) {
+                return None;
+            }
             return Some(live.clone());
         }
         let live = self.feed.growing(&self.paths[i])?;
@@ -675,10 +677,10 @@ enum NoMap {
 }
 
 /// One attempt at mapping the set from what is on disk. Volumes not there yet stand in with
-/// the first volume's length, except the last (it carries the directory and its own length).
-/// A volume still being written is read as far as it is written: neither the first volume (its
-/// start header) nor the last (the directory) has to be complete. Header bytes the walk waits
-/// for are asked of the download first (`VolumeFeed::urge`).
+/// the preceding known volume's length, except the last (it carries the directory and its own
+/// length). A volume still being written is read as far as it is written: neither the first
+/// volume (its start header) nor the last (the directory) has to be complete. Header bytes the
+/// walk waits for are asked of the download first (`VolumeFeed::urge`).
 fn try_map(
     vols: &mut Volumes<'_>,
     set: &LiveSet,
@@ -700,6 +702,8 @@ fn try_map(
         },
         View::Missing => return Err(NoMap::Declined("its first volume is missing".into())),
     };
+    let mut stand_in_len = first_len;
+    let mut first_guessed: Option<usize> = None;
     for i in 0..n {
         let view = vols.view(i);
         let vol = match view {
@@ -708,6 +712,9 @@ fn try_map(
                     return Err(NoMap::Later);
                 };
                 lens[i] = Some(len);
+                if i + 1 < n {
+                    stand_in_len = len;
+                }
                 Some(MapVolume {
                     info: SourceInfo {
                         id: source_id(&file, i as u128),
@@ -723,9 +730,10 @@ fn try_map(
             }
             View::Missing => return Err(NoMap::Declined(format!("volume {} is missing", i + 1))),
             View::NotYet => {
-                // Every volume but the last has the first one's length.
-                let want = (i + 1 < n).then_some(first_len);
-                let written = vols.attach_live(i, want).and_then(|live| {
+                // `try_map` discovers each volume's length before `vols.expect` is locked in,
+                // so growing volumes with different sizes (e.g. `7z -v150m -v500m`) can reveal
+                // their own length and carry forward to subsequent unknown volumes.
+                let written = vols.attach_live(i, None).and_then(|live| {
                     let file = File::open(live.out_path()).ok()?;
                     Some((live, file))
                 });
@@ -733,6 +741,9 @@ fn try_map(
                     Some((live, file)) => {
                         let len = live.size();
                         lens[i] = Some(len);
+                        if i + 1 < n {
+                            stand_in_len = len;
+                        }
                         Some(MapVolume {
                             info: SourceInfo {
                                 id: source_id(&file, i as u128),
@@ -747,15 +758,16 @@ fn try_map(
                         })
                     }
                     None if i + 1 < n => {
-                        lens[i] = Some(first_len);
+                        first_guessed.get_or_insert(i);
+                        lens[i] = Some(stand_in_len);
                         Some(MapVolume {
                             file: None,
                             holes: Vec::new(),
                             info: SourceInfo {
                                 id: SourceId(u128::MAX - i as u128),
                                 generation: 0,
-                                extent: first_len,
-                                length: SourceLength::Final(first_len),
+                                extent: stand_in_len,
+                                length: SourceLength::Final(stand_in_len),
                             },
                             live: None,
                             misses: misses[i].clone(),
@@ -781,22 +793,35 @@ fn try_map(
     );
     let polled = builder.poll_map(&mut Context::from_waker(Waker::noop()));
     drop(builder);
+    let guessed = first_guessed.is_some();
+    let guessed_malformed = matches!(polled, Poll::Ready(Err(MapError::Malformed { volume, .. })) if guessed && (volume > 0 || set.kind == SetKind::ZipBytes));
     match polled {
         Poll::Ready(Ok(map)) if map.complete => return Ok((map, lens)),
         Poll::Pending
         | Poll::Ready(Ok(_))
         | Poll::Ready(Err(MapError::HeaderHole { .. } | MapError::MissingDirectory { .. })) => {}
+        Poll::Ready(Err(MapError::Malformed { .. })) if guessed_malformed => {}
         Poll::Ready(Err(e)) => return Err(NoMap::Declined(e.to_string())),
     }
     // Not yet: the download hands out what the walk waited for first.
+    let mut urged_up_to_guessed = false;
     for (i, m) in misses.iter().enumerate() {
         let offsets = std::mem::take(&mut *m.lock().unwrap_or_else(|e| e.into_inner()));
         if offsets.is_empty() {
             continue;
         }
+        if first_guessed.is_some_and(|g| i <= g) {
+            urged_up_to_guessed = true;
+        }
         let path = vols.paths[i].clone();
         for offset in offsets {
             vols.feed.urge(&path, offset);
+        }
+    }
+    if guessed_malformed || !urged_up_to_guessed {
+        if let Some(i) = first_guessed {
+            let path = vols.paths[i].clone();
+            vols.feed.urge(&path, 0);
         }
     }
     Err(NoMap::Later)
@@ -971,6 +996,9 @@ fn feed_options(password: Option<&str>) -> FeedOptions {
     let cores = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
     FeedOptions {
         max_needs: 8,
+        // Yield periodically inside `step()` so cancellation, progress updates, and writeback
+        // hints run during multi-gigabyte bursts instead of blocking until the entire member ends.
+        run_budget: Some(16 << 20),
         threads: feed_threads(option, cores),
         ..FeedOptions::new(password)
     }
@@ -1179,7 +1207,10 @@ fn feed_members(
         let mut progressed = false;
         let mut failure: Option<String> = None;
         for m in members.iter_mut().filter(|m| !m.done) {
-            if let Err(why) = step(m, vols, &mut progressed, req.on_progress) {
+            if is_cancelled() {
+                return fail(&members, &empties, "Aborted".into());
+            }
+            if let Err(why) = step(m, vols, &mut progressed, req.on_progress, is_cancelled) {
                 failure = Some(why);
                 break;
             }
@@ -1187,6 +1218,9 @@ fn feed_members(
                 summary.0 += 1;
                 summary.2 += m.size;
             }
+        }
+        if is_cancelled() {
+            return fail(&members, &empties, "Aborted".into());
         }
         let failure = failure.or_else(|| vols.wrong.take().map(|why| format!("Unrar: ERROR: {why}")));
         if let Some(why) = failure {
@@ -1231,30 +1265,39 @@ fn step(
     vols: &mut Volumes<'_>,
     progressed: &mut bool,
     on_progress: Option<&dyn Fn(u64)>,
+    is_cancelled: &mut dyn FnMut() -> bool,
 ) -> Result<(), String> {
     let Some(decoder) = m.decoder.as_mut() else {
         return Ok(());
     };
-    let before = decoder.stats().written;
+    let mut reported = decoder.stats().written;
     let status = loop {
         match decoder.run(vols, &mut m.out) {
-            Ok(s) if s.more => continue,
-            Ok(s) => break s,
+            Ok(s) => {
+                let written = decoder.stats().written;
+                if written > reported {
+                    *progressed = true;
+                    if let Some(cb) = on_progress {
+                        cb(written - reported);
+                    }
+                    reported = written;
+                }
+                if written.saturating_sub(m.flushed) >= WRITEBACK_HINT_BYTES {
+                    crate::fsops::hint_writeback(&m.out.file, m.flushed, written - m.flushed);
+                    m.flushed = written;
+                }
+                if s.more {
+                    if is_cancelled() {
+                        return Ok(());
+                    }
+                    continue;
+                }
+                break s;
+            }
             Err(e) => return Err(format!("Unrar: ERROR in {}: {e}", m.name)),
         }
     };
-    let written = decoder.stats().written;
-    if written > before {
-        *progressed = true;
-        if let Some(cb) = on_progress {
-            cb(written - before);
-        }
-    }
-    if written.saturating_sub(m.flushed) >= WRITEBACK_HINT_BYTES {
-        crate::fsops::hint_writeback(&m.out.file, m.flushed, written - m.flushed);
-        m.flushed = written;
-    }
-    if !status.done {
+    if !status.done || is_cancelled() {
         return Ok(());
     }
     // Output decoded from a window that nothing proved (no CRC, a restart past a hole) is not

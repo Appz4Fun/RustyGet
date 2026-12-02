@@ -8553,7 +8553,7 @@ mod tests {
         damaged[slice..slice * 2].fill(0);
         std::fs::write(dir.join("part01.rar"), &damaged).unwrap();
 
-        // Cancel right after par-rs pushes `in_place_repairs` during planning/backups.
+        // Cancel right as par-rs begins planning in-place repair (before any blocks are written).
         let mut repairer = Par2Repairer::new(&dir, par_rs::RepairOptions::default());
         configure_batch_repairer(&mut repairer);
         let cancel = repairer.cancel_token();
@@ -8562,14 +8562,17 @@ mod tests {
         let mut obs = CancelOnInPlace { token: cancel };
         let res = repairer.repair(&mut obs);
         assert!(res.is_err(), "{res:?}");
-        let planned = repairer.in_place_repairs();
-        assert!(!planned.is_empty(), "par-rs records planned in-place entries before reconstruct");
+        let written = repairer.in_place_repairs();
+        assert!(
+            written.is_empty(),
+            "par-rs omits unwritten in-place entries when cancelled before reconstruct"
+        );
 
-        let failed = batch_repair_timing_line(&repairer.repair_timings(), planned, "job", false);
+        let failed = batch_repair_timing_line(&repairer.repair_timings(), written, "job", false);
         assert!(failed.contains("(failed)"), "{failed}");
         assert!(!failed.contains("repaired in place"), "{failed}");
         assert!(!failed.contains("block(s) written"), "{failed}");
-        assert!(in_place_rewrite_lines(planned, false).is_empty());
+        assert!(in_place_rewrite_lines(written, false).is_empty());
 
         // When repair succeeds (`ok == true`), the in-place summary and rewrite lines are emitted.
         let mut ok_repairer = Par2Repairer::new(&dir, par_rs::RepairOptions::default());
@@ -8577,9 +8580,19 @@ mod tests {
         ok_repairer.load_par2_set(&index_path).unwrap();
         ok_repairer.finalize().unwrap();
         ok_repairer.repair(&mut NullObserver).unwrap();
+        let ok_written = ok_repairer.in_place_repairs();
+        assert!(!ok_written.is_empty());
+        // Even when in-place entries exist, `ok == false` still omits in-place rewrite summaries.
+        let failed_with_entries =
+            batch_repair_timing_line(&ok_repairer.repair_timings(), ok_written, "job", false);
+        assert!(failed_with_entries.contains("(failed)"), "{failed_with_entries}");
+        assert!(!failed_with_entries.contains("repaired in place"), "{failed_with_entries}");
+        assert!(!failed_with_entries.contains("block(s) written"), "{failed_with_entries}");
+        assert!(in_place_rewrite_lines(ok_written, false).is_empty());
+
         let succeeded = batch_repair_timing_line(
             &ok_repairer.repair_timings(),
-            ok_repairer.in_place_repairs(),
+            ok_written,
             "job",
             true,
         );
@@ -8588,7 +8601,7 @@ mod tests {
             "{succeeded}"
         );
         assert_eq!(
-            in_place_rewrite_lines(ok_repairer.in_place_repairs(), true),
+            in_place_rewrite_lines(ok_written, true),
             vec!["Rewrote 1 of 4 blocks of part01.rar in place"]
         );
         let _ = std::fs::remove_dir_all(&dir);

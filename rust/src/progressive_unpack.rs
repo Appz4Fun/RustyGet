@@ -2951,7 +2951,9 @@ fn upgrade_protection(
 }
 
 /// Extra zipfast source-bookkeeping budget for the publication after the protection upgrade.
-const PROTECTED_READ_BUDGET: u64 = 32 * 1024 * 1024;
+/// Sized to cover multi-hundred-volume UHD sets (e.g. 165-250+ volumes) so final-volume
+/// `upgrade_protection` renames verified outputs into place instead of copying them.
+const PROTECTED_READ_BUDGET: u64 = 256 * 1024 * 1024;
 
 /// With the volumes declared protected, each zipfast validation rechecks every protected volume
 /// against every admitted one: roughly 2V^2 + V(2P + 4) bookkeeping units, V volumes with paths

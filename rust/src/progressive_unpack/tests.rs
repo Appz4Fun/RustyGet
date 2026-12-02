@@ -7773,16 +7773,46 @@ fn persistent_declines_members_exceeding_crc_leaf_budget() {
         v.extend(end_block(true));
         std::fs::write(&first, &v).unwrap();
     };
-    make_first(60 << 30);
+    make_first(48 << 30);
     assert_eq!(
-        persistent::first_volume_qualifies(&first, "", 100),
+        persistent::first_volume_qualifies(&first, "", 110),
         Ok(1),
-        "60 GiB member fits persistent 64 GiB leaf budget"
+        "48 GiB member fits persistent leaf budget with live-split headroom"
     );
-    make_first(65 << 30);
-    let err = persistent::first_volume_qualifies(&first, "", 100).unwrap_err();
+    for (size_gib, vols) in [(60u64, 128u64), (70u64, 165u64)] {
+        make_first(size_gib << 30);
+        let err = persistent::first_volume_qualifies(&first, "", vols).unwrap_err();
+        assert!(
+            err.contains("persistent leaf budget"),
+            "expected leaf budget decline for {size_gib} GiB / {vols} vols, got {err}"
+        );
+    }
+}
+
+#[test]
+fn protected_read_budget_covers_large_multivolume_sets() {
+    use std::ffi::OsString;
+    use zipfast::progressive::{ProtectedPath, ProtectedVolume, ProtectionInventory, VolumeBacking};
+    let volumes = (0..165u32)
+        .map(|index| ProtectedVolume {
+            index,
+            name: OsString::from(format!("archive.part{:03}.rar", index + 1)),
+            backing: VolumeBacking::Native(vec![ProtectedPath {
+                path: PathBuf::from(format!(
+                    "/mnt/storage/inter/Release.Title.2026.2160p.UHD.BluRay.Remux.#1234/obfuscatedfilename{:03}.part{:03}.rar",
+                    index,
+                    index + 1
+                )),
+                file: None,
+            }]),
+        })
+        .collect();
+    let inventory = ProtectionInventory {
+        volumes,
+        auxiliary_paths: Vec::new(),
+    };
     assert!(
-        err.contains("persistent leaf budget"),
-        "expected leaf budget decline, got {err}"
+        fits_protected_read_budget(&inventory, 600),
+        "165-volume set must fit protected read budget for move-in-place upgrade"
     );
 }

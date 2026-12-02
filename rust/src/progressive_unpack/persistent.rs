@@ -379,12 +379,20 @@ pub(super) fn first_volume_qualifies(
                 if h.name.contains(['\\', '<', '>', ':', '"', '|', '?', '*']) {
                     return Err("member name differs between path rules".into());
                 }
+                let aligned = h.unpacked_size.div_ceil(65_536);
+                // zipfast::partial::PartialFile::write_original splits CRC leaves at both
+                // 64 KiB boundaries and unaligned live-read / volume / hole boundaries without
+                // coalescing sub-64 KiB leaves. Reserve +20% for live Usenet article splits
+                // (up to 1 extra leaf per 320 KiB article) plus 2x volumes and 4096 headroom
+                // so large sets route to non-persistent progressive extraction at byte 0
+                // instead of hitting zipfast's hard 1,048,576 CrcLeaves cap near completion.
                 total_leaves = total_leaves
-                    .saturating_add(h.unpacked_size.div_ceil(65_536))
-                    .saturating_add(expected_volumes);
-                if total_leaves.saturating_add(1024) > MAX_PERSISTENT_CRC_LEAVES {
+                    .saturating_add(aligned)
+                    .saturating_add(aligned.div_ceil(5))
+                    .saturating_add(expected_volumes.saturating_mul(2));
+                if total_leaves.saturating_add(4096) > MAX_PERSISTENT_CRC_LEAVES {
                     return Err(format!(
-                        "member size exceeds persistent leaf budget ({total_leaves} leaves)"
+                        "member size exceeds persistent leaf budget ({total_leaves} estimated leaves)"
                     ));
                 }
                 members += 1;

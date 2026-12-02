@@ -179,6 +179,9 @@ struct ActiveStreamingSession {
     /// After a back-fill that left slices out (verified from RAM, not on
     /// disk yet), no new one starts before this time.
     backfill_retry_at: Mutex<Option<std::time::Instant>>,
+    /// When syndrome slot capacity was last raised, so multi-GB background
+    /// back-fills wait briefly for bursts of damage or recovery arrivals.
+    last_slot_growth: Mutex<Option<std::time::Instant>>,
     /// Recovery blocks of registered volumes that have not arrived yet: the
     /// most recovery a damaged block can still get, so growth never charges
     /// ParBuffer for slots no block could fill.
@@ -940,6 +943,7 @@ fn build_streaming_session_with(
         pending_unpause_ids: Mutex::new(Vec::new()),
         backfill_running: AtomicBool::new(false),
         backfill_retry_at: Mutex::new(None),
+        last_slot_growth: Mutex::new(None),
         queued_blocks: Mutex::new(HashMap::new()),
         beyond_plan,
         held_volumes: Mutex::new(HashMap::new()),
@@ -1843,12 +1847,13 @@ impl ActiveStreamingSession {
             .sum()
     }
 
-    /// A back-fill is pending, none runs, and no retry delay is in force.    /// A back-fill is pending, none runs, and no retry delay is in force.
+    /// A back-fill is pending, none runs, and no retry delay is in force.
     fn backfill_due(&self) -> bool {
         if !self.session.needs_backfill() || self.backfill_running.load(Ordering::Acquire) {
             return false;
         }
-        if self.nothing_to_repair() {
+        let status = self.session.status();
+        if Self::is_nothing_to_repair(&status) {
             // No back-fill will run: give back the bytes a flush held for one.
             let mut held = self.held_backfill.lock().unwrap_or_else(|e| e.into_inner());
             if held.1 > 0 {
@@ -1856,11 +1861,23 @@ impl ActiveStreamingSession {
             }
             return false;
         }
-        self
-                .backfill_retry_at
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .is_none_or(|at| std::time::Instant::now() >= at)
+        let now = std::time::Instant::now();
+        let verified_bytes = (status.verified as u64).saturating_mul(self.session.slice_size());
+        let settled = self.download_settled(&status);
+        let last_growth = *self.last_slot_growth.lock().unwrap_or_else(|e| e.into_inner());
+        if backfill_deferred_mid_download(
+            verified_bytes,
+            settled,
+            status.unpaused_in_flight,
+            last_growth,
+            now,
+        ) {
+            return false;
+        }
+        self.backfill_retry_at
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_none_or(|at| now >= at)
     }
 
     fn record<T>(&self, result: Result<T, RepairError>) -> Result<T, RepairError> {
@@ -2185,11 +2202,15 @@ impl ActiveStreamingSession {
 
     /// Nothing is left to repair: the download has ended, no slice is damaged and no repaired
     /// target diverged. A back-fill then fills slots no repair will use.
-    fn nothing_to_repair(&self) -> bool {
-        let status = self.session.status();
+    fn is_nothing_to_repair(status: &LiveStatus) -> bool {
         status.damaged == 0
             && status.unarrived + status.partially_arrived == 0
             && status.early_cutover_possible
+    }
+
+    #[cfg(test)]
+    fn nothing_to_repair(&self) -> bool {
+        Self::is_nothing_to_repair(&self.session.status())
     }
 
     /// Registers a queued recovery volume with the selector. A paused one past the plan
@@ -2308,19 +2329,26 @@ impl ActiveStreamingSession {
             .values()
             .sum();
         let turned_away = self.session.turned_away_recovery_slices();
-        // Never more slots than recovery blocks that are here, turned away by
-        // the cap (absorbed again on a raise) or still coming.
-        let usable = status
-            .ready_recovery
-            .saturating_add(turned_away)
-            .saturating_add(usize::try_from(coming).unwrap_or(usize::MAX));
-        let mut want = status.damaged.min(usable);
-        // Every slot is taken but blocks are still short: a preallocated slot
-        // held an exponent that did not come. Grow into what was turned away.
         let cap = self.session.max_syndrome_slots();
-        if status.ready_recovery < status.damaged && status.syndrome_slots >= cap {
-            want = want.max(cap + (status.damaged - status.ready_recovery).min(turned_away));
-        }
+        let pool_bytes = {
+            let lease = self.budget.lock().unwrap_or_else(|e| e.into_inner());
+            lease_pool_bytes(&lease)
+        };
+        let slice_size = self.session.slice_size();
+        let want = growth_slot_target(SlotGrowthInput {
+            cap,
+            syndrome_slots: status.syndrome_slots,
+            ready_recovery: status.ready_recovery,
+            damaged: status.damaged,
+            turned_away,
+            coming: usize::try_from(coming).unwrap_or(usize::MAX),
+            unpaused_in_flight: usize::try_from(status.unpaused_in_flight.max(0))
+                .unwrap_or(usize::MAX),
+            settled: self.download_settled(&status),
+            verified_bytes: (status.verified as u64).saturating_mul(slice_size),
+            slice_size,
+            pool_bytes,
+        });
         self.grow_slots_to(want, &status);
     }
 
@@ -2344,6 +2372,10 @@ impl ActiveStreamingSession {
         let effective = self.session.max_syndrome_slots().max(cap);
         if effective < asked {
             lease.shrink_by(unit * (asked - effective) as u64);
+        }
+        if effective > cap {
+            *self.last_slot_growth.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some(std::time::Instant::now());
         }
         let logged = self.logged_slots.load(Ordering::Relaxed);
         // Log the first growth, then each further quarter (at least 4 blocks).
@@ -6192,6 +6224,97 @@ pub fn streaming_session_on_recovery_volume_arrived(
 /// not on every coordinator tick.
 const BACKFILL_RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// Below this many verified bytes (small sets and tiny tests), slots grow
+/// strictly on demand and back-fill runs immediately without coalescing.
+const BACKFILL_BATCH_MIN_VERIFIED_BYTES: u64 = 64 << 20;
+
+/// Speculative syndrome headroom above exact damage stays within the smaller
+/// of half the pool and this limit so batching cannot starve staging.
+const SPECULATIVE_SYNDROME_MAX_BYTES: u64 = 1024 << 20;
+
+/// Quiet window after raising the slot cap before starting a multi-GB
+/// background back-fill while the download is still active.
+const BACKFILL_COALESCE_DELAY: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// Inputs for [`growth_slot_target`].
+#[derive(Clone, Copy)]
+struct SlotGrowthInput {
+    cap: usize,
+    syndrome_slots: usize,
+    ready_recovery: usize,
+    damaged: usize,
+    turned_away: usize,
+    coming: usize,
+    unpaused_in_flight: usize,
+    settled: bool,
+    verified_bytes: u64,
+    slice_size: u64,
+    pool_bytes: u64,
+}
+
+/// Target syndrome slot cap when damage outgrows `input.cap`: exact demand
+/// for tiny or settled sets, or geometric/committed headroom mid-download so
+/// growing damage does not trigger O(D) full-dataset disk back-fills.
+fn growth_slot_target(input: SlotGrowthInput) -> usize {
+    let usable = input
+        .ready_recovery
+        .saturating_add(input.turned_away)
+        .saturating_add(input.coming);
+    let mut exact_need = input.damaged.min(usable);
+    if input.ready_recovery < input.damaged && input.syndrome_slots >= input.cap {
+        exact_need = exact_need.max(
+            input
+                .cap
+                .saturating_add((input.damaged - input.ready_recovery).min(input.turned_away)),
+        );
+    }
+    if exact_need <= input.cap {
+        return input.cap;
+    }
+    if input.settled || input.verified_bytes < BACKFILL_BATCH_MIN_VERIFIED_BYTES {
+        return exact_need;
+    }
+    let base_slots = input.syndrome_slots.max(input.ready_recovery);
+    let max_usable = base_slots
+        .saturating_add(input.turned_away)
+        .saturating_add(input.coming);
+    let doubled = input
+        .cap
+        .saturating_mul(2)
+        .saturating_add(1)
+        .max(input.cap.saturating_add(16));
+    let headroom = doubled.max(exact_need.saturating_add(exact_need / 2));
+    let committed = base_slots
+        .saturating_add(input.turned_away)
+        .saturating_add(input.unpaused_in_flight);
+    let commit_limit = headroom.max(exact_need.saturating_add(100));
+    let desired = if committed >= exact_need && committed <= commit_limit {
+        committed
+    } else {
+        headroom
+    };
+    let spec_budget = (input.pool_bytes / 2).min(SPECULATIVE_SYNDROME_MAX_BYTES);
+    let spec_cap = usize::try_from(spec_budget / input.slice_size.max(1)).unwrap_or(usize::MAX);
+    exact_need.max(desired.min(spec_cap).min(max_usable))
+}
+
+/// Whether a multi-GB background back-fill should wait mid-download so in-flight
+/// recovery volumes or a recent burst of slot growth finish in one pass.
+fn backfill_deferred_mid_download(
+    verified_bytes: u64,
+    settled: bool,
+    unpaused_in_flight: i64,
+    last_slot_growth: Option<std::time::Instant>,
+    now: std::time::Instant,
+) -> bool {
+    if settled || verified_bytes < BACKFILL_BATCH_MIN_VERIFIED_BYTES {
+        return false;
+    }
+    unpaused_in_flight > 0
+        || last_slot_growth
+            .is_some_and(|at| now.saturating_duration_since(at) < BACKFILL_COALESCE_DELAY)
+}
+
 /// Starts re-reading verified slices for syndrome slots allocated since the
 /// last back-fill, on a thread of its own: it can take seconds per GB, and
 /// live articles keep folding meanwhile. At most one runs per session; after
@@ -6315,6 +6438,9 @@ pub(crate) fn streaming_session_poll(nzb_id: i32, force: bool) -> Option<LiveSta
         let mut status = entry.session.status();
         if status.needed_recovery_blocks > 0 {
             entry.release_held_volumes(&status);
+            if entry.session.turned_away_recovery_slices() > 0 {
+                entry.grow_for_damage();
+            }
             let action = entry.session.request_unpause();
             entry.unpause(action.as_ref());
             status = entry.session.status();
@@ -10619,5 +10745,117 @@ mod tests {
         assert!(extras[1].ends_with(b"zzz.txt"));
 
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn growth_slot_target_batches_large_sets_without_overgrowing() {
+        let big_verified = 128 << 20;
+        let base = SlotGrowthInput {
+            cap: 15,
+            syndrome_slots: 15,
+            ready_recovery: 15,
+            damaged: 16,
+            turned_away: 0,
+            coming: 547,
+            unpaused_in_flight: 16,
+            settled: false,
+            verified_bytes: big_verified,
+            slice_size: 5 << 20,
+            pool_bytes: 4096 << 20,
+        };
+        // Tiny verified sets and settled downloads always grow strictly on demand.
+        assert_eq!(
+            growth_slot_target(SlotGrowthInput {
+                verified_bytes: 32 << 10,
+                ..base
+            }),
+            16
+        );
+        assert_eq!(
+            growth_slot_target(SlotGrowthInput {
+                settled: true,
+                ..base
+            }),
+            16
+        );
+
+        // Typical binary PAR2 chain (e.g. 15 -> 31 -> 63 -> 98 with vol+035 arriving).
+        assert_eq!(growth_slot_target(base), 31);
+        assert_eq!(
+            growth_slot_target(SlotGrowthInput {
+                cap: 31,
+                syndrome_slots: 31,
+                ready_recovery: 31,
+                damaged: 32,
+                turned_away: 0,
+                coming: 531,
+                unpaused_in_flight: 32,
+                ..base
+            }),
+            63
+        );
+        assert_eq!(
+            growth_slot_target(SlotGrowthInput {
+                cap: 63,
+                syndrome_slots: 63,
+                ready_recovery: 63,
+                damaged: 64,
+                turned_away: 0,
+                coming: 467,
+                unpaused_in_flight: 35,
+                ..base
+            }),
+            98
+        );
+
+        // Large single volume: capped at min(pool / 2, 1024 MiB) = 204 slots (1020 MiB at 5 MiB slice).
+        assert_eq!(
+            growth_slot_target(SlotGrowthInput {
+                cap: 100,
+                syndrome_slots: 100,
+                ready_recovery: 100,
+                damaged: 101,
+                turned_away: 0,
+                coming: 500,
+                unpaused_in_flight: 500,
+                ..base
+            }),
+            201
+        );
+
+        // Unused preallocated slots (syndrome_slots > ready_recovery) must not clamp below exact_need.
+        assert_eq!(
+            growth_slot_target(SlotGrowthInput {
+                cap: 15,
+                syndrome_slots: 15,
+                ready_recovery: 10,
+                damaged: 16,
+                turned_away: 6,
+                coming: 0,
+                unpaused_in_flight: 0,
+                ..base
+            }),
+            21
+        );
+    }
+
+    #[test]
+    fn backfill_deferred_mid_download_waits_for_inflight_or_coalesce_window() {
+        let now = std::time::Instant::now();
+        let big = 128 << 20;
+        let tiny = 32 << 20;
+
+        // Settled or tiny verified datasets never defer.
+        assert!(!backfill_deferred_mid_download(tiny, false, 16, Some(now), now));
+        assert!(!backfill_deferred_mid_download(big, true, 16, Some(now), now));
+
+        // Large active downloads wait when recovery volumes are in flight or slots just grew.
+        assert!(backfill_deferred_mid_download(big, false, 16, None, now));
+        assert!(backfill_deferred_mid_download(big, false, 0, Some(now), now));
+
+        // Once in-flight volumes settle and the quiet window expires, backfill runs.
+        let past = now - BACKFILL_COALESCE_DELAY - std::time::Duration::from_secs(1);
+        assert!(!backfill_deferred_mid_download(big, false, 0, Some(past), now));
+        assert!(!backfill_deferred_mid_download(big, false, 0, None, now));
     }
 }

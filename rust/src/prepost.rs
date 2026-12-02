@@ -1518,6 +1518,10 @@ impl NzbgetRsPrePostProcessor {
                 {
                     host.nzb_set_direct_unpack_status(nzb_ptr, DirectUnpackStatus::None);
                 }
+                if !host.opts().direct_unpack && !nzb.has_unpack_thread {
+                    crate::postproc::direct_unpack_forget_holds_keep_borrows(nzb_id);
+                    let _ = crate::postproc::take_direct_unpack_spliced(nzb_id);
+                }
                 // A delete a stop cut short (a failover parking the download, a delete by
                 // hand): its files went, but post-processing takes no queue event once stopped,
                 // so the download itself never left the queue (deaddownloadrestart soak, x86_64

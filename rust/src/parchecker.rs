@@ -29,8 +29,10 @@ mod live_lifecycle_tests;
 mod live_trust_tests;
 pub(crate) use live_checkpoint::{
     streaming_checkpoint_consumed, streaming_checkpoint_discard, streaming_checkpoints_rearm,
-    streaming_sessions_checkpoint_all, streaming_sessions_running,
+    streaming_has_checkpoint, streaming_sessions_checkpoint_all, streaming_sessions_running,
 };
+#[cfg(test)]
+pub(crate) use live_checkpoint::{streaming_session_checkpoint_one_for_test, with_test_queue_dir};
 mod live_metrics;
 pub(crate) mod live_namespace;
 #[cfg(test)]
@@ -301,6 +303,8 @@ struct ActiveStreamingSession {
     /// progress for [`LIVE_HOLD_MAX`].
     hold_low: AtomicU64,
     hold_progress_ms: AtomicU64,
+    /// Only one non-forced status poll runs at a time per session.
+    poll_running: AtomicBool,
     // Drop last, after the session, queue and all owned metadata. Grows with
     // the syndrome slots as damage appears (see `grow_for_damage`).
     budget: Mutex<SessionBudgetLease>,
@@ -996,6 +1000,7 @@ fn build_streaming_session_with(
         drain_kicked: AtomicBool::new(false),
         hold_low: AtomicU64::new(u64::MAX),
         hold_progress_ms: AtomicU64::new(0),
+        poll_running: AtomicBool::new(false),
         resume_note: Mutex::new(None),
     }))
 }
@@ -3854,6 +3859,14 @@ pub(crate) fn set_live_refused_for_good(nzb_id: i32, configured: Option<u64>) {
     }
 }
 
+/// Clears recorded permanent live start refusals across an in-process daemon reload.
+pub(crate) fn clear_live_refusals_for_reload() {
+    REFUSED_FOR_GOOD
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+}
+
 /// Whether a live start of `nzb_id` was refused for good under the ParBuffer configured now.
 pub(crate) fn live_refused_for_good(nzb_id: i32) -> bool {
     REFUSED_FOR_GOOD
@@ -6427,8 +6440,29 @@ fn live_poll_due(nzb_id: i32) -> bool {
 /// `early_cutover_possible`, the caller repairs now
 /// (`postproc::direct_unpack_try_live_par_repair`). Returns the status when polled.
 pub(crate) fn streaming_session_poll(nzb_id: i32, force: bool) -> Option<LiveStatus> {
+    struct PollGuard<'a>(&'a AtomicBool);
+    impl Drop for PollGuard<'_> {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::Release);
+        }
+    }
     let entry = active_streaming_session(nzb_id)?;
     if entry.session.is_cancelled() || (!force && !live_poll_due(nzb_id)) {
+        return None;
+    }
+    let _poll_guard = if !force {
+        if entry
+            .poll_running
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return None;
+        }
+        Some(PollGuard(&entry.poll_running))
+    } else {
+        None
+    };
+    if !force && !live_poll_due(nzb_id) {
         return None;
     }
     // Hold `entry.operation` across `unpause` / `set_max_syndrome_slots` so re-absorbing
@@ -6592,6 +6626,11 @@ pub(crate) fn live_repair_step_name(step: LiveRepairStep) -> &'static str {
 /// Polls the live status of the [`StreamingParSession`] for `nzb_id`.
 pub fn streaming_session_status(nzb_id: i32) -> Option<LiveStatus> {
     Some(active_streaming_session(nzb_id)?.session.status())
+}
+
+/// Active live session generation for `nzb_id`, if any.
+pub(crate) fn streaming_session_generation(nzb_id: i32) -> Option<u64> {
+    Some(active_streaming_session(nzb_id)?.generation.0)
 }
 
 /// A target CRC is reusable only while its original publication remains fenced.
@@ -7567,9 +7606,8 @@ fn batch_repair_timing_line(
     ok: bool,
 ) -> String {
     let secs = |d: std::time::Duration| format!("{:.2}", d.as_secs_f64());
-    let blocks: u64 = in_place.iter().map(|f| u64::from(f.blocks_written)).sum();
-    format!(
-        "PAR repair {} for {name}: verify {} s, backups {} s, plan {} s, reconstruct {} s, sync {} s, total {} s; {} file(s) repaired in place ({blocks} block(s) written)",
+    let mut line = format!(
+        "PAR repair {} for {name}: verify {} s, backups {} s, plan {} s, reconstruct {} s, sync {} s, total {} s",
         if ok { "timings" } else { "timings (failed)" },
         secs(timings.verify),
         secs(timings.backups),
@@ -7577,8 +7615,30 @@ fn batch_repair_timing_line(
         secs(timings.reconstruct),
         secs(timings.sync),
         secs(timings.total),
-        in_place.len(),
-    )
+    );
+    if ok {
+        let blocks: u64 = in_place.iter().map(|f| u64::from(f.blocks_written)).sum();
+        line.push_str(&format!(
+            "; {} file(s) repaired in place ({blocks} block(s) written)",
+            in_place.len()
+        ));
+    }
+    line
+}
+
+fn in_place_rewrite_lines(in_place: &[par_rs::repairer::InPlaceRepair], ok: bool) -> Vec<String> {
+    if !ok {
+        return Vec::new();
+    }
+    in_place
+        .iter()
+        .map(|file| {
+            format!(
+                "Rewrote {} of {} blocks of {} in place",
+                file.blocks_written, file.block_count, file.target_filename
+            )
+        })
+        .collect()
 }
 
 fn log_batch_repair(repairer: &Par2Repairer, base_dir: &Path, ok: bool) {
@@ -7588,11 +7648,7 @@ fn log_batch_repair(repairer: &Par2Repairer, base_dir: &Path, ok: bool) {
     let in_place = repairer.in_place_repairs();
     let line = batch_repair_timing_line(&repairer.repair_timings(), in_place, &name, ok);
     crate::log::log_active_bytes(crate::queuesubsys_host::MK_INFO, line.as_bytes());
-    for file in in_place {
-        let msg = format!(
-            "Rewrote {} of {} blocks of {} in place",
-            file.blocks_written, file.block_count, file.target_filename
-        );
+    for msg in in_place_rewrite_lines(in_place, ok) {
         crate::log::log_active_bytes(crate::queuesubsys_host::MK_DETAIL, msg.as_bytes());
     }
 }
@@ -8444,6 +8500,98 @@ mod tests {
         }
         assert!(line.contains("0 file(s) repaired in place"));
         assert!(batch_repair_timing_line(&timings, &[], "job", false).contains("(failed)"));
+    }
+
+    #[test]
+    fn batch_repair_timing_line_omits_unwritten_in_place_when_failed() {
+        use par_rs::create::{build_set, SetOptions, VolumeScheme};
+        use par_rs::repairer::{Level, RepairObserver};
+
+        struct CancelOnInPlace {
+            token: Arc<AtomicBool>,
+        }
+        impl RepairObserver for CancelOnInPlace {
+            fn message(&mut self, _level: Level, msg: &str) {
+                if msg.contains("in place (no backup)") {
+                    self.token.store(true, Ordering::Release);
+                }
+            }
+        }
+
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "rg-batch-log-{}-{nonce}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let slice = 4096usize;
+        let data: Vec<u8> = (0..slice * 4).map(|i| ((i * 29 + 3) & 0xff) as u8).collect();
+        let built = build_set(
+            "job",
+            &[("part01.rar", &data)],
+            &SetOptions {
+                slice_size: slice,
+                recovery_blocks: 2,
+                first_exponent: 0,
+                volumes: VolumeScheme::Single,
+                creator: "rustyget-test".to_string(),
+                unicode_names: false,
+                kernel: Kernel::detect(),
+            },
+        )
+        .unwrap();
+        let index_path = dir.join("job.par2");
+        let vol_path = dir.join(&built.volumes[0].0);
+        std::fs::write(&index_path, &built.index).unwrap();
+        std::fs::write(&vol_path, &built.volumes[0].1).unwrap();
+        let mut damaged = data.clone();
+        damaged[slice..slice * 2].fill(0);
+        std::fs::write(dir.join("part01.rar"), &damaged).unwrap();
+
+        // Cancel right after par-rs pushes `in_place_repairs` during planning/backups.
+        let mut repairer = Par2Repairer::new(&dir, par_rs::RepairOptions::default());
+        configure_batch_repairer(&mut repairer);
+        let cancel = repairer.cancel_token();
+        repairer.load_par2_set(&index_path).unwrap();
+        repairer.finalize().unwrap();
+        let mut obs = CancelOnInPlace { token: cancel };
+        let res = repairer.repair(&mut obs);
+        assert!(res.is_err(), "{res:?}");
+        let planned = repairer.in_place_repairs();
+        assert!(!planned.is_empty(), "par-rs records planned in-place entries before reconstruct");
+
+        let failed = batch_repair_timing_line(&repairer.repair_timings(), planned, "job", false);
+        assert!(failed.contains("(failed)"), "{failed}");
+        assert!(!failed.contains("repaired in place"), "{failed}");
+        assert!(!failed.contains("block(s) written"), "{failed}");
+        assert!(in_place_rewrite_lines(planned, false).is_empty());
+
+        // When repair succeeds (`ok == true`), the in-place summary and rewrite lines are emitted.
+        let mut ok_repairer = Par2Repairer::new(&dir, par_rs::RepairOptions::default());
+        configure_batch_repairer(&mut ok_repairer);
+        ok_repairer.load_par2_set(&index_path).unwrap();
+        ok_repairer.finalize().unwrap();
+        ok_repairer.repair(&mut NullObserver).unwrap();
+        let succeeded = batch_repair_timing_line(
+            &ok_repairer.repair_timings(),
+            ok_repairer.in_place_repairs(),
+            "job",
+            true,
+        );
+        assert!(
+            succeeded.contains("1 file(s) repaired in place (1 block(s) written)"),
+            "{succeeded}"
+        );
+        assert_eq!(
+            in_place_rewrite_lines(ok_repairer.in_place_repairs(), true),
+            vec!["Rewrote 1 of 4 blocks of part01.rar in place"]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -10857,5 +11005,212 @@ mod tests {
         let past = now - BACKFILL_COALESCE_DELAY - std::time::Duration::from_secs(1);
         assert!(!backfill_deferred_mid_download(big, false, 0, Some(past), now));
         assert!(!backfill_deferred_mid_download(big, false, 0, None, now));
+    }
+
+    #[test]
+    fn mid_download_reload_checkpoints_resumes_and_repairs_at_download_end() {
+        use par_rs::create::{build_set, SetOptions, VolumeScheme};
+
+        let nzb_id = -42_901;
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "rg-live-reload-{}-{nonce}",
+            std::process::id()
+        ));
+        let qdir = dir.join("queue");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&qdir).unwrap();
+
+        let slice = 4096usize;
+        let mut f0 = vec![0u8; slice * 4];
+        for (i, b) in f0.iter_mut().enumerate() {
+            *b = ((i * 31 + 7) & 0xff) as u8;
+        }
+        let mut f1 = vec![0u8; slice * 4];
+        for (i, b) in f1.iter_mut().enumerate() {
+            *b = ((i * 17 + 3) & 0xff) as u8;
+        }
+        let built = build_set(
+            "reloadset",
+            &[("part01.rar", &f0), ("part02.rar", &f1)],
+            &SetOptions {
+                slice_size: slice,
+                recovery_blocks: 2,
+                first_exponent: 0,
+                volumes: VolumeScheme::Single,
+                creator: "rustyget-test".to_string(),
+                unicode_names: false,
+                kernel: Kernel::detect(),
+            },
+        )
+        .unwrap();
+        let index_path = dir.join("reloadset.par2");
+        let vol_path = dir.join(&built.volumes[0].0);
+        std::fs::write(&index_path, &built.index).unwrap();
+        std::fs::write(&vol_path, &built.volumes[0].1).unwrap();
+
+        // part01.rar has 1 damaged slice (slice 1); part02.rar arrives after reload.
+        let mut f0_damaged = f0.clone();
+        f0_damaged[slice..slice * 2].fill(0);
+        std::fs::write(dir.join("part01.rar"), &f0_damaged).unwrap();
+        std::fs::write(dir.join("part02.rar"), &f1).unwrap();
+
+        with_test_queue_dir(&qdir, || {
+            let writers = download_writes(nzb_id, &dir).unwrap();
+            let set = load_par2_set(&index_path).unwrap();
+            let make_rows = |completed: bool| -> Vec<live_namespace::NamespaceRow> {
+                set.main
+                    .as_ref()
+                    .unwrap()
+                    .recoverable_file_ids
+                    .iter()
+                    .enumerate()
+                    .map(|(i, id)| {
+                        let desc = &set.file_descs[id];
+                        live_namespace::NamespaceRow {
+                            queue_id: i as i32 + 1,
+                            name: desc.name.clone(),
+                            original: desc.name.clone(),
+                            hash16k: Vec::new(),
+                            output: Vec::new(),
+                            par_file: false,
+                            deleted: false,
+                            completed,
+                        }
+                    })
+                    .collect()
+            };
+            let make_facts = |rows: Vec<live_namespace::NamespaceRow>| live_namespace::NamespaceFacts {
+                root: dir.clone(),
+                rows,
+                reservation: reserve_control(nzb_id, 16384, 500 << 20).unwrap(),
+            };
+            let recheck_rows = |proof: &mut live_namespace::NamespaceProof, rows: &[live_namespace::NamespaceRow]| {
+                for row in rows {
+                    let flags = u32::from(row.completed) * 4;
+                    proof.recheck_row(
+                        row.queue_id,
+                        flags,
+                        [&row.name, &row.original, &row.hash16k, &row.output],
+                    )?;
+                }
+                Ok(())
+            };
+
+            let rows1 = make_rows(false);
+            let mut meta = prepare_live_start(&index_path, &dir, 500 << 20, Arc::clone(&writers)).unwrap();
+            meta.set_plan_hint(LivePlanHint::default());
+            let mut prep = meta.finish(&index_path, make_facts(make_rows(false))).unwrap();
+            let installed = prep.check_and_install(nzb_id, |proof| recheck_rows(proof, &rows1)).unwrap();
+            installed.finish(nzb_id);
+
+            let entry = active_streaming_session(nzb_id).unwrap();
+            let id0 = entry.session.file_id_by_name(b"part01.rar").unwrap();
+            let id1 = entry.session.file_id_by_name(b"part02.rar").unwrap();
+            for s in [0usize, 2, 3] {
+                let chunk = &f0[s * slice..(s + 1) * slice];
+                entry
+                    .session
+                    .on_article_finished_memory_only(&id0, (s * slice) as u64, chunk, par_rs::crc::crc32(chunk))
+                    .unwrap();
+            }
+            entry
+                .session
+                .on_article_failed_permanently(&id0, slice as u64, slice as u64)
+                .unwrap();
+            // Half of part02.rar verified before reload.
+            for s in 0..2usize {
+                let chunk = &f1[s * slice..(s + 1) * slice];
+                entry
+                    .session
+                    .on_article_finished_memory_only(&id1, (s * slice) as u64, chunk, par_rs::crc::crc32(chunk))
+                    .unwrap();
+            }
+            drop(entry);
+
+            // Simulate reload stop for this job without cancelling unrelated concurrent test sessions.
+            let _ckpt_guard = crate::queuecoord::RELOAD_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            streaming_session_checkpoint_one_for_test(nzb_id);
+            streaming_session_cancel(nzb_id);
+            streaming_session_forget(nzb_id);
+            crate::parlive::forget_download_writes(nzb_id);
+            assert!(!streaming_session_has_session(nzb_id));
+            assert!(streaming_has_checkpoint(nzb_id));
+
+            // Reload startup: rearm checkpoints and restore from checkpoint.
+            streaming_checkpoints_rearm();
+            drop(_ckpt_guard);
+            let writers2 = download_writes(nzb_id, &dir).unwrap();
+            let rows2 = make_rows(true);
+            let mut meta2 = prepare_live_start(&index_path, &dir, 500 << 20, writers2).unwrap();
+            meta2.set_plan_hint(LivePlanHint::default());
+            let mut prep2 = meta2.finish(&index_path, make_facts(make_rows(true))).unwrap();
+            assert!(prep2.resume_from_checkpoint(nzb_id));
+            let installed2 = prep2.check_and_install(nzb_id, |proof| recheck_rows(proof, &rows2)).unwrap();
+            installed2.finish(nzb_id);
+            streaming_checkpoint_consumed(nzb_id);
+            assert!(!streaming_has_checkpoint(nzb_id));
+
+            let entry2 = active_streaming_session(nzb_id).unwrap();
+            let st_resumed = entry2.session.status();
+            assert_eq!(st_resumed.verified, 5);
+            assert_eq!(st_resumed.damaged, 1);
+
+            // Recovery volume and remaining slices arrive after reload.
+            streaming_session_on_recovery_volume_arrived(nzb_id, &vol_path, Some(10))
+                .unwrap()
+                .unwrap();
+            for s in 2..4usize {
+                let chunk = &f1[s * slice..(s + 1) * slice];
+                entry2
+                    .session
+                    .on_article_finished_memory_only(&id1, (s * slice) as u64, chunk, par_rs::crc::crc32(chunk))
+                    .unwrap();
+            }
+            entry2.note_written(id0, &dir.join("part01.rar"));
+            entry2.note_written(id1, &dir.join("part02.rar"));
+            entry2.apply_target_paths().unwrap();
+
+            let targets = streaming_session_download_end_targets(nzb_id).unwrap();
+            assert_eq!(targets, vec![b"part01.rar".to_vec()]);
+            let report = streaming_session_repair_available_targets_now(nzb_id, &[id0])
+                .unwrap()
+                .unwrap();
+            assert_eq!(report.repaired_slices.len() + rebuilt_ahead(&entry2), 1);
+            assert_eq!(entry2.session.io_stats().source_bytes_read, 0);
+            assert_eq!(std::fs::read(dir.join("part01.rar")).unwrap(), f0);
+
+            drop(entry2);
+            streaming_session_forget(nzb_id);
+            crate::parlive::forget_download_writes(nzb_id);
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn non_forced_poll_skips_when_another_poll_is_in_flight() {
+        let (dir, entry, _f0, _volumes) = five_volume_session(-42_902);
+        let nzb_id = -42_902;
+        LIVE_POLLS.lock().unwrap().remove(&nzb_id);
+
+        // Another thread currently holds `poll_running`: non-forced poll must return None
+        // instead of queuing on `operation.lock()` and emitting an out-of-order snapshot.
+        entry.poll_running.store(true, Ordering::Release);
+        assert!(streaming_session_poll(nzb_id, false).is_none());
+        entry.poll_running.store(false, Ordering::Release);
+
+        // Once clear and due, non-forced poll succeeds once and suppresses an immediate repeat.
+        assert!(streaming_session_poll(nzb_id, false).is_some());
+        assert!(streaming_session_poll(nzb_id, false).is_none());
+
+        drop(entry);
+        streaming_session_forget(nzb_id);
+        crate::parlive::forget_download_writes(nzb_id);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

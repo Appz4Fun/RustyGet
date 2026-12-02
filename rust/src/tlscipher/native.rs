@@ -487,7 +487,10 @@ impl Backend for Native {
                 (cancel as *const AtomicBool).cast_mut().cast(),
             )
         } {
-            1 => Ok(true),
+            1 => {
+                crate::daemon::hot_reload_config();
+                Ok(true)
+            }
             0 => Ok(false),
             -2 => Err(Error(
                 "Configuration changed during testing; no ciphers were saved.",

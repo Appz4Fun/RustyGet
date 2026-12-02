@@ -36,18 +36,20 @@ Health-notice counts remain visible on closed rows. Open the affected entry to r
 
 Use **Search in settings** to find an option name or description. Select an option in the results to open its section and editor. Clear the search to return to the section menu.
 
-Option help starts collapsed. The question-mark button beside a row opens that option's help. The **View** menu can show help for all rows. With a keyboard, use Tab to reach a button and Enter or Space to activate it.
+Option help starts collapsed. Move the pointer over or focus the question-mark button beside any option row to read its summary tooltip, click the button to expand concise details and jump straight to its full entry in the [configuration reference](options.md), or use the **View** menu to show help for all rows. With a keyboard, use Tab to reach a button and Enter or Space to activate it. Changing between **Simple**, **Advanced**, and **Expert** reveals additional rows directly in each card without collapsible subsections; only option help collapses.
 
 <figure class="settings-figure">
 <a class="settings-shot" href="assets/settings/option-help.jpg" aria-label="Open full-size picture: option help"><img src="assets/settings/option-help.jpg" width="1280" height="908" loading="lazy" alt="Expanded help for one browser preference"></a>
 <figcaption>Help opens beside the option you are editing. Open the picture to inspect the full section.</figcaption>
 </figure>
 
-## Save and reload
+## Save and apply live
 
 1. Finish your edits across the sections you need. A bar at the bottom of the window counts the unsaved changes and names what changed.
-2. Click **Save and reload** in that bar once, or **Discard** to drop the changes.
-3. Check **Status** and the **Messages** tab after the reload.
+2. Click **Save changes** in that bar once, or **Discard** to drop the changes.
+3. Most settings—including news servers, feed rules, schedules, speed limits, categories, log targets, and hot folders—take effect live right away without restarting RustyGet. A quiet confirmation badge fades in and back out when changes apply.
+4. Structural startup options (`ControlIP`, `ControlPort`, HTTPS keys and certificates, `QueueDir`, `TempDir`, `LockFile`, `DaemonUsername`, `OutputMode`, `CrashTrace`, and `CrashDump`) keep a persistent banner at the top of the page until you click **Restart now**.
+5. Check **Status** and the **Messages** tab when verifying a configuration change.
 
 Web-interface preferences belong to this browser. Server settings belong to the daemon's configuration. See [Maintenance](settings-maintenance.md#system) before backing up or restoring that file.
 

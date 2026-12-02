@@ -56,6 +56,10 @@ def main() -> int:
         print(__doc__)
         return 2
     root = Path(sys.argv[1]).resolve()
+    repo_root = Path(__file__).resolve().parents[1]
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import build as site_build
+
     config = tomllib.loads((Path(__file__).resolve().parent / "site.toml").read_text(encoding="utf-8"))
     base_path = urlsplit(config["site"]["base_url"]).path or "/"
     pages = {p.relative_to(root).as_posix(): p for p in root.rglob("*.html")}
@@ -66,6 +70,41 @@ def main() -> int:
         scans[name] = scan
 
     errors: list[str] = []
+    if "options.html" not in scans:
+        errors.append("missing options.html")
+    else:
+        import re as _re
+        option_ids = set(scans["options.html"].ids)
+        expected_sections = site_build.parse_conf(
+            repo_root / "rustyget.conf",
+            {},
+            index_js=repo_root / "webui" / "index.js",
+            config_js=repo_root / "webui" / "config.js",
+        )
+        for section in expected_sections:
+            for opt in section["options"]:
+                if opt["id"] not in option_ids:
+                    errors.append(f"options.html: missing anchor #{opt['id']} for {opt['name']}")
+
+        # Independent check against raw WebUI sources so a parser slip cannot hide missing anchors.
+        index_js_text = (repo_root / "webui" / "index.js").read_text(encoding="utf-8")
+        for m in _re.finditer(r"this\.description\['([A-Za-z0-9_]+)'\]", index_js_text):
+            key = m.group(1)
+            pref_name = key[0].upper() + key[1:]
+            pref_slug = site_build.slugify(pref_name)
+            if pref_slug not in option_ids:
+                errors.append(f"options.html: missing WebUI preference anchor #{pref_slug} for {pref_name}")
+
+        config_js_text = (repo_root / "webui" / "config.js").read_text(encoding="utf-8")
+        modes_match = _re.search(r"var\s+OPTION_MODES\s*=\s*\{(.*?)\n\t\};", config_js_text, _re.S)
+        if modes_match:
+            for raw_name in _re.findall(r"'([A-Za-z0-9_.]+)'", modes_match.group(1)):
+                generic = _re.sub(r"\.", "N.", raw_name, count=1) if "." in raw_name else raw_name
+                mode_slug = site_build.slugify(generic)
+                if mode_slug not in option_ids:
+                    errors.append(f"options.html: missing OPTION_MODES anchor #{mode_slug} for {raw_name}")
+        if "addRenamingControl" in config_js_text and "renaming" not in option_ids:
+            errors.append("options.html: missing synthetic control anchor #renaming for Renaming")
     for name, scan in scans.items():
         if not scan.title.strip():
             errors.append(f"{name}: no <title>")

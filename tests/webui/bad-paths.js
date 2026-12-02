@@ -153,10 +153,12 @@ async function waitFor(fn, timeout, what) {
       await page.waitForFunction(() => !document.querySelector('.config-invalid'), null, { timeout: 5000 });
       if (captureDir) await page.screenshot({ path: path.join(captureDir, 'bad-paths-fixed-unsaved.jpg'), type: 'jpeg', quality: 85 });
       await page.locator('#ConfigSaveBar_Save').click();
-      await page.locator('#ConfigReload').waitFor({ state: 'visible', timeout: 10000 });
+      await page.locator('#ConfigRestartBanner').waitFor({ state: 'visible', timeout: 10000 });
+      const restartList = await page.locator('#ConfigRestartBanner_List').textContent();
+      assert(restartList.includes('QueueDir') && restartList.includes('TempDir'), 'expected QueueDir & TempDir in RestartRequired: ' + restartList);
       assert.match(fs.readFileSync(conf, 'utf8'), new RegExp(`^MainDir=${goodMain.replace(/[/.]/g, '\\$&')}$`, 'm'));
       reloading = true;
-      await page.locator('#ConfigReload').click();
+      await page.locator('#ConfigRestartNow').click();
       // the page reloads itself once the new instance answers
       await page.waitForURL(base.href + '**', { timeout: 30000 });
       await waitFor(async () => {

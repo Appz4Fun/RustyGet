@@ -519,7 +519,10 @@ async function garbage(browser, bin, viewport, theme) {
       await page.locator('#ConfirmDialog_OK').scrollIntoViewIfNeeded();
       await shot(page, prefix + '03c-save-drop-confirm');
       await page.locator('#ConfirmDialog_OK').click();
-      await page.locator('#ConfigReload').waitFor({ state: 'visible', timeout: 10000 });
+      await page.locator('#ConfigHotToast').waitFor({ state: 'visible', timeout: 10000 });
+      assert.match(await page.locator('#ConfigHotToast').textContent(), /Saved — restart required/);
+      await page.locator('#ConfigRestartBanner').waitFor({ state: 'visible', timeout: 5000 });
+      await page.waitForFunction(() => document.getElementById('ConfigSaveBar').hidden, null, { timeout: 10000 });
       const backups = fs.readdirSync(run.work).filter(n => n.startsWith('rustyget.conf.bak-'));
       assert.equal(backups.length, 1);
       assert(fs.readFileSync(path.join(run.work, backups[0])).equals(terribleConfig(port, main)), 'the backup is the old file');
@@ -530,12 +533,6 @@ async function garbage(browser, bin, viewport, theme) {
     });
 
     await run.check('restore previous settings asks, restores and restarts', async () => {
-      state.reloading = true;
-      await page.locator('#ConfigReload').click();
-      await page.waitForTimeout(1500);
-      await ready(page, 40000);
-      state.reloading = false;
-      await tab(page, 'Config');
       await page.locator('#ConfigNav a[href="#Config-System"]').waitFor({ state: 'visible', timeout: 15000 });
       await page.locator('#ConfigNav a[href="#Config-System"]').click();
       await page.locator('#Config_RestorePrevious').click();

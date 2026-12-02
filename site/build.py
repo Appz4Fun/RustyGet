@@ -213,8 +213,94 @@ def section_title(header: str) -> str:
     return " ".join(words)
 
 
-def parse_conf(path: Path, upstream: dict[str, str]) -> list[dict]:
-    """Parse rustyget.conf into sections of documented options.
+RESTART_REQUIRED_OPTIONS = {
+    "ControlIP",
+    "ControlPort",
+    "SecureControl",
+    "SecureCert",
+    "SecureKey",
+    "QueueDir",
+    "TempDir",
+    "LockFile",
+    "DaemonUsername",
+    "OutputMode",
+    "CrashTrace",
+    "CrashDump",
+}
+
+
+def parse_webui_prefs(index_js: Path) -> list[dict]:
+    """Extract browser-local Web interface preferences and descriptions from webui/index.js."""
+    if not index_js.exists():
+        return []
+    text = index_js.read_text(encoding="utf-8")
+    pattern = re.compile(
+        r"this\.description\['(?P<key>[A-Za-z0-9_]+)'\]\s*=\s*(?P<desc>.*?);?\s*\n\s*this\.(?P=key)\s*=\s*(?P<default>[^;\n]+);?",
+        re.S,
+    )
+    options: list[dict] = []
+    for m in pattern.finditer(text):
+        raw_key = m.group("key")
+        name = raw_key[0].upper() + raw_key[1:]
+        chunks = re.findall(r"'((?:\\.|[^'])*)'", m.group("desc"))
+        desc_text = "".join(chunks).replace("\\n", "\n").replace("\\'", "'").replace("\\\\", "\\")
+        lines = desc_text.splitlines()
+        blank = lines.index("") if "" in lines else len(lines)
+        summary = " ".join(c.strip() for c in lines[:blank])
+        values = re.search(r"\(([^()]*)\)\.?$", summary)
+        raw_def = m.group("default").strip()
+        if raw_def == "true":
+            default = "yes"
+        elif raw_def == "false":
+            default = "no"
+        elif len(raw_def) >= 2 and raw_def[0] in ("'", '"') and raw_def[-1] == raw_def[0]:
+            default = raw_def[1:-1]
+        else:
+            default = raw_def
+        options.append(
+            {
+                "name": name,
+                "id": slugify(name),
+                "default": default,
+                "summary": summary,
+                "values": values.group(1) if values else "",
+                "details": "\n".join(lines[blank + 1 :]).strip() + ("\n\n" if blank < len(lines) else "") + "Stored locally in your browser (not in rustyget.conf).",
+                "new": False,
+                "changed": False,
+                "restart_required": False,
+                "webui_pref": True,
+            }
+        )
+    return options
+
+
+def parse_synthetic_controls(config_js: Path) -> dict[str, list[dict]]:
+    """Return synthetic WebUI controls grouped by rustyget.conf section title."""
+    if not config_js.exists():
+        return {}
+    text = config_js.read_text(encoding="utf-8")
+    if "Renaming" not in text:
+        return {}
+    return {
+        "Check and repair": [
+            {
+                "name": "Renaming",
+                "id": slugify("Renaming"),
+                "default": "After download",
+                "summary": "When to restore the original file names from par2 and RAR files (While downloading, After download, Off, Custom).",
+                "values": "While downloading, After download, Off, Custom",
+                "details": "Sets <DirectRename>, <ParRename>, and <RarRename> together in Simple and Advanced modes. Switch to Expert mode to configure each option individually.",
+                "new": True,
+                "changed": False,
+                "restart_required": False,
+                "webui_pref": False,
+            }
+        ]
+    }
+
+
+def parse_conf(path: Path, upstream: dict[str, str], index_js: Path | None = None, config_js: Path | None = None) -> list[dict]:
+    """Parse rustyget.conf (plus WebUI preferences and synthetic controls) into documented option sections.
 
     A comment block directly above an option line documents that option.
     Its first line is the summary, which may end with the allowed values in
@@ -250,6 +336,8 @@ def parse_conf(path: Path, upstream: dict[str, str]) -> list[dict]:
                         "details": "\n".join(comment[blank + 1 :]).strip(),
                         "new": generic not in upstream,
                         "changed": generic in upstream and upstream[generic] != summary,
+                        "restart_required": generic in RESTART_REQUIRED_OPTIONS,
+                        "webui_pref": False,
                     }
                 )
             comment = []
@@ -258,7 +346,21 @@ def parse_conf(path: Path, upstream: dict[str, str]) -> list[dict]:
             comment.append(text[1:] if text.startswith(" ") else text)
         else:
             comment = []
-    return [s for s in sections if s["options"]]
+    sections = [s for s in sections if s["options"]]
+    if config_js is not None:
+        synthetic = parse_synthetic_controls(config_js)
+        for sec in sections:
+            extra = synthetic.get(sec["title"])
+            if extra:
+                for opt in extra:
+                    if opt["name"] not in seen:
+                        seen.add(opt["name"])
+                        sec["options"].append(opt)
+    if index_js is not None:
+        webui_opts = [o for o in parse_webui_prefs(index_js) if o["name"] not in seen]
+        if webui_opts:
+            sections.insert(0, {"title": "Web interface", "options": webui_opts})
+    return sections
 
 
 def conf_details_html(text: str, known: set[str]) -> str:
@@ -306,22 +408,24 @@ def options_search(sections: list, url: str, title: str) -> list[dict]:
     return entries
 
 
-def options_page(conf: Path, upstream_file: Path) -> tuple[str, list, list]:
+def options_page(conf: Path, upstream_file: Path, index_js: Path | None = None, config_js: Path | None = None) -> tuple[str, list, list]:
     upstream = {}
     if upstream_file.exists():
         upstream = dict(l.split("\t", 1) for l in upstream_file.read_text(encoding="utf-8").splitlines() if "\t" in l)
-    sections = parse_conf(conf, upstream)
+    sections = parse_conf(conf, upstream, index_js=index_js, config_js=config_js)
     known = {o["name"] for s in sections for o in s["options"]}
     parts = []
     toc = []
     total = sum(len(s["options"]) for s in sections)
     new = sum(o["new"] for s in sections for o in s["options"])
     changed = sum(o["changed"] for s in sections for o in s["options"])
+    restart_req = sum(o.get("restart_required", False) for s in sections for o in s["options"])
     parts.append(
         f'<p class="lede-sm">{total} options in {len(sections)} sections. '
-        f'<span class="tag tag-new">new</span> marks the {new} options that RustyGet added, and '
-        f'<span class="tag tag-ref">changed</span> marks the {changed} option{"s" if changed != 1 else ""} whose values or meaning RustyGet changed. '
-        "This page is generated from <code>rustyget.conf</code> on every build, "
+        f'<span class="tag tag-new">new</span> marks the {new} options that RustyGet added, '
+        f'<span class="tag tag-ref">changed</span> marks the {changed} option{"s" if changed != 1 else ""} whose values or meaning RustyGet changed, and '
+        f'<span class="tag tag-warn">restart required</span> marks the {restart_req} structural options that need a daemon restart (all others apply live on save). '
+        "This page is generated from <code>rustyget.conf</code> and the web interface sources on every build, "
         "so it always matches the code.</p>"
     )
     parts.append(
@@ -339,7 +443,11 @@ def options_page(conf: Path, upstream_file: Path) -> tuple[str, list, list]:
         for o in section["options"]:
             tag = '<span class="tag tag-new">new</span>' if o["new"] else ""
             if o["changed"]:
-                tag = '<span class="tag tag-ref" title="RustyGet changed the values or meaning of this option">changed</span>'
+                tag += '<span class="tag tag-ref" title="RustyGet changed the values or meaning of this option">changed</span>'
+            if o.get("restart_required"):
+                tag += '<span class="tag tag-warn" title="Changing this option requires a daemon restart to take effect">restart required</span>'
+            if o.get("webui_pref"):
+                tag += '<span class="tag tag-ok" title="Saved per browser and applied live">browser preference</span>'
             default = html.escape(o["default"]) if o["default"] else "<em>empty</em>"
             values = f'<span class="conf-values">{html.escape(o["values"])}</span>' if o["values"] else ""
             parts.append(
@@ -428,7 +536,12 @@ def build(out: Path) -> None:
 
     for page in pages.values():
         if page.meta.get("generated") == "options":
-            body, toc, conf_sections = options_page(ROOT / "rustyget.conf", SITE / "data" / "upstream-options.txt")
+            body, toc, conf_sections = options_page(
+                ROOT / "rustyget.conf",
+                SITE / "data" / "upstream-options.txt",
+                index_js=ROOT / "webui" / "index.js",
+                config_js=ROOT / "webui" / "config.js",
+            )
             render(md, page)
             page.sections = search_sections(page) + options_search(conf_sections, page.url, page.title)
             page.body = page.body + body

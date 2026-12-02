@@ -6223,5 +6223,37 @@
   },
   "repair_result_failed": {
     "message": "Failed: the repair was not enough"
+  },
+  "btn_save_changes": {
+    "message": "Save changes",
+    "description": "Button in Settings save bar to write and apply changes live"
+  },
+  "btn_restart_now": {
+    "message": "Restart now",
+    "description": "Button in the Settings restart-required banner"
+  },
+  "config_full_docs": {
+    "message": "Full documentation",
+    "description": "Link inside Settings option help to open full option documentation"
+  },
+  "config_saved_applied": {
+    "message": "Saved and applied",
+    "description": "Transient confirmation badge after live config reload"
+  },
+  "config_saved_restart_required": {
+    "message": "Saved — restart required",
+    "description": "Transient confirmation badge when saved changes also modified structural options"
+  },
+  "config_restart_required_title": {
+    "message": "Restart required:",
+    "description": "Prefix in persistent Settings banner listing options requiring a daemon restart"
+  },
+  "config_server_saved_applied": {
+    "message": "Saved and applied.",
+    "description": "News-server editor status after saving and applying live"
+  },
+  "config_renaming_docs": {
+    "message": "When to restore the original file names from par2 and RAR files.\n\nSets DirectRename, ParRename, and RarRename together in Simple and Advanced modes. Switch to Expert mode to configure each option individually.",
+    "description": "Help text for the synthetic Renaming control"
   }
 }

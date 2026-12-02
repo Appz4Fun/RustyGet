@@ -5,7 +5,7 @@ eyebrow = "Get started"
 lede = "Five settings get RustyGet downloading. A few more set up the duplicate fleet features that set it apart."
 +++
 
-Open the web interface at `http://<host>:6789` and go to **Settings**. Finish your edits, click **Save all changes**, then reload when prompted. The [illustrated Settings guides](settings.md) cover every section.
+Open the web interface at `http://<host>:6789` and go to **Settings**. Finish your edits and click **Save changes**; most settings apply live right away, and Settings prompts with a banner only if you edit a listener bind, certificate path, or queue folder that requires a restart. The [illustrated Settings guides](settings.md) cover every section.
 
 ## Set up the basics
 

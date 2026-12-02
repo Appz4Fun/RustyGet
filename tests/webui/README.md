@@ -240,3 +240,17 @@ so History logs outlive a restart; harness scenario `historylogrestart`).
 ```sh
 node tests/webui/history-log.js http://127.0.0.1:17999/
 ```
+
+The Settings hot-reload and documentation check starts an isolated loopback
+daemon (`-c ... -s -o OutputMode=log`) and optionally reads a built static docs
+`options.html`. It verifies zero `<details>` elements in Settings except option
+documentation drawers, auto-reveal across `Simple` / `Advanced` / `Expert` modes,
+concise `?` hover tooltips and collapsible docs drawers with valid GitHub Pages
+anchors for every option (including browser preferences and synthetic `Renaming`),
+quiet hot reload on save with the fading `#ConfigHotToast` and updated live
+`ConfigGeneration`, and persistent `#ConfigRestartBanner` tracking across reloads
+until **Restart now**.
+
+```sh
+node tests/webui/settings-hot-reload.js build/debug/rustyget /tmp/rg-site-out/options.html
+```

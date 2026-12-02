@@ -208,6 +208,7 @@ const { installOfflineModel } = require('./settings-offline-fixture');
 
       rejectStaleSave = true;
       await page.locator('#ConfigSaveBar_Save:visible, #Config_Save:visible').first().click();
+      await page.waitForFunction(() => cipherSaveRequests.length > 0);
       assert(await page.evaluate(() => cipherSaveRequests[cipherSaveRequests.length - 1][0]
         .some(option => option.Name === '_TlsCipherBaseline')), 'Ordinary saves must include the saved server baseline');
       await page.waitForFunction(() => document.querySelector('#Notif_Config_CipherPending strong').textContent.includes('another operation'));

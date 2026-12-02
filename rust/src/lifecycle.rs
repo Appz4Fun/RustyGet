@@ -14,6 +14,8 @@ const SIGINT: c_int = 2;
 const SIGTERM: c_int = 15;
 
 static ACTIVE_UMASK: AtomicU32 = AtomicU32::new(0);
+static PAUSED_FOR_CONFIG_ERRORS: AtomicBool = AtomicBool::new(false);
+static PAUSED_FOR_NO_SERVER: AtomicBool = AtomicBool::new(false);
 
 pub(crate) fn active_umask() -> u32 {
     ACTIVE_UMASK.load(Ordering::Relaxed)
@@ -1629,6 +1631,8 @@ pub(crate) fn shutdown_daemon(reload: bool, host: &dyn DaemonHost) {
 
 /// Resets the instance's wait and disk-service state at the start of phase 1.
 pub(crate) fn reset_instance(reloading: bool) {
+    PAUSED_FOR_CONFIG_ERRORS.store(false, Ordering::Relaxed);
+    PAUSED_FOR_NO_SERVER.store(false, Ordering::Relaxed);
     crate::memory_pressure::limit_malloc_arenas();
     #[cfg(unix)]
     {
@@ -1818,6 +1822,7 @@ Fix them in Settings > Paths (or in the config file), then save and reload.",
             dm_emit_active_log(2, b"Pausing all activities due to errors in configuration");
         }
         if let Some(ws) = crate::ffi::active_workstate() {
+            PAUSED_FOR_CONFIG_ERRORS.store(true, Ordering::Relaxed);
             ws.set_pause_download(true);
             ws.set_pause_post_process(true);
             ws.set_pause_scan(true);
@@ -1831,6 +1836,9 @@ Fix them in Settings > Paths (or in the config file), then save and reload.",
 (the setup guide, or Settings > News servers), test it, then save.",
         );
         if let Some(ws) = crate::ffi::active_workstate() {
+            if !cmd.pause_download {
+                PAUSED_FOR_NO_SERVER.store(true, Ordering::Relaxed);
+            }
             ws.set_pause_download(true);
         }
     }
@@ -1842,6 +1850,15 @@ Fix them in Settings > Paths (or in the config file), then save and reload.",
     if crate::articledl::memory_monitor_active() {
         crate::articledl::memory_monitor_init_options(false);
     }
+    apply_umask_from_options(&opts);
+    if let Some(sc) = crate::scanner::active_scanner() {
+        sc.init_options_active();
+    }
+}
+
+/// Applies `opts.UMask` to the process umask and records it in `ACTIVE_UMASK`.
+#[cfg(unix)]
+pub(crate) fn apply_umask_from_options(opts: &crate::options::NzbgetRsOptions) {
     let umask_raw = opts.scalars().umask as u32;
     // SAFETY: umask only swaps the process file-mode mask.
     let eff_umask = unsafe {
@@ -1859,8 +1876,52 @@ Fix them in Settings > Paths (or in the config file), then save and reload.",
     if crate::ffi::build_debug_enabled() {
         dm_emit_active_log(0, format!("Using {:o} umask", eff_umask as u32).as_bytes());
     }
-    if let Some(sc) = crate::scanner::active_scanner() {
-        sc.init_options_active();
+}
+
+/// Clears or applies automatic startup pause flags after a hot config reload.
+#[cfg(unix)]
+pub(crate) fn reconcile_auto_pause_after_hot_reload(
+    opts: &crate::options::NzbgetRsOptions,
+    restart_required: &[String],
+) {
+    let cmd = daemon_cmdline_clone();
+    if cmd.as_ref().is_some_and(|c| c.client_operation != 0) {
+        return;
+    }
+    let Some(ws) = crate::ffi::active_workstate() else {
+        return;
+    };
+    let server_mode = cmd.as_ref().is_none_or(|c| c.server_mode || c.daemon_mode);
+    let structural_path_pending = restart_required
+        .iter()
+        .any(|name| matches!(name.as_str(), "QueueDir" | "TempDir" | "LockFile"));
+    let has_cfg_err = opts.has_config_errors();
+    let keep_existing_cfg_pause =
+        PAUSED_FOR_CONFIG_ERRORS.load(Ordering::Relaxed) && structural_path_pending;
+    let no_srv = server_mode && crate::firstrun::no_usable_server();
+
+    if has_cfg_err {
+        if !PAUSED_FOR_CONFIG_ERRORS.swap(true, Ordering::Relaxed) {
+            dm_emit_active_log(2, b"Pausing all activities due to errors in configuration");
+        }
+        ws.set_pause_download(true);
+        ws.set_pause_post_process(true);
+        ws.set_pause_scan(true);
+    } else if !keep_existing_cfg_pause && PAUSED_FOR_CONFIG_ERRORS.swap(false, Ordering::Relaxed) {
+        ws.set_pause_post_process(false);
+        ws.set_pause_scan(false);
+        if !no_srv && !PAUSED_FOR_NO_SERVER.load(Ordering::Relaxed) {
+            ws.set_pause_download(false);
+        }
+    }
+
+    if no_srv {
+        if !ws.pause_download() {
+            PAUSED_FOR_NO_SERVER.store(true, Ordering::Relaxed);
+        }
+        ws.set_pause_download(true);
+    } else if PAUSED_FOR_NO_SERVER.swap(false, Ordering::Relaxed) && !has_cfg_err {
+        ws.set_pause_download(false);
     }
 }
 

@@ -42,13 +42,13 @@ Back up configuration before a substantial change:
 1. Open **System** and choose the configuration backup control.
 2. Keep the downloaded backup private; it can contain provider credentials.
 3. Use the restore control when you intend to replace settings from a backup.
-4. Save and reload when prompted, then review Status and Messages.
+4. Save the restored configuration, restart if a structural option changed, and then review Status and Messages.
 
-A configuration backup is not a backup of downloaded files, the queue, or history. Preserve those separately for a deployment recovery plan. Reload applies saved server configuration. Shutdown stops the daemon; an external service manager can start it again according to your deployment.
+A configuration backup is not a backup of downloaded files, the queue, or history. Preserve those separately for a deployment recovery plan. Normal edits saved in Settings apply live right away; **Reload** restarts the daemon when you want to apply structural startup changes (such as listener ports or queue directories) or reload state from disk. Shutdown stops the daemon; an external service manager starts it again according to your deployment.
 
 <figure class="settings-figure">
 <a class="settings-shot" href="assets/settings/system.jpg" aria-label="Open full-size picture: System controls for configuration backup, restore, reload, and shutdown"><img src="assets/settings/system.jpg" width="1280" height="908" loading="lazy" alt="System controls for configuration backup, restore, reload, and shutdown"></a>
-<figcaption>Review saved changes before reloading the service. Open the picture to inspect the full section.</figcaption>
+<figcaption>Use Reload when restarting the service or applying structural startup changes. Open the picture to inspect the full section.</figcaption>
 </figure>
 
 ## Licenses

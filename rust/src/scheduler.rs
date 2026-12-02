@@ -477,6 +477,43 @@ impl NzbgetRsScheduler {
         });
     }
 
+    /// Replaces scheduled tasks on hot config reload, preserving `last_executed` for
+    /// tasks whose schedule and action stayed the same.
+    pub(crate) fn replace_tasks(&self, staged: &[crate::options::StagedTask]) {
+        let mut guard = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
+        let old = std::mem::take(&mut *guard);
+        for task in staged {
+            let last_executed = old
+                .iter()
+                .find(|prev| {
+                    prev.hours == task.hours
+                        && prev.minutes == task.minutes
+                        && prev.week_days_bits == task.week_days_bits
+                        && prev.command == task.command
+                        && prev.param == task.param
+                })
+                .map_or(0, |prev| prev.last_executed);
+            guard.push(SchedTaskEntry {
+                id: task.id,
+                hours: task.hours,
+                minutes: task.minutes,
+                week_days_bits: task.week_days_bits,
+                command: task.command,
+                param: task.param.clone(),
+                last_executed,
+            });
+        }
+        guard.sort_by(|a, b| {
+            if scheduler_task_less(a.hours, a.minutes, b.hours, b.minutes) {
+                std::cmp::Ordering::Less
+            } else if scheduler_task_less(b.hours, b.minutes, a.hours, b.minutes) {
+                std::cmp::Ordering::Greater
+            } else {
+                std::cmp::Ordering::Equal
+            }
+        });
+    }
+
     pub(crate) fn service_interval_val(&self) -> i32 {
         self.service_interval.load(Ordering::SeqCst)
     }
@@ -1376,5 +1413,36 @@ mod tests {
         sched.service_work(&m, false);
         assert!(m.autoresumed.get());
         assert!(sched.service_interval_val() > 0);
+    }
+
+    #[test]
+    fn replace_tasks_preserves_last_executed_for_matching_entries() {
+        let sched = NzbgetRsScheduler::new();
+        sched.add_task(1, 10, 30, 0x7f, 4, b"256");
+        if let Ok(mut g) = sched.tasks.lock() {
+            g[0].last_executed = 1_700_000_123;
+        }
+        sched.replace_tasks(&[
+            crate::options::StagedTask {
+                id: 1,
+                hours: 10,
+                minutes: 30,
+                week_days_bits: 0x7f,
+                command: 4,
+                param: b"256".to_vec(),
+            },
+            crate::options::StagedTask {
+                id: 2,
+                hours: 12,
+                minutes: 0,
+                week_days_bits: 0x01,
+                command: 1,
+                param: Vec::new(),
+            },
+        ]);
+        let g = sched.tasks.lock().unwrap();
+        assert_eq!(g.len(), 2);
+        assert_eq!(g[0].last_executed, 1_700_000_123);
+        assert_eq!(g[1].last_executed, 0);
     }
 }

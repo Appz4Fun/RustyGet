@@ -773,6 +773,15 @@ var Config = (new function($)
 			Config.redraw();
 			Config._translateDescriptions();
 		});
+		if (typeof Status !== 'undefined' && Status.subscribe)
+		{
+			Status.subscribe({
+				update: function(st)
+				{
+					updateRestartBanner(st);
+				}
+			});
+		}
 	}
 
 	this.config = function()
@@ -839,6 +848,10 @@ var Config = (new function($)
 
 	function findOptionByName(name)
 	{
+		if (!config || !name)
+		{
+			return null;
+		}
 		name = name.toLowerCase();
 
 		for (var k=0; k < config.length; k++)
@@ -964,6 +977,100 @@ var Config = (new function($)
 		return text;
 	}
 
+	var CONFIG_DOCS_BASE = 'https://rustyget.xbmc4lyfe.com/options.html#';
+
+	function optionDocSlug(name)
+	{
+		var generic = String(name || '').replace(/(\D)\d+\./g, '$1N.');
+		return generic.toLowerCase()
+			.replace(/<[^>]+>/g, '')
+			.replace(/[`'"\u2019]/g, '')
+			.replace(/[^a-z0-9]+/g, '-')
+			.replace(/^-+|-+$/g, '') || 'section';
+	}
+
+	function optionDocUrl(name)
+	{
+		return CONFIG_DOCS_BASE + optionDocSlug(name);
+	}
+
+	function conciseOptionSummary(option, section, description)
+	{
+		var firstLine = (String(description || '').split('\n')[0] || '').trim();
+		if (section && section.multi)
+		{
+			firstLine = firstLine.replace(new RegExp(section.multiprefix + '[X1]\\.', 'g'), '');
+		}
+		firstLine = firstLine.replace(/\s+/g, ' ').trim();
+		if (firstLine.length > 180)
+		{
+			firstLine = firstLine.slice(0, 177).replace(/\s+\S*$/, '') + '\u2026';
+		}
+		return firstLine || (option && (option.label || option.caption)) || '';
+	}
+
+	function conciseHelpDescription(description)
+	{
+		var clean = String(description || '').replace(/\r/g, '').trim();
+		if (clean.length <= 360)
+		{
+			return clean;
+		}
+		var paras = clean.split(/\n\s*\n/);
+		var kept = paras[0] || '';
+		if (kept.length > 320)
+		{
+			kept = kept.slice(0, 317).replace(/\s+\S*$/, '') + '\u2026';
+		}
+		return kept;
+	}
+
+	function buildHelpHtml(option, section, rawDescription)
+	{
+		var summaryText = conciseOptionSummary(option, section, rawDescription);
+		var shortText = conciseHelpDescription(rawDescription || summaryText);
+		var htmldescr = shortText.replace(/NOTE: do not forget to uncomment the next line\.\n/, '');
+
+		// an extension's description (from its manifest) is text: everything
+		// but the <OptionName> references formatDescription links is escaped
+		htmldescr = htmldescr.replace(/&/g, '&amp;');
+		htmldescr = htmldescr.split(/(<[A-Z0-9.]*>)/i).map(function(part, i) {
+			return i % 2 ? part : part.replace(/</g, '&lt;').replace(/>/g, '&gt;');
+		}).join('');
+
+		// add extra new line after Examples not ended with dot
+		htmldescr = htmldescr.replace(/Example:.*/g, function (match) {
+			return match + (Util.endsWith(match, '.') ? '' : '\n');
+		});
+
+		htmldescr = formatDescription(htmldescr, option.about);
+		if (section && section.multi)
+		{
+			// replace strings like "TaskX.Command" and "Task1.Command"
+			htmldescr = htmldescr.replace(new RegExp(section.multiprefix + '[X|1]\\.', 'g'), '');
+		}
+
+		var keyAttr = option.descriptionKey ? ' data-i18n-key="' + Util.textToAttr(option.descriptionKey) + '"' : '';
+		var pre = '<pre class="help-desc"' + keyAttr + '>' + htmldescr + '</pre>';
+		var isExt = section && section.postparam;
+		var docUrl = optionDocUrl(option.docName || option.name);
+		var docLink = !isExt ?
+			('<div class="help-doc-link-row"><a class="config-help-doc-link" href="' + Util.textToAttr(docUrl) +
+			'" target="_blank" rel="noopener noreferrer">' +
+			'<span>' + Util.textToHtml(I18n.defaultValue('config_full_docs', 'Full documentation')) + '</span>' +
+			'<svg class="config-help-doc-icon" width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6.5 3.5H3.5v9h9v-3"/><path d="M9.5 2.5h4v4"/><path d="M8 8l5.5-5.5"/></svg></a></div>') : '';
+		var tooltipId = 'tip:' + option.formId;
+		var btnLabel = I18n.translate('btn_quick_help') + ': ' + (option.label || option.caption);
+		return '<div class="config-help-wrap">' +
+			'<button type="button" class="btn config-help-toggle" aria-expanded="' + (!compactMode) +
+			'" aria-controls="help:' + option.formId + '" aria-describedby="' + tooltipId +
+			'" aria-label="' + Util.textToAttr(btnLabel) +
+			'" onclick="Config.toggleHelp(this)"><i class="material-icon" aria-hidden="true">help</i></button>' +
+			'<span class="config-help-tooltip" role="tooltip" id="' + tooltipId + '">' +
+			Util.textToHtml(summaryText) + '</span></div>' +
+			'<div class="help-block" id="help:' + option.formId + '">' + pre + docLink + '</div>';
+	}
+
 	/**
 	 * Translates and reformats extension option descriptions after language change.
 	 * The safe two-step approach: set as text (escapes all HTML), then
@@ -981,7 +1088,8 @@ var Config = (new function($)
 				return;
 			}
 
-			$pre.text(text);
+			var shortText = conciseHelpDescription(text);
+			$pre.text(shortText);
 
 			// Step 2: get the safely-escaped text back
 			var safeText = $pre.text();
@@ -990,7 +1098,10 @@ var Config = (new function($)
 			safeText = formatDescription(safeText, false);
 
 			$pre.html(safeText);
-			$pre.closest('.control-group').find('.config-option-summary').text(text.split('\n')[0].trim());
+			var $row = $pre.closest('.control-group');
+			var summary = text.split('\n')[0].trim();
+			$row.find('.config-option-summary').text(summary);
+			$row.find('.config-help-tooltip').text(conciseOptionSummary(null, null, text));
 		});
 	}
 
@@ -1293,48 +1404,13 @@ var Config = (new function($)
 		var plain = plainHelp(option);
 		if (plain && !section.postparam)
 		{
-			description = plain + '\n\n' + (description || '');
+			description = plain + (description ? '\n\n' + description : '');
 		}
 
-		if (description) 
+		if (description || (!section.postparam && !option.nocontent && !option.commandopts))
 		{
-			var htmldescr = description;
-			htmldescr = htmldescr.replace(/NOTE: do not forget to uncomment the next line.\n/, '');
-
-			// an extension's description (from its manifest) is text: everything
-			// but the <OptionName> references formatDescription links is escaped
-			htmldescr = htmldescr.replace(/&/g, '&amp;');
-			htmldescr = htmldescr.split(/(<[A-Z0-9.]*>)/i).map(function(part, i) {
-				return i % 2 ? part : part.replace(/</g, '&lt;').replace(/>/g, '&gt;');
-			}).join('');
-
-			// add extra new line after Examples not ended with dot
-			htmldescr = htmldescr.replace(/Example:.*/g, function (match) {
-				return match + (Util.endsWith(match, '.') ? '' : '\n');
-			});
-
-			htmldescr = formatDescription(htmldescr, option.about);
-
-			if (option.descriptionKey)
-			{
-				htmldescr = '<pre class="help-desc" data-i18n-key="' + Util.textToAttr(option.descriptionKey) + '">' + htmldescr + '</pre>';
-			}
-			else
-			{
-				htmldescr = '<pre class="help-desc">' + htmldescr + '</pre>';
-			}
-
-			if (section.multi)
-			{
-				// replace strings like "TaskX.Command" and "Task1.Command"
-				htmldescr = htmldescr.replace(new RegExp(section.multiprefix + '[X|1]\.', 'g'), '');
-			}
-
 			html = html.replace('class="control-group ', 'class="control-group config-has-help ');
-			html += '<button type="button" class="btn config-help-toggle" aria-expanded="' + (!compactMode) +
-				'" aria-controls="help:' + option.formId + '" aria-label="' + Util.textToAttr(I18n.translate('btn_quick_help') + ': ' + option.caption) +
-				'" onclick="Config.toggleHelp(this)"><i class="material-icon" aria-hidden="true">help</i></button>' +
-				'<div class="help-block" id="help:' + option.formId + '">' + htmldescr + '</div>';
+			html += buildHelpHtml(option, section, description || option.caption);
 		}
 
 		if (option.check)
@@ -1528,6 +1604,10 @@ var Config = (new function($)
 		refreshListRows();
 		if (typeof TlsCipherDialog !== 'undefined') TlsCipherDialog.refreshAvailability();
 		$ConfigNav.toggleClass('long-list', $ConfigNav.children().length > 20);
+		if (typeof Status !== 'undefined' && Status.status)
+		{
+			updateRestartBanner(Status.status);
+		}
 
 		Config.showSection('Config-Info', false);
 
@@ -1594,7 +1674,6 @@ var Config = (new function($)
 
 		// switch to tab and scroll the option into view
 		Config.showSection(pageIdOf(option), false);
-		$('#' + optFormId).closest('details.config-card__more').prop('open', true);
 		if (listSectionPrefix(option.sectionId))
 		{
 			setListEditor(option.sectionId, option.multiid, true);
@@ -1762,16 +1841,7 @@ var Config = (new function($)
 		move(card.options, rows);
 		if (card.advanced && card.advanced.length)
 		{
-			var more = $('<details class="config-card__more"></details>');
-			var summary = $('<summary class="config-card__more-toggle"></summary>').appendTo(more);
-			var body = $('<div class="config-card__rows"></div>').appendTo(more);
-			var count = move(card.advanced, body);
-			if (count)
-			{
-				summary.text((card.moreLabel ? I18n.defaultValue('config_card_' + sectionId.toLowerCase() + '_' + card.key + '_more', card.moreLabel) :
-					I18n.defaultValue('config_card_more', 'Advanced')) + ' (' + count + ')');
-				$card.append(more);
-			}
+			move(card.advanced, rows);
 		}
 		return $card;
 	}
@@ -1859,19 +1929,6 @@ var Config = (new function($)
 			});
 		}
 		setBadge(DUPE_SECTION.id, moved);
-		openFoldsThatMatter();
-	}
-
-	// a fold opens when something inside it is changed, invalid or has a health notice
-	function openFoldsThatMatter()
-	{
-		$('details.config-card__more', $ConfigData).each(function()
-		{
-			if ($(this).find('.is-changed, .option-alert, .control-group.error').length)
-			{
-				this.open = true;
-			}
-		});
 	}
 
 	function pageIdOf(option)
@@ -2221,10 +2278,6 @@ var Config = (new function($)
 			$(this).toggleClass('mode-hidden', !inMode(mode) || settingsMode === 'expert').attr('data-mode', mode);
 		});
 		$('.config-card', $ConfigData).each(function()
-		{
-			$(this).toggleClass('mode-empty', $(this).find('.control-group').not('.mode-hidden').length === 0);
-		});
-		$('details.config-card__more', $ConfigData).each(function()
 		{
 			$(this).toggleClass('mode-empty', $(this).find('.control-group').not('.mode-hidden').length === 0);
 		});
@@ -2853,9 +2906,15 @@ var Config = (new function($)
 			return;
 		}
 		var t = function(key, text) { return I18n.defaultValue(key, text); };
-		var row = $('<div class="control-group config-option-tile config-virtual in-card" data-virtual-mode="advanced">' +
+		var helpHtml = buildHelpHtml(
+			{ formId: 'ConfigRenaming', name: 'Renaming', docName: 'Renaming', caption: 'Renaming', label: t('config_renaming', 'Renaming') },
+			null,
+			t('config_renaming_docs', 'When to restore the original file names from par2 and RAR files.\n\nSets DirectRename, ParRename, and RarRename together in Simple and Advanced modes. Switch to Expert mode to configure each option individually.')
+		);
+		var row = $('<div class="control-group config-option-tile config-virtual config-has-help in-card' +
+			(!compactMode ? ' help-expanded' : '') + '" data-virtual-mode="advanced">' +
 			'<label class="control-label"><span class="option-name"><span class="config-label"></span></span></label>' +
-			'<div class="controls"><select id="ConfigRenaming" class="config-select"></select></div>' +
+			'<div class="controls"><select id="ConfigRenaming" class="config-select"></select>' + helpHtml + '</div>' +
 			'<p class="config-option-summary"></p></div>').addClass(anchor.attr('class').match(/\bCHECK_AND_REPAIR\b/) ? 'CHECK_AND_REPAIR' : '');
 		row.find('.config-label').text(t('config_renaming', 'Renaming'));
 		row.find('.config-option-summary').text(t('config_renaming_text', 'When to restore the original file names from par2 and RAR files.'));
@@ -3390,7 +3449,6 @@ var Config = (new function($)
 				{
 					Config.showSection(pageIdOf(anchor), false);
 				}
-				$(target).closest('details.config-card__more').prop('open', true);
 				target.scrollIntoView({ block: 'center' });
 			}
 			$('#' + neededId).focus();
@@ -3885,7 +3943,7 @@ var Config = (new function($)
 		{
 			ConfirmDialog.showModal('DiscardChangesConfirmDialog', discardOptionChanges);
 		});
-		$('#ConfigSaveBar_Save', $SaveBar).text(I18n.defaultValue('btn_save_and_reload', 'Save and reload')).on('click', function() { Config.saveChanges(); });
+		$('#ConfigSaveBar_Save', $SaveBar).text(I18n.defaultValue('btn_save_changes', 'Save changes')).on('click', function() { Config.saveChanges(); });
 		$('.config__main', $ConfigContent).append($SaveBar);
 		// Listen on the document, not only on #ConfigData: option editors in dialogs (RSS
 		// filter, script lists, list deletes) change controls from outside the page.
@@ -4865,7 +4923,7 @@ var Config = (new function($)
 		}
 		if (restored)
 		{
-			setServerStatus(serverText('restored_first', 'Settings were restored from a backup: use Save and reload first.'), 'error');
+			setServerStatus(serverText('restored_first', 'Settings were restored from a backup: use Save changes first.'), 'error');
 			return;
 		}
 		setServerSaving(true);
@@ -5077,51 +5135,44 @@ var Config = (new function($)
 		setTimeout(function() { optimizeSavedServer(cipherWaitServer, cipherWaitForced); }, 2000);
 	}
 
-	// RustyGet reads servers when it starts, so a saved server is put to use with a reload.
+	// RustyGet applies server edits live when rustyget.conf is saved, so fetch updated status & config directly.
 	function applySavedServers(note)
 	{
 		var prefix = note ? note + ' ' : '';
-		setServerStatus(prefix + serverText('applying', 'Saved. Putting it to use…'), 'busy');
-		var before = Status.status && Status.status.UpTimeSec;
-		var started = new Date();
-		Refresher.pause();
-		var done = function(text, kind)
+		setServerStatus(prefix + serverText('applying', 'Saved. Putting it to use\u2026'), 'busy');
+		var done = function(text, kind, isRestartReq)
 		{
 			setServerSaving(false);
 			$('.config-server-save, .config-cipher__optimize', $ConfigData).prop('disabled', false);
-			Refresher.resume(true);
+			if (typeof Refresher !== 'undefined' && Refresher.update)
+			{
+				Refresher.update();
+			}
 			setServerStatus(prefix + text, kind);
+			if (kind === 'ok')
+			{
+				showHotToast(isRestartReq);
+			}
 		};
-		var check = function()
+		RPC.call('status', [], function(status)
 		{
-			RPC.call('status', [], function(status)
+			if (typeof Status !== 'undefined' && status)
 			{
-				if (before === undefined || status.UpTimeSec < before)
-				{
-					Status.status = status;
-					Options.refreshRuntime(function() { done(serverText('saved', 'Saved and in use.'), 'ok'); });
-				}
-				else if (new Date() - started > 60000)
-				{
-					done(serverText('saved_reload', 'Saved. Reload RustyGet to use it.'), 'ok');
-				}
-				else
-				{
-					setTimeout(check, 500);
-				}
-			}, function()
+				Status.status = status;
+				updateRestartBanner(status);
+			}
+			var isRestartReq = !!(status && status.RestartRequired && status.RestartRequired.length);
+			Options.refreshRuntime(function()
 			{
-				if (new Date() - started > 60000)
-				{
-					done(serverText('reload_unknown', 'Saved, but RustyGet did not answer after the reload. Check that it is running.'), 'error');
-				}
-				else
-				{
-					setTimeout(check, 500);
-				}
+				done(I18n.defaultValue('config_server_saved_applied', 'Saved and applied.'), 'ok', isRestartReq);
 			});
-		};
-		RPC.call('reload', [], function() { setTimeout(check, 500); }, function() { setTimeout(check, 500); });
+		}, function()
+		{
+			Options.refreshRuntime(function()
+			{
+				done(I18n.defaultValue('config_server_saved_applied', 'Saved and applied.'), 'ok', false);
+			});
+		});
 	}
 
 	// The cipher is a menu of the suites RustyGet can use, with "Optimize" beside it.
@@ -6150,12 +6201,12 @@ var Config = (new function($)
 
 		showSaveBanner();
 
-		Util.show('#ConfigSaved_Reload, #ConfigReload', serverSaveRequest.length > 0);
-
 		if (webSaveRequest.length > 0)
 		{
 			saveWebSettings(webSaveRequest);
 		}
+
+		pendingSaveRequest = { server: serverSaveRequest, web: webSaveRequest };
 
 		if (serverSaveRequest.length > 0)
 		{
@@ -6191,9 +6242,125 @@ var Config = (new function($)
 		}
 		else
 		{
-			// only web-settings were changed, refresh page
-			document.location.reload(true);
+			// only web-settings were changed: apply live without reloading the page
+			removeSaveBanner();
+			markPageSaved([], webSaveRequest);
+			if (typeof Status !== 'undefined' && Status.redraw)
+			{
+				Status.redraw();
+			}
+			var hasPendingRestart = !!(typeof Status !== 'undefined' && Status.status &&
+				Status.status.RestartRequired && Status.status.RestartRequired.length);
+			showHotToast(hasPendingRestart);
 		}
+	}
+
+	var pendingSaveRequest = { server: [], web: [] };
+	var hotToastFadeTimer = null;
+	var hotToastHideTimer = null;
+
+	function updateRestartBanner(st)
+	{
+		var $banner = $('#ConfigRestartBanner');
+		if (!$banner.length)
+		{
+			return;
+		}
+		var list = (st && $.isArray(st.RestartRequired)) ? st.RestartRequired : [];
+		if (!list.length)
+		{
+			$banner.prop('hidden', true);
+			$('#ConfigRestartBanner_List').text('');
+			return;
+		}
+		$('#ConfigRestartBanner_List').text(list.join(', '));
+		$banner.prop('hidden', false);
+	}
+
+	function showHotToast(isRestartRequired)
+	{
+		var $toast = $('#ConfigHotToast');
+		if (!$toast.length)
+		{
+			return;
+		}
+		if (hotToastFadeTimer) clearTimeout(hotToastFadeTimer);
+		if (hotToastHideTimer) clearTimeout(hotToastHideTimer);
+		var msg = isRestartRequired ?
+			I18n.defaultValue('config_saved_restart_required', 'Saved \u2014 restart required') :
+			I18n.defaultValue('config_saved_applied', 'Saved and applied');
+		$toast.text(msg)
+			.toggleClass('is-warn', !!isRestartRequired)
+			.removeClass('is-fading is-visible')
+			.prop('hidden', false);
+		// force layout so opacity transitions from visible -> fading cleanly
+		void ($toast[0] && $toast[0].offsetWidth);
+		$toast.addClass('is-visible');
+		hotToastFadeTimer = setTimeout(function()
+		{
+			$toast.removeClass('is-visible').addClass('is-fading');
+			hotToastHideTimer = setTimeout(function()
+			{
+				$toast.removeClass('is-fading is-visible').prop('hidden', true);
+			}, 950);
+		}, 2200);
+	}
+
+	function markPageSaved(serverRequest, webRequest)
+	{
+		if (!config)
+		{
+			return;
+		}
+		var savedServer = {};
+		var savedWeb = {};
+		(serverRequest || []).forEach(function(item) { savedServer[item.Name.toLowerCase()] = item.Value; });
+		(webRequest || []).forEach(function(item) { savedWeb[item.Name.toLowerCase()] = item.Value; });
+
+		for (var k = 0; k < config.length; k++)
+		{
+			var sent = (k === 0) ? savedWeb : savedServer;
+			if (!sent || $.isEmptyObject(sent))
+			{
+				continue;
+			}
+			var sections = config[k].sections;
+			for (var i = 0; i < sections.length; i++)
+			{
+				var section = sections[i];
+				if (section.postparam)
+				{
+					continue;
+				}
+				section.modified = false;
+				for (var j = 0; j < section.options.length; j++)
+				{
+					var option = section.options[j];
+					if (option.template || option.type === 'info' || option.commandopts)
+					{
+						continue;
+					}
+					var key = option.name.toLowerCase();
+					if (sent.hasOwnProperty(key))
+					{
+						option.value = sent[key];
+					}
+				}
+			}
+		}
+
+		if (serverRequest && serverRequest.length)
+		{
+			config.values = serverRequest.map(function(item)
+			{
+				return { Name: item.Name, Value: item.Value };
+			});
+		}
+
+		restored = false;
+		configSaved = false;
+		refreshChangeState();
+		refreshListRows();
 	}
 
 	function sendSave(serverSaveRequest)
@@ -6248,15 +6415,37 @@ var Config = (new function($)
 		removeSaveBanner();
 		if (result)
 		{
-			$ConfigContent.fadeOut(function() { $('#ConfigSaved').fadeIn(); });
-			// The values are saved now: stop forcing a full save on every leave-tab check.
-			restored = false;
+			var savedReq = pendingSaveRequest;
+			pendingSaveRequest = { server: [], web: [] };
+			markPageSaved(savedReq.server, savedReq.web);
+			RPC.call('status', [], function(status)
+			{
+				if (typeof Status !== 'undefined' && status)
+				{
+					Status.status = status;
+					updateRestartBanner(status);
+				}
+				var isRestartReq = !!(status && status.RestartRequired && status.RestartRequired.length);
+				Options.refreshRuntime(function()
+				{
+					showHotToast(isRestartReq);
+				});
+			}, function()
+			{
+				Options.refreshRuntime(function()
+				{
+					showHotToast(false);
+				});
+			});
+			if (typeof Refresher !== 'undefined' && Refresher.update)
+			{
+				Refresher.update();
+			}
 		}
 		else
 		{
 			PopupNotification.show('#Notif_Config_Failed');
 		}
-		configSaved = true;
 	}
 
 	function saveWebSettings(values)
@@ -6394,7 +6583,6 @@ var Config = (new function($)
 								var opt = $('#' + option.formId).closest('.control-group');
 								showOptionRows(opt);
 								opt.closest('.config-card').show();
-								opt.closest('details.config-card__more').prop('open', true);
 							}
 						}
 					}

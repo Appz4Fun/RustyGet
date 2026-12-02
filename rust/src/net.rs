@@ -4008,15 +4008,131 @@ impl NzbgetRsServerPool {
 /// Creates a server pool and makes it the active one.
 pub(crate) fn install_server_pool() -> Arc<NzbgetRsServerPool> {
     let arc = NzbgetRsServerPool::new_shared(crate::ffi::tls_host());
+    install_existing_server_pool(&arc);
+    arc
+}
+
+/// Makes a pre-built `pool` the active server pool, invalidating stale missing-article caches
+/// and registering it with the logger's debug list.
+pub(crate) fn install_existing_server_pool(pool: &Arc<NzbgetRsServerPool>) {
     // A new pool (start-up or a config reload) may hold servers that have
     // articles the old one lacked.
     crate::articlefetcher::forget_missing_everywhere();
     crate::articlefetcher::forget_bad_bodies();
     if let Ok(mut g) = ACTIVE_SERVER_POOL.write() {
-        *g = Some(Arc::downgrade(&arc));
+        *g = Some(Arc::downgrade(pool));
     }
     if let Some(lg) = crate::log::active_log() {
         lg.register_debuggable(4);
+    }
+}
+
+fn server_matches_staged(srv: &RsNewsServer, st: &crate::options::StagedNewsServer, compare_active: bool) -> bool {
+    let default_name;
+    let expected_name: &[u8] = if st.name.is_empty() || st.name[0] == 0 {
+        default_name = format!("Server{}", st.id);
+        default_name.as_bytes()
+    } else {
+        &st.name
+    };
+    srv.id == st.id
+        && (!compare_active || srv.active.load(Ordering::SeqCst) == st.active)
+        && srv.name.to_bytes() == expected_name
+        && srv.host.to_bytes() == st.host.as_slice()
+        && srv.port == st.port
+        && srv.ip_version == st.ip_version
+        && srv.user.to_bytes() == st.user.as_slice()
+        && srv.password.to_bytes() == st.pass.as_slice()
+        && srv.join_group == st.join_group
+        && srv.tls == st.tls
+        && srv.cipher.to_bytes() == st.cipher.as_slice()
+        && srv.max_connections == st.max_connections
+        && srv.retention == st.retention
+        && srv.level == st.level
+        && srv.configured_group == st.group
+        && srv.optional == st.optional
+        && srv.cert_verif_level == st.cert_verif_level
+}
+
+/// True when `current` and `staged` have identical server definitions (including `Active`).
+pub(crate) fn server_configs_identical(
+    current: &[Arc<RsNewsServer>],
+    staged: &[crate::options::StagedNewsServer],
+) -> bool {
+    current.len() == staged.len()
+        && current
+            .iter()
+            .zip(staged.iter())
+            .all(|(s, st)| server_matches_staged(s, st, true))
+}
+
+/// True when only `Active` flags (or nothing) changed between `current` and `staged`.
+pub(crate) fn server_configs_match_except_active(
+    current: &[Arc<RsNewsServer>],
+    staged: &[crate::options::StagedNewsServer],
+) -> bool {
+    current.len() == staged.len()
+        && current
+            .iter()
+            .zip(staged.iter())
+            .all(|(s, st)| server_matches_staged(s, st, false))
+}
+
+/// Updates `Active` flags on `pool` in place from `staged` and notifies `pool.changed()`.
+pub(crate) fn update_active_flags_from_staged(
+    pool: &NzbgetRsServerPool,
+    staged: &[crate::options::StagedNewsServer],
+) {
+    let srvs = pool.servers_snapshot();
+    for (s, st) in srvs.iter().zip(staged.iter()) {
+        s.active.store(st.active, Ordering::SeqCst);
+    }
+    pool.changed();
+}
+
+/// Builds a fresh `NzbgetRsServerPool` from `staged`, preserving `state_id`s from `prev`
+/// for matching server identities (`id`, `port`, `name`, `host`, `user`).
+pub(crate) fn build_server_pool_from_staged(
+    staged: &[crate::options::StagedNewsServer],
+    prev: Option<&NzbgetRsServerPool>,
+    timeout: i32,
+    retry_interval: i32,
+) -> Arc<NzbgetRsServerPool> {
+    let arc = NzbgetRsServerPool::new_shared(crate::ffi::tls_host());
+    arc.set_timeout(timeout);
+    arc.set_retry_interval(retry_interval);
+    let prev_srvs = prev.map_or_else(Vec::new, NzbgetRsServerPool::servers_snapshot);
+    for st in staged {
+        let srv = Arc::new(RsNewsServer::new(
+            st.id,
+            st.active,
+            &st.name,
+            &st.host,
+            st.port,
+            st.ip_version,
+            &st.user,
+            &st.pass,
+            st.join_group,
+            st.tls,
+            &st.cipher,
+            st.max_connections,
+            st.retention,
+            st.level,
+            st.group,
+            st.optional,
+            st.cert_verif_level,
+        ));
+        if let Some(old) = prev_srvs.iter().find(|o| {
+            o.id == srv.id
+                && o.port == srv.port
+                && o.name == srv.name
+                && o.host == srv.host
+                && o.user == srv.user
+        }) {
+            srv.state_id
+                .store(old.state_id.load(Ordering::SeqCst), Ordering::SeqCst);
+        }
+        arc.add_server(srv);
     }
     arc
 }
@@ -5480,5 +5596,59 @@ mod tests {
             );
             nzbget_rs_conn_free(raw_conn);
         }
+    }
+
+    #[test]
+    fn staged_server_pool_matching_active_toggle_and_state_id_preservation() {
+        let s1 = crate::options::StagedNewsServer {
+            id: 1,
+            active: true,
+            name: b"Primary".to_vec(),
+            host: b"news.example.com".to_vec(),
+            port: 563,
+            ip_version: 0,
+            user: b"alice".to_vec(),
+            pass: b"pw".to_vec(),
+            join_group: true,
+            tls: true,
+            cipher: b"TLS_AES_128_GCM_SHA256".to_vec(),
+            max_connections: 10,
+            retention: 0,
+            level: 0,
+            group: 0,
+            optional: false,
+            cert_verif_level: 2,
+        };
+        let pool = build_server_pool_from_staged(&[s1.clone()], None, 60, 10);
+        let srvs = pool.servers_snapshot();
+        assert_eq!(srvs.len(), 1);
+        let orig_state_id = srvs[0].state_id.load(Ordering::SeqCst);
+        srvs[0].state_id.store(orig_state_id + 42, Ordering::SeqCst);
+
+        assert!(server_configs_identical(&srvs, &[s1.clone()]));
+        assert!(server_configs_match_except_active(&srvs, &[s1.clone()]));
+
+        let mut s1_off = s1.clone();
+        s1_off.active = false;
+        assert!(!server_configs_identical(&srvs, &[s1_off.clone()]));
+        assert!(server_configs_match_except_active(&srvs, &[s1_off.clone()]));
+        update_active_flags_from_staged(&pool, &[s1_off.clone()]);
+        assert!(!srvs[0].active.load(Ordering::SeqCst));
+
+        let mut s1_edited = s1.clone();
+        s1_edited.max_connections = 20;
+        assert!(!server_configs_match_except_active(
+            &pool.servers_snapshot(),
+            &[s1_edited.clone()]
+        ));
+
+        let rebuilt = build_server_pool_from_staged(&[s1_edited], Some(&pool), 60, 10);
+        let rebuilt_srvs = rebuilt.servers_snapshot();
+        assert_eq!(rebuilt_srvs.len(), 1);
+        assert_eq!(
+            rebuilt_srvs[0].state_id.load(Ordering::SeqCst),
+            orig_state_id + 42
+        );
+        assert_eq!(rebuilt_srvs[0].max_connections, 20);
     }
 }

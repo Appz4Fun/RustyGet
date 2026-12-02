@@ -279,6 +279,30 @@ identity, preservation, rollback, and exact-artifact handoff requirements.
   unique owner/job output folders for already-approved work; do not add another
   folder-setup approval process or migrate/delete existing evidence implicitly.
 
+## Settings UI and option documentation links
+
+- **Nothing in Settings is collapsible except option documentation (`?`).**
+  Never add `<details>` elements or collapsible "Advanced" dropdowns inside
+  Settings sections or cards; switching between `Simple`, `Advanced`, and
+  `Expert` must reveal options directly in place.
+- **Every Settings option** (every core option in `rustyget.conf`, every WebUI
+  browser preference in `webui/index.js`, and every synthetic option/preset
+  control in `webui/config.js`) MUST provide:
+  1. a concise hover and keyboard-focus `?` tooltip summarizing what the
+     option does without crowding the row inline;
+  2. a compact collapsible `?` documentation drawer for any extra details; and
+  3. a direct GitHub Pages documentation link pointing to its exact option
+     anchor at `https://rustyget.xbmc4lyfe.com/options.html#<slug>`.
+- Update `site/build.py` and `site/check.py` whenever adding or renaming an
+  option, WebUI preference, or synthetic Settings control so `options.html`
+  renders every `<slug>` anchor and `site/check.py` verifies 100% coverage.
+- **Hot reload by default:** editing and saving settings via `saveconfig`
+  applies changes live without a full restart; only truly structural startup
+  options (`ControlIP`, `ControlPort`, `SecureControl`, `SecureCert`,
+  `SecureKey`, `QueueDir`, `TempDir`, `LockFile`, `DaemonUsername`,
+  `OutputMode`, `CrashTrace`, `CrashDump`) require a restart and are reported
+  in `status.RestartRequired`.
+
 <!-- oxide:start -->
 ## Design system (Oxide)
 

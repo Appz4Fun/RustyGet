@@ -627,9 +627,18 @@ fn write_status(
     let dl_rate_i32 = safe_i64_to_i32(s.download_rate);
     let avg_rate_i32 = safe_i64_to_i32(avg_dl_rate);
     let thread_count_u32 = s.thread_count as u32;
+    let config_generation = crate::options::config_generation();
+    let restart_req = crate::options::restart_required_options();
 
     out.reserve(4096);
     if json {
+        let mut restart_json = String::new();
+        for (i, name) in restart_req.iter().enumerate() {
+            if i > 0 {
+                restart_json.push_str(", ");
+            }
+            crate::sysmetrics::json_str(&mut restart_json, name);
+        }
         let _ = write!(
             out,
             "{{\n\
@@ -690,6 +699,8 @@ fn write_status(
             \"ResumeTime\" : {},\n\
             \"FeedActive\" : {},\n\
             \"QueueScriptCount\" : {},\n\
+            \"ConfigGeneration\" : {},\n\
+            \"RestartRequired\" : [{}],\n\
             \"NewsServers\" : [\n",
             rem_lo,
             rem_hi,
@@ -748,8 +759,16 @@ fn write_status(
             s.resume_time,
             feed_active_str,
             s.queued_scripts,
+            config_generation,
+            restart_json,
         );
     } else {
+        let mut restart_xml = String::new();
+        for name in &restart_req {
+            restart_xml.push_str("<value><string>");
+            restart_xml.push_str(&encode_str(false, name.as_bytes()));
+            restart_xml.push_str("</string></value>");
+        }
         let _ = write!(
             out,
             "<struct>\n\
@@ -810,6 +829,8 @@ fn write_status(
             <member><name>ResumeTime</name><value><i4>{}</i4></value></member>\n\
             <member><name>FeedActive</name><value><boolean>{}</boolean></value></member>\n\
             <member><name>QueueScriptCount</name><value><i4>{}</i4></value></member>\n\
+            <member><name>ConfigGeneration</name><value><i4>{}</i4></value></member>\n\
+            <member><name>RestartRequired</name><value><array><data>{}</data></array></value></member>\n\
             <member><name>NewsServers</name><value><array><data>\n",
             rem_lo,
             rem_hi,
@@ -868,6 +889,8 @@ fn write_status(
             s.resume_time,
             feed_active_str,
             s.queued_scripts,
+            config_generation,
+            restart_xml,
         );
     }
 
@@ -3894,6 +3917,15 @@ fn save_config_cursor(
     for warning in &save_warnings {
         // kind 1 = WARNING (log.rs MESSAGE_PREFIXES)
         crate::log::log_active_bytes(1, warning);
+    }
+    if crate::daemon::has_instance() {
+        if let Some(fname) = config_filename.filter(|f| !f.is_empty()) {
+            if crate::options::active_options().is_some_and(|o| {
+                o.str_bytes(crate::options::OptStr::ConfigFile) == fname
+            }) {
+                crate::daemon::hot_reload_config();
+            }
+        }
     }
     (cur_off, false, format_bool_bytes(is_json, true))
 }
@@ -7908,5 +7940,74 @@ mod remote_xmlrpc_tests {
         assert!(host_state.2);
         drop(g2);
         assert!(!host_state.2);
+    }
+
+    #[test]
+    fn write_status_emits_config_generation_and_restart_required() {
+        let _guard = crate::options::RELOAD_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::options::reset_reload_state();
+        crate::options::bump_config_generation();
+        crate::options::set_restart_required_options(vec![
+            "ControlPort".to_owned(),
+            "QueueDir".to_owned(),
+        ]);
+
+        let status = NzbgetRsRpcStatusInput {
+            remaining_size: 0,
+            forced_size: 0,
+            article_cache: 0,
+            memory_pressure: c"NORMAL",
+            effective_article_cache_mb: 0,
+            effective_par_buffer_mb: 0,
+            download_rate: 0,
+            download_limit: 0,
+            thread_count: 1,
+            post_job_count: 0,
+            url_count: 0,
+            up_time_sec: 5,
+            download_time_sec: 0,
+            all_bytes: 0,
+            month_bytes: 0,
+            day_bytes: 0,
+            download_paused: 0,
+            server_stand_by: 1,
+            post_paused: 0,
+            scan_paused: 0,
+            quota_reached: 0,
+            free_disk_space: 1024,
+            total_disk_space: 2048,
+            inter_dir_empty: 1,
+            free_inter_disk_space: 0,
+            total_inter_disk_space: 0,
+            server_time: 0,
+            resume_time: 0,
+            feed_active: 0,
+            queued_scripts: 0,
+        };
+
+        let mut json_out = Vec::new();
+        write_status(&mut json_out, true, &status, &[]);
+        let json_str = std::str::from_utf8(&json_out).unwrap();
+        assert!(json_str.contains("\"ConfigGeneration\" : 2"), "{json_str}");
+        assert!(
+            json_str.contains("\"RestartRequired\" : [\"ControlPort\", \"QueueDir\"]"),
+            "{json_str}"
+        );
+
+        let mut xml_out = Vec::new();
+        write_status(&mut xml_out, false, &status, &[]);
+        let xml_str = std::str::from_utf8(&xml_out).unwrap();
+        assert!(
+            xml_str.contains("<member><name>ConfigGeneration</name><value><i4>2</i4></value></member>"),
+            "{xml_str}"
+        );
+        assert!(
+            xml_str.contains("<member><name>RestartRequired</name><value><array><data><value><string>ControlPort</string></value><value><string>QueueDir</string></value></data></array></value></member>"),
+            "{xml_str}"
+        );
+
+        crate::options::reset_reload_state();
     }
 }

@@ -689,7 +689,11 @@ fn run(
         if server.outcome == "ready" {
             server.outcome = if saved { "saved" } else { "unchanged" };
             server.message = if saved {
-                "Saved; reload required."
+                if crate::daemon::has_instance() {
+                    "Saved and applied."
+                } else {
+                    "Saved; reload required."
+                }
             } else {
                 "Configuration was not changed."
             };

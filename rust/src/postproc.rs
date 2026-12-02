@@ -5240,6 +5240,15 @@ impl Drop for SlotBack<'_> {
     }
 }
 
+/// Clears live direct-unpack pacing when the extraction step returns.
+struct EndUnpackPacing(i32);
+
+impl Drop for EndUnpackPacing {
+    fn drop(&mut self) {
+        crate::liveorder::end_unpack_pacing(self.0);
+    }
+}
+
 impl NzbgetRsDirectUnpack {
     pub fn new(nzb_id: i32, thread_ptr: usize) -> Self {
         Self {
@@ -5356,6 +5365,7 @@ impl NzbgetRsDirectUnpack {
     /// extraction's own thread: waiting, it gives its unpack slot back; going on, it takes one
     /// again first (waiting for it while none is free), and only then counts as unpacking.
     fn session_wait(&self, host: &QueueSubsysHost, wait: bool) {
+        crate::liveorder::set_unpack_waiting(self.nzb_id, wait);
         if wait {
             self.set_waiting(true);
             self.yield_slot();
@@ -5364,6 +5374,41 @@ impl NzbgetRsDirectUnpack {
             let _ = self.take_slot(host);
             self.set_waiting(false);
         }
+    }
+
+    fn archive_downloaded_bytes(
+        &self,
+        host: &QueueSubsysHost,
+        dest_dir: &std::path::Path,
+        ranks: &crate::liveorder::Ranks,
+    ) -> u64 {
+        let (mut total, completed_names) = host.with_locked_queue(|dq_ptr| {
+            let Some(nzb) = self.find_nzb(host, dq_ptr) else {
+                return (0u64, Vec::new());
+            };
+            let mut sum = 0u64;
+            for i in 0..host.nzb_file_len(nzb.ptr) {
+                let f = host.file_snap(host.nzb_file_at(nzb.ptr, i));
+                if !f.deleted && ranks.of(cstr::until_nul(&f.filename)).is_some() {
+                    sum = sum.saturating_add(f.size.saturating_sub(f.remaining_size).max(0) as u64);
+                }
+            }
+            let mut done = Vec::new();
+            for i in 0..host.nzb_completed_files_len(nzb.ptr) {
+                let cf = host.nzb_completed_file_at(nzb.ptr, i);
+                let name = cstr::until_nul(&cf.filename);
+                if ranks.of(name).is_some() {
+                    done.push(name.to_vec());
+                }
+            }
+            (sum, done)
+        });
+        for name in completed_names {
+            if let Ok(meta) = std::fs::metadata(dest_dir.join(crate::fsops::path(&name))) {
+                total = total.saturating_add(meta.len());
+            }
+        }
+        total
     }
 
     /// Where this download's extraction stands in the queue for a slot.
@@ -6027,15 +6072,22 @@ impl NzbgetRsDirectUnpack {
         self.set_unpacking(true);
 
         let dir = crate::fsops::path(&local.dest_dir).to_path_buf();
+        let initial_downloaded = crate::liveorder::ranks(self.nzb_id)
+            .map_or(0, |ranks| self.archive_downloaded_bytes(host, &dir, &ranks));
+        let nzb_id = self.nzb_id;
+        crate::liveorder::begin_unpack_pacing(nzb_id, initial_downloaded);
+        let _end_pace = EndUnpackPacing(nzb_id);
         let password = String::from_utf8_lossy(&local.password).into_owned();
         let mut feed = DirectUnpackFeed {
             nzb_id: self.nzb_id,
             expected_volumes: set.volumes.len() as u64,
         };
+        let on_progress = |n: u64| crate::liveorder::note_unpacked(nzb_id, n);
         let req = crate::livefeed::Request {
             dir: &dir,
             set: &set,
             password: &password,
+            on_progress: Some(&on_progress),
         };
         let cell = std::cell::RefCell::new(&mut *local);
         let reads = crate::livewrite::read_counts();
@@ -6197,6 +6249,23 @@ impl NzbgetRsDirectUnpack {
                 &rar_volume_names(archive_name, local.expected_volumes),
             );
         }
+        let nzb_id = self.nzb_id;
+        let initial_downloaded = crate::liveorder::ranks(nzb_id).map_or(0, |ranks| {
+            self.archive_downloaded_bytes(host, crate::fsops::path(&local.dest_dir), &ranks)
+        });
+        crate::liveorder::begin_unpack_pacing(nzb_id, initial_downloaded);
+        let _end_pace = EndUnpackPacing(nzb_id);
+        let on_progress = |p: crate::progressive_unpack::Progress| match p {
+            crate::progressive_unpack::Progress::Written(n) => {
+                crate::liveorder::note_unpacked(nzb_id, n);
+            }
+            crate::progressive_unpack::Progress::Adopted(n) => {
+                crate::liveorder::note_adopted(nzb_id, n);
+            }
+            crate::progressive_unpack::Progress::Reset => {
+                crate::liveorder::reset_unpack_progress(nzb_id);
+            }
+        };
         let reads = crate::livewrite::read_counts();
         let res = crate::unpack::extract_archive_with_feed(
             crate::fsops::path(&full_archive_path),
@@ -6244,6 +6313,7 @@ impl NzbgetRsDirectUnpack {
                     self.session_wait(host, waiting);
                 }),
                 on_boundary: Some(&|| self.yield_if_wanted(host)),
+                on_progress: Some(&on_progress),
                 guard: Some(&guard),
             },
         );

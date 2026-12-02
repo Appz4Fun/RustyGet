@@ -4989,6 +4989,9 @@ impl NzbgetRsQueueCoordinator {
                 ) {
                     continue;
                 }
+                if crate::liveorder::is_unpack_pacing(nzb.id) {
+                    continue;
+                }
                 let Some(order) = cached_live_order(&mut orders, host, f.nzb_ptr, nzb.id) else {
                     continue;
                 };

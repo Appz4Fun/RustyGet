@@ -198,6 +198,7 @@ fn run_with(
         overwrite,
         on_wait: None,
         on_boundary: None,
+        on_progress: None,
     };
     let r = extract(
         &req,
@@ -636,6 +637,7 @@ fn run_pw(
         overwrite: Overwrite::Always,
         on_wait: None,
         on_boundary: None,
+        on_progress: None,
     };
     let r = extract(
         &req,
@@ -1311,6 +1313,7 @@ fn rename_mode_keeps_duplicate_members_and_existing_files() {
         overwrite: Overwrite::Rename,
         on_wait: None,
         on_boundary: None,
+        on_progress: None,
     };
     let r = extract(
         &req,
@@ -1462,6 +1465,7 @@ fn duplicate_names_keep_their_own_metadata() {
         overwrite: Overwrite::Rename,
         on_wait: None,
         on_boundary: None,
+        on_progress: None,
     };
     let r = extract(&req, Box::new(Growing), &mut |_, _| {}, &mut || false);
     expect_ok(r, &[]);
@@ -1503,6 +1507,7 @@ fn skip_mode_keeps_the_first_of_duplicate_names() {
         overwrite: Overwrite::Skip,
         on_wait: None,
         on_boundary: None,
+        on_progress: None,
     };
     let r = extract(&req, Box::new(Growing), &mut |_, _| {}, &mut || false);
     expect_ok(r, &[]);
@@ -1562,6 +1567,7 @@ fn repairing_a_duplicate_name_uses_its_own_bytes() {
         overwrite: Overwrite::Rename,
         on_wait: None,
         on_boundary: None,
+        on_progress: None,
     };
     let mut log = Vec::new();
     let r = extract(
@@ -1642,6 +1648,7 @@ fn repair_reads_the_right_copy_when_a_member_is_named_like_a_renamed_one() {
         overwrite: Overwrite::Rename,
         on_wait: None,
         on_boundary: None,
+        on_progress: None,
     };
     let mut log = Vec::new();
     let r = extract(
@@ -1693,6 +1700,7 @@ fn waiting_for_a_volume_is_reported() {
         overwrite: Overwrite::Always,
         on_wait: Some(&on_wait),
         on_boundary: None,
+        on_progress: None,
     };
     let r = extract(&req, Box::new(feed), &mut |_, _| {}, &mut || false);
     releaser.join().unwrap();
@@ -1746,6 +1754,7 @@ fn rename_mode_out_of_slots_behind_damage_reports_damage() {
         overwrite: Overwrite::Rename,
         on_wait: None,
         on_boundary: None,
+        on_progress: None,
     };
     let r = extract(&req, Box::new(feed), &mut |_, _| {}, &mut || false);
     match r {
@@ -1791,6 +1800,7 @@ fn rename_mode_names_follow_archive_order() {
         overwrite: Overwrite::Rename,
         on_wait: None,
         on_boundary: None,
+        on_progress: None,
     };
     let r = extract(&req, Box::new(Growing), &mut |_, _| {}, &mut || false);
     expect_ok(r, &[]);
@@ -2345,6 +2355,7 @@ fn patch_timing() {
         overwrite: Overwrite::Always,
         on_wait: None,
         on_boundary: None,
+        on_progress: None,
     };
     let r = extract(
         &req,
@@ -2459,6 +2470,7 @@ fn repaired_output_with_many_damaged_volumes_is_moved_not_copied() {
         overwrite: Overwrite::Always,
         on_wait: None,
         on_boundary: None,
+        on_progress: None,
     };
     let mut log = Vec::new();
     let mut copied: Outputs = Vec::new();
@@ -2517,6 +2529,7 @@ fn run_late(
         overwrite,
         on_wait: None,
         on_boundary: None,
+        on_progress: None,
     };
     let mut log = Vec::new();
     let mut copied: Outputs = Vec::new();
@@ -2706,6 +2719,7 @@ fn repaired_output_of_a_final_set_is_moved_not_copied() {
         overwrite: Overwrite::Always,
         on_wait: None,
         on_boundary: None,
+        on_progress: None,
     };
     let mut log = Vec::new();
     let mut copied: Outputs = Vec::new();
@@ -2824,6 +2838,7 @@ fn big_final_set_unpacks() {
         overwrite: Overwrite::Always,
         on_wait: None,
         on_boundary: None,
+        on_progress: None,
     };
     let mut log = Vec::new();
     let mut copied: Outputs = Vec::new();
@@ -3047,6 +3062,7 @@ fn run_downloading(
         overwrite: Overwrite::Always,
         on_wait: None,
         on_boundary: None,
+        on_progress: None,
     };
     let r = extract(
         &req,
@@ -3207,6 +3223,7 @@ fn holes_are_patched_inline_as_soon_as_their_volume_is_repaired() {
         overwrite: Overwrite::Always,
         on_wait: None,
         on_boundary: None,
+        on_progress: None,
     };
     let r = extract(
         &req,
@@ -3509,6 +3526,7 @@ fn big_member_timing() {
             overwrite,
             on_wait: None,
             on_boundary: None,
+        on_progress: None,
         };
         let mut log = Vec::new();
         let started = std::time::Instant::now();
@@ -3656,6 +3674,7 @@ fn a_cancel_right_after_a_member_starts_places_nothing() {
         overwrite: Overwrite::Always,
         on_wait: None,
         on_boundary: None,
+        on_progress: None,
     };
     let r = extract(
         &req,
@@ -3815,6 +3834,7 @@ fn stale_persistent_state_is_removed_when_the_path_is_not_taken() {
         overwrite: Overwrite::Always,
         on_wait: None,
         on_boundary: None,
+        on_progress: None,
     };
     // A crashed run's state for this set, then a post-download (final) unpack.
     persistent::plant_state_for_test(&req);
@@ -4950,6 +4970,7 @@ fn a_directory_entry_extracts_from_an_undeclared_complete_set() {
         overwrite: Overwrite::Skip,
         on_wait: None,
         on_boundary: None,
+        on_progress: None,
     };
     let mut log = Vec::new();
     let r = extract(
@@ -4991,6 +5012,7 @@ fn a_windows_directory_entry_lands_where_its_files_are_copied() {
         overwrite: Overwrite::Skip,
         on_wait: None,
         on_boundary: None,
+        on_progress: None,
     };
     let mut log = Vec::new();
     let r = extract(
@@ -5073,6 +5095,7 @@ fn a_restart_resumes_the_persistent_extraction_from_its_saved_state() {
         overwrite: Overwrite::Always,
         on_wait: None,
         on_boundary: None,
+        on_progress: None,
     };
     let feed = Downloading {
         damaged: Damaged {
@@ -5137,6 +5160,7 @@ fn a_resumed_member_refills_holes_the_earlier_run_reported() {
         overwrite: Overwrite::Always,
         on_wait: None,
         on_boundary: None,
+        on_progress: None,
     };
     let feed = Downloading {
         damaged: Damaged {
@@ -5207,6 +5231,7 @@ fn a_resumed_member_with_old_and_new_holes_refills_both() {
         overwrite: Overwrite::Always,
         on_wait: None,
         on_boundary: None,
+        on_progress: None,
     };
     let feed = Downloading {
         damaged: Damaged {
@@ -5313,6 +5338,7 @@ fn a_restart_waits_for_the_repair_of_a_volume_the_earlier_run_saw_damaged() {
         overwrite: Overwrite::Always,
         on_wait: None,
         on_boundary: None,
+        on_progress: None,
     };
     let feed = Downloading {
         damaged: Damaged {
@@ -5443,6 +5469,7 @@ fn a_damaged_volume_released_before_a_restart_is_not_saved_for_it() {
             overwrite: Overwrite::Always,
             on_wait: None,
             on_boundary: None,
+        on_progress: None,
         };
         let inner = Downloading {
             damaged: Damaged {
@@ -5527,6 +5554,7 @@ fn a_release_seen_while_the_next_volume_is_not_there_is_saved() {
         overwrite: Overwrite::Always,
         on_wait: None,
         on_boundary: None,
+        on_progress: None,
     };
     let feed = ReleasedThenNotYet {
         inner: Downloading {
@@ -5727,6 +5755,7 @@ fn the_copy_path_reads_borrowed_volumes_after_the_download_ends() {
             overwrite: Overwrite::Always,
             on_wait: None,
             on_boundary: None,
+        on_progress: None,
         };
         let mut log = Vec::new();
         let mut declared = false;
@@ -5973,6 +6002,7 @@ fn a_half_borrowed_dead_volume_is_extracted_past_and_patched_inline() {
         overwrite: Overwrite::Always,
         on_wait: None,
         on_boundary: None,
+        on_progress: None,
     };
     let r = extract(
         &req,
@@ -6013,6 +6043,7 @@ fn a_dead_volume_handed_over_before_any_byte_is_borrowed_is_extracted_past() {
         overwrite: Overwrite::Always,
         on_wait: None,
         on_boundary: None,
+        on_progress: None,
     };
     let r = extract(
         &req,
@@ -6056,6 +6087,7 @@ fn a_half_borrowed_rar4_dead_volume_is_extracted_past_and_patched_inline() {
         overwrite: Overwrite::Always,
         on_wait: None,
         on_boundary: None,
+        on_progress: None,
     };
     let r = extract(
         &req,
@@ -6584,6 +6616,7 @@ fn a_crash_before_a_grouped_hole_commits_reports_the_hole_again() {
         overwrite: Overwrite::Always,
         on_wait: None,
         on_boundary: None,
+        on_progress: None,
     };
     let mut log1 = Vec::new();
     let flag = taken.clone();
@@ -6729,6 +6762,7 @@ fn a_crash_before_a_grouped_refill_commits_refills_the_hole_again() {
         overwrite: Overwrite::Always,
         on_wait: None,
         on_boundary: None,
+        on_progress: None,
     };
     let mut log1 = Vec::new();
     let flag = taken.clone();
@@ -6944,6 +6978,7 @@ fn volumes_being_written_are_read_article_by_article_on_the_copy_path() {
         overwrite: Overwrite::Always,
         on_wait: None,
         on_boundary: None,
+        on_progress: None,
     };
     let r = extract_recording(
         &req,
@@ -7353,6 +7388,7 @@ fn corrupt_part_run_with(
         overwrite: Overwrite::Always,
         on_wait: None,
         on_boundary: None,
+        on_progress: None,
     };
     let r = extract(
         &req,
@@ -7692,6 +7728,7 @@ fn cancel_during_splice_preserves_state_and_returns_canceled() {
         overwrite: Overwrite::Always,
         on_wait: None,
         on_boundary: None,
+        on_progress: None,
     };
     let r = extract(
         &req,
@@ -7706,4 +7743,46 @@ fn cancel_during_splice_preserves_state_and_returns_canceled() {
         Err(Error::Unsupported(_)) => panic!("expected Canceled after cancel during splice, got Unsupported\n{log:#?}"),
     }
     assert!(t.out().join(persistent::STATE_DIR).exists());
+}
+
+#[test]
+fn a_final_windows_set_with_ascii_name_moves_in_place() {
+    RAR5_HOST.with(|h| h.set((0, 0x20)));
+    let data = pattern(600_000);
+    let vols = rar5_volumes("movie.mkv", &data, 100_000);
+    RAR5_HOST.with(|h| h.set((1, 0o644)));
+    let t = TestDir::new("latewin_ascii");
+    let first = write_set(&t.dl(), &vols);
+    let feed = LateFinal {
+        became: true,
+        volumes: vols.len() as u64,
+    };
+    let (_log, copied) = run_late(&first, &t.out(), Box::new(feed), Overwrite::Always);
+    assert_eq!(std::fs::read(t.out().join("movie.mkv")).unwrap(), data);
+    assert!(copied.is_empty(), "expected move in place, got copied={copied:?}");
+}
+
+#[test]
+fn persistent_declines_members_exceeding_crc_leaf_budget() {
+    let t = TestDir::new("leafbudget");
+    let first = t.dl().join("set.part01.rar");
+    let make_first = |unpacked_size: u64| {
+        let mut v = SIG.to_vec();
+        v.extend(main_block(true, None));
+        v.extend(file_block("movie.mkv", unpacked_size, b"head", 0, false, true));
+        v.extend(end_block(true));
+        std::fs::write(&first, &v).unwrap();
+    };
+    make_first(60 << 30);
+    assert_eq!(
+        persistent::first_volume_qualifies(&first, "", 100),
+        Ok(1),
+        "60 GiB member fits persistent 64 GiB leaf budget"
+    );
+    make_first(65 << 30);
+    let err = persistent::first_volume_qualifies(&first, "", 100).unwrap_err();
+    assert!(
+        err.contains("persistent leaf budget"),
+        "expected leaf budget decline, got {err}"
+    );
 }

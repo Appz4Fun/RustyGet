@@ -287,7 +287,7 @@ impl Plan {
                 p = zipfast::volume::next_volume(&p).ok_or("volume naming")?;
             }
         }
-        let members = first_volume_qualifies(req.first_volume, req.password)?;
+        let members = first_volume_qualifies(req.first_volume, req.password, expected)?;
         // The session holds about one descriptor per volume and six per member; a set that would
         // crowd the process's descriptors (and its sockets and article files) stays on the copy
         // path.
@@ -338,10 +338,17 @@ pub(super) fn forget_state(req: &Request<'_>) {
     }
 }
 
+/// Zipfast's hard cap on `PartialResource::CrcLeaves` (64 KiB leaves across a member + per-part).
+const MAX_PERSISTENT_CRC_LEAVES: u64 = 1_048_576;
+
 /// Members that start in the first volume must all be stored files of known size (RAR5 plain
 /// or AES, RAR4 plain), with names both path rules agree on. Later volumes are checked by
 /// zipfast when reached; a refusal there falls back.
-fn first_volume_qualifies(first: &Path, password: &str) -> Result<usize, String> {
+pub(super) fn first_volume_qualifies(
+    first: &Path,
+    password: &str,
+    expected_volumes: u64,
+) -> Result<usize, String> {
     use zipfast::rar5::reader::{Block, Volume};
     let pw = (!password.is_empty()).then_some(password);
     // A first volume still being written is read as far as it is written: its headers past
@@ -352,6 +359,7 @@ fn first_volume_qualifies(first: &Path, password: &str) -> Result<usize, String>
     let live = source.as_path() != first;
     let mut vol = opened.map_err(|e| format!("headers: {e}"))?;
     let mut members = 0;
+    let mut total_leaves: u64 = 0;
     for _ in 0..100_000 {
         match vol.next_block() {
             Ok(Some(Block::File(h))) => {
@@ -370,6 +378,14 @@ fn first_volume_qualifies(first: &Path, password: &str) -> Result<usize, String>
                 }
                 if h.name.contains(['\\', '<', '>', ':', '"', '|', '?', '*']) {
                     return Err("member name differs between path rules".into());
+                }
+                total_leaves = total_leaves
+                    .saturating_add(h.unpacked_size.div_ceil(65_536))
+                    .saturating_add(expected_volumes);
+                if total_leaves.saturating_add(1024) > MAX_PERSISTENT_CRC_LEAVES {
+                    return Err(format!(
+                        "member size exceeds persistent leaf budget ({total_leaves} leaves)"
+                    ));
                 }
                 members += 1;
             }
@@ -1522,6 +1538,9 @@ impl<'a> Run<'a> {
         // A persistent session keeps every volume it opened.
         opts.limits.volume_handles = opts.limits.volume_handles.max(volumes + 16).min(4096);
         opts.limits.protection_paths = opts.limits.protection_paths.max(volumes + 16);
+        // 64 KiB CRC leaves (~64 B each) across up to 64 GiB plus transaction snapshot copies
+        // and encoded page caches exceed zipfast's 128 MiB default at ~41 GiB.
+        opts.limits.metadata_bytes = opts.limits.metadata_bytes.max(512 << 20);
         // A RAR 1.5-4 dead volume handed over before its borrow finished carries part
         // checksum 0 (see `deadvolume::synthesize_frame`): skip that part's own check, the
         // member checksum still checks the file. Set on every session, a restart included.
@@ -1679,6 +1698,9 @@ impl<'a> Run<'a> {
                         }
                         self.adopted.push(member.clone());
                         writeback.adopt(produced);
+                        if let Some(cb) = self.req.on_progress {
+                            cb(Progress::Adopted(produced));
+                        }
                         self.handles.push((member, file, current_member.clone()));
                     }
                     Ok(Some(ProgressiveEvent::Hole(report))) => {
@@ -1721,6 +1743,9 @@ impl<'a> Run<'a> {
                         summary.bytes += valid_bytes;
                         self.written += valid_bytes;
                         writeback.advance(valid_bytes);
+                        if let Some(cb) = self.req.on_progress {
+                            cb(Progress::Written(valid_bytes));
+                        }
                     }
                     Ok(Some(ProgressiveEvent::MemberFinished {
                         outcome: zipfast::progressive::MemberOutcome::Refused { reason },

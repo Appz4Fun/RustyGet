@@ -3503,6 +3503,9 @@ struct PooledJob {
 #[cfg(unix)]
 struct DownloadPacer {
     dl: std::sync::Arc<NzbgetRsArticleDownloader>,
+    nzb_id: i32,
+    file_name: Vec<u8>,
+    skip_unpack_pace: bool,
 }
 
 #[cfg(unix)]
@@ -3513,7 +3516,17 @@ impl nntp_rs::Pacer for DownloadPacer {
         }
         // the speed limit as one bucket for all connections; while repair
         // fetches wait, the download takes a quarter of the line
-        let wait = crate::articlefetcher::paced_delay(bytes, crate::articlefetcher::PaceClass::Download);
+        let mut wait = crate::articlefetcher::paced_delay(bytes, crate::articlefetcher::PaceClass::Download);
+        let unpack_wait = if self.skip_unpack_pace {
+            std::time::Duration::ZERO
+        } else {
+            crate::liveorder::unpack_pace_delay(self.nzb_id, &self.file_name, bytes)
+        };
+        if !unpack_wait.is_zero() {
+            self.dl
+                .shift_running_since_ms(unpack_wait.as_millis() as u64);
+            wait = wait.max(unpack_wait);
+        }
         // running, and fresh until the wait ends (the hanging-download check
         // must not take a paced download for a stalled one)
         let until = now_sec() + i64::try_from(wait.as_secs()).unwrap_or(i64::MAX / 2) + 1;
@@ -3806,6 +3819,17 @@ impl NzbgetRsArticleDownloader {
         self.running_since_ms
             .store(crate::liveorder::now_ms().max(1), Ordering::SeqCst);
         self.status.store(AD_RUNNING, Ordering::SeqCst);
+    }
+
+    fn shift_running_since_ms(&self, delta_ms: u64) {
+        if delta_ms == 0 {
+            return;
+        }
+        let _ = self
+            .running_since_ms
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |cur| {
+                (cur != 0).then(|| cur.saturating_add(delta_ms))
+            });
     }
 
     fn set_status(&self, st: i32, touch_now: bool) {
@@ -4367,11 +4391,15 @@ impl NzbgetRsArticleDownloader {
             None => (false, true, false, Vec::new()),
         };
         drop(opts);
-        let (nzb_skip, file_name, art) = host.qh.with_locked_queue(|_| {
+        let (nzb_id, nzb_skip, file_name, art) = host.qh.with_locked_queue(|_| {
             let fsnap = host.qh.file_snap(host.file_ptr);
-            let nzb_skip =
-                fsnap.nzb_ptr.is_some() && host.qh.nzb_snap(fsnap.nzb_ptr, false).skip_disk_write;
-            (nzb_skip, fsnap.filename, host.qh.article_snap(host.article_ptr))
+            let (nzb_id, nzb_skip) = if fsnap.nzb_ptr.is_some() {
+                let nzb = host.qh.nzb_snap(fsnap.nzb_ptr, false);
+                (nzb.id, nzb.skip_disk_write)
+            } else {
+                (0, false)
+            };
+            (nzb_id, nzb_skip, fsnap.filename, host.qh.article_snap(host.article_ptr))
         });
         let skip_disk_write = nzb_skip || opt_skip_write;
         let message_id = art.message_id;
@@ -4522,6 +4550,9 @@ impl NzbgetRsArticleDownloader {
                 )),
                 pacer: Some(nntp_rs::Pace::new(DownloadPacer {
                     dl: std::sync::Arc::clone(self),
+                    nzb_id,
+                    file_name: file_name.clone(),
+                    skip_unpack_pace: job.force || job.extra_priority || only_server.is_some(),
                 })),
                 ..Default::default()
             };
@@ -4712,6 +4743,9 @@ impl NzbgetRsArticleDownloader {
                 );
             }
             let written = self.write_decoded_from(w, host, &d, raw_article, skip_disk_write);
+            if written && nzb_id > 0 {
+                crate::liveorder::note_downloaded(nzb_id, &file_name, d.data.len() as u64);
+            }
             let mut status = if written {
                 self.decode_check_from(w, host, &d, raw_article, crc_check)
             } else {

@@ -885,6 +885,8 @@ pub struct Request<'a> {
     pub dir: &'a Path,
     pub set: &'a LiveSet,
     pub password: &'a str,
+    /// Output byte progress reported as decoded bytes are written.
+    pub on_progress: Option<&'a dyn Fn(u64)>,
 }
 
 /// Where output goes, created once the set is known to be extracted live: the unpack folder
@@ -1177,7 +1179,7 @@ fn feed_members(
         let mut progressed = false;
         let mut failure: Option<String> = None;
         for m in members.iter_mut().filter(|m| !m.done) {
-            if let Err(why) = step(m, vols, &mut progressed) {
+            if let Err(why) = step(m, vols, &mut progressed, req.on_progress) {
                 failure = Some(why);
                 break;
             }
@@ -1224,7 +1226,12 @@ fn feed_members(
 
 /// Runs one member's decoder over what is on disk; publishes its output once it is complete and
 /// verified.
-fn step(m: &mut Member, vols: &mut Volumes<'_>, progressed: &mut bool) -> Result<(), String> {
+fn step(
+    m: &mut Member,
+    vols: &mut Volumes<'_>,
+    progressed: &mut bool,
+    on_progress: Option<&dyn Fn(u64)>,
+) -> Result<(), String> {
     let Some(decoder) = m.decoder.as_mut() else {
         return Ok(());
     };
@@ -1237,7 +1244,12 @@ fn step(m: &mut Member, vols: &mut Volumes<'_>, progressed: &mut bool) -> Result
         }
     };
     let written = decoder.stats().written;
-    *progressed |= written != before;
+    if written > before {
+        *progressed = true;
+        if let Some(cb) = on_progress {
+            cb(written - before);
+        }
+    }
     if written.saturating_sub(m.flushed) >= WRITEBACK_HINT_BYTES {
         crate::fsops::hint_writeback(&m.out.file, m.flushed, written - m.flushed);
         m.flushed = written;
@@ -1415,6 +1427,9 @@ fn join_live(
                 return fail(format!("cannot write {}: {e}", target.display()));
             }
             crate::fsops::hint_writeback(&out, offset, len);
+            if let Some(cb) = req.on_progress {
+                cb(len);
+            }
             placed[k] = true;
             progressed = true;
             total += len;

@@ -190,6 +190,7 @@ fn run(dir: &Path, set: &LiveSet, feed: &mut DiskFeed) -> (Outcome, Vec<String>)
         dir: &dir.join("dl"),
         set,
         password: "",
+        on_progress: None,
     };
     let boundaries = std::cell::Cell::new(0u32);
     let outcome = extract(
@@ -400,6 +401,7 @@ fn a_hole_in_a_stored_member_is_read_past_and_filled_after_its_repair() {
         dir: &dl,
         set: &set,
         password: "",
+        on_progress: None,
     };
     let outcome = extract(
         &req,
@@ -487,6 +489,7 @@ fn a_piece_released_during_a_pass_is_joined_not_failed() {
         dir: &dl,
         set: &set,
         password: "",
+        on_progress: None,
     };
     let mut lines = Vec::new();
     let outcome = extract(
@@ -709,6 +712,7 @@ fn volumes_being_written_are_fed_article_by_article() {
         dir: &dl,
         set: &set,
         password: "",
+        on_progress: None,
     };
     let outcome = extract(
         &req,
@@ -874,6 +878,7 @@ fn a_set_is_mapped_from_its_first_and_last_volume_while_they_are_written() {
             dir: &dl,
             set: &set,
             password: "",
+        on_progress: None,
         };
         let outcome = extract(
             &req,

@@ -849,6 +849,10 @@ impl FeedSink for OutFile {
     }
 }
 
+/// Asynchronous Linux writeback hint cadence while streaming output into `Member::out` so
+/// dirty page cache stays bounded and final `sync_all()` only flushes a small tail.
+const WRITEBACK_HINT_BYTES: u64 = 64 << 20;
+
 /// A member being fed.
 struct Member {
     name: String,
@@ -856,6 +860,7 @@ struct Member {
     decoder: Option<FeedDecoder>,
     size: u64,
     out: OutFile,
+    flushed: u64,
     tmp: PathBuf,
     target: PathBuf,
     mtime: Option<(i64, u32)>,
@@ -1155,6 +1160,7 @@ fn feed_members(
                 file,
                 written: Ranges::default(),
             },
+            flushed: 0,
             tmp,
             target,
             mtime: p.mtime,
@@ -1230,7 +1236,12 @@ fn step(m: &mut Member, vols: &mut Volumes<'_>, progressed: &mut bool) -> Result
             Err(e) => return Err(format!("Unrar: ERROR in {}: {e}", m.name)),
         }
     };
-    *progressed |= decoder.stats().written != before;
+    let written = decoder.stats().written;
+    *progressed |= written != before;
+    if written.saturating_sub(m.flushed) >= WRITEBACK_HINT_BYTES {
+        crate::fsops::hint_writeback(&m.out.file, m.flushed, written - m.flushed);
+        m.flushed = written;
+    }
     if !status.done {
         return Ok(());
     }
@@ -1399,9 +1410,11 @@ fn join_live(
                 continue;
             };
             let finished = vols.feed.download_finished();
-            if let Err(e) = copy_range(src, len, &out, k as u64 * size) {
+            let offset = k as u64 * size;
+            if let Err(e) = copy_range(src, len, &out, offset) {
                 return fail(format!("cannot write {}: {e}", target.display()));
             }
+            crate::fsops::hint_writeback(&out, offset, len);
             placed[k] = true;
             progressed = true;
             total += len;

@@ -26,6 +26,29 @@ pub(crate) fn path(p: &[u8]) -> &Path {
     Path::new(OsStr::from_bytes(&p[..nul]))
 }
 
+/// Hints the OS to start asynchronous writeback of `[offset, offset + len)` without waiting
+/// or issuing a storage flush barrier, keeping dirty page cache bounded during multi-GiB
+/// streaming writes so the final `sync_all()` only flushes a small tail. Best-effort no-op
+/// outside Linux.
+pub(crate) fn hint_writeback(file: &std::fs::File, offset: u64, len: u64) {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        if len == 0 {
+            return;
+        }
+        if let (Ok(off), Ok(n)) = (libc::off64_t::try_from(offset), libc::off64_t::try_from(len)) {
+            // SAFETY: `file` owns a live file descriptor for the duration of this call, and
+            // `SYNC_FILE_RANGE_WRITE` is a non-blocking writeback hint on valid ranges.
+            unsafe {
+                let _ = libc::sync_file_range(file.as_raw_fd(), off, n, libc::SYNC_FILE_RANGE_WRITE);
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (file, offset, len);
+}
+
 pub(crate) fn path_to_bytes(p: &Path) -> &[u8] {
     p.as_os_str().as_bytes()
 }
@@ -1762,6 +1785,12 @@ mod tests {
             );
             assert!(!exdev_src.exists());
             assert_eq!(std::fs::read(&exdev_dst).unwrap(), b"new-content");
+
+            let wb_path = sub.join("wb_hint.bin");
+            let wb_file = std::fs::File::create(&wb_path).unwrap();
+            std::io::Write::write_all(&mut &wb_file, b"writeback-payload").unwrap();
+            hint_writeback(&wb_file, 0, 0);
+            hint_writeback(&wb_file, 0, 17);
         }
 
         let _ = std::fs::remove_dir_all(&base_dir);

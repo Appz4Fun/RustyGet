@@ -3507,6 +3507,77 @@ pub(crate) fn streaming_session_follow_rename(
     Some(result)
 }
 
+/// Outcome of letting an active live PAR session follow an in-place `.par2` direct rename.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum FollowParRename {
+    /// No active session, or rename ran under the operation lock with `par_name` updated.
+    Done((bool, i32)),
+    /// Session is busy (`operation` lock held or repair pending): retry once idle.
+    Busy,
+    /// Session cannot follow (already cancelled, or turned-away recovery slices reference
+    /// paths on disk): caller must cancel live PAR before renaming.
+    CannotFollow,
+}
+
+/// Lets job `nzb_id`'s live PAR session follow an in-place rename of a `.par2` file from
+/// `old_name` to `new_name` at `new_path` without cancelling verification. Runs `rename` under
+/// the session's operation lock (recording the new path in `renamed` and updating `par_name`
+/// if it matched `old_name`) once no repair or session operation is active, unless turned-away
+/// recovery slices reference paths on disk.
+pub(crate) fn streaming_session_follow_par_rename(
+    nzb_id: i32,
+    queue_id: i32,
+    old_name: &[u8],
+    new_name: &[u8],
+    new_path: &Path,
+    wait: std::time::Duration,
+    rename: impl FnOnce() -> (bool, i32),
+) -> FollowParRename {
+    let Some(entry) = active_streaming_session(nzb_id) else {
+        return FollowParRename::Done(rename());
+    };
+    if entry.session.is_cancelled() {
+        return FollowParRename::CannotFollow;
+    }
+    if entry.writers.repair_pending() {
+        return FollowParRename::Busy;
+    }
+    let deadline = std::time::Instant::now() + wait;
+    let _operation = loop {
+        match entry.operation.try_lock() {
+            Ok(guard) => break guard,
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => break poisoned.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            Err(std::sync::TryLockError::WouldBlock) => return FollowParRename::Busy,
+        }
+    };
+    if entry.session.is_cancelled() {
+        return FollowParRename::CannotFollow;
+    }
+    if entry.writers.repair_pending() {
+        return FollowParRename::Busy;
+    }
+    if entry.session.turned_away_recovery_slices() > 0 {
+        return FollowParRename::CannotFollow;
+    }
+    let result = rename();
+    if result.0 {
+        {
+            let mut renamed = entry.renamed.lock().unwrap_or_else(|e| e.into_inner());
+            if renamed.len() < 65536 || renamed.contains_key(&queue_id) {
+                renamed.insert(queue_id, (new_name.to_vec(), new_path.to_path_buf()));
+            }
+        }
+        let mut par_name = entry.par_name.lock().unwrap_or_else(|e| e.into_inner());
+        if par_name.as_slice() == old_name {
+            *par_name = new_name.to_vec();
+        }
+    }
+    FollowParRename::Done(result)
+}
+
 /// Waits, at most `timeout` and without any queue lock, until the download's live PAR
 /// session could follow a rename: no session, or no session operation running and no
 /// repair admitted. Returns early with `false` when `stopped` is set.
@@ -4844,18 +4915,9 @@ pub(crate) fn streaming_session_process_completed_file_with_start(
                 start(file, Arc::clone(&item.writers))?;
                 return Ok(true);
             }
-            // A volume that failed outright may never have been written: fetch
-            // a replacement for the blocks it was expected to bring.
-            if !file.successful && !file.path.exists() {
-                if let Some(id) = file.queued_id {
-                    streaming_session_on_recovery_volume_lost(nzb_id, id);
-                }
-                return Ok(false);
-            }
-            // A recovery volume that lost articles still carries good blocks:
-            // every packet is checked by MD5 and the reader resyncs past holes,
-            // so only the damaged blocks are lost. Dropping the whole volume made
-            // the selector fetch the next, larger one for blocks already here.
+            // A failed or partial recovery volume is handled inside
+            // `streaming_session_on_recovery_volume_completed` under `entry.operation`, so it
+            // resolves any concurrent in-place `.par2` direct rename atomically.
             streaming_session_on_recovery_volume_completed(
                 nzb_id,
                 &file.path,
@@ -5967,6 +6029,7 @@ pub fn streaming_session_on_article_failed_permanently(
 
 /// A recovery volume that was in flight failed outright and left nothing on
 /// disk: stop counting its blocks as coming and fetch a replacement.
+#[cfg(test)]
 pub(crate) fn streaming_session_on_recovery_volume_lost(nzb_id: i32, queued_id: u64) {
     // Its kept bytes (if any) are of no use now: give their charge back.
     if let Ok(file_id) = i32::try_from(queued_id) {
@@ -5995,31 +6058,57 @@ pub(crate) fn streaming_session_on_recovery_volume_completed(
     queued_id: Option<u64>,
     successful: bool,
 ) -> Option<Result<usize, RepairError>> {
-    let entry = active_streaming_session(nzb_id)?;
-    let file_id = queued_id.and_then(|id| i32::try_from(id).ok());
-    let len = std::fs::metadata(path).ok().filter(|m| m.is_file()).map(|m| m.len());
-    let tee = match (file_id, len) {
-        (Some(id), Some(len)) if successful => entry.take_recovery_bytes(id, len).or_else(|| {
-            presession_volume(nzb_id, id, len).map(|bytes| RecoveryTee {
-                size: len,
-                charged: 0,
-                bytes,
-                written: std::collections::BTreeMap::new(),
-                covered: len,
-                void: false,
-            })
-        }),
-        (Some(id), _) => {
-            streaming_session_recovery_void(nzb_id, id);
-            let _ = presession_take_file(nzb_id, id);
-            entry.take_recovery_bytes(id, 0)
-        }
-        _ => None,
-    };
-    let Some(tee) = tee else {
-        return streaming_session_on_recovery_volume_arrived(nzb_id, path, queued_id);
-    };
+    let mut trigger_backfill = false;
     let result = with_live_session(nzb_id, |entry| {
+        let file_id = queued_id.and_then(|id| i32::try_from(id).ok());
+        let renamed_path = file_id.and_then(|id| {
+            entry
+                .renamed
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&id)
+                .map(|(_, p)| p.clone())
+        });
+        let path = renamed_path.as_deref().unwrap_or(path);
+        // A volume that failed outright may never have been written: fetch
+        // a replacement for the blocks it was expected to bring.
+        if !successful && !path.exists() {
+            if let Some(id) = file_id {
+                let _ = presession_take_file(nzb_id, id);
+                if let Some(old) = entry.take_recovery_bytes(id, 0) {
+                    entry.release_recovery_tee(old);
+                }
+            }
+            if let Some(id) = queued_id {
+                entry
+                    .queued_blocks
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&id);
+                entry.forget_held_volume(id);
+                entry.unpause(entry.session.on_recovery_volume_lost(id).as_ref());
+            }
+            return Ok(0);
+        }
+        let len = std::fs::metadata(path).ok().filter(|m| m.is_file()).map(|m| m.len());
+        let tee = match (file_id, len) {
+            (Some(id), Some(len)) if successful => entry.take_recovery_bytes(id, len).or_else(|| {
+                presession_volume(nzb_id, id, len).map(|bytes| RecoveryTee {
+                    size: len,
+                    charged: 0,
+                    bytes,
+                    written: std::collections::BTreeMap::new(),
+                    covered: len,
+                    void: false,
+                })
+            }),
+            (Some(id), _) => {
+                streaming_session_recovery_void(nzb_id, id);
+                let _ = presession_take_file(nzb_id, id);
+                entry.take_recovery_bytes(id, 0)
+            }
+            _ => None,
+        };
         entry.grow_for_damage();
         if let Some(id) = queued_id {
             entry
@@ -6029,15 +6118,24 @@ pub(crate) fn streaming_session_on_recovery_volume_completed(
                 .remove(&id);
             entry.forget_held_volume(id);
         }
-        let count = entry
-            .session
-            .on_recovery_volume_bytes(path, &tee.bytes, queued_id)?;
-        entry.metrics.recovery_volumes_from_ram.fetch_add(1, Ordering::Relaxed);
-        entry
-            .metrics
-            .recovery_bytes_from_ram
-            .fetch_add(tee.bytes.len() as u64, Ordering::Relaxed);
+        let count_res = if let Some(tee) = tee {
+            let res = entry.session.on_recovery_volume_bytes(path, &tee.bytes, queued_id);
+            if res.is_ok() {
+                entry.metrics.recovery_volumes_from_ram.fetch_add(1, Ordering::Relaxed);
+                entry
+                    .metrics
+                    .recovery_bytes_from_ram
+                    .fetch_add(tee.bytes.len() as u64, Ordering::Relaxed);
+            }
+            entry.release_recovery_tee(tee);
+            res
+        } else {
+            entry.session.on_recovery_volume_arrived(path, queued_id)
+        };
+        let count = count_res?;
         entry.grow_for_damage();
+        // The volume may have brought fewer usable blocks than it promised
+        // while in flight; fetch the rest now, not at the next damage.
         entry.unpause(entry.session.request_unpause().as_ref());
         if let Some(id) = queued_id {
             entry
@@ -6046,10 +6144,13 @@ pub(crate) fn streaming_session_on_recovery_volume_completed(
                 .unwrap_or_else(|e| e.into_inner())
                 .retain(|&x| x != id);
         }
+        trigger_backfill = true;
         Ok(count)
     });
-    entry.release_recovery_tee(tee);
-    result.inspect(|_| streaming_session_kick_backfill(nzb_id))
+    if trigger_backfill {
+        streaming_session_kick_backfill(nzb_id);
+    }
+    result
 }
 
 /// Registers a newly downloaded `.vol*.par2` recovery volume with the active [`StreamingParSession`].
@@ -6207,15 +6308,21 @@ pub(crate) fn streaming_session_poll(nzb_id: i32, force: bool) -> Option<LiveSta
     if entry.session.is_cancelled() || (!force && !live_poll_due(nzb_id)) {
         return None;
     }
-    let mut status = entry.session.status();
-    if status.needed_recovery_blocks > 0 {
-        entry.release_held_volumes(&status);
-        let action = entry.session.request_unpause();
-        entry.unpause(action.as_ref());
-        status = entry.session.status();
-    } else {
-        *entry.shortfall_since.lock().unwrap_or_else(|e| e.into_inner()) = None;
-    }
+    // Hold `entry.operation` across `unpause` / `set_max_syndrome_slots` so re-absorbing
+    // turned-away recovery slices cannot race with `streaming_session_follow_par_rename`.
+    let status = {
+        let _operation = entry.operation.lock().unwrap_or_else(|e| e.into_inner());
+        let mut status = entry.session.status();
+        if status.needed_recovery_blocks > 0 {
+            entry.release_held_volumes(&status);
+            let action = entry.session.request_unpause();
+            entry.unpause(action.as_ref());
+            status = entry.session.status();
+        } else {
+            *entry.shortfall_since.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
+        status
+    };
     LIVE_POLLS
         .lock()
         .unwrap_or_else(|e| e.into_inner())

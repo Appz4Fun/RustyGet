@@ -5549,12 +5549,15 @@ impl NzbgetRsQueueCoordinator {
     }
 
     fn reconcile_live_par_startup(&self, host: &crate::queuesubsys_host::QueueSubsysHost, id: i32) {
-        let Some(par_name) = crate::parchecker::streaming_session_par_filename(id) else {
+        if crate::parchecker::streaming_session_par_filename(id).is_none() {
             return;
-        };
+        }
         let mut live = false;
         host.with_locked_queue(|dq| {
             let ptr = host.queue_find_by_id(dq, id);
+            let Some(par_name) = crate::parchecker::streaming_session_par_filename(id) else {
+                return;
+            };
             if ptr.is_none() || !live_par_for(&host.opts(), id) {
                 return;
             }
@@ -5698,6 +5701,8 @@ impl NzbgetRsQueueCoordinator {
                     done = true;
                     return;
                 }
+                let par_name =
+                    crate::parchecker::streaming_session_par_filename(id).unwrap_or_default();
                 let file = host.nzb_completed_file_at(ptr, index);
                 index += 1;
                 if file.par_file

@@ -418,7 +418,7 @@ pub(crate) fn hot_reload_config() -> bool {
         lg.reconfigure_active();
     }
     if let Some(sc) = crate::scanner::active_scanner() {
-        sc.init_options_active();
+        sc.reconfigure_active();
     }
     crate::ffi::reload_script_templates();
     if crate::articledl::memory_monitor_active() {

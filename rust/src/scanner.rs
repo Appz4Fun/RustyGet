@@ -1325,11 +1325,9 @@ impl NzbgetRsScanner {
 
     fn init_options(&self, has_scan_script: bool, env: &NzbgetRsScannerEnv) {
         self.nzb_dir_interval.store(1, Ordering::SeqCst);
-        {
-            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            inner.scan_script = has_scan_script;
-        }
         let rt = resolve_runtime_opts(env);
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.scan_script = has_scan_script;
         cleanup_stale_unpack_dir(&rt.temp_dir, env);
     }
 
@@ -1338,6 +1336,22 @@ impl NzbgetRsScanner {
             .stored_env()
             .unwrap_or_else(NzbgetRsScannerEnv::empty);
         self.init_options(false, &env);
+    }
+
+    /// Re-applies reloadable scanner state after a live config save without
+    /// running startup stale-`_unpack` cleanup while an archive upload or
+    /// directory scan may be extracting into `TempDir/_unpack`.
+    fn reconfigure(&self, has_scan_script: bool) {
+        self.nzb_dir_interval.store(1, Ordering::SeqCst);
+        {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.scan_script = has_scan_script;
+        }
+        crate::scheduler::wake_active_service_coord();
+    }
+
+    pub(crate) fn reconfigure_active(&self) {
+        self.reconfigure(false);
     }
 
     fn service_interval(&self, opt_nzb_dir_interval: i32) -> i32 {
@@ -2926,6 +2940,44 @@ mod tests {
         assert_eq!(out_id, 100);
         assert_eq!(state.last_cat.lock().unwrap().as_str(), "movies");
         assert!(nzb_dir.join("Show.S01E01.nzb.queued").exists());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn reconfigure_active_preserves_in_flight_unpack_dir() {
+        let base = std::env::temp_dir().join(format!(
+            "nzbget-rs-scanner-reload-test-{}-{}",
+            std::process::id(),
+            now_unix_secs()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let nzb_dir = base.join("nzb");
+        let temp_dir = base.join("tmp");
+        let active_leaf = temp_dir.join("_unpack").join("active_archive");
+        std::fs::create_dir_all(&active_leaf).unwrap();
+        std::fs::create_dir_all(&nzb_dir).unwrap();
+        let active_payload = active_leaf.join("payload.nzb");
+        std::fs::write(&active_payload, b"in-flight").unwrap();
+
+        let nzb_dir_c = CString::new(crate::fsops::path_to_bytes(&nzb_dir)).unwrap();
+        let temp_dir_c = CString::new(crate::fsops::path_to_bytes(&temp_dir)).unwrap();
+
+        let scanner = NzbgetRsScanner::new();
+        let mut env = NzbgetRsScannerEnv::empty();
+        env.nzb_dir = nzb_dir_c.as_ptr();
+        env.temp_dir = temp_dir_c.as_ptr();
+        env.path_sep = b'/' as c_char;
+        *scanner.host_env.lock().unwrap() = Some(env.clone());
+        scanner.nzb_dir_interval.store(300, Ordering::SeqCst);
+
+        scanner.reconfigure_active();
+
+        assert_eq!(std::fs::read(&active_payload).unwrap(), b"in-flight");
+        assert_eq!(scanner.service_interval(5), 1);
+
+        scanner.init_options(false, &env);
+        assert!(!temp_dir.join("_unpack").exists());
 
         let _ = std::fs::remove_dir_all(&base);
     }

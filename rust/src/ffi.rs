@@ -1319,7 +1319,7 @@ impl NzbgetRsWorkState {
 }
 
 impl NzbgetRsWorkState {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64};
         Self {
             resume_time: AtomicI64::new(0),

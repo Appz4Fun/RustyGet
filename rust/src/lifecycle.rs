@@ -15,6 +15,9 @@ const SIGTERM: c_int = 15;
 
 static ACTIVE_UMASK: AtomicU32 = AtomicU32::new(0);
 static PAUSED_FOR_CONFIG_ERRORS: AtomicBool = AtomicBool::new(false);
+static PAUSED_DOWNLOAD_FOR_CONFIG_ERRORS: AtomicBool = AtomicBool::new(false);
+static PAUSED_PP_FOR_CONFIG_ERRORS: AtomicBool = AtomicBool::new(false);
+static PAUSED_SCAN_FOR_CONFIG_ERRORS: AtomicBool = AtomicBool::new(false);
 static PAUSED_FOR_NO_SERVER: AtomicBool = AtomicBool::new(false);
 
 pub(crate) fn active_umask() -> u32 {
@@ -1632,6 +1635,9 @@ pub(crate) fn shutdown_daemon(reload: bool, host: &dyn DaemonHost) {
 /// Resets the instance's wait and disk-service state at the start of phase 1.
 pub(crate) fn reset_instance(reloading: bool) {
     PAUSED_FOR_CONFIG_ERRORS.store(false, Ordering::Relaxed);
+    PAUSED_DOWNLOAD_FOR_CONFIG_ERRORS.store(false, Ordering::Relaxed);
+    PAUSED_PP_FOR_CONFIG_ERRORS.store(false, Ordering::Relaxed);
+    PAUSED_SCAN_FOR_CONFIG_ERRORS.store(false, Ordering::Relaxed);
     PAUSED_FOR_NO_SERVER.store(false, Ordering::Relaxed);
     crate::memory_pressure::limit_malloc_arenas();
     #[cfg(unix)]
@@ -1822,10 +1828,7 @@ Fix them in Settings > Paths (or in the config file), then save and reload.",
             dm_emit_active_log(2, b"Pausing all activities due to errors in configuration");
         }
         if let Some(ws) = crate::ffi::active_workstate() {
-            PAUSED_FOR_CONFIG_ERRORS.store(true, Ordering::Relaxed);
-            ws.set_pause_download(true);
-            ws.set_pause_post_process(true);
-            ws.set_pause_scan(true);
+            apply_startup_config_error_pause(&ws);
         }
     }
     if cmd.client_operation == 0 && (cmd.server_mode || cmd.daemon_mode) && crate::firstrun::no_usable_server() {
@@ -1878,6 +1881,79 @@ pub(crate) fn apply_umask_from_options(opts: &crate::options::NzbgetRsOptions) {
     }
 }
 
+#[cfg(unix)]
+fn apply_startup_config_error_pause(ws: &crate::ffi::NzbgetRsWorkState) {
+    PAUSED_FOR_CONFIG_ERRORS.store(true, Ordering::Relaxed);
+    if !ws.pause_download() {
+        PAUSED_DOWNLOAD_FOR_CONFIG_ERRORS.store(true, Ordering::Relaxed);
+    }
+    if !ws.pause_post_process() {
+        PAUSED_PP_FOR_CONFIG_ERRORS.store(true, Ordering::Relaxed);
+    }
+    if !ws.pause_scan() {
+        PAUSED_SCAN_FOR_CONFIG_ERRORS.store(true, Ordering::Relaxed);
+    }
+    ws.set_pause_download(true);
+    ws.set_pause_post_process(true);
+    ws.set_pause_scan(true);
+}
+
+#[cfg(unix)]
+fn reconcile_auto_pause_state(
+    ws: &crate::ffi::NzbgetRsWorkState,
+    has_cfg_err: bool,
+    structural_path_pending: bool,
+    no_srv: bool,
+) {
+    let keep_existing_cfg_pause =
+        PAUSED_FOR_CONFIG_ERRORS.load(Ordering::Relaxed) && structural_path_pending;
+    let mut released_cfg_dl_pause = false;
+
+    if has_cfg_err {
+        if !PAUSED_FOR_CONFIG_ERRORS.swap(true, Ordering::Relaxed) {
+            dm_emit_active_log(2, b"Pausing all activities due to errors in configuration");
+        }
+        if !ws.pause_download() || PAUSED_FOR_NO_SERVER.load(Ordering::Relaxed) {
+            PAUSED_DOWNLOAD_FOR_CONFIG_ERRORS.store(true, Ordering::Relaxed);
+        }
+        if !ws.pause_post_process() {
+            PAUSED_PP_FOR_CONFIG_ERRORS.store(true, Ordering::Relaxed);
+        }
+        if !ws.pause_scan() {
+            PAUSED_SCAN_FOR_CONFIG_ERRORS.store(true, Ordering::Relaxed);
+        }
+        ws.set_pause_download(true);
+        ws.set_pause_post_process(true);
+        ws.set_pause_scan(true);
+    } else if !keep_existing_cfg_pause && PAUSED_FOR_CONFIG_ERRORS.swap(false, Ordering::Relaxed) {
+        if PAUSED_PP_FOR_CONFIG_ERRORS.swap(false, Ordering::Relaxed) {
+            ws.set_pause_post_process(false);
+        }
+        if PAUSED_SCAN_FOR_CONFIG_ERRORS.swap(false, Ordering::Relaxed) {
+            ws.set_pause_scan(false);
+        }
+        released_cfg_dl_pause = PAUSED_DOWNLOAD_FOR_CONFIG_ERRORS.swap(false, Ordering::Relaxed);
+        if released_cfg_dl_pause && !no_srv && !PAUSED_FOR_NO_SERVER.load(Ordering::Relaxed) {
+            ws.set_pause_download(false);
+        }
+    }
+
+    if no_srv {
+        if !ws.pause_download()
+            || released_cfg_dl_pause
+            || PAUSED_DOWNLOAD_FOR_CONFIG_ERRORS.load(Ordering::Relaxed)
+        {
+            PAUSED_FOR_NO_SERVER.store(true, Ordering::Relaxed);
+        }
+        ws.set_pause_download(true);
+    } else if PAUSED_FOR_NO_SERVER.swap(false, Ordering::Relaxed)
+        && !has_cfg_err
+        && !keep_existing_cfg_pause
+    {
+        ws.set_pause_download(false);
+    }
+}
+
 /// Clears or applies automatic startup pause flags after a hot config reload.
 #[cfg(unix)]
 pub(crate) fn reconcile_auto_pause_after_hot_reload(
@@ -1895,34 +1971,8 @@ pub(crate) fn reconcile_auto_pause_after_hot_reload(
     let structural_path_pending = restart_required
         .iter()
         .any(|name| matches!(name.as_str(), "QueueDir" | "TempDir" | "LockFile"));
-    let has_cfg_err = opts.has_config_errors();
-    let keep_existing_cfg_pause =
-        PAUSED_FOR_CONFIG_ERRORS.load(Ordering::Relaxed) && structural_path_pending;
     let no_srv = server_mode && crate::firstrun::no_usable_server();
-
-    if has_cfg_err {
-        if !PAUSED_FOR_CONFIG_ERRORS.swap(true, Ordering::Relaxed) {
-            dm_emit_active_log(2, b"Pausing all activities due to errors in configuration");
-        }
-        ws.set_pause_download(true);
-        ws.set_pause_post_process(true);
-        ws.set_pause_scan(true);
-    } else if !keep_existing_cfg_pause && PAUSED_FOR_CONFIG_ERRORS.swap(false, Ordering::Relaxed) {
-        ws.set_pause_post_process(false);
-        ws.set_pause_scan(false);
-        if !no_srv && !PAUSED_FOR_NO_SERVER.load(Ordering::Relaxed) {
-            ws.set_pause_download(false);
-        }
-    }
-
-    if no_srv {
-        if !ws.pause_download() {
-            PAUSED_FOR_NO_SERVER.store(true, Ordering::Relaxed);
-        }
-        ws.set_pause_download(true);
-    } else if PAUSED_FOR_NO_SERVER.swap(false, Ordering::Relaxed) && !has_cfg_err {
-        ws.set_pause_download(false);
-    }
+    reconcile_auto_pause_state(&ws, opts.has_config_errors(), structural_path_pending, no_srv);
 }
 
 #[cfg(test)]
@@ -2368,5 +2418,79 @@ mod tests {
 
             reset_instance(false);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn clearing_config_errors_preserves_explicit_startup_download_pause() {
+        let _guard = TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        reset_instance(false);
+
+        let ws = crate::ffi::NzbgetRsWorkState::new();
+        ws.set_pause_download(true);
+        apply_startup_config_error_pause(&ws);
+        assert!(ws.pause_download());
+        assert!(ws.pause_post_process());
+        assert!(ws.pause_scan());
+
+        reconcile_auto_pause_state(&ws, false, false, false);
+        assert!(ws.pause_download());
+        assert!(!ws.pause_post_process());
+        assert!(!ws.pause_scan());
+
+        reset_instance(false);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn clearing_config_errors_resumes_auto_paused_download_and_respects_no_server_handoff() {
+        let _guard = TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        reset_instance(false);
+
+        // Case 2a: unpaused startup + config error -> fix error -> all 3 unpause.
+        let ws = crate::ffi::NzbgetRsWorkState::new();
+        apply_startup_config_error_pause(&ws);
+        reconcile_auto_pause_state(&ws, false, false, false);
+        assert!(!ws.pause_download());
+        assert!(!ws.pause_post_process());
+        assert!(!ws.pause_scan());
+        reset_instance(false);
+
+        // Case 2b: unpaused startup + config error + PAUSED_FOR_NO_SERVER -> fix config error
+        // while no_srv = true (keeps download paused), then add usable server -> unpauses.
+        let ws = crate::ffi::NzbgetRsWorkState::new();
+        apply_startup_config_error_pause(&ws);
+        PAUSED_FOR_NO_SERVER.store(true, Ordering::Relaxed);
+        reconcile_auto_pause_state(&ws, false, false, true);
+        assert!(ws.pause_download());
+        assert!(!ws.pause_post_process());
+        assert!(!ws.pause_scan());
+        reconcile_auto_pause_state(&ws, false, false, false);
+        assert!(!ws.pause_download());
+        reset_instance(false);
+
+        // Case 2c: live reload hits config error while download is explicitly paused -> fix error -> stays paused.
+        let ws = crate::ffi::NzbgetRsWorkState::new();
+        ws.set_pause_download(true);
+        reconcile_auto_pause_state(&ws, true, false, false);
+        assert!(ws.pause_download());
+        assert!(ws.pause_post_process());
+        assert!(ws.pause_scan());
+        reconcile_auto_pause_state(&ws, false, false, false);
+        assert!(ws.pause_download());
+        assert!(!ws.pause_post_process());
+        assert!(!ws.pause_scan());
+        reset_instance(false);
+
+        // Case 2d: startup unpaused + config error + no server, reload fixes no_srv while
+        // structural path restart is still pending -> download stays paused.
+        let ws = crate::ffi::NzbgetRsWorkState::new();
+        apply_startup_config_error_pause(&ws);
+        PAUSED_FOR_NO_SERVER.store(true, Ordering::Relaxed);
+        reconcile_auto_pause_state(&ws, false, true, false);
+        assert!(ws.pause_download());
+        assert!(ws.pause_post_process());
+        assert!(ws.pause_scan());
+        reset_instance(false);
     }
 }

@@ -9,8 +9,7 @@ use std::fmt::Write as _;
 use std::sync::{Mutex, OnceLock};
 
 pub use nntp_rs::backend::catalog::{
-    catalog, display_name, identify_from_greeting, lookup, normalize, parse, resolve_backbone,
-    Backbone, Catalog, Lookup, MatchKind,
+    catalog, display_name, identify_from_greeting, lookup, normalize, MatchKind,
 };
 
 fn interned() -> &'static Mutex<Vec<String>> {
@@ -235,6 +234,7 @@ pub fn rpc_json_with_live(
 
 /// `backbones(host)` RPC: the backbone names for the Settings dropdown and what
 /// is known about `host` (empty for none).
+#[cfg(test)]
 pub fn rpc_json(host: &str) -> String {
     rpc_json_with_live(host, false, &[], None)
 }

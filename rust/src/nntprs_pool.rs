@@ -2628,6 +2628,5 @@ mod tests {
             assert_ne!(out_solo.in_memory[0], 0);
             assert_eq!(out_solo.persist, vec![Some("Giganews".into()), None]);
         }
->>>>>>> origin/persist-discovered-backbone
     }
 }

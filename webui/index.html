@@ -628,6 +628,17 @@
 					</div>
 
 					<div class="config__main">
+							<div id="ConfigRestartBanner" class="config-restart-banner" role="alert" hidden>
+								<div class="config-restart-banner__body">
+									<i class="material-icon" aria-hidden="true">restart_alt</i>
+									<div class="config-restart-banner__text">
+										<strong data-i18n="config_restart_required_title">Restart required:</strong>
+										<span id="ConfigRestartBanner_List"></span>
+									</div>
+								</div>
+								<button type="button" class="btn btn-warning btn-small" id="ConfigRestartNow" onclick="Config.reload()" data-i18n="btn_restart_now">Restart now</button>
+							</div>
+							<div id="ConfigHotToast" class="config-hot-toast" role="status" aria-live="polite" hidden></div>
 							<div class="config-header clearfix">
 								<div class="pull-left config-title">
 									<span id="ConfigTitle">INFO</span>
@@ -650,8 +661,8 @@
 
 								<div id="ConfigInfo">
 									<div id="ConfigOverview" class="config-overview"></div>
-									<details class="config-about">
-									<summary data-i18n="config_overview_about">About RustyGet</summary>
+									<section class="config-about">
+									<h3 class="config-about__heading" data-i18n="config_overview_about">About RustyGet</h3>
 									<h4>RustyGet Native Rust Engine</h4>
 									<p>RustyGet is a high-performance native Rust Usenet downloader engineered for macOS (Apple Silicon &amp; Intel) and x86_64 Linux. All core processing stages run in-process without external helper binaries or extension scripts:</p>
 									<ul>
@@ -661,14 +672,14 @@
 									</ul>
 
 									<h4>Saving Changes</h4>
-									<p>After changing settings on any page, click <em><strong>Save all changes</strong></em> at the top of the settings view and reload RustyGet when prompted so updated configuration values take effect.</p>
+									<p>After changing settings on any page, click <em><strong>Save changes</strong></em> in the bar at the bottom. Most changes (news servers, hot directories, speed limits, feeds, and schedules) apply live right away without restarting RustyGet. Only structural startup options (listener ports, TLS keys, or queue folders) show a banner prompting you to restart.</p>
 
 									<h4>Getting Started</h4>
 									<p>Configure your Usenet provider(s) under <a class="option" href="#" data-category="S" onclick="Config.navigateTo(&quot;NEWS-SERVERS&quot;)">NEWS-SERVERS</a> and review download directories under <a class="option" href="#" data-category="S" onclick="Config.navigateTo(&quot;PATHS&quot;)">PATHS</a>. Default settings are pre-tuned for modern macOS and x86_64 Linux systems with zero external tool dependencies.</p>
 
 									<h4>Backup &amp; Restore</h4>
 									<p>You can export or restore your RustyGet configuration at any time from the <a class="option text-uppercase" href="#" data-category="S" onclick="Config.navigateTo(&quot;Config-System&quot;)">SYSTEM</a> tab.</p>
-									</details>
+									</section>
 								</div>
 
 								<div>

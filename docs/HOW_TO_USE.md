@@ -241,6 +241,12 @@ Please note, that in this case the password is saved in a bookmark or in
 browser history in plain text and is easy to find by persons having
 access to your computer.
 
+Most settings changed from the web-interface apply live when saved (without
+restarting the daemon). Changes to structural startup options (`ControlIP`,
+`ControlPort`, `SecureControl`, `SecureCert`, `SecureKey`, `QueueDir`,
+`TempDir`, `LockFile`, `DaemonUsername`, `OutputMode`, `CrashTrace`,
+`CrashDump`) require a daemon restart to take effect.
+
 ## RSS and duplicate check
 
 

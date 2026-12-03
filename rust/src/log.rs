@@ -274,6 +274,50 @@ impl NzbgetRsLog {
         self.init_options(opts.as_deref(), server, remote, direct);
     }
 
+    /// Re-applies `LogFile`, `WriteLog`, `LogBuffer`, and `*Target` after a hot reload
+    /// without re-flushing or renumbering existing screen messages.
+    pub(crate) fn reconfigure_active(&self) {
+        let opts = crate::options::active_options();
+        let Some(o) = opts.as_deref() else {
+            return;
+        };
+        let remote_or_direct = o.remote_client_mode() || o.direct_client_mode();
+        let mut path_changed = false;
+        let disable_file = remote_or_direct || o.scalars().write_log == 0;
+        if let Ok(mut pg) = self.path.lock() {
+            if disable_file {
+                if !pg.as_bytes().is_empty() {
+                    *pg = CString::default();
+                    path_changed = true;
+                }
+            } else if let Some(lf) = o.str_cstr(OptStr::LogFile) {
+                if pg.as_c_str() != lf {
+                    *pg = lf.to_owned();
+                    path_changed = true;
+                }
+            } else if !pg.as_bytes().is_empty() {
+                *pg = CString::default();
+                path_changed = true;
+            }
+        }
+        if let Ok(mut inner) = self.inner.lock() {
+            if path_changed || disable_file || inner.file_failed_at.is_some() {
+                inner.log_file = None;
+                inner.file_day = None;
+                inner.file_size = 0;
+                inner.device = false;
+                inner.file_failed_at = None;
+            }
+            let cap = o.scalars().log_buffer;
+            if cap > 0 {
+                let cap_usize = cap as usize;
+                while inner.messages.len() > cap_usize {
+                    inner.messages.pop_front();
+                }
+            }
+        }
+    }
+
     /// Applies the options once they exist: takes the log file path (and, in
     /// server mode with `WriteLog=reset`, deletes the old file), then writes
     /// the buffered start-up messages that target the file and drops those

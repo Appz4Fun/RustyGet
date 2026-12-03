@@ -90,8 +90,8 @@ const DUPE_OPTIONS = ['DupeCheck', 'DupeWatch', 'DupeArticleFallback', 'DupeStre
         assert.equal((await row('DupeBorrowFirst').locator('.config-label').textContent()).trim(), 'Borrow first');
         assert(await row('DupeCheck').isVisible());
         assert(await row('DupeHealthPreset').isVisible(), 'The sampling preset is on the card');
-        assert.equal(await row('DupeHealthPercent').locator('xpath=ancestor::details[contains(@class,"config-card__more")]').count(), 1,
-          'The raw sampling values are folded under Custom sampling');
+        assert.equal(await page.locator('#ConfigTab details').count(), 0, 'Nothing in Settings is collapsible except option help');
+        assert(await row('DupeHealthPercent').isVisible(), 'Expert reveals raw sampling options inline without a collapsible dropdown');
         assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false, 'No horizontal page scroll');
       });
 
@@ -111,13 +111,12 @@ const DUPE_OPTIONS = ['DupeCheck', 'DupeWatch', 'DupeArticleFallback', 'DupeStre
         assert.deepEqual(orphans, [], 'Ungrouped option rows: ' + orphans.join(', '));
       });
 
-      await check('health follows the moved option', async () => {
+      await check('no collapsible dropdowns exist on cards', async () => {
         const badge = id => page.locator(`#ConfigNav a[href="#${id}"] .config-health-badges .badge`);
         await page.waitForFunction(() => document.querySelector('#ConfigNav a[href="#DUPE_FLEETS"] .badge'), null, { timeout: 5000 });
         assert.equal((await badge('DUPE_FLEETS').textContent()).trim(), '1');
         assert.equal((await badge('INCOMING_NZBS').textContent()).trim(), '1', 'Incoming NZBs counts only its own option');
-        assert.equal(await page.locator('.config-card.DUPE_FLEETS[data-card="health"] details.config-card__more').evaluate(d => d.open), true,
-          'A fold with a health error opens');
+        assert.equal(await page.locator('#ConfigData details.config-card__more').count(), 0, 'Collapsible Advanced folds are gone');
         assert.match(await row('DupeCheckConnections').innerText(), /too many check connections/);
       });
 
@@ -130,22 +129,23 @@ const DUPE_OPTIONS = ['DupeCheck', 'DupeWatch', 'DupeArticleFallback', 'DupeStre
         assert.deepEqual(await cards.evaluateAll(list => list.map(c => c.getAttribute('data-card'))), ['other', 'queue', 'disk', 'names']);
       });
 
-      await check('advanced fold', async () => {
+      await check('switching modes auto-reveals rows in place', async () => {
         await page.evaluate(() => Config.showSection('DOWNLOAD_QUEUE', false));
-        const fold = page.locator('.config-card.DOWNLOAD_QUEUE[data-card="disk"] details.config-card__more');
-        assert.equal(await fold.evaluate(d => d.open), false);
-        assert.match(await fold.locator('summary').textContent(), /Advanced \(2\)/);
-        assert.equal(await row('RawArticle').isVisible(), false);
-        await fold.locator('summary').click();
-        assert(await row('RawArticle').isVisible());
-        await fold.locator('summary').click();
+        await page.evaluate(() => Config.setMode('simple'));
+        assert.equal(await row('RawArticle').isVisible(), false, 'Expert option hidden in Simple');
+        await page.evaluate(() => Config.setMode('expert'));
+        assert(await row('RawArticle').isVisible(), 'Expert reveals RawArticle directly inside the card');
+        const tipText = await row('RawArticle').locator('.config-help-tooltip').textContent();
+        assert(tipText && tipText.trim().length > 0, 'Tooltip summary present');
+        const docHref = await row('RawArticle').locator('.config-help-doc-link').getAttribute('href');
+        assert.equal(docHref, 'https://rustyget.xbmc4lyfe.com/options.html#rawarticle');
       });
 
-      await check('search reaches folded options', async () => {
+      await check('search reaches matching options directly', async () => {
         await page.locator('#ConfigTable_filter').fill('DupeBodyPercent');
         await page.waitForFunction(() => document.querySelector('#ConfigContent.search'));
         await page.waitForTimeout(300);
-        assert(await row('DupeBodyPercent').isVisible(), 'A folded match is shown');
+        assert(await row('DupeBodyPercent').isVisible(), 'A matching row is shown');
         assert.equal(await row('DupeMinAlive').isVisible(), false, 'Non-matching rows in the same card stay hidden');
         await page.locator('#ConfigTable_clearfilter').click();
         await page.waitForTimeout(300);

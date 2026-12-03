@@ -12,7 +12,7 @@ Choose the browser behavior that suits your device. `ActivityAnimation`, `Refres
 
 `ShowNotifications` controls popup notifications. `WindowTitle` can include queue counts or speed. `RefreshRetries` controls how many times the browser retries after a communication error.
 
-Save these preferences in each browser you use. They do not change another browser's preferences or the daemon's download configuration.
+Save these preferences in each browser you use; they apply live in this browser without reloading the page or changing the daemon's download configuration.
 
 <figure class="settings-figure">
 <a class="settings-shot" href="assets/settings/web-interface.jpg" aria-label="Open full-size picture: Web-interface preferences with compact option rows"><img src="assets/settings/web-interface.jpg" width="1280" height="908" loading="lazy" alt="Web-interface preferences with compact option rows"></a>

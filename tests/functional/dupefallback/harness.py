@@ -18724,8 +18724,8 @@ def scenario_noconfig(daemon, t):
     elif open(os.path.join(os.path.dirname(conf), backups[0]), 'rb').read() != before:
         problems.append('the backup is not the old file')
     started = out.count('server-mode')
-    _jrpc(port, 'reload', auth=first_auth)
     auth = 'rustyget:example-pass-1'
+    _jrpc(port, 'reload', auth=auth)
     time.sleep(2)
     if not _wait_rpc(port, 30, auth):
         problems.append('not back after reload')
@@ -21868,6 +21868,99 @@ def scenario_sequentialpost(daemon, t):
                 h3['Status'], h3['ParStatus'], h4['Status'], rep_pause, vol_dl, rep_unpacked, rep_unpause, after_dl))
 
 
+def scenario_hotreload(daemon, t):
+    """Quiet live hot-reload for server toggles, speed limit, and DestDir, plus
+    persistent RestartRequired tracking for structural options until full reload."""
+    payload = _payload(300_000, 918273)
+    t.write_file(os.path.join('data', 'hr', 'sample.bin'), payload)
+    nzb = build_nzb('hr/sample.bin', 'sample.bin', len(payload), 100_000, set())
+
+    def save_updates(updates):
+        merged = []
+        seen = set()
+        for opt in api.loadconfig():
+            name = opt.get('Name')
+            seen.add(name)
+            val = updates[name] if name in updates else opt.get('Value', '')
+            merged.append({'Name': name, 'Value': val})
+        for name, val in updates.items():
+            if name not in seen:
+                merged.append({'Name': name, 'Value': val})
+        return api.saveconfig(merged)
+
+    api = daemon.wait_ready()
+    starts0 = _grep_log(t, 'RustyGet runs on')
+    st0 = api.status()
+    gen0 = st0.get('ConfigGeneration')
+    req0 = st0.get('RestartRequired')
+    if gen0 != 1 or req0 != []:
+        return ('hotreload', False, 'initial gen=%r req=%r' % (gen0, req0))
+
+    # 1. Disable Server1 live via saveconfig: no restart, pool flips in place
+    save_updates({'Server1.Active': 'no'})
+    st1 = api.status()
+    starts1 = _grep_log(t, 'RustyGet runs on')
+    live_logs1 = _grep_log(t, 'Configuration applied live')
+    srv1_active = (st1.get('NewsServers') or [{}])[0].get('Active')
+    if not (starts1 == starts0 and st1.get('ConfigGeneration', 0) > gen0
+            and st1.get('RestartRequired') == [] and srv1_active is False
+            and live_logs1 >= 1):
+        return ('hotreload', False, 'toggle-off starts=%d/%d gen=%r req=%r srv_active=%r live=%d' % (
+            starts1, starts0, st1.get('ConfigGeneration'), st1.get('RestartRequired'),
+            srv1_active, live_logs1))
+
+    # 2. Re-enable Server1, set DownloadRate and DestDir live, then download to new DestDir
+    hot_dst = t.makedirs('main', 'hot_dst')
+    save_updates({
+        'Server1.Active': 'yes',
+        'DownloadRate': '512',
+        'DestDir': hot_dst,
+    })
+    st2 = api.status()
+    starts2 = _grep_log(t, 'RustyGet runs on')
+    srv2_active = (st2.get('NewsServers') or [{}])[0].get('Active')
+    if not (starts2 == starts0 and st2.get('ConfigGeneration', 0) > st1.get('ConfigGeneration', 0)
+            and st2.get('RestartRequired') == [] and srv2_active is True
+            and st2.get('DownloadLimit') == 512 * 1024):
+        return ('hotreload', False, 'hot-enable starts=%d/%d gen=%r req=%r srv_active=%r limit=%r' % (
+            starts2, starts0, st2.get('ConfigGeneration'), st2.get('RestartRequired'),
+            srv2_active, st2.get('DownloadLimit')))
+
+    daemon.append(api, 'HotReloadItem', nzb, False, 'hotreload-key', 100)
+    h = daemon.wait_history(api, 'HotReloadItem', timeout=120)
+    hot_files = t.find_files('main', 'hot_dst')
+    if not h['Status'].startswith('SUCCESS') or not any(f.endswith('sample.bin') for f in hot_files):
+        return ('hotreload', False, 'download after hot DestDir status=%s files=%r' % (
+            h['Status'], hot_files))
+    if _grep_log(t, 'RustyGet runs on') != starts0:
+        return ('hotreload', False, 'unexpected restart during hot download')
+
+    # 3. Structural change sets RestartRequired and persists across subsequent hot saves
+    queue2 = t.makedirs('main', 'queue2')
+    save_updates({'QueueDir': queue2})
+    st3 = api.status()
+    if 'QueueDir' not in (st3.get('RestartRequired') or []) or _grep_log(t, 'RustyGet runs on') != starts0:
+        return ('hotreload', False, 'structural req=%r starts=%d/%d' % (
+            st3.get('RestartRequired'), _grep_log(t, 'RustyGet runs on'), starts0))
+
+    save_updates({'DownloadRate': '0'})
+    st4 = api.status()
+    if ('QueueDir' not in (st4.get('RestartRequired') or [])
+            or st4.get('DownloadLimit') != 0
+            or _grep_log(t, 'RustyGet runs on') != starts0):
+        return ('hotreload', False, 'persist req=%r limit=%r' % (
+            st4.get('RestartRequired'), st4.get('DownloadLimit')))
+
+    # 4. Full daemon reload clears RestartRequired and resets ConfigGeneration to 1
+    api = daemon.reload(api)
+    st5 = api.status()
+    if st5.get('RestartRequired') != [] or st5.get('ConfigGeneration') != 1:
+        return ('hotreload', False, 'post-reload gen=%r req=%r' % (
+            st5.get('ConfigGeneration'), st5.get('RestartRequired')))
+    return ('hotreload', True, 'gen=%d->%d->1, hot_files=%r' % (
+        st1.get('ConfigGeneration'), st4.get('ConfigGeneration'), hot_files))
+
+
 SCENARIOS = {
     'corruptpartdu': scenario_corruptpartdu,
     'corruptpartdurar5': scenario_corruptpartdurar5,
@@ -22440,6 +22533,7 @@ SCENARIOS = {
     'wholefilepartial': scenario_wholefilepartial,
     'wholefiletwo': scenario_wholefiletwo,
     'failoverlive': scenario_failoverlive,
+    'hotreload': scenario_hotreload,
 }
 
 # Scenarios whose download must leave post-processing nothing to par-check, repair, join or

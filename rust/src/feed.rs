@@ -1660,6 +1660,45 @@ impl NzbgetRsFeedCoord {
         }
     }
 
+    /// Replaces configured RSS feeds on hot reload while preserving runtime polling state
+    /// (`last_update`, `next_update`, `last_interval`) for matching feeds.
+    pub(crate) fn replace_feeds(&self, staged: &[crate::options::StagedFeed]) {
+        let Ok(mut st) = self.state.lock() else {
+            return;
+        };
+        let old = std::mem::take(&mut st.feeds);
+        for f in staged {
+            let cfg = build_feed_config(
+                f.id,
+                &f.name,
+                &f.url,
+                f.backlog,
+                f.interval,
+                &f.filter,
+                f.pause_nzb,
+                &f.category,
+                f.category_source,
+                f.priority,
+                f.cert_verif_level,
+            );
+            let prev = old
+                .iter()
+                .find(|o| o.cfg.url == cfg.url && o.cfg.filter_hash == cfg.filter_hash)
+                .or_else(|| old.iter().find(|o| o.cfg.url == cfg.url));
+            st.feeds.push(RsFeedInfo {
+                cfg,
+                output_filename: Vec::new(),
+                last_update: prev.map_or(0, |p| p.last_update),
+                next_update: prev.map_or(0, |p| p.next_update),
+                last_interval: prev.map_or(0, |p| p.last_interval),
+                status: prev.map_or(FS_UNDEFINED, |p| p.status),
+                fetch: false,
+                force: false,
+            });
+        }
+        st.save = true;
+    }
+
     fn spawn_downloader(
         &self,
         st: &mut FeedCoordInner,
@@ -3077,5 +3116,65 @@ mod tests {
             b"A: *",
             0
         ));
+    }
+
+    #[test]
+    fn replace_feeds_preserves_polling_state_for_matching_feeds() {
+        let coord = NzbgetRsFeedCoord::new();
+        coord.add_feed_direct(
+            1,
+            b"Shows",
+            b"https://example.com/rss?t=1",
+            false,
+            15,
+            b"A: *",
+            false,
+            b"tv",
+            0,
+            0,
+            2,
+        );
+        if let Ok(mut st) = coord.state.lock() {
+            st.feeds[0].last_update = 1_700_000_100;
+            st.feeds[0].next_update = 1_700_001_000;
+            st.feeds[0].last_interval = 15;
+            st.feeds[0].status = HS_FETCHED;
+        }
+        coord.replace_feeds(&[
+            crate::options::StagedFeed {
+                id: 1,
+                name: b"Shows Renamed".to_vec(),
+                url: b"https://example.com/rss?t=1".to_vec(),
+                interval: 10,
+                filter: b"A: *".to_vec(),
+                backlog: true,
+                pause_nzb: false,
+                category: b"tv".to_vec(),
+                category_source: 0,
+                priority: 50,
+                cert_verif_level: 2,
+            },
+            crate::options::StagedFeed {
+                id: 2,
+                name: b"NewFeed".to_vec(),
+                url: b"https://example.com/rss?t=2".to_vec(),
+                interval: 30,
+                filter: Vec::new(),
+                backlog: false,
+                pause_nzb: false,
+                category: Vec::new(),
+                category_source: 0,
+                priority: 0,
+                cert_verif_level: 2,
+            },
+        ]);
+        let st = coord.state.lock().unwrap();
+        assert_eq!(st.feeds.len(), 2);
+        assert_eq!(st.feeds[0].last_update, 1_700_000_100);
+        assert_eq!(st.feeds[0].next_update, 1_700_001_000);
+        assert_eq!(st.feeds[0].status, HS_FETCHED);
+        assert_eq!(st.feeds[0].cfg.interval, 10);
+        assert_eq!(st.feeds[1].last_update, 0);
+        assert_eq!(st.feeds[1].status, FS_UNDEFINED);
     }
 }

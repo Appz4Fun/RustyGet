@@ -223,8 +223,8 @@ fn compatible_sets(a: &Attrs, b: &Attrs) -> bool {
     .all(|(a, b)| a.is_empty() || b.is_empty() || a.is_subset(b) || b.is_subset(a))
 }
 pub fn conflicts(primary: &[u8], candidate: &[u8]) -> bool {
-    let a = releasename::parse(primary);
-    let b = releasename::parse(basename(candidate));
+    let (a, a_year_from_date) = releasename::parse_internal(primary);
+    let (b, b_year_from_date) = releasename::parse_internal(basename(candidate));
     let same_date = a.air_date.is_some() && a.air_date == b.air_date;
     let matched_by_ep = !a.seasons.is_empty()
         && !a.episodes.is_empty()
@@ -236,7 +236,7 @@ pub fn conflicts(primary: &[u8], candidate: &[u8]) -> bool {
         !b.seasons.is_empty() && a.seasons != b.seasons && !(same_date && a.seasons.is_empty());
     let episode_conflict =
         !b.episodes.is_empty() && a.episodes != b.episodes && !(same_date && a.episodes.is_empty());
-    !releasename::years_compatible(&a, &b)
+    !releasename::years_compatible(&a, a_year_from_date, &b, b_year_from_date)
         || (b.repack && !a.repack)
         || (b.proper && !a.proper)
         || !compatible_sets(&a, &b)
@@ -248,12 +248,12 @@ pub fn conflicts(primary: &[u8], candidate: &[u8]) -> bool {
         || (!b.hdr.is_empty() && a.hdr != b.hdr)
 }
 pub fn consistent(primary: &[u8], candidate: &[u8]) -> bool {
-    let a = releasename::parse(primary);
-    let b = releasename::parse(candidate);
+    let (a, a_year_from_date) = releasename::parse_internal(primary);
+    let (b, b_year_from_date) = releasename::parse_internal(candidate);
     !a.title.is_empty()
         && a.title == b.title
         && releasename::episode_identity_matches(&a, &b)
-        && releasename::years_compatible(&a, &b)
+        && releasename::years_compatible(&a, a_year_from_date, &b, b_year_from_date)
         && (b.group.is_empty() || a.group == b.group)
         && (b.resolution.is_empty() || a.resolution == b.resolution)
         && (b.hdr.is_empty() || a.hdr == b.hdr)
@@ -509,6 +509,16 @@ mod tests {
         // Differing explicit premiere years or undated wrong-year candidates still conflict
         assert!(!names_compatible(ep_a_premiere, ep_a_premiere_other));
         assert!(conflicts(ep_a_premiere, ep_a_premiere_other));
+        let explicit_same_year = b"Show.2026.2026.11.16.1080p.WEB.h264-GRP";
+        let explicit_diff_year = b"Show.2020.2026.11.16.1080p.WEB.h264-GRP";
+        let inferred_same_year = b"Show.2026.11.16.1080p.WEB.h264-GRP";
+        assert!(!names_compatible(explicit_same_year, explicit_diff_year));
+        assert!(!names_compatible(explicit_diff_year, explicit_same_year));
+        assert!(conflicts(explicit_same_year, explicit_diff_year));
+        assert!(conflicts(explicit_diff_year, explicit_same_year));
+        assert!(!consistent(explicit_same_year, explicit_diff_year));
+        assert!(names_compatible(explicit_same_year, inferred_same_year));
+        assert!(names_compatible(inferred_same_year, explicit_same_year));
         assert!(conflicts(
             b"Show.2026.11.16.1080p.WEB.h264-GRP",
             b"Show.2025.mkv"

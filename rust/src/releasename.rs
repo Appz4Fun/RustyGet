@@ -502,7 +502,14 @@ fn audio(tok: &[u8]) -> Option<(&[u8], &[u8])> {
 
 /// ReleaseName::Parse.
 pub fn parse(name: &[u8]) -> Attrs {
+    parse_internal(name).0
+}
+
+/// Parses `name` and also reports whether `attrs.year` was inferred solely
+/// from `attrs.air_date` (as opposed to an explicit standalone year token).
+pub(crate) fn parse_internal(name: &[u8]) -> (Attrs, bool) {
     let mut attrs = Attrs::default();
+    let mut year_from_air_date = false;
     // a copy suffix (`-FraMeSToR_3434`, ` (12)`, `_1.nzb.2.queued`) is no part
     // of the release: the name parses as it would without it
     let name = strip_copy_suffix(name);
@@ -636,6 +643,7 @@ pub fn parse(name: &[u8]) -> Attrs {
             attrs.air_date = Some((y, m, d));
             if attrs.year == 0 {
                 attrs.year = y;
+                year_from_air_date = true;
             }
             i += 2;
         } else if is_year_token(tok) {
@@ -750,7 +758,7 @@ pub fn parse(name: &[u8]) -> Attrs {
     attrs.seasons.sort();
     attrs.episodes.sort();
     attrs.title = title;
-    attrs
+    (attrs, year_from_air_date)
 }
 
 /// `^(\d{1,2})x(\d{2,3})$`
@@ -817,11 +825,17 @@ pub(crate) fn episode_identity_matches(a: &Attrs, b: &Attrs) -> bool {
 
 /// Returns whether two parsed release names have compatible years. Differing
 /// non-zero years reject a match unless both sides match by air date or
-/// concrete `SxxEyy` and at least one side's `year` came solely from its
-/// `air_date` (e.g. `Show.1996.2026.11.16` vs `Show.2026.11.16`, or
+/// concrete `SxxEyy` and at least one side's `year` was inferred solely from
+/// its `air_date` (e.g. `Show.1996.2026.11.16` vs `Show.2026.11.16`, or
 /// `Show.1996.S31E134` vs `Show.S31E134.2026.11.16`). Two differing explicit
-/// premiere years (e.g. `1996` vs `2020`) still reject.
-pub(crate) fn years_compatible(a: &Attrs, b: &Attrs) -> bool {
+/// premiere years (including `Show.2026.2026.11.16` vs `Show.2020.2026.11.16`)
+/// still reject.
+pub(crate) fn years_compatible(
+    a: &Attrs,
+    a_year_from_date: bool,
+    b: &Attrs,
+    b_year_from_date: bool,
+) -> bool {
     if a.year == 0 || b.year == 0 || a.year == b.year {
         return true;
     }
@@ -830,15 +844,13 @@ pub(crate) fn years_compatible(a: &Attrs, b: &Attrs) -> bool {
         && !a.episodes.is_empty()
         && a.seasons == b.seasons
         && a.episodes == b.episodes;
-    let a_year_from_date = a.air_date.is_some_and(|(y, _, _)| y == a.year);
-    let b_year_from_date = b.air_date.is_some_and(|(y, _, _)| y == b.year);
     (same_date || matched_by_ep) && (a_year_from_date || b_year_from_date)
 }
 
 /// ReleaseName::SameRelease.
 pub fn same_release(a_name: &[u8], b_name: &[u8]) -> bool {
-    let a = parse(a_name);
-    let b = parse(b_name);
+    let (a, a_year_from_date) = parse_internal(a_name);
+    let (b, b_year_from_date) = parse_internal(b_name);
     if a.group.is_empty() {
         return normalize(a_name) == normalize(b_name); // nothing to anchor on
     }
@@ -851,7 +863,7 @@ pub fn same_release(a_name: &[u8], b_name: &[u8]) -> bool {
     {
         return false;
     }
-    if !years_compatible(&a, &b) {
+    if !years_compatible(&a, a_year_from_date, &b, b_year_from_date) {
         return false;
     }
     compatible(&a.resolution, &b.resolution)
@@ -1619,6 +1631,16 @@ mod tests {
         assert!(!same_release(premiere_dated, premiere_other));
         assert!(!same_release(premiere_se_dated, premiere_other_se));
         assert!(!same_release(premiere_dated, ep_b));
+        // Explicit premiere year numerically equal to the air-date year stays explicit
+        let explicit_same_year = b"Show.2026.2026.11.16.1080p.WEB.h264-GRP";
+        let explicit_diff_year = b"Show.2020.2026.11.16.1080p.WEB.h264-GRP";
+        let inferred_same_year = b"Show.2026.11.16.1080p.WEB.h264-GRP";
+        assert!(!parse_internal(explicit_same_year).1);
+        assert!(parse_internal(inferred_same_year).1);
+        assert!(!same_release(explicit_same_year, explicit_diff_year));
+        assert!(!same_release(explicit_diff_year, explicit_same_year));
+        assert!(same_release(explicit_same_year, inferred_same_year));
+        assert!(same_release(inferred_same_year, explicit_same_year));
 
         // Non-date names and invalid dates must not be read as air dates
         for non_date in [

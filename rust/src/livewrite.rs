@@ -38,10 +38,15 @@ pub struct LiveVolume {
 struct State {
     /// The full path the volume will have once complete, as the download names it now.
     final_path: Vec<u8>,
-    /// Byte ranges written, sorted and disjoint.
+    /// Byte ranges written to disk, sorted and disjoint.
     written: Vec<Range<u64>>,
+    /// Byte ranges currently held in `ArticleCache` RAM (not yet flushed to disk), sorted and
+    /// disjoint. Used by [`wanted_in_cache`] so the cache only urgency-flushes when it actually
+    /// holds the offset a live extraction is blocked on.
+    cached: Vec<Range<u64>>,
     /// A reader waiting for an offset not written yet, woken (when parked) once it is. The
-    /// article cache writes the volume's articles out while someone waits (see [`wanted`]).
+    /// article cache writes the volume's articles out once its cache holds that offset
+    /// (see [`wanted_offset`] and [`wanted_in_cache`]).
     waiting: Option<(u64, Option<Waker>)>,
     /// The download dropped this volume (finished, moved or deleted): nothing more comes.
     forgotten: bool,
@@ -76,22 +81,34 @@ impl LiveVolume {
     /// Parks `waker` until `offset` is written (or the volume is dropped). False when it is
     /// written already, or nothing more comes: the caller reads again instead of waiting.
     pub fn wait_for(&self, offset: u64, waker: &Waker) -> bool {
-        let mut st = lock(&self.state);
-        if st.forgotten || run_holding(&st.written, offset).is_some() {
-            return false;
-        }
-        st.waiting = Some((offset, Some(waker.clone())));
+        let path = {
+            let mut st = lock(&self.state);
+            if st.forgotten || run_holding(&st.written, offset).is_some() {
+                return false;
+            }
+            st.waiting = Some((offset, Some(waker.clone())));
+            st.final_path.clone()
+        };
+        crate::liveorder::note_unpack_volume(self.nzb_id, &path);
         true
     }
 
     /// A reader that polls (no waker) waits for `offset`: the article cache writes this
-    /// volume's articles out instead of holding them (see [`wanted`]).
+    /// volume's articles out once its cache holds that offset (see [`wanted_in_cache`]).
     pub fn want(&self, offset: u64) {
-        let mut st = lock(&self.state);
-        if !st.forgotten && run_holding(&st.written, offset).is_none() {
-            if !matches!(st.waiting, Some((_, Some(_)))) {
-                st.waiting = Some((offset, None));
+        let path = {
+            let mut st = lock(&self.state);
+            if !st.forgotten && run_holding(&st.written, offset).is_none() {
+                if !matches!(st.waiting, Some((_, Some(_)))) {
+                    st.waiting = Some((offset, None));
+                }
+                Some(st.final_path.clone())
+            } else {
+                None
             }
+        };
+        if let Some(path) = path {
+            crate::liveorder::note_unpack_volume(self.nzb_id, &path);
         }
     }
 
@@ -120,6 +137,13 @@ impl LiveVolume {
         lock(&self.state).waiting.is_some()
     }
 
+    fn has_wanted_in_cache(&self) -> bool {
+        let st = lock(&self.state);
+        st.waiting
+            .as_ref()
+            .is_some_and(|(off, _)| run_holding(&st.cached, *off).is_some())
+    }
+
     /// Packed bytes extractions read from this volume as it was written.
     pub fn read_live(&self) -> u64 {
         self.read_live.load(Ordering::Relaxed)
@@ -135,6 +159,7 @@ impl LiveVolume {
     /// volume (see [`take_new_heads`]).
     fn written(&self, range: Range<u64>) -> (Option<Waker>, bool) {
         let mut st = lock(&self.state);
+        remove_range(&mut st.cached, range.clone());
         insert(&mut st.written, range);
         st.generation += 1;
         let new_head = !st.head && run_holding(&st.written, 0).is_some();
@@ -153,6 +178,7 @@ impl LiveVolume {
     fn forget(&self) -> Option<Waker> {
         let mut st = lock(&self.state);
         st.forgotten = true;
+        st.cached.clear();
         st.waiting.take().and_then(|(_, w)| w)
     }
 }
@@ -182,8 +208,34 @@ fn insert(runs: &mut Vec<Range<u64>>, range: Range<u64>) {
     runs.splice(first..last, std::iter::once(start..end));
 }
 
+/// Removes `range` from sorted, disjoint `runs`.
+fn remove_range(runs: &mut Vec<Range<u64>>, range: Range<u64>) {
+    if range.start >= range.end || runs.is_empty() {
+        return;
+    }
+    let first = runs.partition_point(|r| r.end <= range.start);
+    let last = runs.partition_point(|r| r.start < range.end);
+    if first >= last {
+        return;
+    }
+    let mut replacement = Vec::new();
+    if runs[first].start < range.start {
+        replacement.push(runs[first].start..range.start);
+    }
+    if runs[last - 1].end > range.end {
+        replacement.push(range.end..runs[last - 1].end);
+    }
+    runs.splice(first..last, replacement);
+}
+
 /// Every volume being written, by download.
 static VOLUMES: std::sync::LazyLock<Mutex<HashMap<i32, Vec<Arc<LiveVolume>>>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Cached ranges for files whose direct-write output file has not been registered yet
+/// (e.g., an obfuscated DirectRename probe deferred before `.out.tmp` creation).
+/// Absorbed into `LiveVolume::state.cached` when [`register`] runs.
+static PENDING_CACHED: std::sync::LazyLock<Mutex<HashMap<(i32, i32), Vec<Range<u64>>>>> =
     std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// Bumped on every reported write, for live extractions that poll (see [`wait_any`]).
@@ -247,6 +299,10 @@ pub fn read_summary(before: (u64, u64, u64), after: (u64, u64, u64)) -> Option<S
 /// `file_id` of download `nzb_id`, whose complete volume will be `final_path`.
 /// `created`: the output was (re)created just now, zero-filled: nothing written into an
 /// earlier one counts.
+///
+/// Returns `true` when this registration (absorbing pending cached probes or renaming a
+/// cached file into a first volume) immediately makes a wanted offset available in
+/// `ArticleCache`, so the caller should wake the cache flusher.
 pub fn register(
     nzb_id: i32,
     file_id: i32,
@@ -254,9 +310,9 @@ pub fn register(
     out_path: &[u8],
     size: u64,
     created: bool,
-) {
+) -> bool {
     if size == 0 || out_path.is_empty() {
-        return;
+        return false;
     }
     let mut map = lock(&VOLUMES);
     let list = map.entry(nzb_id).or_default();
@@ -270,14 +326,19 @@ pub fn register(
                     if st.head {
                         // Known as a set's first volume only now: its headers are there.
                         drop(st);
+                        drop(map);
                         note_head(nzb_id);
+                        return false;
                     } else {
+                        let v = v.clone();
                         drop(st);
+                        drop(map);
                         v.want(0);
+                        return v.has_wanted_in_cache();
                     }
                 }
             }
-            return;
+            return false;
         }
         // Another output or length: what was written into the old one does not count.
         let old = v.clone();
@@ -286,6 +347,9 @@ pub fn register(
             w.wake();
         }
     }
+    let pending_cached = lock(&PENDING_CACHED)
+        .remove(&(nzb_id, file_id))
+        .unwrap_or_default();
     let v = Arc::new(LiveVolume {
         nzb_id,
         file_id,
@@ -293,17 +357,27 @@ pub fn register(
         size,
         state: Mutex::new(State {
             final_path: final_path.to_vec(),
+            cached: pending_cached
+                .into_iter()
+                .filter_map(|r| {
+                    let end = r.end.min(size);
+                    (r.start < end).then_some(r.start..end)
+                })
+                .collect(),
             ..State::default()
         }),
         read_live: AtomicU64::new(0),
     });
+    let want_head = is_first_volume(final_path);
+    list.push(v.clone());
+    drop(map);
     // A set's first volume: the article cache writes its first article out at once (instead of
     // holding it until the volume is done), so direct unpack can start from its headers while
     // the rest downloads (see `take_new_heads`).
-    if is_first_volume(final_path) {
+    if want_head {
         v.want(0);
     }
-    list.push(v);
+    v.has_wanted_in_cache()
 }
 
 /// Whether `path` names the first volume of an archive set direct unpack extracts (a RAR set's
@@ -430,7 +504,13 @@ pub fn lookup(nzb_id: i32, final_path: &[u8]) -> Option<Arc<LiveVolume>> {
 /// parked on its volumes are woken to find them finished or gone.
 pub fn forget(nzb_id: i32) {
     crate::liveorder::clear(nzb_id);
-    let gone = lock(&VOLUMES).remove(&nzb_id).unwrap_or_default();
+    crate::articledl::clear_deferred_output_for_nzb(nzb_id);
+    let gone = {
+        let mut map = lock(&VOLUMES);
+        let gone = map.remove(&nzb_id).unwrap_or_default();
+        lock(&PENDING_CACHED).retain(|&(n, _), _| n != nzb_id);
+        gone
+    };
     for v in gone {
         debug_assert_eq!(v.nzb_id, nzb_id);
         if let Some(w) = v.forget() {
@@ -443,22 +523,148 @@ pub fn forget(nzb_id: i32) {
     cv.notify_all();
 }
 
-/// Whether a live extraction waits for an article of file `file_id` of download `nzb_id`
-/// that is not written yet: the article cache then writes that file's articles out at once
-/// instead of holding them until the file is done.
-pub fn wanted(nzb_id: i32, file_id: i32) -> bool {
+/// Records that bytes `offset..offset + len` of file `file_id` of download `nzb_id` are now
+/// held in `ArticleCache` RAM (not yet written to disk). Returns `true` when a live extraction
+/// is currently waiting on an offset inside this range so the caller can wake the cache flusher.
+pub fn cached(nzb_id: i32, file_id: i32, offset: u64, len: u64) -> bool {
+    if len == 0 {
+        return false;
+    }
+    let end = offset.saturating_add(len);
+    if offset >= end {
+        return false;
+    }
+    let volume = {
+        let map = lock(&VOLUMES);
+        if let Some(v) = map
+            .get(&nzb_id)
+            .and_then(|l| l.iter().find(|v| v.file_id == file_id))
+        {
+            Some(v.clone())
+        } else {
+            let mut pending = lock(&PENDING_CACHED);
+            insert(pending.entry((nzb_id, file_id)).or_default(), offset..end);
+            None
+        }
+    };
+    let Some(v) = volume else {
+        return false;
+    };
+    let end = end.min(v.size);
+    if offset >= end {
+        return false;
+    }
+    let mut st = lock(&v.state);
+    if st.forgotten {
+        return false;
+    }
+    insert(&mut st.cached, offset..end);
+    st.waiting
+        .as_ref()
+        .is_some_and(|(want, _)| run_holding(&st.cached, *want).is_some())
+}
+
+/// Removes only bytes `offset..offset + len` from tracked `ArticleCache` ranges for
+/// `(nzb_id, file_id)` (e.g. a flushed, skipped, certified-dropped, or failed cache segment)
+/// without erasing concurrently-arrived articles that are still sitting in RAM.
+pub fn uncached(nzb_id: i32, file_id: i32, offset: u64, len: u64) {
+    if len == 0 {
+        return;
+    }
+    let end = offset.saturating_add(len);
+    if offset >= end {
+        return;
+    }
+    let volume = {
+        let map = lock(&VOLUMES);
+        if let Some(v) = map
+            .get(&nzb_id)
+            .and_then(|l| l.iter().find(|v| v.file_id == file_id))
+        {
+            Some(v.clone())
+        } else {
+            let mut pending = lock(&PENDING_CACHED);
+            if let Some(runs) = pending.get_mut(&(nzb_id, file_id)) {
+                remove_range(runs, offset..end);
+                if runs.is_empty() {
+                    pending.remove(&(nzb_id, file_id));
+                }
+            }
+            None
+        }
+    };
+    if let Some(v) = volume {
+        let end = end.min(v.size);
+        if offset < end {
+            remove_range(&mut lock(&v.state).cached, offset..end);
+        }
+    }
+}
+
+/// Clears all tracked `ArticleCache` byte ranges for `(nzb_id, file_id)` once the file has
+/// completed or been deleted (no more articles can arrive for it).
+pub fn clear_cached(nzb_id: i32, file_id: i32) {
+    let map = lock(&VOLUMES);
+    if let Some(v) = map
+        .get(&nzb_id)
+        .and_then(|l| l.iter().find(|v| v.file_id == file_id))
+    {
+        lock(&v.state).cached.clear();
+    }
+    lock(&PENDING_CACHED).remove(&(nzb_id, file_id));
+}
+
+/// The exact byte offset in file `file_id` of download `nzb_id` that a live extraction is
+/// currently waiting on, or `None` when nothing waits on this file.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn wanted_offset(nzb_id: i32, file_id: i32) -> Option<u64> {
     let map = lock(&VOLUMES);
     map.get(&nzb_id)
         .and_then(|l| l.iter().find(|v| v.file_id == file_id))
-        .is_some_and(|v| lock(&v.state).waiting.is_some())
+        .and_then(|v| lock(&v.state).waiting.as_ref().map(|(off, _)| *off))
+}
+
+/// Whether a live extraction waits for an article of file `file_id` of download `nzb_id`
+/// that is not written yet.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn wanted(nzb_id: i32, file_id: i32) -> bool {
+    wanted_offset(nzb_id, file_id).is_some()
+}
+
+/// Whether a live extraction waits for a specific offset in `(nzb_id, file_id)` AND `ArticleCache`
+/// currently holds bytes covering that exact offset (so flushing this file immediately unblocks
+/// extraction, instead of flushing unrelated arriving articles one by one).
+pub fn wanted_in_cache(nzb_id: i32, file_id: i32) -> bool {
+    let map = lock(&VOLUMES);
+    map.get(&nzb_id)
+        .and_then(|l| l.iter().find(|v| v.file_id == file_id))
+        .is_some_and(|v| {
+            let st = lock(&v.state);
+            st.waiting
+                .as_ref()
+                .is_some_and(|(off, _)| run_holding(&st.cached, *off).is_some())
+        })
 }
 
 /// Whether a live extraction waits for any article not written yet (see [`wanted`]).
+#[allow(dead_code)]
 pub fn any_wanted() -> bool {
     let map = lock(&VOLUMES);
     map.values()
         .flatten()
         .any(|v| lock(&v.state).waiting.is_some())
+}
+
+/// Whether a live extraction waits for an offset that is currently present in `ArticleCache`
+/// RAM (see [`wanted_in_cache`]).
+pub fn any_wanted_in_cache() -> bool {
+    let map = lock(&VOLUMES);
+    map.values().flatten().any(|v| {
+        let st = lock(&v.state);
+        st.waiting
+            .as_ref()
+            .is_some_and(|(off, _)| run_holding(&st.cached, *off).is_some())
+    })
 }
 
 /// The current write count, for [`wait_any`].
@@ -621,5 +827,122 @@ mod tests {
         forget(id);
         assert!(heads(id).is_empty());
         assert!(head_path(Path::new("/d/Rel.part01.rar")).is_none());
+    }
+
+    #[test]
+    fn wanted_in_cache_is_offset_aware_and_absorbs_pending_probes() {
+        let id = -7_310_005;
+        register(id, 1, b"/d/Show.part01.rar", b"/d/1.out.tmp", 1000, true);
+        assert!(wanted(id, 1));
+        assert_eq!(wanted_offset(id, 1), Some(0));
+        assert!(!wanted_in_cache(id, 1));
+        // Unrelated offsets arriving in cache must not trigger an urgency flush.
+        assert!(!cached(id, 1, 500, 200));
+        assert!(!wanted_in_cache(id, 1));
+        // Once offset 0 lands in cache, wanted_in_cache flips true.
+        assert!(cached(id, 1, 0, 100));
+        assert!(wanted_in_cache(id, 1));
+        assert!(any_wanted_in_cache());
+        // Flushing offset 0 clears waiting and removes 0..100 from cached.
+        written(id, 1, 0, 100);
+        assert_eq!(wanted_offset(id, 1), None);
+        assert!(!wanted_in_cache(id, 1));
+
+        // Reader waits on offset 250: caching 400..500 stays false, caching 200..300 wakes it.
+        let v = lookup(id, b"/d/Show.part01.rar").unwrap();
+        v.want(250);
+        assert_eq!(wanted_offset(id, 1), Some(250));
+        assert!(!cached(id, 1, 400, 100));
+        assert!(!wanted_in_cache(id, 1));
+        assert!(cached(id, 1, 200, 100));
+        assert!(wanted_in_cache(id, 1));
+        clear_cached(id, 1);
+        assert!(!wanted_in_cache(id, 1));
+
+        // Deferred probe cached BEFORE register is absorbed once the file registers as part01.
+        assert!(!cached(id, 2, 0, 100));
+        assert!(register(
+            id,
+            2,
+            b"/d/Other.part01.rar",
+            b"/d/2.out.tmp",
+            1000,
+            true
+        ));
+        assert_eq!(wanted_offset(id, 2), Some(0));
+        assert!(wanted_in_cache(id, 2));
+        forget(id);
+        assert!(!wanted_in_cache(id, 2));
+    }
+
+    #[test]
+    fn uncached_removes_only_flushed_ranges_preserving_concurrently_cached_articles() {
+        let id = -7_310_006;
+        register(id, 1, b"/d/Race.part01.rar", b"/d/1.out.tmp", 1000, true);
+        let v = lookup(id, b"/d/Race.part01.rar").unwrap();
+        // Flush header so volume starts, then park unpack waiting on offset 250.
+        written(id, 1, 0, 100);
+        v.want(250);
+        // Batch 1 is collected for flush: [100..200] (flushed) and [300..400] (dropped/skipped).
+        assert!(!cached(id, 1, 100, 100));
+        assert!(!cached(id, 1, 300, 100));
+        // Concurrently while batch 1 flushes to disk, another download thread caches [200..300].
+        assert!(cached(id, 1, 200, 100));
+        assert!(wanted_in_cache(id, 1));
+        // Batch 1 finishes: [100..200] written, and `uncached` runs ONLY for batch 1's ranges.
+        written(id, 1, 100, 100);
+        uncached(id, 1, 100, 100);
+        uncached(id, 1, 300, 100);
+        // Concurrently-arrived [200..300] MUST remain tracked so unpack is not stalled!
+        assert!(wanted_in_cache(id, 1));
+        assert!(any_wanted_in_cache());
+        // Removing [200..300] clears it cleanly.
+        uncached(id, 1, 200, 100);
+        assert!(!wanted_in_cache(id, 1));
+        forget(id);
+    }
+
+    #[test]
+    fn register_returns_wakeup_when_absorbing_pending_head_or_renaming_cached_head() {
+        let id = -7_310_007;
+        // Case A: obfuscated file registered first, offset 0 cached, then DirectRename renames
+        // it to part01.rar -> register(..., created: false) drops VOLUMES before want(0) and
+        // returns true so caller wakes the cache flusher.
+        assert!(!register(id, 1, b"/d/a8f7d6e5", b"/d/1.out.tmp", 1000, true));
+        assert!(!cached(id, 1, 0, 100));
+        assert!(!wanted_in_cache(id, 1));
+        assert!(register(
+            id,
+            1,
+            b"/d/Show.part01.rar",
+            b"/d/1.out.tmp",
+            1000,
+            false
+        ));
+        assert_eq!(wanted_offset(id, 1), Some(0));
+        assert!(wanted_in_cache(id, 1));
+
+        // Case B: deferred probe cached into PENDING_CACHED before register -> register as
+        // part01.rar absorbs it and returns true (while non-head part02.rar returns false).
+        assert!(!cached(id, 2, 0, 100));
+        assert!(!register(
+            id,
+            2,
+            b"/d/Show.part02.rar",
+            b"/d/2.out.tmp",
+            1000,
+            true
+        ));
+        assert!(!cached(id, 3, 0, 100));
+        assert!(register(
+            id,
+            3,
+            b"/d/Another.part01.rar",
+            b"/d/3.out.tmp",
+            1000,
+            true
+        ));
+        assert!(wanted_in_cache(id, 3));
+        forget(id);
     }
 }

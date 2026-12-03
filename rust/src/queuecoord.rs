@@ -192,14 +192,43 @@ fn cached_live_order<'c>(
         Some(at) => at,
         None => {
             let order = crate::liveorder::ranks(nzb_id).map(|ranks| {
-                let lowest = (0..host.nzb_file_len(nzb_ptr))
-                    .filter_map(|j| {
-                        let f = host.file_snap(host.nzb_file_at(nzb_ptr, j));
+                let flen = host.nzb_file_len(nzb_ptr);
+                let need_sizes = !crate::liveorder::has_volume_sizes(nzb_id);
+                let mut sizes = if need_sizes {
+                    vec![0u64; ranks.len()]
+                } else {
+                    Vec::new()
+                };
+                let mut lowest: Option<usize> = None;
+                for j in 0..flen {
+                    let f = host.file_snap(host.nzb_file_at(nzb_ptr, j));
+                    if let Some(rank) = (!f.deleted).then(|| ranks.of(&f.filename)).flatten() {
+                        if need_sizes && rank < sizes.len() {
+                            let sz = if f.decoded_file_size > 0 {
+                                f.decoded_file_size as u64
+                            } else {
+                                f.size.max(0) as u64
+                            };
+                            if sz > 0 {
+                                sizes[rank] = sz;
+                            }
+                        }
                         // (a paused volume waits: the window goes on past it)
-                        (!f.deleted && !f.paused).then(|| ranks.of(&f.filename)).flatten()
-                    })
-                    .min();
-                crate::liveorder::set_front_rank(nzb_id, lowest);
+                        if !f.paused {
+                            lowest = Some(lowest.map_or(rank, |cur| cur.min(rank)));
+                        }
+                    }
+                }
+                if need_sizes {
+                    if let Some(&fallback) = sizes.iter().find(|&&s| s > 0) {
+                        for slot in &mut sizes {
+                            if *slot == 0 {
+                                *slot = fallback;
+                            }
+                        }
+                        crate::liveorder::set_volume_sizes(nzb_id, &sizes);
+                    }
+                }
                 LiveOrder { ranks, lowest }
             });
             cache.push((nzb_id, order));
@@ -2856,6 +2885,21 @@ pub(crate) fn live_start_refused_for_good(nzb_id: i32) -> bool {
     matches!(live_start_refusal(nzb_id), Some(LiveRefusal::Permanent { .. }))
 }
 
+/// Whether `get_next_first_article` (and `live_start_waits_for_names`) should eagerly probe
+/// `filename`'s first article before normal download order. When the download already carries
+/// a complete cleanly-named archive set (`clean_archive_names == true`), non-par2 volumes do
+/// not need eager upfront probing — only `.par2` files whose names are not yet clean do.
+fn should_probe_first_article(
+    clean_archive_names: bool,
+    is_par_file: bool,
+    filename: &[u8],
+) -> bool {
+    if !clean_archive_names {
+        return true;
+    }
+    is_par_file || crate::util::ends_with(base_file_name(filename), b".par2", false)
+}
+
 /// Whether file `f` of a download goes before `best`, the file picked so far of the same
 /// download: with live PAR on, its index par2 (no recovery blocks) is fetched first, so the
 /// session hashes inline from the first data article on instead of the pre-session store
@@ -4548,6 +4592,11 @@ impl NzbgetRsQueueCoordinator {
                     }
                     let propagation_delay = opts.propagation_delay;
                     let order = cached_live_order(&mut orders, host, nzb_ptr, nzb.id);
+                    let unpack_pace_cap = crate::liveorder::unpack_pace_max_active(nzb.id);
+                    let unpack_rank = unpack_pace_cap
+                        .and_then(|_| crate::liveorder::unpack_rank(nzb.id));
+                    let has_urgent = unpack_pace_cap
+                        .is_some_and(|_| !crate::liveorder::urgent(nzb.id).is_empty());
                     // A par2 file with articles to fetch seen earlier in the list: the window
                     // does not go ahead of it (live PAR reads it early).
                     let mut par_before = false;
@@ -4563,6 +4612,20 @@ impl NzbgetRsQueueCoordinator {
                         let par_file = f.par_file;
                         let prop_wait = is_propagation_wait(f.time, propagation_delay, cur_date);
                         if !prop_wait {
+                            // When unpack pacing is heavily engaged (lag past HARD, disk stall,
+                            // or bucket debt backed up), cap concurrent dispatches for archive
+                            // volumes ahead of unpack while leaving par2, extra-priority, urgent,
+                            // and the volume unpack is actually reading unthrottled.
+                            if !has_urgent
+                                && !par_file
+                                && !f.extra_priority
+                                && unpack_pace_cap.is_some_and(|cap| nzb.active_downloads >= cap)
+                            {
+                                let vol_rank = order.as_ref().and_then(|o| o.ranks.of(&f.filename));
+                                if vol_rank.is_some() && vol_rank != unpack_rank {
+                                    continue;
+                                }
+                            }
                             // A volume of a set extracted live, within the window: taken in
                             // extraction order before the download's other files (a par2
                             // file ahead of it keeps its place: live PAR reads it early).
@@ -4644,6 +4707,14 @@ impl NzbgetRsQueueCoordinator {
                 }
             }
 
+            // Headers a live extraction waits for come before anything else, including
+            // speculative DirectRename first-article probes.
+            if let Some((f1, a1)) = self.get_next_urgent_article(host, opts, &nzb) {
+                self.propagation_wait_logged_id
+                    .store(0, std::sync::atomic::Ordering::Relaxed);
+                return Some((f1, a1));
+            }
+
             if opts.direct_rename
                 && nzb.direct_rename_status <= DirectRenameStatus::Running
                 && !nzb.all_first
@@ -4653,13 +4724,6 @@ impl NzbgetRsQueueCoordinator {
                         .store(0, std::sync::atomic::Ordering::Relaxed);
                     return Some((f1, a1));
                 }
-            }
-
-            // Headers a live extraction waits for come before anything else.
-            if let Some((f1, a1)) = self.get_next_urgent_article(host, opts, &nzb) {
-                self.propagation_wait_logged_id
-                    .store(0, std::sync::atomic::Ordering::Relaxed);
-                return Some((f1, a1));
             }
 
             // `file` was read before the direct-rename pass, which may have
@@ -5218,9 +5282,12 @@ impl NzbgetRsQueueCoordinator {
                     continue;
                 }
 
-                let (live_window_rank, live_front_rank) =
+                let (live_window_rank, live_unpack_rank) =
                     match cached_live_order(&mut orders, host, f.nzb_ptr, nzb.id) {
-                        Some(order) => (order.window_rank(&f.filename), order.lowest),
+                        Some(order) => (
+                            order.window_rank(&f.filename),
+                            crate::liveorder::unpack_rank(nzb.id),
+                        ),
                         None => (None, None),
                     };
                 let action = classify_straggler_action(
@@ -5230,7 +5297,7 @@ impl NzbgetRsQueueCoordinator {
                     remaining_non_par_non_side,
                     has_unstarted_non_par_non_side,
                     live_window_rank,
-                    live_front_rank,
+                    live_unpack_rank,
                     crate::liveorder::is_unpack_pacing(nzb.id),
                     live_after,
                     tail_after,
@@ -5283,12 +5350,19 @@ impl NzbgetRsQueueCoordinator {
         crate::queuesubsys_host::FileSnap,
         crate::queuesubsys_host::ArticleSnap,
     )> {
+        if crate::directrenamer::names_need_no_eager_probe_host(host, nzb.ptr) {
+            host.nzb_set_int(nzb.ptr, crate::queuesubsys_host::NZB_INT_ALL_FIRST, 1);
+            return None;
+        }
+        let clean_archive_names = crate::directrenamer::names_need_no_rename_host(host, nzb.ptr);
         let flen = host.nzb_file_len(nzb.ptr);
         let mut any_held = false;
         for i in 0..flen {
             let fp = host.nzb_file_at(nzb.ptr, i);
             let mut f = host.file_snap(fp);
-            if !f.filename_confirmed {
+            if !f.filename_confirmed
+                && should_probe_first_article(clean_archive_names, f.par_file, &f.filename)
+            {
                 f = self.ensure_articles_loaded(host, opts, nzb, fp);
                 if f.articles_len > 0 {
                     let a0 = host.article_at(fp, 0);
@@ -5588,6 +5662,11 @@ impl NzbgetRsQueueCoordinator {
                 if nzb.deleting || nzb.direct_rename_status > DirectRenameStatus::Running {
                     return 0;
                 }
+                if crate::directrenamer::names_need_no_eager_probe_host(host, ptr) {
+                    return 0;
+                }
+                let clean_archive_names =
+                    crate::directrenamer::names_need_no_rename_host(host, ptr);
                 let mut any_runnable = false;
                 let mut pending = 0usize;
                 for i in 0..host.nzb_file_len(ptr).min(4096) {
@@ -5605,6 +5684,11 @@ impl NzbgetRsQueueCoordinator {
                         && f.success_articles == 0
                         && f.failed_articles == 0
                         && file.queued_id != Some(f.id as u64)
+                        && should_probe_first_article(
+                            clean_archive_names,
+                            f.par_file,
+                            &f.filename,
+                        )
                     {
                         pending += 1;
                     }
@@ -6871,6 +6955,8 @@ impl NzbgetRsQueueCoordinator {
         let file_deleted = file.deleted;
 
         host.file_set_int(file.ptr, crate::queuesubsys_host::FILE_INT_DELETED, 1);
+        crate::articledl::clear_deferred_output_for_file(nzb.id, file.id);
+        crate::livewrite::clear_cached(nzb.id, file.id);
 
         if completed && file.dupe_attempted_articles > 0 {
             let mut msg = format!(
@@ -11458,6 +11544,16 @@ mod tests {
         );
         assert_eq!(super::live_start_refusal(id), None);
         assert!(!crate::parchecker::live_refused_for_good(id));
+    }
+
+    #[test]
+    fn should_probe_first_article_skips_clean_data_volumes() {
+        assert!(super::should_probe_first_article(false, false, b"a8f7d6e5"));
+        assert!(super::should_probe_first_article(false, true, b"Show.vol00+01.par2"));
+        assert!(!super::should_probe_first_article(true, false, b"Show.part002.rar"));
+        assert!(!super::should_probe_first_article(true, false, b"Show.nfo"));
+        assert!(super::should_probe_first_article(true, true, b"Show.vol-02.par2"));
+        assert!(super::should_probe_first_article(true, false, b"Show.vol-02.PAR2"));
     }
 }
 

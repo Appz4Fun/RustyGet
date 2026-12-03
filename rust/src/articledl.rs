@@ -11,16 +11,17 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU32, AtomicU64, 
 use std::sync::{Condvar, Mutex};
 
 use crate::artwritercore::{
-    article_cache_should_flush, article_dl_format_connection_name, article_dl_format_fetch_command,
-    article_writer_advance_and_check_range, article_writer_build_output_filenames,
-    article_writer_classify_completion_status, article_writer_create_output_file_guarded,
-    article_writer_execute_cleanup_old_data, article_writer_execute_setup_output_file,
-    article_writer_finish_disk_ops, article_writer_flush_cache_guarded,
-    article_writer_format_dest_file_path, article_writer_format_info_path,
-    article_writer_post_process_rename_and_hardlink,
+    article_cache_flush_priority, article_cache_should_flush, article_dl_format_connection_name,
+    article_dl_format_fetch_command, article_writer_advance_and_check_range,
+    article_writer_build_output_filenames, article_writer_classify_completion_status,
+    article_writer_create_output_file_guarded, article_writer_execute_cleanup_old_data,
+    article_writer_execute_setup_output_file, article_writer_finish_disk_ops,
+    article_writer_flush_cache_guarded, article_writer_format_dest_file_path,
+    article_writer_format_info_path, article_writer_post_process_rename_and_hardlink,
     article_writer_process_articles_counted, article_writer_resolve_direct_write_ready,
-    calc_write_buffer_size, join_c_slices, memory_monitor_step, ArticleWriterFlushItem,
-    ArticleWriterProcessItem, PRESSURE_CONSTRAINED, PRESSURE_CRITICAL, PRESSURE_NORMAL,
+    calc_write_buffer_size, join_c_slices, memory_monitor_step, should_defer_direct_write_create,
+    ArticleWriterFlushItem, ArticleWriterProcessItem, PRESSURE_CONSTRAINED, PRESSURE_CRITICAL,
+    PRESSURE_NORMAL,
 };
 use crate::decoder::{Decoder, Format};
 use crate::dupefallback::{
@@ -100,6 +101,37 @@ struct DlHost<'a> {
     stopped: &'a AtomicBool,
 }
 
+/// Runs `f` while holding `file_ptr`'s per-file `output_lock` (never taking the queue lock),
+/// matching `DlHost::with_output_guard` and `qfile::host_cache_op` sub-op 4.
+fn with_file_output_guard<R, F: FnOnce() -> R>(
+    qh: &QueueSubsysHost,
+    file_ptr: FileRef,
+    always_lock: bool,
+    f: F,
+) -> R {
+    struct GuardCall<F, R> {
+        f: Option<F>,
+        out: Option<R>,
+    }
+    unsafe extern "C" fn tramp<F: FnOnce() -> R, R>(raw: *mut c_void) {
+        let c = &mut *raw.cast::<GuardCall<F, R>>();
+        if let Some(func) = c.f.take() {
+            c.out = Some(func());
+        }
+    }
+    let mut call = GuardCall {
+        f: Some(f),
+        out: None,
+    };
+    let mut i64s = [(&mut call as *mut GuardCall<F, R>) as usize as i64];
+    let args = OpArgs::NONE
+        .a2(c_int::from(always_lock))
+        .p2(tramp::<F, R> as *const () as usize)
+        .i64s(i64s.as_mut_ptr());
+    qh.output_op(file_ptr, 0, args);
+    call.out.expect("output_guard callback did not run")
+}
+
 impl DlHost<'_> {
     #[inline]
     #[allow(clippy::too_many_arguments)]
@@ -120,32 +152,7 @@ impl DlHost<'_> {
     }
 
     fn with_output_guard<R, F: FnOnce() -> R>(&self, always_lock: bool, f: F) -> R {
-        struct GuardCall<F, R> {
-            f: Option<F>,
-            out: Option<R>,
-        }
-        unsafe extern "C" fn tramp<F: FnOnce() -> R, R>(raw: *mut c_void) {
-            let c = &mut *raw.cast::<GuardCall<F, R>>();
-            if let Some(func) = c.f.take() {
-                c.out = Some(func());
-            }
-        }
-        let mut call = GuardCall {
-            f: Some(f),
-            out: None,
-        };
-        let mut i64s = [(&mut call as *mut GuardCall<F, R>) as usize as i64];
-        self.op45(
-            0,
-            c_int::from(always_lock),
-            tramp::<F, R> as *const () as usize,
-            std::ptr::null(),
-            std::ptr::null(),
-            std::ptr::null_mut(),
-            i64s.as_mut_ptr(),
-            std::ptr::null_mut(),
-        );
-        call.out.expect("output_guard callback did not run")
+        with_file_output_guard(self.qh, self.file_ptr, always_lock, f)
     }
 
     #[inline]
@@ -704,10 +711,33 @@ fn live_flush_reports(par_file: bool, has_session: bool) -> bool {
     has_session && !par_file
 }
 
+/// Leaf mutex mapping `(nzb_id, file_id) -> yEnc decoded file_size` for files whose
+/// `<id>.out.tmp` DirectWrite output creation was deferred while their speculative DirectRename
+/// article-1 probe sits in `ArticleCache` RAM. Never held across disk I/O or any other lock;
+/// actual `.out.tmp` creation is serialized per file by `with_file_output_guard` (`file.output_lock()`).
+static DEFERRED_OUTPUT_SIZES: std::sync::LazyLock<Mutex<std::collections::HashMap<(i32, i32), i64>>> =
+    std::sync::LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
+
+pub(crate) fn clear_deferred_output_for_file(nzb_id: i32, file_id: i32) {
+    DEFERRED_OUTPUT_SIZES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&(nzb_id, file_id));
+}
+
+pub(crate) fn clear_deferred_output_for_nzb(nzb_id: i32) {
+    DEFERRED_OUTPUT_SIZES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|&(n, _), _| n != nzb_id);
+}
+
 fn daemon_article_cache_check_flush(allocated: usize, flush_everything: bool) -> bool {
     let Some(qh) = crate::ffi::queue_host() else {
         return false;
     };
+    let direct_write_opt =
+        crate::options::active_options().is_some_and(|o| o.scalars().direct_write != 0);
     crate::log::log_active_bytes(
         MK_DEBUG,
         format!(
@@ -725,8 +755,21 @@ fn daemon_article_cache_check_flush(allocated: usize, flush_everything: bool) ->
     // after marking the file deadlocked all three (seen with many connections
     // and frequent DirectWrite flushes). Always flush lock, then queue lock.
     cache_lock_flush();
+    struct FlushCandidate {
+        priority: (u8, i32),
+        fp: FileRef,
+        nzb_id: i32,
+        file_id: i32,
+        info_name: Vec<u8>,
+        write_context: crate::parlive::SourceWriteContext,
+        live: Option<(i32, i32, Vec<u8>, Vec<u8>)>,
+        recovery: Option<(i32, i32, u64)>,
+        early: Option<(i32, i32, bool, Vec<u8>, Vec<u8>)>,
+        deferred_direct_write: Option<(Vec<u8>, Vec<u8>, i64, bool)>,
+    }
     let selected = qh.with_locked_queue(|dq_ptr| {
         let qlen = qh.queue_len(dq_ptr);
+        let mut best: Option<FlushCandidate> = None;
         for ni in 0..qlen {
             let nzb_ptr = qh.queue_at(dq_ptr, ni);
             let nzb = qh.nzb_snap(nzb_ptr, false);
@@ -737,55 +780,103 @@ fn daemon_article_cache_check_flush(allocated: usize, flush_everything: bool) ->
             for fi in 0..flen {
                 let fp = qh.nzb_file_at(nzb_ptr, fi);
                 let f = qh.file_snap(fp);
-                // A file a live extraction waits on is written out at once (see `livewrite`).
-                if f.cached_articles > 0
-                    && (f.active_downloads == 0
-                        || flush_everything
-                        || crate::livewrite::wanted(nzb.id, f.id))
-                {
-                    let Ok(write_context) = crate::parlive::source_write_context(
-                        nzb.id,
-                        f.id,
-                        &crate::fsops::path(&nzb.dest_dir),
-                        &f.filename,
-                    ) else {
-                        continue;
-                    };
-                    CACHE_FILE_INFO.store(fp.addr(), Ordering::SeqCst);
-                    let info_name = article_writer_format_info_path(
-                        &nzb.name,
-                        crate::paths::PATH_SEPARATOR,
-                        &f.filename,
-                    );
-                    // Identity for live PAR's flush report, decided once here: copied only
-                    // when a session runs now (one starting mid-flush catches up from the
-                    // completion replay).
-                    let session = crate::parchecker::streaming_session_has_session(nzb.id);
-                    let live = live_flush_reports(f.par_file, session)
-                        .then(|| (nzb.id, f.id, f.filename.clone(), f.hash16k.clone()));
-                    // A recovery volume's written bytes are kept for its absorption at
-                    // completion (`on_recovery_volume_bytes`), never read back.
-                    let recovery = (f.par_file
-                        && f.decoded_file_size > 0
-                        && crate::parchecker::streaming_session_wants_recovery_bytes(nzb.id))
-                    .then(|| (nzb.id, f.id, f.decoded_file_size as u64));
-                    // Written before live PAR can take them (no session yet, or a recovery
-                    // volume of unknown size): kept for it (`presession_keep`).
-                    let early = (live.is_none()
-                        && recovery.is_none()
-                        && (!session || f.par_file)
-                        && memory_monitor_tier() != PRESSURE_CRITICAL
-                        && crate::parchecker::presession_wanted_for(nzb.id, nzb.par_size))
-                    .then(|| (nzb.id, f.id, f.par_file, f.filename.clone(), f.hash16k.clone()));
-                    return Some((fp, info_name, write_context, live, recovery, early, (nzb.id, f.id)));
+                let wanted_in_cache =
+                    f.cached_articles > 0 && crate::livewrite::wanted_in_cache(nzb.id, f.id);
+                let Some(priority) = article_cache_flush_priority(
+                    f.cached_articles,
+                    f.active_downloads,
+                    f.completed_articles,
+                    f.articles_len,
+                    flush_everything,
+                    wanted_in_cache,
+                ) else {
+                    continue;
+                };
+                if best.as_ref().is_some_and(|cur| priority <= cur.priority) {
+                    continue;
                 }
+                let Ok(write_context) = crate::parlive::source_write_context(
+                    nzb.id,
+                    f.id,
+                    &crate::fsops::path(&nzb.dest_dir),
+                    &f.filename,
+                ) else {
+                    continue;
+                };
+                let info_name = article_writer_format_info_path(
+                    &nzb.name,
+                    crate::paths::PATH_SEPARATOR,
+                    &f.filename,
+                );
+                // Identity for live PAR's flush report, decided once here: copied only
+                // when a session runs now (one starting mid-flush catches up from the
+                // completion replay).
+                let session = crate::parchecker::streaming_session_has_session(nzb.id);
+                let live = live_flush_reports(f.par_file, session)
+                    .then(|| (nzb.id, f.id, f.filename.clone(), f.hash16k.clone()));
+                // A recovery volume's written bytes are kept for its absorption at
+                // completion (`on_recovery_volume_bytes`), never read back.
+                let recovery = (f.par_file
+                    && f.decoded_file_size > 0
+                    && crate::parchecker::streaming_session_wants_recovery_bytes(nzb.id))
+                .then(|| (nzb.id, f.id, f.decoded_file_size as u64));
+                // Written before live PAR can take them (no session yet, or a recovery
+                // volume of unknown size): kept for it (`presession_keep`).
+                let early = (live.is_none()
+                    && recovery.is_none()
+                    && (!session || f.par_file)
+                    && memory_monitor_tier() != PRESSURE_CRITICAL
+                    && crate::parchecker::presession_wanted_for(nzb.id, nzb.par_size))
+                .then(|| (nzb.id, f.id, f.par_file, f.filename.clone(), f.hash16k.clone()));
+                let deferred_direct_write = (!f.output_initialized
+                    && !nzb.skip_disk_write
+                    && f.effective_direct_write(direct_write_opt)
+                    && !f.output_filename.is_empty())
+                .then(|| {
+                    let final_path = article_writer_format_dest_file_path(
+                        &nzb.dest_dir,
+                        crate::paths::PATH_SEPARATOR,
+                        cstr::until_nul(&f.filename),
+                    );
+                    (
+                        f.output_filename.clone(),
+                        final_path,
+                        f.decoded_file_size,
+                        f.par_file,
+                    )
+                });
+                best = Some(FlushCandidate {
+                    priority,
+                    fp,
+                    nzb_id: nzb.id,
+                    file_id: f.id,
+                    info_name,
+                    write_context,
+                    live,
+                    recovery,
+                    early,
+                    deferred_direct_write,
+                });
             }
         }
-        None
+        if let Some(ref c) = best {
+            CACHE_FILE_INFO.store(c.fp.addr(), Ordering::SeqCst);
+        }
+        best
     });
 
-    let Some((file_ptr, info_name, write_context, live, recovery, early, (nzb_id, file_id))) =
-        selected
+    let Some(FlushCandidate {
+        fp: file_ptr,
+        nzb_id,
+        file_id,
+        info_name,
+        write_context,
+        live,
+        recovery,
+        early,
+        deferred_direct_write,
+        ..
+    }) = selected
     else {
         CACHE_FILE_INFO.store(0, Ordering::SeqCst);
         cache_unlock_flush();
@@ -805,6 +896,78 @@ fn daemon_article_cache_check_flush(allocated: usize, flush_everything: bool) ->
         MK_DETAIL,
         &join_c_slices(&[b"Flushing cache for ", &info_name]),
     );
+
+    // If DirectWrite output creation was deferred during speculative probing, materialize
+    // `<id>.out.tmp` now under the file's `output_lock` (matching `ArticleWriter::start` and
+    // `file_cache_flush_prepare`), NEVER taking the queue lock while `CACHE_FILE_INFO`
+    // (`_busy_guard`) is held (avoiding AB-BA deadlock with `delete_file_info`), and NEVER
+    // holding `DEFERRED_OUTPUT_SIZES` across disk I/O.
+    if let Some((out_fn, final_path, snap_decoded_size, par_file)) = deferred_direct_write {
+        enum DeferredInit {
+            Ready(Option<(u64, bool)>),
+            Deleted,
+            Error(Vec<u8>),
+        }
+        let init = with_file_output_guard(&qh, file_ptr, true, || {
+            if qh.file_cache_is_deleted_unparked(file_ptr) {
+                clear_deferred_output_for_file(nzb_id, file_id);
+                return DeferredInit::Deleted;
+            }
+            let file_size = DEFERRED_OUTPUT_SIZES
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&(nzb_id, file_id))
+                .copied()
+                .filter(|&s| s > 0)
+                .or_else(|| (snap_decoded_size > 0).then_some(snap_decoded_size));
+            let Some(file_size) = file_size else {
+                return DeferredInit::Ready(None);
+            };
+            let exists = crate::fsops::file_exists(&out_fn, &crate::fsops::posix_stat);
+            if !exists {
+                if let Err(err) = article_writer_create_output_file_guarded(
+                    &out_fn,
+                    file_size,
+                    &write_context,
+                ) {
+                    return DeferredInit::Error(err);
+                }
+            }
+            qh.output_op(file_ptr, 6, OpArgs::NONE);
+            clear_deferred_output_for_file(nzb_id, file_id);
+            let reg = u64::try_from(file_size).ok().map(|sz| (sz, !exists));
+            DeferredInit::Ready(reg)
+        });
+        match init {
+            DeferredInit::Deleted => {
+                cache_unlock_flush();
+                return false;
+            }
+            DeferredInit::Error(err) => {
+                // Do not fall through into `file_cache_flush_prepare` with
+                // `output_initialized == 0`, which would flip `direct_write` off and
+                // spill DirectWrite cached articles into non-DirectWrite temp files.
+                crate::log::log_active_bytes(MK_ERROR, &err);
+                cache_unlock_flush();
+                return false;
+            }
+            DeferredInit::Ready(Some((sz, created))) => {
+                if !par_file && !qh.file_cache_is_deleted_unparked(file_ptr) {
+                    if crate::livewrite::register(
+                        nzb_id,
+                        file_id,
+                        &final_path,
+                        cstr::until_nul(&out_fn),
+                        sz,
+                        created,
+                    ) {
+                        cache_wakeup_flush();
+                    }
+                }
+            }
+            DeferredInit::Ready(None) => {}
+        }
+    }
 
     let (direct_write, skip_disk_write, nzb_ptr, output_filename) =
         qh.file_cache_flush_prepare(file_ptr);
@@ -910,6 +1073,19 @@ fn daemon_article_cache_check_flush(allocated: usize, flush_everything: bool) ->
         }
         for (offset, len) in flushed_ranges(&shapes, flushed_articles, flushed_size) {
             crate::livewrite::written(nzb_id, file_id, offset, len);
+        }
+    }
+    // Remove only the exact ranges processed from `metas` in this flush pass (written
+    // ranges were already removed by `livewrite::written`; this cleans any skipped,
+    // certified-dropped, or failed items without erasing concurrently-arrived articles).
+    let processed = usize::try_from(flushed_articles)
+        .unwrap_or(0)
+        .min(shapes.len());
+    for &(offset, size, _) in &shapes[..processed] {
+        if let (Ok(offset), Ok(len)) = (u64::try_from(offset), u64::try_from(size)) {
+            if len > 0 {
+                crate::livewrite::uncached(nzb_id, file_id, offset, len);
+            }
         }
     }
     let lost: Vec<usize> = lost.borrow().iter().filter_map(|&i| metas.get(i).map(|m| m.0)).collect();
@@ -1081,9 +1257,9 @@ fn daemon_article_cache_run() {
             is_stopped,
             direct_write,
         );
-        // A live extraction waits for articles held here: write them out now, not at the next
-        // periodic flush (see `livewrite`), even if `DirectWrite` was toggled off mid-file.
-        should_flush |= allocated > 0 && crate::livewrite::any_wanted();
+        // A live extraction waits for an offset held in cache right now: write that file out
+        // at once instead of flushing unrelated articles one by one (see `livewrite::wanted_in_cache`).
+        should_flush |= allocated > 0 && crate::livewrite::any_wanted_in_cache();
         if should_flush {
             just_flushed = daemon_article_cache_check_flush(allocated, flush_everything);
             trim_pending |= just_flushed;
@@ -1931,81 +2107,6 @@ impl RsArticleWriter {
                     }
                 }
             }
-
-            if file_direct_write && !is_dupe_fallback {
-                let out_fn_ref = &self.output_filename;
-                let created = std::cell::Cell::new(false);
-                // printed after the output lock is released (see `DlHost::log_nzb`)
-                let create_err = std::cell::RefCell::new(Vec::new());
-                let ok = host.with_output_guard(true, || {
-                    let mut cints = [0i32; 4];
-                    let mut cstrs = [std::ptr::null::<c_char>(); 3];
-                    host.op45(
-                        1,
-                        0,
-                        host.article_ptr,
-                        std::ptr::null(),
-                        std::ptr::null(),
-                        cints.as_mut_ptr(),
-                        std::ptr::null_mut(),
-                        cstrs.as_mut_ptr(),
-                    );
-                    let cur_init = cints[3] != 0;
-                    if !cur_init
-                        || (!skip_disk_write
-                            && !crate::fsops::file_exists(out_fn_ref, &crate::fsops::posix_stat))
-                    {
-                        if !skip_disk_write {
-                            if let Err(err) = article_writer_create_output_file_guarded(
-                                out_fn_ref,
-                                file_size,
-                                self.write_context.as_ref().unwrap(),
-                            ) {
-                                *create_err.borrow_mut() = err;
-                                return false;
-                            }
-                            created.set(true);
-                        }
-                        host.op45(
-                            6,
-                            0,
-                            0,
-                            std::ptr::null(),
-                            std::ptr::null(),
-                            std::ptr::null_mut(),
-                            std::ptr::null_mut(),
-                            std::ptr::null_mut(),
-                        );
-                    }
-                    true
-                });
-                let create_err = create_err.into_inner();
-                if !create_err.is_empty() {
-                    host.log_nzb(MK_ERROR, &create_err);
-                }
-                if !ok {
-                    return false;
-                }
-                // Live extraction reads this volume's articles as they are written (see
-                // `livewrite`): the output exists at its decoded length from here on.
-                if !skip_disk_write && !fsnap.par_file {
-                    if let Ok(size) = u64::try_from(file_size) {
-                        let final_path = article_writer_format_dest_file_path(
-                            &dest_dir,
-                            crate::paths::PATH_SEPARATOR,
-                            cstr::until_nul(&fsnap.filename),
-                        );
-                        crate::livewrite::register(
-                            nzb.id,
-                            fsnap.id,
-                            &final_path,
-                            cstr::until_nul(&self.output_filename),
-                            size,
-                            created.get(),
-                        );
-                    }
-                }
-            }
         }
 
         let is_critical = memory_monitor_tier() == PRESSURE_CRITICAL;
@@ -2030,6 +2131,105 @@ impl RsArticleWriter {
                     MK_DETAIL,
                     &join_c_slices(&[b"Article cache is full, using disk for ", info_name]),
                 );
+            }
+        }
+
+        if self.format == Format::Yenc && file_direct_write && !is_dupe_fallback {
+            let defer_create = should_defer_direct_write_create(
+                !self.cached_ptr.is_null(),
+                skip_disk_write,
+                fsnap.output_initialized,
+                crate::unpack::direct_unpack_is_main_archive(&fsnap.filename),
+                art.part_number,
+                fsnap.articles_len,
+                fsnap.completed_articles,
+                nzb.direct_rename_status <= crate::status::DirectRenameStatus::Running
+                    && !nzb.all_first,
+            );
+            if defer_create && file_size > 0 {
+                DEFERRED_OUTPUT_SIZES
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert((nzb.id, fsnap.id), file_size);
+            } else {
+                let out_fn_ref = &self.output_filename;
+                let created = std::cell::Cell::new(false);
+                // printed after the output lock is released (see `DlHost::log_nzb`)
+                let create_err = std::cell::RefCell::new(Vec::new());
+                let ok = host.with_output_guard(true, || {
+                    let mut cints = [0i32; 4];
+                    let mut cstrs = [std::ptr::null::<c_char>(); 3];
+                    host.op45(
+                        1,
+                        0,
+                        host.article_ptr,
+                        std::ptr::null(),
+                        std::ptr::null(),
+                        cints.as_mut_ptr(),
+                        std::ptr::null_mut(),
+                        cstrs.as_mut_ptr(),
+                    );
+                    let cur_init = cints[3] != 0;
+                    let need_create = !cur_init
+                        || (!skip_disk_write
+                            && !crate::fsops::file_exists(out_fn_ref, &crate::fsops::posix_stat));
+                    if need_create {
+                        if !skip_disk_write
+                            && !crate::fsops::file_exists(out_fn_ref, &crate::fsops::posix_stat)
+                        {
+                            if let Err(err) = article_writer_create_output_file_guarded(
+                                out_fn_ref,
+                                file_size,
+                                self.write_context.as_ref().unwrap(),
+                            ) {
+                                *create_err.borrow_mut() = err;
+                                return false;
+                            }
+                            created.set(true);
+                        }
+                        host.op45(
+                            6,
+                            0,
+                            0,
+                            std::ptr::null(),
+                            std::ptr::null(),
+                            std::ptr::null_mut(),
+                            std::ptr::null_mut(),
+                            std::ptr::null_mut(),
+                        );
+                        clear_deferred_output_for_file(nzb.id, fsnap.id);
+                    }
+                    true
+                });
+                let create_err = create_err.into_inner();
+                if !create_err.is_empty() {
+                    host.log_nzb(MK_ERROR, &create_err);
+                }
+                if !ok {
+                    self.drop_cached();
+                    return false;
+                }
+                // Live extraction reads this volume's articles as they are written (see
+                // `livewrite`): the output exists at its decoded length from here on.
+                if !skip_disk_write && !fsnap.par_file {
+                    if let Ok(size) = u64::try_from(file_size) {
+                        let final_path = article_writer_format_dest_file_path(
+                            &dest_dir,
+                            crate::paths::PATH_SEPARATOR,
+                            cstr::until_nul(&fsnap.filename),
+                        );
+                        if crate::livewrite::register(
+                            nzb.id,
+                            fsnap.id,
+                            &final_path,
+                            cstr::until_nul(&self.output_filename),
+                            size,
+                            created.get(),
+                        ) {
+                            cache_wakeup_flush();
+                        }
+                    }
+                }
             }
         }
 
@@ -2343,6 +2543,16 @@ impl RsArticleWriter {
                     std::ptr::null_mut(),
                 );
             });
+            if direct_write && !skip_disk_write && !fsnap.par_file {
+                if let (Ok(offset), Ok(len)) = (
+                    u64::try_from(self.article_offset),
+                    u64::try_from(self.article_ptr.min(self.article_size)),
+                ) {
+                    if crate::livewrite::cached(nzb.id, fsnap.id, offset, len) {
+                        cache_wakeup_flush();
+                    }
+                }
+            }
         } else {
             let mut ints_arr = [self.article_ptr];
             let mut off = [self.article_offset];
@@ -2904,6 +3114,10 @@ impl RsArticleWriter {
             (context, Some(live))
         });
         self.write_context = write_context;
+        if let Some(ref live) = proc_live {
+            clear_deferred_output_for_file(live.nzb_id, live.file_id);
+            crate::livewrite::clear_cached(live.nzb_id, live.file_id);
+        }
         self.proc_live = proc_live;
         if self.write_context.is_none() {
             return (false, false);
@@ -6552,5 +6766,47 @@ mod stored_body_tests {
         crate::donorstore::put_named(7102, &id, 995, 1000, b"lent bytes", b"Show.part02.rar");
         assert!(stored_body(&id).is_none());
         crate::donorstore::forget(7102);
+    }
+}
+
+#[cfg(test)]
+mod deferred_output_tests {
+    use super::*;
+
+    #[test]
+    fn deferred_output_sizes_clear_per_file_and_per_nzb() {
+        let nzb_a = -7_330_001;
+        let nzb_b = -7_330_002;
+        {
+            let mut m = DEFERRED_OUTPUT_SIZES
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            m.insert((nzb_a, 10), 100_000_000);
+            m.insert((nzb_a, 11), 100_000_000);
+            m.insert((nzb_b, 20), 50_000_000);
+        }
+        clear_deferred_output_for_file(nzb_a, 10);
+        {
+            let m = DEFERRED_OUTPUT_SIZES
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            assert!(!m.contains_key(&(nzb_a, 10)));
+            assert_eq!(m.get(&(nzb_a, 11)), Some(&100_000_000));
+            assert_eq!(m.get(&(nzb_b, 20)), Some(&50_000_000));
+        }
+        // `livewrite::forget` cleans up all deferred entries for the forgotten NZB only.
+        crate::livewrite::forget(nzb_a);
+        {
+            let m = DEFERRED_OUTPUT_SIZES
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            assert!(!m.contains_key(&(nzb_a, 11)));
+            assert_eq!(m.get(&(nzb_b, 20)), Some(&50_000_000));
+        }
+        clear_deferred_output_for_nzb(nzb_b);
+        assert!(!DEFERRED_OUTPUT_SIZES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&(nzb_b, 20)));
     }
 }

@@ -162,6 +162,49 @@ pub fn names_need_no_rename<N: AsRef<[u8]>>(names: &[N]) -> bool {
     final_set(names).is_some()
 }
 
+/// Whether a download's posted names are already final for both direct unpack and live PAR:
+/// [`names_need_no_rename`] holds (one complete ordered archive set plus optional side files)
+/// AND every `.par2` file carries a standard parseable name (`blocks >= 0`) in one par2
+/// collection (with an index `.par2` whenever recovery volumes are present).
+///
+/// In this case DirectRename does not need to eagerly probe article 1 of every volume up front
+/// (which starves `part001`, creates hundreds of `.out.tmp` files, and overflows Live PAR's
+/// pre-session RAM buffer), and Live PAR does not need to wait 5 s for volume names.
+pub fn names_need_no_eager_probe<N: AsRef<[u8]>>(names: &[N]) -> bool {
+    if !names_need_no_rename(names) {
+        return false;
+    }
+    let mut first_par: Option<Vec<u8>> = None;
+    let mut has_index = false;
+    let mut has_recovery = false;
+    for name in names {
+        let base = crate::queuecoord::base_file_name(name.as_ref());
+        if !crate::util::ends_with(base, b".par2", false) {
+            continue;
+        }
+        let Some((_, blocks)) = crate::parparser::parse_par_filename(base, true) else {
+            return false;
+        };
+        if blocks < 0 {
+            // e.g. `.vol-02.par2`: recovery block count is unknown until probed.
+            return false;
+        }
+        if let Some(first) = first_par.as_ref() {
+            if !crate::parparser::same_par_collection(first, base, true) {
+                return false;
+            }
+        } else {
+            first_par = Some(base.to_vec());
+        }
+        if blocks == 0 {
+            has_index = true;
+        } else {
+            has_recovery = true;
+        }
+    }
+    !has_recovery || has_index
+}
+
 /// The archive set of a download whose names are final ([`names_need_no_rename`]): the names of
 /// its volumes as the download has them.
 fn final_set<N: AsRef<[u8]>>(names: &[N]) -> Option<Vec<Vec<u8>>> {
@@ -289,6 +332,26 @@ fn download_names(host: &crate::queuesubsys_host::QueueSubsysHost, nzb_ptr: NzbR
     names
 }
 
+/// Whether a download's archive file names are already final ([`names_need_no_rename`]).
+#[cfg(unix)]
+pub(crate) fn names_need_no_rename_host(
+    host: &crate::queuesubsys_host::QueueSubsysHost,
+    nzb_ptr: NzbRef,
+) -> bool {
+    names_need_no_rename(&download_names(host, nzb_ptr))
+}
+
+/// Whether a download's archive and par2 names are both already final
+/// ([`names_need_no_eager_probe`]), so DirectRename need not eagerly probe every file's first
+/// article up front.
+#[cfg(unix)]
+pub(crate) fn names_need_no_eager_probe_host(
+    host: &crate::queuesubsys_host::QueueSubsysHost,
+    nzb_ptr: NzbRef,
+) -> bool {
+    names_need_no_eager_probe(&download_names(host, nzb_ptr))
+}
+
 /// Whether direct rename still holds direct unpack of download `nzb` back: no direct unpack
 /// has started yet, direct rename runs, and the download's names are not already final
 /// ([`names_need_no_rename`]). The names are read only in that case, so a started direct
@@ -303,8 +366,7 @@ pub(crate) fn holds_direct_unpack_host(
     {
         return false;
     }
-    let names = download_names(host, nzb.ptr);
-    !names_need_no_rename(&names)
+    !names_need_no_rename_host(host, nzb.ptr)
 }
 
 #[repr(C)]
@@ -1633,5 +1695,41 @@ mod tests {
         assert!(need(&[(Some(c"a.par2"), c"S"), (None, c"S")]));
         assert!(need(&[(Some(c".par2"), c"S"), (Some(c".par2"), c"S")]));
         assert!(!need(&[(Some(c".par2"), c"S"), (Some(c".par2"), c"T")]));
+    }
+
+    #[test]
+    fn names_need_no_eager_probe_requires_clean_archive_and_standard_par2() {
+        use super::names_need_no_eager_probe as skip;
+        let mut names: Vec<String> = (1..=5).map(|i| format!("Show.part{i:03}.rar")).collect();
+        names.push("Show.par2".into());
+        names.push("Show.vol00+01.par2".into());
+        names.push("Show.vol01+02.par2".into());
+        names.push("Show.nfo".into());
+        assert!(skip(&names));
+        // Clean archive set without par2 files needs no eager probe either.
+        assert!(skip(&["Show.part01.rar", "Show.part02.rar"]));
+        // Non-standard recovery volume naming (blocks == -1) still needs eager probing for Live PAR.
+        assert!(!skip(&[
+            "Show.part01.rar",
+            "Show.part02.rar",
+            "Show.par2",
+            "Show.vol-02.par2"
+        ]));
+        // Mismatched par2 collection stems still need eager probing.
+        assert!(!skip(&[
+            "Show.part01.rar",
+            "Show.part02.rar",
+            "Show.par2",
+            "Other.vol00+01.par2"
+        ]));
+        // Recovery par2 without an index par2 still needs probing.
+        assert!(!skip(&[
+            "Show.part01.rar",
+            "Show.part02.rar",
+            "Show.vol00+01.par2"
+        ]));
+        // Non-archive or obfuscated files always keep eager probing.
+        assert!(!skip(&["Probe.part0.bin", "Probe.par2", "Probe.vol00+01.par2"]));
+        assert!(!skip(&["a8f7d6e5", "b9e8c7d6", "Show.par2"]));
     }
 }

@@ -1630,8 +1630,11 @@ pub fn calc_write_buffer_size(write_buffer_kb: i32, rec_size: i32) -> i32 {
 }
 
 /// Most the article cache holds under DirectWrite before it writes
-/// everything out (ArticleCache, when smaller, still caps it).
-pub const DIRECT_WRITE_CACHE_HOLD: usize = 32 * 1024 * 1024;
+/// everything out (scaled to `ArticleCache / 4`, clamped to
+/// `[DIRECT_WRITE_CACHE_HOLD_MIN, DIRECT_WRITE_CACHE_HOLD]`; a smaller
+/// `ArticleCache` still caps it at 90%).
+pub const DIRECT_WRITE_CACHE_HOLD: usize = 128 * 1024 * 1024;
+pub const DIRECT_WRITE_CACHE_HOLD_MIN: usize = 32 * 1024 * 1024;
 
 pub const PRESSURE_NORMAL: i32 = 0;
 pub const PRESSURE_CONSTRAINED: i32 = 1;
@@ -1657,11 +1660,13 @@ pub fn article_cache_should_flush(
         0
     };
     // With DirectWrite each article goes straight to its place in the
-    // output file, so the cache only batches writes: holding more than a
-    // small burst gains nothing and keeps memory the download does not need.
-    // ArticleCache stays the ceiling.
-    if direct_write {
-        fill_threshold = fill_threshold.min(DIRECT_WRITE_CACHE_HOLD);
+    // output file, so the cache batches writes up to a quarter of ArticleCache
+    // (between 32 MiB and 128 MiB) while ArticleCache's 90% ceiling still caps
+    // smaller caches.
+    if direct_write && effective_limit > 0 {
+        let dw_hold = (effective_limit / 4)
+            .clamp(DIRECT_WRITE_CACHE_HOLD_MIN, DIRECT_WRITE_CACHE_HOLD);
+        fill_threshold = fill_threshold.min(dw_hold);
     }
     let need_emergency_flush = is_critical && allocated > 0;
     let need_constrained_flush = is_constrained && allocated > effective_limit;
@@ -1676,6 +1681,69 @@ pub fn article_cache_should_flush(
 
     let flush_everything = is_stopped || need_emergency_flush || allocated >= fill_threshold;
     (should_flush, flush_everything, need_emergency_flush)
+}
+
+/// Priority rank for choosing which cached file `daemon_article_cache_check_flush` flushes next.
+/// Returns `None` when the file should stay buffered in `ArticleCache` for now.
+///
+/// Higher `(tier, cached_articles)` wins:
+/// - Tier 4: `wanted_in_cache` — live extraction is blocked on an offset currently held in this
+///   file's cache (flush immediately).
+/// - Tier 3: file has no active downloads and all articles are completed (ready to finalize).
+/// - Tier 2: idle multi-article file (`active_downloads == 0 && cached_articles > 1`),
+///   deliberately holding back 1-article incomplete DirectRename probes so they do not thrash
+///   disk with tiny 0.68 MB flushes.
+/// - Tier 1: `flush_everything` (cache hold exceeded, shutdown, or memory pressure) — flushes
+///   the largest cached file first instead of scanning from index 0.
+pub fn article_cache_flush_priority(
+    cached_articles: i32,
+    active_downloads: i32,
+    completed_articles: i32,
+    articles_len: usize,
+    flush_everything: bool,
+    wanted_in_cache: bool,
+) -> Option<(u8, i32)> {
+    if cached_articles <= 0 {
+        return None;
+    }
+    if wanted_in_cache {
+        return Some((4, cached_articles));
+    }
+    let file_complete = articles_len > 0 && completed_articles >= articles_len as i32;
+    if active_downloads == 0 && file_complete {
+        return Some((3, cached_articles));
+    }
+    if active_downloads == 0 && cached_articles > 1 {
+        return Some((2, cached_articles));
+    }
+    if flush_everything {
+        return Some((1, cached_articles));
+    }
+    None
+}
+
+/// Whether `ArticleWriter::start` should defer creating `<file_id>.out.tmp` on disk until the
+/// file begins real downloading or flushes from `ArticleCache`: avoids creating hundreds of
+/// `set_len(100 MB)` files upfront during speculative DirectRename article-1 probing.
+#[allow(clippy::too_many_arguments)]
+pub fn should_defer_direct_write_create(
+    has_cached_buffer: bool,
+    skip_disk_write: bool,
+    output_initialized: bool,
+    is_main_archive: bool,
+    part_number: i32,
+    articles_len: usize,
+    completed_articles: i32,
+    direct_rename_probing: bool,
+) -> bool {
+    has_cached_buffer
+        && !skip_disk_write
+        && !output_initialized
+        && !is_main_archive
+        && direct_rename_probing
+        && part_number == 1
+        && articles_len > 1
+        && completed_articles == 0
 }
 
 /// `MemoryMonitor::UpdateState` (`ArticleWriter.cpp`):
@@ -2523,20 +2591,71 @@ mod tests {
     fn direct_write_cache_flushes_after_a_small_burst_not_at_the_ceiling() {
         const MIB: usize = 1024 * 1024;
         let limit = 1024 * MIB;
-        // DirectWrite: past the burst hold everything is written out.
+        // DirectWrite on 1024 MiB cache holds up to 128 MiB (ArticleCache/4 capped at 128 MiB).
         let (flush, everything, _) =
             article_cache_should_flush(40 * MIB, limit, PRESSURE_NORMAL, false, 0, false, true);
+        assert!(!flush && !everything);
+        let (flush, everything, _) =
+            article_cache_should_flush(130 * MIB, limit, PRESSURE_NORMAL, false, 0, false, true);
         assert!(flush && everything);
+        // On 256 MiB cache, hold scales to ArticleCache/4 = 64 MiB.
         let (flush, _, _) =
-            article_cache_should_flush(8 * MIB, limit, PRESSURE_NORMAL, false, 0, false, true);
+            article_cache_should_flush(50 * MIB, 256 * MIB, PRESSURE_NORMAL, false, 0, false, true);
         assert!(!flush);
+        let (flush, everything, _) =
+            article_cache_should_flush(65 * MIB, 256 * MIB, PRESSURE_NORMAL, false, 0, false, true);
+        assert!(flush && everything);
+        // On 64 MiB cache, hold clamps to 32 MiB minimum.
+        let (flush, everything, _) =
+            article_cache_should_flush(33 * MIB, 64 * MIB, PRESSURE_NORMAL, false, 0, false, true);
+        assert!(flush && everything);
         // Without DirectWrite the cache still fills to 90% of ArticleCache.
         let (flush, everything, _) =
-            article_cache_should_flush(40 * MIB, limit, PRESSURE_NORMAL, false, 0, false, false);
+            article_cache_should_flush(130 * MIB, limit, PRESSURE_NORMAL, false, 0, false, false);
         assert!(!flush && !everything);
-        // A smaller ArticleCache stays the ceiling under DirectWrite.
+        // A smaller ArticleCache stays the ceiling under DirectWrite (90% of 20 MiB = 18 MiB).
         let (flush, everything, _) =
             article_cache_should_flush(19 * MIB, 20 * MIB, PRESSURE_NORMAL, false, 0, false, true);
         assert!(flush && everything);
+    }
+
+    #[test]
+    fn article_cache_flush_priority_skips_idle_probes_and_prefers_wanted_completed_largest() {
+        // Idle 1-article incomplete DirectRename probe stays in RAM unless flush_everything.
+        assert_eq!(article_cache_flush_priority(1, 0, 1, 147, false, false), None);
+        // Completed 1-article file (e.g. par2 index) flushes at tier 3.
+        let complete_small = article_cache_flush_priority(1, 0, 1, 1, false, false);
+        assert_eq!(complete_small, Some((3, 1)));
+        // Live-wanted offset in cache beats everything else.
+        let wanted = article_cache_flush_priority(2, 10, 5, 147, false, true);
+        assert!(wanted > complete_small);
+        // Completed volume beats idle multi-article partial beats flush_everything.
+        let complete_vol = article_cache_flush_priority(147, 0, 147, 147, true, false);
+        let idle_partial = article_cache_flush_priority(20, 0, 20, 147, true, false);
+        let big_active = article_cache_flush_priority(120, 15, 120, 147, true, false);
+        let tiny_active = article_cache_flush_priority(2, 15, 2, 147, true, false);
+        assert!(wanted > complete_vol);
+        assert!(complete_vol > idle_partial);
+        assert!(idle_partial > big_active);
+        assert!(big_active > tiny_active);
+        // Under flush_everything, 1-article probe is eligible at lowest priority behind larger files.
+        let probe_forced = article_cache_flush_priority(1, 0, 1, 147, true, false);
+        assert_eq!(probe_forced, Some((1, 1)));
+        assert!(big_active > probe_forced);
+    }
+
+    #[test]
+    fn should_defer_direct_write_create_only_for_cached_non_main_probes() {
+        assert!(should_defer_direct_write_create(true, false, false, false, 1, 147, 0, true));
+        // Main archive (part001) creates immediately for DirectUnpack startup.
+        assert!(!should_defer_direct_write_create(true, false, false, true, 1, 147, 0, true));
+        // Non-cached (direct to disk) or already initialized never defers.
+        assert!(!should_defer_direct_write_create(false, false, false, false, 1, 147, 0, true));
+        assert!(!should_defer_direct_write_create(true, false, true, false, 1, 147, 0, true));
+        // Second article or single-article file creates immediately.
+        assert!(!should_defer_direct_write_create(true, false, false, false, 2, 147, 0, true));
+        assert!(!should_defer_direct_write_create(true, false, false, false, 1, 1, 0, true));
+        // Outside DirectRename probing (all_first already set), real downloads create normally.
+        assert!(!should_defer_direct_write_create(true, false, false, false, 1, 147, 0, false));
     }
 }

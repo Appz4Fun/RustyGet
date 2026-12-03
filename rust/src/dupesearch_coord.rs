@@ -892,17 +892,6 @@ pub fn is_group_key(key: &[u8]) -> bool {
     key.len() > prefix.len() && key[..prefix.len()].eq_ignore_ascii_case(prefix)
 }
 
-/// Returns `true` when two items carry distinct explicit (non-`dupes:`) keys.
-/// Different explicit keys identify distinct episodes/items (e.g. from *arr)
-/// that must never collide via fallback release-name heuristics.
-fn explicit_dupe_keys_conflict(a: &[u8], b: &[u8]) -> bool {
-    !a.is_empty()
-        && !b.is_empty()
-        && !is_group_key(a)
-        && !is_group_key(b)
-        && !a.eq_ignore_ascii_case(b)
-}
-
 /// Where a backup the backup pass checks waits, as its log line says it.
 fn member_place(in_history: bool) -> &'static str {
     if in_history {
@@ -7964,7 +7953,6 @@ pub unsafe fn fleet_append(
                 if item.delete_status != DeleteStatus::None
                     || !item.dupe_success
                     || item.mark_status == MarkStatus::Bad
-                    || explicit_dupe_keys_conflict(&dupe_key, &item.dupe_key)
                     || !crate::releasename::readable(&item.name)
                 {
                     continue;
@@ -10250,19 +10238,6 @@ mod locked_copy_tests {
             donor_exchange_work(false),
             (nntp_rs::Work::Download, nntp_rs::Priority::Ahead)
         );
-    }
-
-    #[test]
-    fn explicit_dupe_keys_conflict_only_when_distinct_non_group() {
-        assert!(!explicit_dupe_keys_conflict(b"", b"tvdb:1:2"));
-        assert!(!explicit_dupe_keys_conflict(b"tvdb:1:2", b""));
-        assert!(!explicit_dupe_keys_conflict(b"dupes:a", b"dupes:b"));
-        assert!(!explicit_dupe_keys_conflict(b"dupes:a", b"tvdb:1:2"));
-        assert!(!explicit_dupe_keys_conflict(b"tvdb:1:2", b"TVDB:1:2"));
-        assert!(explicit_dupe_keys_conflict(
-            b"tvdb:71256:2026-11-17",
-            b"tvdb:71256:2026-11-16"
-        ));
     }
 
     #[test]

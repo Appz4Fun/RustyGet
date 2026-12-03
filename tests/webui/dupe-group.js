@@ -76,7 +76,33 @@ check('different releases never share a group', () => {
     ['Iron-Man-3.nzb', 'Iron-Man.nzb'],
     ['Spider-Man.2.nzb', 'Spider-Man.nzb'],
     ['Toy-Story-3.nzb', 'Toy-Story.nzb'],
+    ['The.Daily.Show.2026.11.16.Adam.Ad-Rock.Horovitz.1080p.WEB.h264-EDITH.nzb', 'The.Daily.Show.2026.11.19.Gemma.Chan.1080p.WEB.h264-EDITH.nzb'],
+    ['Show.Name.2026.11.16.1080p.WEB.h264-GRP.nzb', 'Show.Name.2026.11.19.1080p.WEB.h264-GRP.nzb'],
   ]) assert.notEqual(DupeGroup.groupKey(a), DupeGroup.groupKey(b), a + ' vs ' + b);
+});
+
+check('dated episodes group only with their own date and keep bare YYYY-MM-DD intact', () => {
+  const epA = 'The.Daily.Show.2026.11.16.Adam.Ad-Rock.Horovitz.1080p.WEB.h264-EDITH';
+  const epADash = 'The.Daily.Show.2026-11-16.Adam.Ad-Rock.Horovitz.1080p.WEB.h264-EDITH';
+  const epAUnder = 'The_Daily_Show_2026_11_16_Adam_Ad-Rock_Horovitz_1080p_WEB_h264-EDITH';
+  const epASpace = 'The Daily Show 2026 11 16 Adam Ad-Rock Horovitz 1080p WEB h264-EDITH';
+  const epB = 'The.Daily.Show.2026.11.19.Gemma.Chan.1080p.WEB.h264-EDITH';
+
+  const keyA = DupeGroup.groupKey(`${epA}.nzb`);
+  assert.equal(DupeGroup.groupKey(`${epADash}_2.nzb`), keyA);
+  assert.equal(DupeGroup.groupKey(`${epAUnder} (1).nzb`), keyA);
+  assert.equal(DupeGroup.groupKey(`${epASpace}.nzb`), keyA);
+  assert.notEqual(keyA, DupeGroup.groupKey(`${epB}.nzb`));
+  assert.equal(DupeGroup.stripCopySuffix('The.Daily.Show.2026-11-16.nzb'), 'The.Daily.Show.2026-11-16');
+
+  const plan = DupeGroup.plan([
+    { name: `${epA}.nzb`, content: 'a1', dupekey: '' },
+    { name: `${epB}.nzb`, content: 'b1', dupekey: '' },
+    { name: `${epADash}_2.nzb`, content: 'a2', dupekey: '' },
+  ], { enabled: true, force: false });
+  assert.equal(plan.fleets.length, 1);
+  assert.deepEqual(plan.fleets[0].members, [0, 2]);
+  assert.deepEqual(plan.singles, [1]);
 });
 
 check('a password in the name never reaches the key; a bare season is a marker', () => {

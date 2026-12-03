@@ -62,7 +62,7 @@ impl MatchKind {
     }
 }
 
-/// The result of [`lookup`].
+/// The result of [`Catalog::lookup`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Lookup {
     pub kind: MatchKind,
@@ -223,11 +223,6 @@ impl Catalog {
             None => none(MatchKind::Unknown),
         }
     }
-}
-
-/// [`Catalog::lookup`] on the bundled list.
-pub fn lookup(host: &str) -> Lookup {
-    catalog().lookup(host)
 }
 
 fn interned() -> &'static Mutex<Vec<String>> {

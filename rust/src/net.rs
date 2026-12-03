@@ -3657,14 +3657,6 @@ impl NzbgetRsServerPool {
         }
     }
 
-    pub fn get_connection_by_server_id(&self, server_id: i32) -> *mut PooledNntpConn {
-        let Some(srv) = self.server_by_id(server_id) else {
-            return ptr::null_mut();
-        };
-        let nl = srv.norm_level.load(Ordering::SeqCst);
-        self.get_connection(nl, Some(&srv), &[])
-    }
-
     /// Return a connection handed out by `get_connection*` to the pool
     /// generation that handed it out: this one, or another still alive (a
     /// connection checked out before a config reload, returned through the

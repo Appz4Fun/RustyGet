@@ -1336,7 +1336,7 @@ pub fn validate_download_queue_section(
         0 => emit(
             "PostStrategy",
             Severity::Info,
-            b"'PostStrategy' is set to 'Sequential'. Safe for low-end hardware, but may be slower.",
+            b"'PostStrategy' is set to 'Sequential'. One download completes and finishes post-processing before the next starts so disk I/O stays dedicated; overall queue throughput may be lower.",
         ),
         2 => emit(
             "PostStrategy",

@@ -873,13 +873,38 @@ pub fn eval_post_stages_in_inter(
     }
 }
 
+/// Whether an active post-job stage is suspended by `PausePostProcess`:
+/// `RepairController::check_pause_state` sleeps mid-stage for non-Force jobs, and
+/// `PostStage::Queued` jobs do not start while post-processing is paused.
+pub fn stage_paused_by_post_pause(
+    stage: PostStage,
+    pause_post_process: bool,
+    force_priority: bool,
+) -> bool {
+    pause_post_process
+        && !force_priority
+        && matches!(
+            stage,
+            PostStage::Queued
+                | PostStage::LoadingPars
+                | PostStage::VerifyingSources
+                | PostStage::Repairing
+                | PostStage::VerifyingRepaired
+        )
+}
+
 /// `PrePostProcessor::UpdatePauseState` pause-download evaluator.
 pub fn calc_post_pause_state(
     job_stages: &[PostStage],
+    post_strategy: i32,
+    has_pending_post_job: bool,
     par_pause_queue: bool,
     unpack_pause_queue: bool,
     script_pause_queue: bool,
 ) -> bool {
+    if post_strategy == 0 {
+        return has_pending_post_job || job_stages.iter().any(|&s| s != PostStage::Finished);
+    }
     let mut need_pause = false;
     for &stage in job_stages {
         match stage {
@@ -1582,6 +1607,7 @@ impl NzbgetRsPrePostProcessor {
                     host.post_set_int(nzb.post_info_ptr, POST_INT_WORKING, 0);
                 }
             }
+            self.update_pause_state(host, dq_ptr);
         });
     }
 
@@ -1814,6 +1840,7 @@ impl NzbgetRsPrePostProcessor {
 
             host.nzb_set_int(nzb_ptr, NZB_INT_CHANGED, 1);
             host.dq_save_changed(dq_ptr);
+            self.update_pause_state(host, dq_ptr);
 
             let _wg = self.wait_mutex.lock().unwrap();
             self.queued_jobs.fetch_add(1, Ordering::AcqRel);
@@ -2386,8 +2413,8 @@ impl NzbgetRsPrePostProcessor {
 
             if changed {
                 host.dq_save(dq_ptr);
-                self.update_pause_state(host);
             }
+            self.update_pause_state(host, dq_ptr);
 
             let empty = self.active_jobs.lock().unwrap().is_empty();
             host.set_standby_mode(empty);
@@ -2943,25 +2970,95 @@ impl NzbgetRsPrePostProcessor {
         self.queued_jobs.fetch_sub(1, Ordering::AcqRel);
     }
 
-    fn update_pause_state(&self, host: &crate::queuesubsys_host::QueueSubsysHost) {
+    /// Whether an un-held, non-deleting post-job is queued or pulling extra-priority
+    /// recovery files while post-processing is unpaused (used so `PostStrategy = Sequential`
+    /// keeps downloads paused across job transitions and live/par recovery fetches).
+    fn has_pending_post_job(
+        &self,
+        host: &crate::queuesubsys_host::QueueSubsysHost,
+        dq_ptr: usize,
+        pause_post_process: bool,
+    ) -> bool {
+        let qlen = host.queue_len(dq_ptr);
+        for qi in 0..qlen {
+            let nzb_ptr = host.queue_at(dq_ptr, qi);
+            let nzb = host.nzb_snap(nzb_ptr, false);
+            if nzb.post_info_ptr.is_none()
+                || nzb.deleting
+                || nzb.post_stage == PostStage::Finished
+                || (pause_post_process && !nzb.force_priority)
+            {
+                continue;
+            }
+            if host.post_snap(nzb.post_info_ptr).deleted {
+                continue;
+            }
+            // Keep downloads paused while the post-job waits for its turn OR while Live PAR /
+            // ParChecker / DirectRenamer pulls extra-priority recovery files for it (those
+            // extra-priority files bypass `temp_pause_download` via `file.extra_priority`).
+            let extra_priority_downloading = !nzb.is_download_completed
+                && nzb.has_extra_priority
+                && (0..host.nzb_file_len(nzb_ptr)).any(|fi| {
+                    let f = host.file_snap(host.nzb_file_at(nzb_ptr, fi));
+                    f.extra_priority && !f.paused && !f.deleted
+                });
+            if !nzb.is_download_completed && !extra_priority_downloading {
+                continue;
+            }
+            let held = dupe_post_gate_host(host, dq_ptr, &nzb).0 != GateVerdict::Pass;
+            if !held {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn update_pause_state(
+        &self,
+        host: &crate::queuesubsys_host::QueueSubsysHost,
+        dq_ptr: usize,
+    ) {
         use crate::queuesubsys_host::MK_INFO;
 
-        let stages = self.active_job_stages(host);
         let opts = host.opts();
+        let stages: Vec<PostStage> = if opts.post_strategy == 0 && opts.pause_post_process {
+            let jobs = self.active_jobs.lock().unwrap().clone();
+            let mut out = Vec::with_capacity(jobs.len());
+            for job_ptr in jobs {
+                let nzb = host.nzb_snap(job_ptr, false);
+                if nzb.has_post_info
+                    && !stage_paused_by_post_pause(
+                        nzb.post_stage,
+                        opts.pause_post_process,
+                        nzb.force_priority,
+                    )
+                {
+                    out.push(nzb.post_stage);
+                }
+            }
+            out
+        } else {
+            self.active_job_stages(host)
+        };
+        let has_pending = opts.post_strategy == 0
+            && self.has_pending_post_job(host, dq_ptr, opts.pause_post_process);
         let need_pause = calc_post_pause_state(
             &stages,
+            opts.post_strategy,
+            has_pending,
             crate::parpreset::pause_queue(opts.par_pause_queue),
             opts.unpack_pause_queue,
             opts.script_pause_queue,
         );
 
-        if need_pause && !opts.temp_pause_download {
-            host.log(MK_INFO, b"Pausing download before post-processing");
-        } else if !need_pause && opts.temp_pause_download {
-            host.log(MK_INFO, b"Unpausing download after post-processing");
+        if need_pause != opts.temp_pause_download {
+            if need_pause {
+                host.log(MK_INFO, b"Pausing download before post-processing");
+            } else {
+                host.log(MK_INFO, b"Unpausing download after post-processing");
+            }
+            host.work_state_set_temp_pause_download(need_pause);
         }
-
-        host.work_state_set_temp_pause_download(need_pause);
     }
 
     fn post_queue_delete(
@@ -3020,6 +3117,7 @@ impl NzbgetRsPrePostProcessor {
 
         if ok {
             host.dq_save(dq_ptr);
+            self.update_pause_state(host, dq_ptr);
         }
 
         ok
@@ -3432,8 +3530,31 @@ mod tests {
             sanitise_post_stage(PostStage::VerifyingSources, true, true, NzbParStatus::Skipped),
             (PostStage::Queued, true)
         );
-        assert!(calc_post_pause_state(&[PostStage::VerifyingSources], true, false, false));
-        assert!(!calc_post_pause_state(&[PostStage::VerifyingSources], false, true, true));
+        assert!(calc_post_pause_state(&[PostStage::VerifyingSources], 1, false, true, false, false));
+        assert!(!calc_post_pause_state(&[PostStage::VerifyingSources], 1, false, false, true, true));
+        // Sequential (0) pauses downloads on any pending or active non-Finished stage
+        assert!(!calc_post_pause_state(&[], 0, false, false, false, false));
+        assert!(calc_post_pause_state(&[], 0, true, false, false, false));
+        assert!(calc_post_pause_state(&[PostStage::Queued], 0, false, false, false, false));
+        assert!(calc_post_pause_state(&[PostStage::Unpacking], 0, false, false, false, false));
+        assert!(calc_post_pause_state(&[PostStage::VerifyingSources], 0, false, false, false, false));
+        assert!(calc_post_pause_state(&[PostStage::ExecutingScript], 0, false, false, false, false));
+        assert!(!calc_post_pause_state(&[PostStage::Finished], 0, false, false, false, false));
+        // Balanced/Aggressive/Rocket keep fine-grained *PauseQueue toggles
+        assert!(!calc_post_pause_state(&[PostStage::Unpacking], 2, true, false, false, false));
+        assert!(!calc_post_pause_state(&[PostStage::Unpacking], 3, true, false, false, false));
+        // PausePostProcess suspends Queued and RepairController stages unless forced
+        assert!(stage_paused_by_post_pause(PostStage::Queued, true, false));
+        assert!(stage_paused_by_post_pause(PostStage::LoadingPars, true, false));
+        assert!(stage_paused_by_post_pause(PostStage::VerifyingSources, true, false));
+        assert!(stage_paused_by_post_pause(PostStage::Repairing, true, false));
+        assert!(stage_paused_by_post_pause(PostStage::VerifyingRepaired, true, false));
+        assert!(!stage_paused_by_post_pause(PostStage::Repairing, false, false));
+        assert!(!stage_paused_by_post_pause(PostStage::Repairing, true, true));
+        assert!(!stage_paused_by_post_pause(PostStage::Unpacking, true, false));
+        assert!(!stage_paused_by_post_pause(PostStage::ExecutingScript, true, false));
+        assert!(!stage_paused_by_post_pause(PostStage::StreamRepairing, true, false));
+        assert!(!stage_paused_by_post_pause(PostStage::Finished, true, false));
     }
 
     #[test]

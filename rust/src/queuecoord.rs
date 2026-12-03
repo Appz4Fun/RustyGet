@@ -4380,6 +4380,17 @@ impl NzbgetRsQueueCoordinator {
         let queue: Vec<PickEntry> = (0..host.queue_len(dq_ptr))
             .map(|i| PickEntry::read(host, host.queue_at(dq_ptr, i), i))
             .collect();
+        // Under PostStrategy=Sequential (0), finish downloading the active NZB before starting
+        // another at equal or lower priority (higher-priority / Force / extra_priority still pass).
+        let seq_active_priority = if opts.post_strategy == 0 {
+            queue
+                .iter()
+                .filter(|e| e.active_downloads > 0)
+                .map(|e| e.priority)
+                .max()
+        } else {
+            None
+        };
         // The queue's copies by duplicate key, indexed once per call when first needed (see
         // `has_active_dupe`).
         let mut copies_by_key: Option<CopiesByKey> = None;
@@ -4399,14 +4410,29 @@ impl NzbgetRsQueueCoordinator {
 
             for entry in &queue {
                 let (nzb_ptr, flen) = (entry.ptr, entry.file_len);
+                if sequential_blocks_entry(
+                    opts.post_strategy,
+                    opts.download_held,
+                    seq_active_priority,
+                    entry.active_downloads,
+                    entry.has_post_info,
+                    entry.has_extra_priority,
+                    entry.priority,
+                ) {
+                    continue;
+                }
 
+                let entry_ep =
+                    entry.has_extra_priority && (opts.post_strategy != 0 || entry.has_post_info);
                 let nzb_higher = match &best_file {
                     None => true,
                     Some((best_nzb, _, _)) => {
-                        if entry.has_extra_priority == best_nzb.has_extra_priority {
+                        let best_ep = best_nzb.has_extra_priority
+                            && (opts.post_strategy != 0 || best_nzb.has_post_info);
+                        if entry_ep == best_ep {
                             entry.priority > best_nzb.priority
                         } else {
-                            entry.has_extra_priority && !best_nzb.has_extra_priority
+                            entry_ep && !best_ep
                         }
                     }
                 };
@@ -9807,6 +9833,28 @@ fn interdir_budget_admits(
         }
     }
 }
+fn sequential_blocks_entry(
+    post_strategy: i32,
+    download_held: bool,
+    seq_active_priority: Option<i32>,
+    entry_active_downloads: i32,
+    entry_has_post_info: bool,
+    entry_has_extra_priority: bool,
+    entry_priority: i32,
+) -> bool {
+    if post_strategy != 0 {
+        return false;
+    }
+    if download_held {
+        return !(entry_has_post_info && entry_has_extra_priority);
+    }
+    seq_active_priority.is_some_and(|active_prio| {
+        entry_active_downloads == 0
+            && !(entry_has_post_info && entry_has_extra_priority)
+            && entry_priority <= active_prio
+    })
+}
+
 /// A queue item as `get_next_article` reads it: the fields its pick reads first, and the
 /// whole snapshot, taken only when the item gets that far.
 struct PickEntry {
@@ -9814,22 +9862,27 @@ struct PickEntry {
     priority: i32,
     has_extra_priority: bool,
     paused_file_count: i32,
-    file_len: usize,
+    active_downloads: i32,
+    has_post_info: bool,
     /// Its position in the queue (the pick's order among equal priorities).
     index: usize,
+    file_len: usize,
     snap: std::cell::OnceCell<crate::queuesubsys_host::NzbSnap>,
 }
 
 impl PickEntry {
     fn read(host: &crate::queuesubsys_host::QueueSubsysHost, ptr: NzbRef, index: usize) -> Self {
-        let (priority, has_extra_priority, paused_file_count) = host.nzb_pick_fields(ptr);
+        let (priority, has_extra_priority, paused_file_count, active_downloads, has_post_info) =
+            host.nzb_pick_fields(ptr);
         PickEntry {
             ptr,
             priority,
             has_extra_priority,
             paused_file_count,
-            file_len: host.nzb_file_len(ptr),
+            active_downloads,
+            has_post_info,
             index,
+            file_len: host.nzb_file_len(ptr),
             snap: std::cell::OnceCell::new(),
         }
     }
@@ -11071,6 +11124,25 @@ mod tests {
         assert!(super::should_skip_straggler_restart(false, true, 0, false));
         assert!(super::should_skip_straggler_restart(false, false, 4, false));
         assert!(super::should_skip_straggler_restart(false, false, 0, true));
+    }
+
+    #[test]
+    fn sequential_pick_blocks_only_lower_or_equal_inactive_nzb() {
+        // Non-sequential never blocks via sequential gate
+        assert!(!super::sequential_blocks_entry(1, true, Some(0), 0, false, true, -50));
+        // When downloads are held under Sequential, only post-job extra_priority passes
+        assert!(super::sequential_blocks_entry(0, true, None, 0, false, true, 0));
+        assert!(super::sequential_blocks_entry(0, true, None, 0, true, false, 0));
+        assert!(!super::sequential_blocks_entry(0, true, None, 0, true, true, 0));
+        // While an NZB is actively downloading under Sequential, queued NZBs (even with
+        // extra_priority par2 index files) wait unless higher priority or active post recovery
+        assert!(!super::sequential_blocks_entry(0, false, None, 0, false, false, 0));
+        assert!(!super::sequential_blocks_entry(0, false, Some(0), 2, false, false, 0));
+        assert!(super::sequential_blocks_entry(0, false, Some(0), 0, false, false, 0));
+        assert!(super::sequential_blocks_entry(0, false, Some(0), 0, false, true, 0));
+        assert!(super::sequential_blocks_entry(0, false, Some(0), 0, false, false, -50));
+        assert!(!super::sequential_blocks_entry(0, false, Some(0), 0, true, true, 0));
+        assert!(!super::sequential_blocks_entry(0, false, Some(0), 0, false, false, 50));
     }
 }
 

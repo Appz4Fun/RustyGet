@@ -2734,11 +2734,19 @@ pub(crate) enum TextStatus {
 }
 
 /// The fields the next-article pick reads first (priority, extra priority, paused file
-/// count), without a whole snapshot. `None` for a collection that is gone.
-pub(crate) fn nzb_pick_fields(nzb: NzbRef) -> Option<(i32, bool, i32)> {
+/// count, active downloads, has post job), without a whole snapshot. `None` for a collection that is gone.
+pub(crate) fn nzb_pick_fields(nzb: NzbRef) -> Option<(i32, bool, i32, i32, bool)> {
     nzb_data(nzb)?;
-    let s = unsafe { &*scalars(nzb).cast_const() };
-    Some((s.priority, s.extraPriority > 0, s.pausedFileCount))
+    let p = scalars(nzb).cast_const();
+    let s = unsafe { &*p };
+    let has_post = slot(p, Slot::Post) != 0;
+    Some((
+        s.priority,
+        s.extraPriority > 0,
+        s.pausedFileCount,
+        s.activeDownloads,
+        has_post,
+    ))
 }
 
 /// What the InterDir budget reads of a collection, without the rest of the snapshot:

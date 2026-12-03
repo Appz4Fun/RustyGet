@@ -2146,13 +2146,13 @@ impl QueueSubsysHost {
         crate::qnzb::nzb_snapshot(nzb_ptr, text_status)
     }
 
-    /// Priority, extra priority and paused file count, as `nzb_snap` has them, without the
-    /// rest of the snapshot. On a mock host they are zero, as there.
-    pub fn nzb_pick_fields(&self, nzb_ptr: NzbRef) -> (i32, bool, i32) {
+    /// Priority, extra priority, paused file count, active download count, and post-job flag,
+    /// as `nzb_snap` has them, without the rest of the snapshot. On a mock host they are zero/false.
+    pub fn nzb_pick_fields(&self, nzb_ptr: NzbRef) -> (i32, bool, i32, i32, bool) {
         if nzb_ptr.is_none() || !self.use_active {
-            return (0, false, 0);
+            return (0, false, 0, 0, false);
         }
-        crate::qnzb::nzb_pick_fields(nzb_ptr).unwrap_or((0, false, 0))
+        crate::qnzb::nzb_pick_fields(nzb_ptr).unwrap_or((0, false, 0, 0, false))
     }
 
     /// Id, remaining, paused, success and failed sizes and articles in flight, as `nzb_snap`

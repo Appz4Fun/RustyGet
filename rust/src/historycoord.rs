@@ -769,6 +769,11 @@ pub(crate) trait HistoryHost {
     }
     /// Edits a hidden dupe record.
     fn edit_dup(&self, _hist: usize, _edit: DupEdit<'_>) {}
+    /// Returns the configured `QueueDir` bytes, used to clean up split persistent unpack metadata
+    /// before removing a download's destination directory.
+    fn queue_dir(&self) -> Vec<u8> {
+        Vec::new()
+    }
 }
 
 #[cfg(unix)]
@@ -824,6 +829,9 @@ impl HistoryCoord<'_> {
 
     fn delete_dest_dir_if_present(&self, dest_dir: &[u8], level: HcLevel) {
         if crate::fsops::directory_exists(dest_dir, &crate::fsops::posix_stat) {
+            let qdir = self.host.queue_dir();
+            let meta_parent = crate::unpack::queue_partial_meta_parent(&qdir);
+            crate::unpack::cleanup_split_persistent_meta_in_dir(dest_dir, meta_parent.as_deref());
             let mut msg = b"Deleting ".to_vec();
             msg.extend_from_slice(dest_dir);
             self.log(level, &msg);
@@ -1746,6 +1754,10 @@ mod native {
     };
 
     impl HistoryHost for QueueSubsysHost {
+        fn queue_dir(&self) -> Vec<u8> {
+            self.opts().queue_dir
+        }
+
         fn log(&self, level: HcLevel, msg: &[u8]) {
             let mk = match level {
                 HcLevel::Debug => MK_DEBUG,
@@ -3075,5 +3087,52 @@ mod tests {
         HistoryCoord { host: &mock, dq: 1 }.redownload(1);
         assert_eq!(mock.paused.get(), Some(false));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn delete_dest_dir_if_present_cleans_split_persistent_meta() {
+        struct MockQueueHist {
+            qdir: Vec<u8>,
+        }
+        impl HistoryHost for MockQueueHist {
+            fn queue_dir(&self) -> Vec<u8> {
+                self.qdir.clone()
+            }
+        }
+
+        let base = std::env::temp_dir().join(format!(
+            "hc-split-meta-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let dest = base.join("job");
+        let queue_dir = base.join("queue");
+        let meta_parent = queue_dir.join("partial");
+        let hash = "abcdef0123456789";
+        let sibling = "fedcba9876543210";
+
+        std::fs::create_dir_all(
+            dest.join("_unpack")
+                .join(crate::progressive_unpack::PERSISTENT_STATE_DIR)
+                .join(hash)
+                .join("out"),
+        )
+        .unwrap();
+        std::fs::create_dir_all(meta_parent.join(hash).join("state")).unwrap();
+        std::fs::create_dir_all(meta_parent.join(sibling).join("state")).unwrap();
+
+        let mock = MockQueueHist {
+            qdir: queue_dir.as_os_str().as_encoded_bytes().to_vec(),
+        };
+        HistoryCoord { host: &mock, dq: 1 }
+            .delete_dest_dir_if_present(dest.as_os_str().as_encoded_bytes(), HcLevel::Info);
+
+        assert!(!dest.exists());
+        assert!(!meta_parent.join(hash).exists());
+        assert!(meta_parent.join(sibling).exists());
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

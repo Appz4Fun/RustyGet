@@ -8468,3 +8468,68 @@ fn split_meta_root_resumes_after_cancel_and_preserves_legacy_in_dest_state() {
         "upgraded resume of legacy in-dest state should not create split meta_parent"
     );
 }
+
+#[test]
+fn clean_provisional_set_waits_briefly_when_final_flips_after_all_volumes_renamed() {
+    let t = TestDir::new("late_post_rename_race");
+    let data = pattern(600_000);
+    let vols = rar5_volumes("movie.mkv", &data, 100_000);
+    let first = write_set(&t.dl(), &vols);
+    let last_vol = t.dl().join(volume_name(vols.len() - 1, vols.len()));
+
+    let became = Arc::new(AtomicBool::new(false));
+    let spawned = Arc::new(AtomicBool::new(false));
+
+    struct DelayedFinalAfterRename {
+        last: PathBuf,
+        volumes: u64,
+        became: Arc<AtomicBool>,
+        spawned: Arc<AtomicBool>,
+    }
+    impl VolumeFeed for DelayedFinalAfterRename {
+        fn volume(&mut self, path: &Path) -> VolumeView {
+            if path == self.last && !self.spawned.swap(true, Ordering::AcqRel) {
+                // All volume files are already renamed (`path.is_file() == true`), simulating
+                // `articledl` renaming the final volume ~30 ms before `file_downloaded` flips
+                // `rar_volumes_finished`.
+                let flag = self.became.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(30));
+                    flag.store(true, Ordering::Release);
+                });
+            }
+            if path.is_file() {
+                VolumeView::Ready { holes: Vec::new() }
+            } else {
+                VolumeView::Missing
+            }
+        }
+        fn rar_set_became_final(&self) -> bool {
+            self.became.load(Ordering::Acquire)
+        }
+        fn may_become_final(&self) -> bool {
+            true
+        }
+        fn expected_volumes(&self) -> u64 {
+            self.volumes
+        }
+    }
+
+    let (log, copied) = run_late(
+        &first,
+        &t.out(),
+        Box::new(DelayedFinalAfterRename {
+            last: last_vol,
+            volumes: vols.len() as u64,
+            became,
+            spawned,
+        }),
+        Overwrite::Always,
+    );
+    assert_eq!(std::fs::read(t.out().join("movie.mkv")).unwrap(), data);
+    assert!(
+        copied.is_empty(),
+        "expected move-not-copy after brief post-rename wait, got copied={copied:?}\n{log:#?}"
+    );
+    assert!(moved(&log), "expected post-loop protection upgrade log\n{log:#?}");
+}

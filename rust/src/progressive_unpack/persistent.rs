@@ -658,6 +658,9 @@ impl VolumeFeed for RememberedHoles {
     fn rar_set_became_final(&self) -> bool {
         self.inner.rar_set_became_final()
     }
+    fn may_become_final(&self) -> bool {
+        self.inner.may_become_final()
+    }
     fn has_borrowed(&self) -> bool {
         self.inner.has_borrowed()
     }
@@ -1475,9 +1478,12 @@ impl<'a> Run<'a> {
         // anchored and resumes the one that was mid-extraction from its committed output.
         let state_dir = self.plan.meta_root.join("state");
         let anchor_dir = self.plan.meta_root.join("anchors");
-        provision_dir(&state_dir)
+        // Provision `stage` (`dest/.rustyget-partial/<hash>/out`) BEFORE split `meta_root`
+        // (`<QueueDir>/partial/<hash>/{state,anchors}`) so a crash mid-provisioning can never
+        // leave an undiscoverable `<hash>` under `QueueDir/partial` without its stage marker.
+        provision_dir(&self.plan.stage)
+            .and_then(|_| provision_dir(&state_dir))
             .and_then(|_| provision_dir(&anchor_dir))
-            .and_then(|_| provision_dir(&self.plan.stage))
             .map_err(|e| Step::Fallback(format!("state directory: {e}")))?;
         let anchors = Arc::new(
             DurableAnchors::open(&anchor_dir)

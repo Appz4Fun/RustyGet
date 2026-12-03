@@ -2438,6 +2438,20 @@ pub fn direct_unpack_find_archive_files(dest_dir: &[u8]) -> Vec<Vec<u8>> {
     archives
 }
 
+/// Returns `<QueueDir>/partial` when `queue_dir` is non-empty, for cleaning up matching split
+/// persistent metadata directories.
+pub fn queue_partial_meta_parent(queue_dir: &[u8]) -> Option<std::path::PathBuf> {
+    let nul = queue_dir
+        .iter()
+        .position(|&b| b == 0)
+        .unwrap_or(queue_dir.len());
+    let q = &queue_dir[..nul];
+    if q.is_empty() {
+        return None;
+    }
+    Some(crate::fsops::path(q).join("partial"))
+}
+
 /// Removes split persistent metadata (`<meta_parent>/<hash>`) for every set subdirectory
 /// present under `<unpack_dir>/.rustyget-partial`, plus `<meta_parent>` itself once empty.
 pub fn cleanup_split_persistent_meta(unpack_dir: &[u8], meta_parent: Option<&std::path::Path>) {
@@ -2472,6 +2486,24 @@ pub fn cleanup_split_persistent_meta(unpack_dir: &[u8], meta_parent: Option<&std
     if removed_any {
         let _ = std::fs::remove_dir(meta_parent);
     }
+}
+
+/// Removes split persistent metadata (`<meta_parent>/<hash>`) matching any set under
+/// `<dir>/.rustyget-partial` or `<dir>/_unpack/.rustyget-partial`, plus `<meta_parent>` itself
+/// once empty. Call before deleting `dir` via `delete_directory_with_content`.
+pub fn cleanup_split_persistent_meta_in_dir(
+    dir: &[u8],
+    meta_parent: Option<&std::path::Path>,
+) {
+    if dir.is_empty() || meta_parent.is_none() {
+        return;
+    }
+    cleanup_split_persistent_meta(dir, meta_parent);
+    let sep = crate::paths::PATH_SEPARATOR;
+    let mut unpack = dir.to_vec();
+    unpack.push(sep);
+    unpack.extend_from_slice(b"_unpack");
+    cleanup_split_persistent_meta(&unpack, meta_parent);
 }
 
 /// `DirectUnpack::Cleanup`:
@@ -4542,6 +4574,67 @@ mod persistent_state_cleanup_tests {
         assert!(!meta_parent.join(hash_b).exists());
         assert!(!meta_parent.exists());
         // QueueDir itself must never be removed.
+        assert!(base.join("queue").exists());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn cleanup_split_persistent_meta_in_dir_cleans_direct_and_unpack_subdirs() {
+        let base = std::env::temp_dir().join(format!(
+            "rg-cleanup-in-dir-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let dest_dir = base.join("job");
+        let meta_parent = base.join("queue/partial");
+        let h_direct = "1111222233334444";
+        let h_unpack = "5555666677778888";
+        let h_sibling = "9999aaaabbbbcccc";
+
+        std::fs::create_dir_all(
+            dest_dir
+                .join(crate::progressive_unpack::PERSISTENT_STATE_DIR)
+                .join(h_direct)
+                .join("out"),
+        )
+        .unwrap();
+        std::fs::create_dir_all(
+            dest_dir
+                .join("_unpack")
+                .join(crate::progressive_unpack::PERSISTENT_STATE_DIR)
+                .join(h_unpack)
+                .join("out"),
+        )
+        .unwrap();
+        std::fs::create_dir_all(meta_parent.join(h_direct).join("state")).unwrap();
+        std::fs::create_dir_all(meta_parent.join(h_unpack).join("state")).unwrap();
+        std::fs::create_dir_all(meta_parent.join(h_sibling).join("state")).unwrap();
+
+        let dest_bytes = dest_dir.as_os_str().as_encoded_bytes();
+        super::cleanup_split_persistent_meta_in_dir(dest_bytes, Some(&meta_parent));
+        assert!(!meta_parent.join(h_direct).exists());
+        assert!(!meta_parent.join(h_unpack).exists());
+        assert!(meta_parent.join(h_sibling).exists());
+
+        // Removing the sibling leaves `meta_parent` empty and removed too.
+        let dest_b = base.join("job_b");
+        std::fs::create_dir_all(
+            dest_b
+                .join("_unpack")
+                .join(crate::progressive_unpack::PERSISTENT_STATE_DIR)
+                .join(h_sibling)
+                .join("out"),
+        )
+        .unwrap();
+        super::cleanup_split_persistent_meta_in_dir(
+            dest_b.as_os_str().as_encoded_bytes(),
+            Some(&meta_parent),
+        );
+        assert!(!meta_parent.exists());
         assert!(base.join("queue").exists());
 
         let _ = std::fs::remove_dir_all(&base);

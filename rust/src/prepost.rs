@@ -1271,7 +1271,18 @@ pub(crate) fn delete_cleanup_host(
     let sep = crate::paths::PATH_SEPARATOR;
 
     if mode == 1 {
+        let meta_parent = crate::unpack::queue_partial_meta_parent(&opts.queue_dir);
+        if !nzb.final_dir.is_empty() && nzb.final_dir.as_slice() != dest_bytes {
+            crate::unpack::cleanup_split_persistent_meta_in_dir(
+                &nzb.final_dir,
+                meta_parent.as_deref(),
+            );
+        }
         if crate::fsops::directory_exists(dest_bytes, &crate::fsops::posix_stat) {
+            crate::unpack::cleanup_split_persistent_meta_in_dir(
+                dest_bytes,
+                meta_parent.as_deref(),
+            );
             let mut detail_msg = b"Deleting dir ".to_vec();
             detail_msg.extend_from_slice(dest_bytes);
             if detail_msg.len() > 1023 {

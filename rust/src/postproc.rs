@@ -2820,6 +2820,10 @@ impl crate::progressive_unpack::VolumeFeed for DirectUnpackFeed {
             && !direct_unpack_abandoned(self.nzb_id)
     }
 
+    fn may_become_final(&self) -> bool {
+        !direct_unpack_abandoned(self.nzb_id) && !direct_unpack_has_holds(self.nzb_id)
+    }
+
     fn remember_damaged(&mut self, path: &std::path::Path, holes: Vec<(u64, u64)>) {
         #[cfg(unix)]
         let full = {
@@ -3305,11 +3309,7 @@ fn is_known_non_rar_file(filename: &[u8]) -> bool {
 /// Returns `<QueueDir>/partial` when `QueueDir` is configured, for cleaning up any matching
 /// split persistent metadata directories.
 fn queue_partial_meta_parent(queue_dir: &[u8]) -> Option<std::path::PathBuf> {
-    let q = cstr::until_nul(queue_dir);
-    if q.is_empty() {
-        return None;
-    }
-    Some(crate::fsops::path(q).join("partial"))
+    crate::unpack::queue_partial_meta_parent(queue_dir)
 }
 
 /// Pure device-comparison predicate for [`persistent_meta_parent_for_dest`].
@@ -7911,15 +7911,19 @@ mod live_hold_tests {
         assert!(feed.rar_set_became_final());
         assert!(!feed.set_became_final());
 
-        // An active damaged-volume hold blocks `rar_set_became_final` until released.
+        // An active damaged-volume hold blocks `rar_set_became_final` and `may_become_final`.
+        assert!(feed.may_become_final());
         super::direct_unpack_hold(id, b"/dl/set.part02.rar");
         assert!(!feed.rar_set_became_final());
+        assert!(!feed.may_become_final());
         assert!(super::direct_unpack_release_path(b"/dl/set.part02.rar"));
         assert!(feed.rar_set_became_final());
+        assert!(feed.may_become_final());
 
-        // Abandoning the holds blocks `rar_set_became_final`.
+        // Abandoning the holds blocks `rar_set_became_final` and `may_become_final`.
         super::direct_unpack_abandon(id);
         assert!(!feed.rar_set_became_final());
+        assert!(!feed.may_become_final());
         super::direct_unpack_forget_holds(id);
         assert!(!feed.rar_set_became_final());
 

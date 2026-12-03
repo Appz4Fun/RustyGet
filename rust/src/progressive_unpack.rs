@@ -97,6 +97,13 @@ pub trait VolumeFeed: Send + 'static {
     fn rar_set_became_final(&self) -> bool {
         self.set_became_final()
     }
+    /// True when this feed represents an active download whose `rar_set_became_final()` may flip
+    /// to `true` shortly after the last volume is read (e.g. between final volume rename and
+    /// `DirectUnpack::file_downloaded`), so post-loop late protection may briefly wait for it once
+    /// all expected volumes have been opened.
+    fn may_become_final(&self) -> bool {
+        false
+    }
     /// True once the download has ended (volumes may still be held for their repair).
     fn download_finished(&self) -> bool {
         false
@@ -1612,9 +1619,10 @@ where
             });
         }
     }
-    // If the session finished reading the last volume through `WrittenSource` (from its
-    // `.out.tmp` file) just milliseconds before the downloader renamed it into place and fired
-    // `file_downloaded`, wait briefly so post-loop `upgrade_protection` sees the final volume.
+    // If the session finished reading the last volume right before the downloader renamed its
+    // `.out.tmp` file into place or before `DirectUnpack::file_downloaded` flipped
+    // `rar_volumes_finished`, wait briefly (up to 500 ms) so post-loop `upgrade_protection` sees
+    // the final set and renames verified outputs instead of copying them.
     if DECLARE_PROTECTION
         && declare_at_start
         && !patch
@@ -1631,14 +1639,23 @@ where
                 .iter()
                 .any(|(p, _)| !p.is_file())
         };
-        if has_unrenamed_volume() {
+        let is_final_now = || {
+            let f = feed.lock().unwrap_or_else(|e| e.into_inner());
+            f.rar_set_became_final() || f.set_is_final()
+        };
+        let opened_count = opened.lock().unwrap_or_else(|e| e.into_inner()).len() as u64;
+        let may_flip_final = expected > 0
+            && opened_count >= expected
+            && feed.lock().unwrap_or_else(|e| e.into_inner()).may_become_final();
+        if has_unrenamed_volume() || (!is_final_now() && may_flip_final) {
             let deadline = std::time::Instant::now() + Duration::from_millis(500);
             while !is_cancelled() && std::time::Instant::now() < deadline {
-                let final_now = {
-                    let f = feed.lock().unwrap_or_else(|e| e.into_inner());
-                    f.rar_set_became_final() || f.set_is_final()
-                };
-                if !has_unrenamed_volume() && final_now {
+                let unrenamed = has_unrenamed_volume();
+                if !unrenamed && is_final_now() {
+                    break;
+                }
+                if !unrenamed && !feed.lock().unwrap_or_else(|e| e.into_inner()).may_become_final()
+                {
                     break;
                 }
                 std::thread::sleep(Duration::from_millis(5));

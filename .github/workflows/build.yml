@@ -57,7 +57,7 @@ jobs:
       - name: Install build dependencies (Linux)
         if: runner.os == 'Linux'
         run: |
-          pkgs="build-essential pkg-config libssl-dev just python3 par2 mold curl ca-certificates"
+          pkgs="build-essential pkg-config libssl-dev just python3 par2 mold curl ca-certificates openssh-client"
           if dpkg -s $pkgs >/dev/null 2>&1; then
             echo "Linux build dependencies already installed"
             exit 0

@@ -40,7 +40,7 @@ jobs:
 
       - name: Install build dependencies
         run: |
-          pkgs="build-essential pkg-config libssl-dev curl ca-certificates mold"
+          pkgs="build-essential pkg-config libssl-dev curl ca-certificates mold openssh-client"
           if dpkg -s $pkgs >/dev/null 2>&1; then
             echo "Linux build dependencies already installed"
             exit 0

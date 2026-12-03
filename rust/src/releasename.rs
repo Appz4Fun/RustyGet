@@ -324,9 +324,36 @@ pub struct Attrs {
     pub group: Vec<u8>,
     pub seasons: Vec<i32>,
     pub episodes: Vec<i32>,
+    pub date: Option<(i32, i32, i32)>,
     pub year: i32,
     pub repack: bool,
     pub proper: bool,
+}
+
+fn parse_date_parts(y_tok: &[u8], m_tok: &[u8], d_tok: &[u8]) -> Option<(i32, i32, i32)> {
+    if !is_year_token(y_tok)
+        || m_tok.len() != 2
+        || d_tok.len() != 2
+        || !is_digits(m_tok)
+        || !is_digits(d_tok)
+    {
+        return None;
+    }
+    let y = atoi(y_tok);
+    let m = atoi(m_tok);
+    let d = atoi(d_tok);
+    if (1..=12).contains(&m) && (1..=31).contains(&d) {
+        Some((y, m, d))
+    } else {
+        None
+    }
+}
+
+fn parse_compact_date(tok: &[u8]) -> Option<(i32, i32, i32)> {
+    if tok.len() != 8 || !is_digits(tok) {
+        return None;
+    }
+    parse_date_parts(&tok[..4], &tok[4..6], &tok[6..8])
 }
 
 /// C atoi on a run of at most 4 ASCII digits.
@@ -560,6 +587,25 @@ pub fn parse(name: &[u8]) -> Attrs {
             attrs.episodes.push(atoi(e));
         } else if is_year_token(tok) && title.is_empty() && !title_done {
             marker = false; // a title can start with a year-like number
+        } else if let Some((y, m, d)) = (attrs.date.is_none() && i + 2 < tokens.len())
+            .then(|| parse_date_parts(tok, tokens[i + 1], tokens[i + 2]))
+            .flatten()
+        {
+            attrs.date = Some((y, m, d));
+            if attrs.year == 0 {
+                attrs.year = y;
+            }
+            i += 2;
+        } else if let Some((y, m, d)) = attrs
+            .date
+            .is_none()
+            .then(|| parse_compact_date(tok))
+            .flatten()
+        {
+            attrs.date = Some((y, m, d));
+            if attrs.year == 0 {
+                attrs.year = y;
+            }
         } else if is_year_token(tok) {
             if attrs.year == 0 {
                 attrs.year = atoi(tok);
@@ -729,6 +775,9 @@ pub fn same_release(a_name: &[u8], b_name: &[u8]) -> bool {
         || a.proper != b.proper
         || a.hdr != b.hdr
     {
+        return false;
+    }
+    if a.date != b.date {
         return false;
     }
     if a.year != 0 && b.year != 0 && a.year != b.year {
@@ -1344,6 +1393,35 @@ mod tests {
             b"Show.S01E01.1080i.HDTV.h264-GRP",
             b"Show S01E01 1080i HDTV h264-GRP"
         ));
+
+        // Daily / dated releases on different dates must not collide
+        assert_eq!(
+            parse(b"The.Daily.Show.2026.11.17.1080p.WEB.h264-EDITH").date,
+            Some((2026, 11, 17))
+        );
+        assert_eq!(
+            parse(b"The.Daily.Show.2026-11-16.1080p.WEB.h264-EDITH").date,
+            Some((2026, 11, 16))
+        );
+        assert_eq!(
+            parse(b"The.Daily.Show.20261117.1080p.WEB.h264-EDITH").date,
+            Some((2026, 11, 17))
+        );
+        assert!(!same_release(
+            b"The.Daily.Show.2026.11.17.1080p.WEB.h264-EDITH",
+            b"The.Daily.Show.2026.11.16.1080p.WEB.h264-EDITH"
+        ));
+        assert!(same_release(
+            b"The.Daily.Show.2026.11.17.1080p.WEB.h264-EDITH",
+            b"The.Daily.Show.20261117.1080p.WEB.h264-EDITH"
+        ));
+        assert!(same_release(
+            b"The.Daily.Show.2026.11.17.1080p.WEB.h264-EDITH",
+            b"The.Daily.Show.2026-11-17.1080p.WEB.h264-EDITH"
+        ));
+        let movie = parse(b"Movie.2020.5.1.1080p.WEB.h264-GRP");
+        assert_eq!(movie.date, None);
+        assert_eq!(movie.year, 2020);
 
         let matching_tsv = include_str!("../../tests/testdata/dupesearch/release_matching.tsv");
         let lines: Vec<&str> = matching_tsv.lines().collect();

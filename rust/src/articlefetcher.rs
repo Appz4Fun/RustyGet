@@ -964,6 +964,12 @@ pub struct ArticleFetcher {
     conn_ptr: Mutex<ConnHandle>,
     /// Cancels a fetch in flight through the shared pool ([`Self::stop`]).
     cancel: Mutex<nntp_rs::CancelHandle>,
+    /// Cancels only the active pooled attempt when a batch head-of-line hedge triggers.
+    attempt_cancel: Mutex<nntp_rs::CancelHandle>,
+    /// Set by [`Self::request_hedge`] so the current `fetch_pooled` call retries without `stopped`.
+    hedge_requested: AtomicBool,
+    /// Pool server index currently running for the active pooled attempt (`usize::MAX` if none).
+    active_server: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl ArticleFetcher {
@@ -976,7 +982,20 @@ impl ArticleFetcher {
             bypass_known_missing: AtomicBool::new(false),
             conn_ptr: Mutex::new(ConnHandle::default()),
             cancel: Mutex::new(nntp_rs::CancelHandle::new()),
+            attempt_cancel: Mutex::new(nntp_rs::CancelHandle::new()),
+            hedge_requested: AtomicBool::new(false),
+            active_server: Arc::new(std::sync::atomic::AtomicUsize::new(usize::MAX)),
         }
+    }
+
+    /// Cancels only the current pooled attempt so [`Self::fetch_pooled`] retries on another server
+    /// without marking this fetcher permanently stopped.
+    pub fn request_hedge(&self) {
+        self.hedge_requested.store(true, Ordering::SeqCst);
+        self.attempt_cancel
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .cancel();
     }
 
     pub fn set_bypass_known_missing(&self) {
@@ -1009,6 +1028,10 @@ impl ArticleFetcher {
         self.stopped.store(true, Ordering::SeqCst);
         guard.cancel();
         drop(guard);
+        self.attempt_cancel
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .cancel();
         if let Ok(guard) = self.conn_ptr.lock() {
             let conn = *guard;
             if !conn.is_none() {
@@ -1020,6 +1043,11 @@ impl ArticleFetcher {
     pub fn reset(&self) {
         let mut guard = self.cancel.lock().unwrap_or_else(|e| e.into_inner());
         *guard = nntp_rs::CancelHandle::new();
+        drop(guard);
+        *self.attempt_cancel.lock().unwrap_or_else(|e| e.into_inner()) =
+            nntp_rs::CancelHandle::new();
+        self.hedge_requested.store(false, Ordering::SeqCst);
+        self.active_server.store(usize::MAX, Ordering::SeqCst);
         self.stopped.store(false, Ordering::SeqCst);
     }
 
@@ -1400,25 +1428,86 @@ impl ArticleFetcher {
             result.transient = false;
             return result;
         }
-        let skip_servers = bad.clone();
         let epoch = missing_epoch();
-        let attempts = crate::nntprs_pool::AttemptLog::default();
-        let opts = nntp_rs::FetchOptions {
-            skip_servers,
-            cancel: Some(self.cancel.lock().unwrap_or_else(|e| e.into_inner()).clone()),
-            // no deadline for the whole fetch (a slot wait plus a paced body can
-            // be long under a speed limit); each read waits at most ArticleTimeout
-            work,
-            only_server,
-            priority,
-            observer: Some(attempts.observer_with(shared, None, None, wait)),
-            pacer: Some(nntp_rs::Pace::new(RepairPacer)),
-            unthrottled: self.unthrottled.load(Ordering::Relaxed),
-            ..Default::default()
-        };
-        let got = shared.pool.fetch_shared(&id, &opts);
+        let mut hedged_servers: Vec<usize> = Vec::new();
+        let mut hedge_retries: u32 = 0;
+        let (got, recs);
+        loop {
+            if self.is_stopped() {
+                return result;
+            }
+            self.hedge_requested.store(false, Ordering::SeqCst);
+            self.active_server.store(usize::MAX, Ordering::SeqCst);
+            let attempt_cancel = nntp_rs::CancelHandle::new();
+            {
+                let mut g = self.attempt_cancel.lock().unwrap_or_else(|e| e.into_inner());
+                *g = attempt_cancel.clone();
+            }
+            if self.is_stopped() {
+                attempt_cancel.cancel();
+                return result;
+            }
+            let skip_servers =
+                crate::nntprs_pool::filter_hedged_skip_servers(shared, &bad, &hedged_servers);
+            let attempts = crate::nntprs_pool::AttemptLog::default();
+            let started_ms = Arc::new(AtomicU64::new(0));
+            let opts = nntp_rs::FetchOptions {
+                skip_servers,
+                cancel: Some(attempt_cancel),
+                // no deadline for the whole fetch (a slot wait plus a paced body can
+                // be long under a speed limit); each read waits at most ArticleTimeout
+                work,
+                only_server,
+                priority,
+                observer: Some(attempts.observer_with(
+                    shared,
+                    Some({
+                        let active_server = Arc::clone(&self.active_server);
+                        Arc::new(move || active_server.store(usize::MAX, Ordering::SeqCst))
+                    }),
+                    Some({
+                        let active_server = Arc::clone(&self.active_server);
+                        let started_ms = Arc::clone(&started_ms);
+                        Arc::new(move |srv| {
+                            active_server.store(srv, Ordering::SeqCst);
+                            started_ms.store(crate::liveorder::now_ms().max(1), Ordering::Relaxed);
+                        })
+                    }),
+                    wait.clone(),
+                )),
+                pacer: Some(nntp_rs::Pace::new(RepairPacer)),
+                unthrottled: self.unthrottled.load(Ordering::Relaxed),
+                ..Default::default()
+            };
+            let res = shared.pool.fetch_shared(&id, &opts);
+            let took_recs = attempts.take();
+            if !cached && res.is_ok() {
+                let s = started_ms.load(Ordering::Relaxed);
+                if s > 0 {
+                    crate::liveorder::note_duration(crate::liveorder::now_ms().saturating_sub(s));
+                }
+            }
+            if matches!(res, Err(nntp_rs::Error::Cancelled))
+                && !self.is_stopped()
+                && self.hedge_requested.swap(false, Ordering::SeqCst)
+                && hedge_retries < crate::liveorder::MAX_RESTARTS
+            {
+                let slow_srv = self.active_server.swap(usize::MAX, Ordering::SeqCst);
+                if slow_srv != usize::MAX && !hedged_servers.contains(&slow_srv) {
+                    hedged_servers.push(slow_srv);
+                }
+                hedge_retries += 1;
+                let mut l = b"Stream repair: hedging stalled article ".to_vec();
+                l.extend_from_slice(msg_slice);
+                l.extend_from_slice(format!(" (retry {hedge_retries})").as_bytes());
+                self.host.detail(&l);
+                continue;
+            }
+            got = res;
+            recs = took_recs;
+            break;
+        }
         drop(wait_done);
-        let recs = attempts.take();
         for a in &recs {
             // stream-repair lines name the server alone, as before
             let name = shared
@@ -1869,6 +1958,7 @@ impl BatchFetcherPool {
                 }
             }
         });
+        let state_hedge = Arc::clone(&state);
         let batch = ArticleBatchFetcher::new(
             move |worker_idx, req: &BatchRequest| {
                 let fetcher = {
@@ -1901,7 +1991,21 @@ impl BatchFetcherPool {
                 })
             },
             Some(stop_hook),
-        );
+        )
+        .with_hedge_hook(Arc::new(move |worker_idx| {
+            let fetcher = state_hedge.lock().ok().and_then(|guard| {
+                if worker_idx != usize::MAX && worker_idx < guard.worker_fetchers.len() {
+                    Some(Arc::clone(&guard.worker_fetchers[worker_idx]))
+                } else if worker_idx == usize::MAX {
+                    Some(Arc::clone(&guard.inline_fetcher))
+                } else {
+                    None
+                }
+            });
+            if let Some(f) = fetcher {
+                f.request_hedge();
+            }
+        }));
         Self { host, state, batch, fetched_bytes, edge_misses }
     }
 
@@ -2967,5 +3071,22 @@ mod tests {
         let direct = ArticleFetcher::new(&MockHost).fetch(id, &[]);
         assert!(!direct.success && direct.not_found_430);
         assert_eq!(miss_bodies.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn request_hedge_cancels_only_attempt_without_stopping_fetcher() {
+        let fetcher = ArticleFetcher::new(&MockHost);
+        assert!(!fetcher.is_stopped());
+        assert!(!fetcher.attempt_cancel.lock().unwrap().is_cancelled());
+        fetcher.request_hedge();
+        assert!(!fetcher.is_stopped());
+        assert!(fetcher.hedge_requested.load(Ordering::SeqCst));
+        assert!(fetcher.attempt_cancel.lock().unwrap().is_cancelled());
+        fetcher.reset();
+        assert!(!fetcher.hedge_requested.load(Ordering::SeqCst));
+        assert!(!fetcher.attempt_cancel.lock().unwrap().is_cancelled());
+        fetcher.stop();
+        assert!(fetcher.is_stopped());
+        assert!(fetcher.attempt_cancel.lock().unwrap().is_cancelled());
     }
 }

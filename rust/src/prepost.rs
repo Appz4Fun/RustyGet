@@ -669,8 +669,25 @@ fn direct_unpack_read_all_damage(
     // count as damage although the extraction read them fine (`put_back`: lent by a duplicate,
     // or a volume end rebuilt from a sibling, whose quick-open record par2 sees as a bad
     // block): its failure would then fail a download direct unpack verified. It is skipped
-    // when it would rebuild borrowed volumes.
-    absent <= borrowed && (absent > 0 || put_back)
+    // when it would rebuild borrowed volumes or when only informational files (`.nfo`/`.sfv`/...)
+    // failed while every payload file succeeded and was extracted.
+    let any_informational_failed = files
+        .iter()
+        .any(|f| f.status != CF_SUCCESS && !f.par_file && is_informational_file(&f.filename));
+    let all_non_info_succeeded = files
+        .iter()
+        .filter(|f| !f.par_file && !is_informational_file(&f.filename))
+        .all(|f| f.status == CF_SUCCESS);
+    let all_non_info_extracted = !extracted.is_empty()
+        && files
+            .iter()
+            .filter(|f| !f.par_file && !is_informational_file(&f.filename))
+            .all(|f| extracted.iter().any(|e| e.eq_ignore_ascii_case(&f.filename)));
+    (absent <= borrowed && (absent > 0 || put_back))
+        || (absent == 0
+            && any_informational_failed
+            && all_non_info_succeeded
+            && all_non_info_extracted)
 }
 
 /// Release side files that hold no payload (`.nfo`, `.sfv`, ...): par-check is not kept for them.
@@ -3517,6 +3534,21 @@ mod tests {
         let mut plus_sample = borrowed_read;
         plus_sample.push(f("a.sample.mkv", 3, false));
         assert!(!ok(&plus_sample, &extracted, &d, 5, false), "a sample that never arrived");
+
+        // All payload archives succeeded and were extracted; only .nfo failed -> skip redundant par-check.
+        let info_only_failed = [
+            f("a.part01.rar", 1, false),
+            f("a.part02.rar", 1, false),
+            f("a.part03.rar", 1, false),
+            f("Release.nfo", 3, false),
+            f("a.par2", 1, true),
+        ];
+        assert!(ok(&info_only_failed, &extracted, &d, 0, false));
+
+        // If a non-informational unextracted file (sample/subs) exists alongside failed .nfo, keep par-check.
+        let mut with_unextracted_sample = info_only_failed.to_vec();
+        with_unextracted_sample.push(f("sample.mkv", 1, false));
+        assert!(!ok(&with_unextracted_sample, &extracted, &d, 0, false));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

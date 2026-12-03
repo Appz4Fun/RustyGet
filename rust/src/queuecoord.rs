@@ -199,6 +199,7 @@ fn cached_live_order<'c>(
                         (!f.deleted && !f.paused).then(|| ranks.of(&f.filename)).flatten()
                     })
                     .min();
+                crate::liveorder::set_front_rank(nzb_id, lowest);
                 LiveOrder { ranks, lowest }
             });
             cache.push((nzb_id, order));
@@ -3183,6 +3184,58 @@ fn splice_cut_pick<'a>(
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StragglerAction {
+    None,
+    AbortSideFileTail,
+    HedgeLiveWindow,
+    HedgeTail,
+    HedgeExtreme,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn classify_straggler_action(
+    ran_ms: u64,
+    is_par: bool,
+    is_side: bool,
+    remaining_non_par_non_side_files: usize,
+    has_unstarted_non_par_non_side_articles: bool,
+    live_window_rank: Option<usize>,
+    live_front_rank: Option<usize>,
+    unpack_pacing: bool,
+    live_after_ms: Option<u64>,
+    tail_after_ms: Option<u64>,
+    extreme_after_ms: Option<u64>,
+) -> StragglerAction {
+    if is_side
+        && remaining_non_par_non_side_files == 0
+        && ran_ms >= crate::liveorder::SIDE_FILE_TAIL_MAX_MS
+    {
+        return StragglerAction::AbortSideFileTail;
+    }
+    if let (Some(after), Some(rank)) = (live_after_ms, live_window_rank) {
+        let blocked_by_pacing = unpack_pacing && live_front_rank != Some(rank);
+        if ran_ms >= after && !blocked_by_pacing {
+            return StragglerAction::HedgeLiveWindow;
+        }
+    }
+    if let Some(after) = tail_after_ms {
+        if !is_par
+            && !is_side
+            && !has_unstarted_non_par_non_side_articles
+            && ran_ms >= after
+        {
+            return StragglerAction::HedgeTail;
+        }
+    }
+    if let Some(after) = extreme_after_ms {
+        if !is_side && ran_ms >= after {
+            return StragglerAction::HedgeExtreme;
+        }
+    }
+    StragglerAction::None
+}
+
 fn should_skip_straggler_restart(
     splice_active: bool,
     cut_file: bool,
@@ -3696,7 +3749,7 @@ impl NzbgetRsQueueCoordinator {
             Self::drain_live_par_articles(host);
             self.order_by_names(host);
             self.drain_live_heads(host);
-            self.restart_live_stragglers(host);
+            self.restart_stragglers(host);
 
             if !downloads_checked {
                 host.with_locked_queue(|_| {
@@ -4992,9 +5045,15 @@ impl NzbgetRsQueueCoordinator {
     /// Asks again for articles a live extraction will wait for that run far longer than the
     /// others (see `liveorder`): the slow request is dropped and the article handed out anew,
     /// which on another connection usually comes in a second.
-    fn restart_live_stragglers(&self, host: &crate::queuesubsys_host::QueueSubsysHost) {
-        if !crate::liveorder::any() {
-            return;
+    fn restart_stragglers(&self, host: &crate::queuesubsys_host::QueueSubsysHost) {
+        {
+            let g = self
+                .active_downloads
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if g.is_empty() {
+                return;
+            }
         }
         let now = crate::liveorder::now_ms();
         if now < NEXT_STRAGGLER_CHECK_MS.load(std::sync::atomic::Ordering::Relaxed) {
@@ -5004,21 +5063,64 @@ impl NzbgetRsQueueCoordinator {
             now + STRAGGLER_CHECK_MS,
             std::sync::atomic::Ordering::Relaxed,
         );
-        let Some(median) = crate::liveorder::median_ms() else {
-            return;
-        };
-        let after = crate::liveorder::hedge_threshold(median);
-        self.restart_stragglers_running_for(host, now, after, median);
+        let median_opt = crate::liveorder::median_ms();
+        let live_after = median_opt.map(crate::liveorder::hedge_threshold);
+        let tail_after = median_opt.map(crate::liveorder::tail_hedge_threshold);
+        let extreme_after = median_opt.map(crate::liveorder::extreme_stall_threshold);
+        let min_after = [
+            Some(crate::liveorder::SIDE_FILE_TAIL_MAX_MS),
+            live_after,
+            tail_after,
+            extreme_after,
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+        .unwrap_or(crate::liveorder::SIDE_FILE_TAIL_MAX_MS);
+        self.restart_stragglers_inner(
+            host,
+            now,
+            min_after,
+            live_after,
+            tail_after,
+            extreme_after,
+            median_opt,
+        );
     }
 
-    /// [`Self::restart_live_stragglers`] once its threshold is known: asks again for each
-    /// article of a live extraction's window running for `after` ms or longer.
+    /// Test-compatible wrapper invoking [`Self::restart_stragglers_inner`] with a fixed threshold.
+    #[cfg(test)]
     fn restart_stragglers_running_for(
         &self,
         host: &crate::queuesubsys_host::QueueSubsysHost,
         now: u64,
         after: u64,
         median: u64,
+    ) {
+        self.restart_stragglers_inner(
+            host,
+            now,
+            after,
+            Some(after),
+            Some(after),
+            Some(after),
+            Some(median),
+        );
+    }
+
+    /// Checks slow in-flight articles across all downloads: aborts stalling tail side files,
+    /// hedges live-extraction window stragglers (exempting front rank from unpack pacing),
+    /// hedges tail stragglers when no other non-side files wait, and hedges extreme stalls.
+    #[allow(clippy::too_many_arguments)]
+    fn restart_stragglers_inner(
+        &self,
+        host: &crate::queuesubsys_host::QueueSubsysHost,
+        now: u64,
+        min_after: u64,
+        live_after: Option<u64>,
+        tail_after: Option<u64>,
+        extreme_after: Option<u64>,
+        median_opt: Option<u64>,
     ) {
         #[cfg(test)]
         straggler_test_pause();
@@ -5036,17 +5138,75 @@ impl NzbgetRsQueueCoordinator {
                         && !ad.stopped.load(std::sync::atomic::Ordering::SeqCst)
                         && ad
                             .running_since_ms()
-                            .is_some_and(|t| now.saturating_sub(t) >= after)
+                            .is_some_and(|t| now.saturating_sub(t) >= min_after)
                 })
                 .cloned()
                 .collect();
+            if slow.is_empty() {
+                return;
+            }
+            let opts = host.opts();
             let mut orders: Vec<(i32, Option<LiveOrder>)> = Vec::new();
+            let mut tail_cache: Vec<(i32, (usize, bool))> = Vec::new();
             for ad in slow {
                 let f = host.file_snap(ad.file_ptr);
                 if f.deleted {
                     continue;
                 }
                 let nzb = host.nzb_snap(f.nzb_ptr, false);
+                let ran = now.saturating_sub(ad.running_since_ms().unwrap_or(now));
+                let is_side = is_side_file(&f.filename, &opts.ext_cleanup_disk);
+                let (remaining_non_par_non_side, has_unstarted_non_par_non_side) =
+                    if let Some((_, cached)) = tail_cache.iter().find(|(id, _)| *id == nzb.id) {
+                        *cached
+                    } else {
+                        let mut rem_files = 0usize;
+                        let mut has_unstarted = false;
+                        let flen = host.nzb_file_len(f.nzb_ptr);
+                        for i in 0..flen {
+                            let qf = host.file_snap(host.nzb_file_at(f.nzb_ptr, i));
+                            if qf.deleted || qf.paused || qf.par_file {
+                                continue;
+                            }
+                            if !is_side_file(&qf.filename, &opts.ext_cleanup_disk) {
+                                rem_files += 1;
+                                if usize::try_from(
+                                    qf.completed_articles
+                                        .saturating_add(qf.active_downloads)
+                                        .max(0),
+                                )
+                                .unwrap_or(0)
+                                    < qf.articles_len
+                                {
+                                    has_unstarted = true;
+                                }
+                            }
+                        }
+                        tail_cache.push((nzb.id, (rem_files, has_unstarted)));
+                        (rem_files, has_unstarted)
+                    };
+
+                if is_side
+                    && remaining_non_par_non_side == 0
+                    && ran >= crate::liveorder::SIDE_FILE_TAIL_MAX_MS
+                {
+                    if ad.status() == crate::queuesubsys_host::AD_RUNNING
+                        && ad.abort_side_file_tail()
+                    {
+                        let mut msg = b"Stopping stalled tail side file ".to_vec();
+                        msg.extend_from_slice(ad.info_name());
+                        msg.extend_from_slice(
+                            format!(
+                                ": running {:.1} s after payload completed",
+                                ran as f64 / 1000.0
+                            )
+                            .as_bytes(),
+                        );
+                        host.nzb_print_message(f.nzb_ptr, crate::queuesubsys_host::MK_DETAIL, &msg);
+                    }
+                    continue;
+                }
+
                 if should_skip_straggler_restart(
                     crate::postproc::direct_unpack_splice_in_progress_or_placed(nzb.id),
                     crate::frontiercut::cuts_file(nzb.id, f.id),
@@ -5057,34 +5217,55 @@ impl NzbgetRsQueueCoordinator {
                 ) {
                     continue;
                 }
-                if crate::liveorder::is_unpack_pacing(nzb.id) {
-                    continue;
-                }
-                let Some(order) = cached_live_order(&mut orders, host, f.nzb_ptr, nzb.id) else {
-                    continue;
+
+                let (live_window_rank, live_front_rank) =
+                    match cached_live_order(&mut orders, host, f.nzb_ptr, nzb.id) {
+                        Some(order) => (order.window_rank(&f.filename), order.lowest),
+                        None => (None, None),
+                    };
+                let action = classify_straggler_action(
+                    ran,
+                    f.par_file,
+                    is_side,
+                    remaining_non_par_non_side,
+                    has_unstarted_non_par_non_side,
+                    live_window_rank,
+                    live_front_rank,
+                    crate::liveorder::is_unpack_pacing(nzb.id),
+                    live_after,
+                    tail_after,
+                    extreme_after,
+                );
+                let reason = match action {
+                    StragglerAction::None | StragglerAction::AbortSideFileTail => continue,
+                    StragglerAction::HedgeLiveWindow => "and the live extraction will wait for it",
+                    StragglerAction::HedgeTail => "tail straggler blocking completion",
+                    StragglerAction::HedgeExtreme => "extreme per-article stall",
                 };
-                if order.window_rank(&f.filename).is_none() {
-                    continue;
-                }
-                if !crate::liveorder::note_restart(nzb.id, ad.article_ptr) {
+
+                if !crate::liveorder::note_straggler_restart(
+                    nzb.id,
+                    ad.article_ptr,
+                    ad.active_server(),
+                ) {
                     continue;
                 }
                 // Finished meanwhile: nothing to ask again.
                 if ad.status() != crate::queuesubsys_host::AD_RUNNING {
                     continue;
                 }
-                let ran = now.saturating_sub(ad.running_since_ms().unwrap_or(now));
                 // Its body read already (decoded and written now): not stopped.
                 if !ad.restart_for_live() {
                     continue;
                 }
+                let median_s = median_opt.unwrap_or(0) as f64 / 1000.0;
                 let mut msg = b"Asking again for ".to_vec();
                 msg.extend_from_slice(ad.info_name());
                 msg.extend_from_slice(
                     format!(
-                        ": running {:.1} s where articles take {:.1} s, and the live extraction will wait for it",
+                        ": running {:.1} s where articles take {:.1} s ({reason})",
                         ran as f64 / 1000.0,
-                        median as f64 / 1000.0
+                        median_s,
                     )
                     .as_bytes(),
                 );
@@ -6254,6 +6435,7 @@ impl NzbgetRsQueueCoordinator {
             }
 
             if ad.status != crate::queuesubsys_host::AD_RETRY {
+                crate::liveorder::clear_article_hedge(nzb.id, ad.article_ptr);
                 host.ad_action(
                     ad_ptr,
                     crate::queuesubsys_host::AD_ACT_ADD_SERVER_STATS,
@@ -6947,6 +7129,9 @@ impl NzbgetRsQueueCoordinator {
             crate::queuesubsys_host::ASPECT_FILE_DELETED
         };
         host.nzb_remove_file_and_notify(dq_ptr, nzb.ptr, file.ptr, removed_action);
+        if host.nzb_file_len(nzb.ptr) == 0 {
+            crate::liveorder::clear_hedges(nzb.id);
+        }
     }
 
     fn demote_misaligned_dupe_neighbors(
@@ -11183,6 +11368,53 @@ mod tests {
         assert!(super::should_skip_straggler_restart(false, true, 0, false));
         assert!(super::should_skip_straggler_restart(false, false, 4, false));
         assert!(super::should_skip_straggler_restart(false, false, 0, true));
+    }
+
+    #[test]
+    fn classify_straggler_action_covers_side_file_live_tail_and_extreme() {
+        use super::StragglerAction as SA;
+        assert_eq!(
+            super::classify_straggler_action(
+                5_000, false, true, 0, false, None, None, false, Some(3_000), Some(5_000), Some(20_000)
+            ),
+            SA::AbortSideFileTail
+        );
+        assert_eq!(
+            super::classify_straggler_action(
+                25_000, false, true, 1, false, None, None, false, Some(3_000), Some(5_000), Some(20_000)
+            ),
+            SA::None
+        );
+        assert_eq!(
+            super::classify_straggler_action(
+                3_000, false, false, 3, true, Some(2), Some(2), true, Some(3_000), Some(5_000), Some(20_000)
+            ),
+            SA::HedgeLiveWindow
+        );
+        assert_eq!(
+            super::classify_straggler_action(
+                3_000, false, false, 3, true, Some(3), Some(2), true, Some(3_000), Some(5_000), Some(20_000)
+            ),
+            SA::None
+        );
+        assert_eq!(
+            super::classify_straggler_action(
+                5_000, false, false, 1, false, None, None, false, Some(3_000), Some(5_000), Some(20_000)
+            ),
+            SA::HedgeTail
+        );
+        assert_eq!(
+            super::classify_straggler_action(
+                5_000, false, false, 1, true, None, None, false, Some(3_000), Some(5_000), Some(20_000)
+            ),
+            SA::None
+        );
+        assert_eq!(
+            super::classify_straggler_action(
+                20_000, false, false, 1, true, None, None, false, Some(3_000), Some(5_000), Some(20_000)
+            ),
+            SA::HedgeExtreme
+        );
     }
 
     #[test]

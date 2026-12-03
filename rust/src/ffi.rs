@@ -1309,6 +1309,7 @@ impl NzbgetRsWorkState {
         self.notify();
     }
 
+    #[allow(dead_code)]
     pub(crate) fn hold_download_for_fleet(&self, hold: bool) {
         self.fleet_hold.fetch_add(
             if hold { 1 } else { -1 },

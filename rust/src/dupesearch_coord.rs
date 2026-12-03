@@ -892,6 +892,17 @@ pub fn is_group_key(key: &[u8]) -> bool {
     key.len() > prefix.len() && key[..prefix.len()].eq_ignore_ascii_case(prefix)
 }
 
+/// Returns `true` when two items carry distinct explicit (non-`dupes:`) keys.
+/// Different explicit keys identify distinct episodes/items (e.g. from *arr)
+/// that must never collide via fallback release-name heuristics.
+fn explicit_dupe_keys_conflict(a: &[u8], b: &[u8]) -> bool {
+    !a.is_empty()
+        && !b.is_empty()
+        && !is_group_key(a)
+        && !is_group_key(b)
+        && !a.eq_ignore_ascii_case(b)
+}
+
 /// Where a backup the backup pass checks waits, as its log line says it.
 fn member_place(in_history: bool) -> &'static str {
     if in_history {
@@ -3485,10 +3496,26 @@ struct SearchJob {
     score: i32,
 }
 
+const UPKEEP_COOLDOWN_SEC: i64 = 120;
+
+fn upkeep_in_cooldown(last: Option<i64>, now: i64) -> bool {
+    last.is_some_and(|t| now.saturating_sub(t) < UPKEEP_COOLDOWN_SEC)
+}
+
+fn should_skip_upkeep_schedule(
+    upkeep_only: bool,
+    has_dupe_fleet: bool,
+    last: Option<i64>,
+    now: i64,
+) -> bool {
+    upkeep_only && has_dupe_fleet && upkeep_in_cooldown(last, now)
+}
+
 #[derive(Default)]
 struct SearchInner {
     rank_pending: BTreeSet<i32>,
     pending: BTreeMap<i32, i64>,
+    last_upkeep: BTreeMap<i32, i64>,
     searched: BTreeMap<Vec<u8>, SearchedStamp>,
     title_searched: BTreeMap<(Vec<u8>, Vec<u8>), SearchedStamp>,
     sent: BTreeMap<i32, BTreeSet<Vec<u8>>>,
@@ -3612,7 +3639,18 @@ impl NzbgetRsDupeSearch {
         }
         let added = inspect_nzb(host_ctx, host_cb, added_ptr, false);
         let due = opts.now + i64::from(opts.delay_sec);
-        self.schedule(added.id, due);
+        let skip_added = {
+            let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            should_skip_upkeep_schedule(
+                !opts.dupe_search,
+                added.has_dupe_fleet,
+                g.last_upkeep.get(&added.id).copied(),
+                opts.now,
+            )
+        };
+        if !skip_added {
+            self.schedule(added.id, due);
+        }
 
         // A fleet backup added after the first upkeep pass also wakes the
         // queued primary, so it checks the new backup (and can swap to it);
@@ -3651,12 +3689,20 @@ impl NzbgetRsDupeSearch {
             if let Some((parent_id, _)) = parent {
                 let fresh_now = host_now(host_ctx, host_cb);
                 let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                if !fleet_backup {
-                    g.rank_pending.insert(parent_id);
+                let last_parent = g.last_upkeep.get(&parent_id).copied();
+                if !should_skip_upkeep_schedule(
+                    !opts.dupe_search,
+                    fleet_backup,
+                    last_parent,
+                    fresh_now,
+                ) {
+                    if !fleet_backup {
+                        g.rank_pending.insert(parent_id);
+                    }
+                    g.pending
+                        .insert(parent_id, fresh_now + i64::from(opts.delay_sec));
+                    self.cond.notify_all();
                 }
-                g.pending
-                    .insert(parent_id, fresh_now + i64::from(opts.delay_sec));
-                self.cond.notify_all();
             }
         }
     }
@@ -3806,6 +3852,7 @@ impl NzbgetRsDupeSearch {
         let Some((pick_ptr, history)) = dq_find_nzb(host_ctx, host_cb, dq_ptr, nzb_id) else {
             let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             g.rank_pending.remove(&nzb_id);
+            g.last_upkeep.remove(&nzb_id);
             return false;
         };
         let mut pick = inspect_nzb(host_ctx, host_cb, pick_ptr, false);
@@ -3824,6 +3871,13 @@ impl NzbgetRsDupeSearch {
             let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             g.rank_pending.remove(&nzb_id);
             return false;
+        }
+        if upkeep_only && pick.has_dupe_fleet {
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if upkeep_in_cooldown(g.last_upkeep.get(&nzb_id).copied(), opts.now) {
+                g.rank_pending.remove(&nzb_id);
+                return false;
+            }
         }
         let mut key = effective_key(&pick.dupe_key, &pick.name);
         let mut low_key = lower_key(&key);
@@ -6960,6 +7014,11 @@ impl NzbgetRsDupeSearch {
                         self.mark_searching(host_ctx, host_cb, &job);
                     }
                     self.search(host_ctx, host_cb, &job);
+                    if job.rank_only {
+                        let finish_now = host_now(host_ctx, host_cb);
+                        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                        g.last_upkeep.insert(job.nzb_id, finish_now);
+                    }
                 }
             }
         }
@@ -7905,6 +7964,7 @@ pub unsafe fn fleet_append(
                 if item.delete_status != DeleteStatus::None
                     || !item.dupe_success
                     || item.mark_status == MarkStatus::Bad
+                    || explicit_dupe_keys_conflict(&dupe_key, &item.dupe_key)
                     || !crate::releasename::readable(&item.name)
                 {
                     continue;
@@ -8193,22 +8253,8 @@ pub unsafe fn fleet_append(
                 .map(|c| (c.index, members[c.index].name.clone()))
                 .collect();
             {
-                struct FleetHoldGuard;
-                impl Drop for FleetHoldGuard {
-                    fn drop(&mut self) {
-                        if let Some(ws) = crate::ffi::active_workstate() {
-                            ws.hold_download_for_fleet(false);
-                        }
-                    }
-                }
-                // a grouped fleet probes beside the primary's download, within its
-                // share of the connections (fleetprobe::probe_share)
-                let _hold = (!grouped).then(|| {
-                    if let Some(ws) = crate::ffi::active_workstate() {
-                        ws.hold_download_for_fleet(true);
-                    }
-                    FleetHoldGuard
-                });
+                // Probe beside the active downloads within fleetprobe::probe_share
+                // without stalling the download queue even for !grouped fleets.
                 donor_check_postings(
                     &servers,
                     &postings,
@@ -10204,6 +10250,31 @@ mod locked_copy_tests {
             donor_exchange_work(false),
             (nntp_rs::Work::Download, nntp_rs::Priority::Ahead)
         );
+    }
+
+    #[test]
+    fn explicit_dupe_keys_conflict_only_when_distinct_non_group() {
+        assert!(!explicit_dupe_keys_conflict(b"", b"tvdb:1:2"));
+        assert!(!explicit_dupe_keys_conflict(b"tvdb:1:2", b""));
+        assert!(!explicit_dupe_keys_conflict(b"dupes:a", b"dupes:b"));
+        assert!(!explicit_dupe_keys_conflict(b"dupes:a", b"tvdb:1:2"));
+        assert!(!explicit_dupe_keys_conflict(b"tvdb:1:2", b"TVDB:1:2"));
+        assert!(explicit_dupe_keys_conflict(
+            b"tvdb:71256:2026-11-17",
+            b"tvdb:71256:2026-11-16"
+        ));
+    }
+
+    #[test]
+    fn upkeep_cooldown_debounces_back_to_back_fleet_loops() {
+        assert!(!upkeep_in_cooldown(None, 1000));
+        assert!(upkeep_in_cooldown(Some(1000), 1000));
+        assert!(upkeep_in_cooldown(Some(1000), 1000 + UPKEEP_COOLDOWN_SEC - 1));
+        assert!(!upkeep_in_cooldown(Some(1000), 1000 + UPKEEP_COOLDOWN_SEC));
+        assert!(should_skip_upkeep_schedule(true, true, Some(1000), 1050));
+        assert!(!should_skip_upkeep_schedule(false, true, Some(1000), 1050));
+        assert!(!should_skip_upkeep_schedule(true, false, Some(1000), 1050));
+        assert!(!should_skip_upkeep_schedule(true, true, Some(1000), 1200));
     }
 }
 

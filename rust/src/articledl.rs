@@ -3543,6 +3543,11 @@ pub struct NzbgetRsArticleDownloader {
     /// When the current request started (`liveorder::now_ms`, 0: none yet): a request far
     /// slower than the others is asked again for a live extraction (see `liveorder`).
     running_since_ms: std::sync::atomic::AtomicU64,
+    /// Pool server index currently running for this article (`usize::MAX` when waiting/idle).
+    active_server: std::sync::atomic::AtomicUsize,
+    /// Set when [`Self::abort_side_file_tail`] stops a stalling tail side-file so cancellation
+    /// finishes the article as `AD_FAILED` rather than retrying indefinitely.
+    side_file_aborted: AtomicBool,
     /// Who decides the current request's end: `REQ_READING` while its body is read, then either
     /// the reader (`REQ_BODY_DONE`: decoded and written from here on) or a restart for a live
     /// extraction (`REQ_RESTART`, see `restart_for_live`), whichever swaps first.
@@ -3582,6 +3587,8 @@ impl NzbgetRsArticleDownloader {
             status: AtomicI32::new(AD_UNDEFINED),
             last_update_time: AtomicI64::new(now_sec()),
             running_since_ms: std::sync::atomic::AtomicU64::new(0),
+            active_server: std::sync::atomic::AtomicUsize::new(usize::MAX),
+            side_file_aborted: AtomicBool::new(false),
             request_state: std::sync::atomic::AtomicU8::new(REQ_READING),
             conn_state: Mutex::new((initial_conn, Vec::new())),
             cancel: nntp_rs::CancelHandle::new(),
@@ -3631,6 +3638,30 @@ impl NzbgetRsArticleDownloader {
     /// When the request running now started (`liveorder::now_ms`); `None` before the first.
     pub(crate) fn running_since_ms(&self) -> Option<u64> {
         Some(self.running_since_ms.load(Ordering::SeqCst)).filter(|&ms| ms > 0)
+    }
+
+    /// Pool server index currently running this article, if any.
+    pub(crate) fn active_server(&self) -> Option<usize> {
+        let s = self.active_server.load(Ordering::Relaxed);
+        (s != usize::MAX).then_some(s)
+    }
+
+    fn clear_active_server(&self) {
+        self.active_server.store(usize::MAX, Ordering::Relaxed);
+    }
+
+    /// Stops a stalled tail side-file article so it ends as `AD_FAILED` instead of retrying.
+    pub(crate) fn abort_side_file_tail(&self) -> bool {
+        if self
+            .request_state
+            .compare_exchange(REQ_READING, REQ_RESTART, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return false;
+        }
+        self.side_file_aborted.store(true, Ordering::SeqCst);
+        self.stop();
+        true
     }
 
     /// Stops the request running now so its article is handed out again, for a live extraction
@@ -3808,10 +3839,11 @@ impl NzbgetRsArticleDownloader {
     /// A pooled fetch's attempt has its connection: running from now, unless a
     /// restart for a live extraction already claimed this request (it stays
     /// claimed; the cancel ends the fetch).
-    fn mark_attempt_running(&self) {
+    fn mark_attempt_running(&self, server: usize) {
         if self.request_state.load(Ordering::SeqCst) == REQ_RESTART {
             return;
         }
+        self.active_server.store(server, Ordering::Relaxed);
         self.last_update_time.store(now_sec(), Ordering::SeqCst);
         self.running_since_ms
             .store(crate::liveorder::now_ms().max(1), Ordering::SeqCst);
@@ -3837,6 +3869,8 @@ impl NzbgetRsArticleDownloader {
             self.request_state.store(REQ_READING, Ordering::SeqCst);
             self.running_since_ms
                 .store(crate::liveorder::now_ms().max(1), Ordering::SeqCst);
+        } else if st != AD_RUNNING {
+            self.clear_active_server();
         }
         self.status.store(st, Ordering::SeqCst);
     }
@@ -4526,11 +4560,14 @@ impl NzbgetRsArticleDownloader {
             let missing_epoch = crate::articlefetcher::missing_epoch();
             let bad_body_epoch = crate::articlefetcher::bad_body_epoch();
             let attempts = crate::nntprs_pool::AttemptLog::default();
+            let hedged = crate::liveorder::hedged_skip_servers(nzb_id, host.article_ptr);
+            let skip_servers =
+                crate::nntprs_pool::filter_hedged_skip_servers(shared, &rejected, &hedged);
             let fetch_opts = nntp_rs::FetchOptions {
                 cancel: Some(self.cancel.clone()),
                 posted,
                 only_server,
-                skip_servers: rejected.clone(),
+                skip_servers,
                 priority: if job.extra_priority || job.force {
                     nntp_rs::Priority::Next
                 } else {
@@ -4552,10 +4589,10 @@ impl NzbgetRsArticleDownloader {
                     }),
                     // a connection in hand: running, as the per-connection
                     // download was once connected (the hanging-download check
-                    // and a live extraction's straggler re-ask go by this)
+                    // and a straggler hedge go by this)
                     Some({
                         let dl = std::sync::Arc::clone(self);
-                        std::sync::Arc::new(move || dl.mark_attempt_running())
+                        std::sync::Arc::new(move |srv| dl.mark_attempt_running(srv))
                     }),
                     None,
                 )),
@@ -4619,11 +4656,21 @@ impl NzbgetRsArticleDownloader {
                         .is_err()
                     {
                         self.stopped.store(true, Ordering::SeqCst);
-                        return AD_RETRY;
+                        return if self.side_file_aborted.load(Ordering::SeqCst) {
+                            AD_FAILED
+                        } else {
+                            AD_RETRY
+                        };
                     }
                     d
                 }
-                Err(nntp_rs::Error::Cancelled) => return AD_RETRY,
+                Err(nntp_rs::Error::Cancelled) => {
+                    return if self.side_file_aborted.load(Ordering::SeqCst) {
+                        AD_FAILED
+                    } else {
+                        AD_RETRY
+                    };
+                }
                 Err(nntp_rs::Error::NotFound) => {
                     host.log(
                         MK_DETAIL,

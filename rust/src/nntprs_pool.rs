@@ -478,7 +478,7 @@ impl AttemptLog {
         &self,
         shared: &Shared,
         on_miss: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
-        on_start: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
+        on_start: Option<std::sync::Arc<dyn Fn(usize) + Send + Sync>>,
         wait: Option<WaitMark>,
     ) -> nntp_rs::Observe {
         nntp_rs::Observe::new(LogObserver {
@@ -506,7 +506,7 @@ struct LogObserver {
     ids: Vec<i32>,
     pool_epoch: u64,
     on_miss: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
-    on_start: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
+    on_start: Option<std::sync::Arc<dyn Fn(usize) + Send + Sync>>,
     wait: Option<WaitMark>,
     /// Per server, the attempts that have their connection (`started`) and
     /// have not reported yet (more than one in a pipelined batch).
@@ -609,7 +609,7 @@ impl nntp_rs::Observer for LogObserver {
             w.set_waiting(false);
         }
         if let Some(f) = &self.on_start {
-            f();
+            f(server);
         }
     }
 
@@ -1243,6 +1243,55 @@ impl Shared {
     pub fn backend_bytes_per_sec(&self) -> Vec<(String, u64)> {
         self.pool.backend_bytes_per_sec()
     }
+}
+
+/// Pure helper for [`filter_hedged_skip_servers`]: merges `base_skip` with
+/// `hedged_slow` server indices without ever skipping the last active
+/// non-skipped server at a given priority level.
+pub fn filter_hedged_skip_servers_levels(
+    servers: &[(bool, i32)],
+    base_skip: &[usize],
+    hedged_slow: &[usize],
+) -> Vec<usize> {
+    let mut skip = base_skip.to_vec();
+    for &idx in hedged_slow {
+        if idx >= servers.len() || skip.contains(&idx) {
+            continue;
+        }
+        let (active, level) = servers[idx];
+        if !active {
+            skip.push(idx);
+            continue;
+        }
+        let remaining_same_level = servers
+            .iter()
+            .enumerate()
+            .filter(|(j, &(act, lvl))| *j != idx && act && lvl == level && !skip.contains(j))
+            .count();
+        if remaining_same_level > 0 {
+            skip.push(idx);
+        }
+    }
+    skip
+}
+
+/// Merges `base_skip` with straggler-hedged slow servers while keeping at least
+/// one active server per priority level when available.
+#[cfg(unix)]
+pub fn filter_hedged_skip_servers(
+    shared: &Shared,
+    base_skip: &[usize],
+    hedged_slow: &[usize],
+) -> Vec<usize> {
+    if hedged_slow.is_empty() {
+        return base_skip.to_vec();
+    }
+    let levels: Vec<(bool, i32)> = shared
+        .servers
+        .iter()
+        .map(|s| (s.active.load(Ordering::Relaxed), s.level))
+        .collect();
+    filter_hedged_skip_servers_levels(&levels, base_skip, hedged_slow)
 }
 
 #[cfg(unix)]
@@ -2719,5 +2768,30 @@ mod tests {
             }
         }
         crate::net::release_server_pool(pool);
+    }
+
+    #[test]
+    fn filter_hedged_skip_servers_never_skips_last_active_at_level() {
+        // Two active level-0 servers and one level-1 backup.
+        let servers = vec![(true, 0), (true, 0), (true, 1)];
+        assert_eq!(
+            filter_hedged_skip_servers_levels(&servers, &[], &[0]),
+            vec![0]
+        );
+        // Skipping both level-0 servers leaves server 1 active so primary level is kept.
+        assert_eq!(
+            filter_hedged_skip_servers_levels(&servers, &[], &[0, 1]),
+            vec![0]
+        );
+        // When server 1 is already in base_skip, server 0 cannot be hedged away.
+        assert_eq!(
+            filter_hedged_skip_servers_levels(&servers, &[1], &[0]),
+            vec![1]
+        );
+        // Backup level 1 with only one server at level 1 is also preserved.
+        assert_eq!(
+            filter_hedged_skip_servers_levels(&servers, &[], &[0, 2]),
+            vec![0]
+        );
     }
 }

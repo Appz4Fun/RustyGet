@@ -59,27 +59,21 @@ const fn map_target_msg_kind(kind: TargetMessageKind) -> MessageKind {
     }
 }
 
-/// Fetch workers of a repair that borrows in earnest: half the connections, up to 30. With 8
-/// of the 60 (about 1 MB/s each through the news proxy) A2's repair on 6790 fetched 7-8 MB/s
-/// while the download, on all 60, ran at 20-30 MB/s, and extraction waited on the repair.
+/// Fetch workers of a repair that borrows in earnest (post-download, drained download, or live splice).
 fn stream_fetch_worker_count(primary_connections: i32) -> i32 {
-    (primary_connections / 2).clamp(4, 30)
+    primary_connections.clamp(4, 128)
 }
 
 /// Fetch workers of a live repair that borrows a dead volume direct unpack waits on, while the
-/// download still runs. The workers take their connections from the same pool as the download,
-/// so 8 of them against its 60 got an eighth of the pipe: a 264 MB borrow ran at 1.5 MB/s and
-/// finished 40 s after the download. Extraction needs the borrowed bytes before anything the
-/// download fetches later, so the borrow takes up to half the connections.
+/// download still runs: takes half the connections, scaling up to 64 for high-connection gigabit setups.
 fn live_borrow_fetch_worker_count(primary_connections: i32) -> i32 {
-    (primary_connections / 2).clamp(stream_fetch_worker_count(primary_connections), 30)
+    (primary_connections / 2).clamp(4, 64)
 }
 
 /// Fetch workers of a live repair that borrows no dead volume: fewer than after the download,
-/// so the download keeps most connections, but more than one. Direct unpack patches each hole
-/// as soon as it is borrowed, so one article at a time left holes to be filled at the end.
+/// so the download keeps most connections, scaling up to 32.
 fn live_hole_fetch_worker_count(primary_connections: i32) -> i32 {
-    (primary_connections / 4).clamp(2, 16)
+    (primary_connections / 4).clamp(2, 32)
 }
 
 /// The target download as read under the queue lock.
@@ -4409,7 +4403,11 @@ impl NzbgetRsStreamRepairCtrl {
         }
         self.parallel_live_fetch.store(true, Ordering::SeqCst);
         let opts = self.query_host_options();
-        let workers = live_borrow_fetch_worker_count(opts.primary_connections);
+        let workers = if cut_applied {
+            stream_fetch_worker_count(opts.primary_connections)
+        } else {
+            live_borrow_fetch_worker_count(opts.primary_connections)
+        };
         self.batch_fetcher.set_worker_count(opts.fit_workers(workers));
         let filled = self.run_splice(q, &splice);
         if !filled {
@@ -5095,6 +5093,27 @@ fn rar_tail_only(full: &[u8], holes: &[(u64, u64)]) -> Option<u64> {
 mod tests {
 
     use super::*;
+
+    #[test]
+    fn worker_counts_scale_with_primary_connections_for_gigabit() {
+        assert_eq!(stream_fetch_worker_count(0), 4);
+        assert_eq!(stream_fetch_worker_count(10), 10);
+        assert_eq!(stream_fetch_worker_count(40), 40);
+        assert_eq!(stream_fetch_worker_count(100), 100);
+        assert_eq!(stream_fetch_worker_count(155), 128);
+        assert_eq!(stream_fetch_worker_count(300), 128);
+
+        assert_eq!(live_borrow_fetch_worker_count(0), 4);
+        assert_eq!(live_borrow_fetch_worker_count(10), 5);
+        assert_eq!(live_borrow_fetch_worker_count(40), 20);
+        assert_eq!(live_borrow_fetch_worker_count(100), 50);
+        assert_eq!(live_borrow_fetch_worker_count(155), 64);
+        assert_eq!(live_borrow_fetch_worker_count(300), 64);
+
+        assert_eq!(live_hole_fetch_worker_count(0), 2);
+        assert_eq!(live_hole_fetch_worker_count(40), 10);
+        assert_eq!(live_hole_fetch_worker_count(155), 32);
+    }
 
     #[test]
     fn full_par_check_for_borrow_mark_is_a_saved_job_parameter() {

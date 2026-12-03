@@ -907,6 +907,8 @@ pub struct Request<'a> {
     pub password: &'a str,
     /// Output byte progress reported as decoded bytes are written.
     pub on_progress: Option<&'a dyn Fn(u64)>,
+    /// Exact total uncompressed bytes reported once the archive map is accepted.
+    pub on_total: Option<&'a dyn Fn(u64)>,
 }
 
 /// Where output goes, created once the set is known to be extracted live: the unpack folder
@@ -1114,6 +1116,16 @@ fn feed_members(
     let Some((dest, guard)) = prepare() else {
         return Outcome::Declined("no unpack folder".into());
     };
+    let exact_total: u64 = planned
+        .iter()
+        .filter(|p| !p.is_dir)
+        .map(|p| p.size)
+        .fold(0u64, u64::saturating_add);
+    if exact_total > 0 {
+        if let Some(cb) = req.on_total {
+            cb(exact_total);
+        }
+    }
     let _scope = guard.as_ref().map(crate::unpacklimits::Scope::enter);
     if let Err(e) = std::fs::create_dir_all(&dest) {
         return Outcome::Failed(format!("cannot create {}: {e}", dest.display()));

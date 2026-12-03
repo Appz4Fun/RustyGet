@@ -107,6 +107,7 @@ pub(crate) mod tlssock;
 pub mod twin;
 pub(crate) mod twinfields;
 pub mod unpack;
+pub(crate) mod unpack_progress;
 pub(crate) mod unpacklimits;
 pub(crate) mod unpackslots;
 pub(crate) mod url;

@@ -1377,6 +1377,29 @@ pub(crate) unsafe fn host_output_op(
 ///
 /// # Safety
 /// `f` is a live file.
+/// Records a queued file's filename and byte size estimate into `summary` without allocating.
+pub(crate) unsafe fn record_archive_summary(
+    f: *const File,
+    summary: &mut crate::unpack_progress::NzbArchiveSummary,
+) {
+    if f.is_null() {
+        return;
+    }
+    let file = unsafe { &*f };
+    let decoded = file.get(field::DECODED_FILE_SIZE);
+    let d = file.lock();
+    if d.ints[field::DELETED as usize] != 0 {
+        return;
+    }
+    let par_file = d.ints[field::PAR_FILE as usize] != 0;
+    let size = d.ints[field::SIZE as usize];
+    summary.record_file(
+        d.texts[text::FILENAME as usize].as_bytes(),
+        par_file,
+        Some((size, decoded)),
+    );
+}
+
 pub(crate) unsafe fn host_snapshot(
     f: *const File,
     ints: &mut [i32; 29],

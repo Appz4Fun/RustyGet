@@ -2516,6 +2516,13 @@ impl QueueSubsysHost {
         unsafe { crate::qnzb::host_set_stats(nzb, &ints, &i64s) };
     }
 
+    pub fn nzb_archive_summary(&self, nzb_ptr: NzbRef) -> crate::unpack_progress::NzbArchiveSummary {
+        if !self.use_active || nzb_ptr.is_none() {
+            return crate::unpack_progress::NzbArchiveSummary::default();
+        }
+        crate::qnzb::archive_summary(nzb_ptr)
+    }
+
     pub fn nzb_file_len(&self, nzb_ptr: NzbRef) -> usize {
         if !self.use_active {
             return 0;

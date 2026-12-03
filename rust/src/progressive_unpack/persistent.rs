@@ -1129,6 +1129,7 @@ fn refill_released<F>(
     plan: &Plan,
     feed: &Mutex<Box<dyn VolumeFeed>>,
     log_cb: &mut F,
+    on_progress: Option<&dyn Fn(Progress)>,
     force: bool,
 ) where
     F: FnMut(i32, &str),
@@ -1176,9 +1177,24 @@ fn refill_released<F>(
             None => continue,
         };
         let mut patched: Vec<(String, u64)> = Vec::new();
+        let mut declared_bytes = 0u64;
         for (key, file, member) in handles.iter_mut() {
             if inline.declared.iter().any(|(k, hv, _)| k == key && *hv == v) {
-                refill_declared(inline, key, &member.name, file, v, &volume, &mut f, log_cb);
+                declared_bytes = declared_bytes.saturating_add(refill_declared(
+                    inline,
+                    key,
+                    &member.name,
+                    file,
+                    v,
+                    &volume,
+                    &mut f,
+                    log_cb,
+                ));
+            }
+        }
+        if declared_bytes > 0 {
+            if let Some(cb) = on_progress {
+                cb(Progress::Written(declared_bytes));
             }
         }
         let mut left = Vec::new();
@@ -1212,6 +1228,11 @@ fn refill_released<F>(
                 Ok(r) => {
                     let name = String::from_utf8_lossy(&member.name).into_owned();
                     let bytes: u64 = r.applied.iter().map(|a| a.end - a.start).sum();
+                    if bytes > 0 {
+                        if let Some(cb) = on_progress {
+                            cb(Progress::Written(bytes));
+                        }
+                    }
                     match patched.iter_mut().find(|(n, _)| *n == name) {
                         Some((_, b)) => *b += bytes,
                         None => patched.push((name, bytes)),
@@ -1615,6 +1636,7 @@ impl<'a> Run<'a> {
                         self.plan,
                         &self.feed,
                         log_cb,
+                        self.req.on_progress,
                         false,
                     )
                 });
@@ -1626,6 +1648,7 @@ impl<'a> Run<'a> {
                     self.plan,
                     &self.feed,
                     log_cb,
+                    self.req.on_progress,
                     false,
                 );
                 // Slices live PAR found bad in volumes already complete: holes now, so the
@@ -1659,7 +1682,7 @@ impl<'a> Run<'a> {
                             );
                         }
                     }
-                    Ok(Some(ProgressiveEvent::MemberStarted { name, .. })) => {
+                    Ok(Some(ProgressiveEvent::MemberStarted { name, size, .. })) => {
                         let meta = meta_cache.lookup(&current_volume, self.req.password, &name);
                         let display = String::from_utf8_lossy(&name).into_owned();
                         if name.iter().any(|b| b"\\<>:\"|?*".contains(b)) {
@@ -1668,6 +1691,11 @@ impl<'a> Run<'a> {
                             ));
                         }
                         super::admit_member(self.req.dest, &name, meta).map_err(Step::Fail)?;
+                        if let Some(sz) = size.filter(|&s| s > 0) {
+                            if let Some(cb) = self.req.on_progress {
+                                cb(Progress::MemberSize(sz));
+                            }
+                        }
                         log_cb(4, &format!("Unrar: Extracting  {display}"));
                         current_member = Member {
                             name: name.to_vec(),
@@ -1850,6 +1878,7 @@ impl<'a> Run<'a> {
             self.plan,
             &self.feed,
             log_cb,
+            self.req.on_progress,
             true,
         );
         // A resumed member that was mid-extraction may have been finished by this run: check
@@ -2089,15 +2118,35 @@ impl<'a> Run<'a> {
                     .map_err(|e| Step::Fallback(format!("repaired volume {}: {e}", path.display())))?;
                 if self.inline.declared.iter().any(|(k, hv, _)| k == key && *hv == v) {
                     let volume = name.to_string_lossy().into_owned();
-                    refilled +=
-                        refill_declared(&mut self.inline, key, &member.name, file, v, &volume, &mut f, log_cb);
+                    let decl = refill_declared(
+                        &mut self.inline,
+                        key,
+                        &member.name,
+                        file,
+                        v,
+                        &volume,
+                        &mut f,
+                        log_cb,
+                    );
+                    refilled += decl;
+                    if decl > 0 {
+                        if let Some(cb) = self.req.on_progress {
+                            cb(Progress::Written(decl));
+                        }
+                    }
                 }
                 // A limit or any other refusal here is zipfast's, not damage: the progressive
                 // path extracts the repaired set again.
                 let r = file.refill_from_packed(v, 0..len, &mut f).map_err(|e| {
                     Step::Fallback(format!("refilling from {}: {:?}", path.display(), e.kind))
                 })?;
-                refilled += r.applied.iter().map(|a| a.end - a.start).sum::<u64>();
+                let applied = r.applied.iter().map(|a| a.end - a.start).sum::<u64>();
+                refilled += applied;
+                if applied > 0 {
+                    if let Some(cb) = self.req.on_progress {
+                        cb(Progress::Written(applied));
+                    }
+                }
             }
             log_cb(
                 0,

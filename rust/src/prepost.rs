@@ -2058,6 +2058,7 @@ impl NzbgetRsPrePostProcessor {
         if !nzb.has_unpack_thread {
             let _ = crate::postproc::take_direct_unpack_spliced(nzb.id);
             crate::postproc::direct_unpack_forget_holds(nzb.id);
+            crate::unpack_progress::clear(nzb.id);
         }
         let fails_over = crate::dupecoord::fails_over_snap(&opts, &nzb);
         let (add_to_history, call_dupe, _, need_save) = eval_nzb_completed(

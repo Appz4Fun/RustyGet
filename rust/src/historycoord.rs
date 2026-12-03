@@ -1834,6 +1834,7 @@ mod native {
 
         fn finish_add_to_history(&self, job: NzbRef, parked_count: c_int) {
             let nzb = self.nzb_snap(job, false);
+            crate::unpack_progress::clear(nzb.id);
             self.nzb_set_int(job, NZB_INT_PARKED_FILE_COUNT, parked_count);
             self.nzb_action(job, NZB_ACT_CLEAR_FILE_LIST);
             self.nzb_set_int(job, NZB_INT_REMAINING_PAR_COUNT, 0);
@@ -2018,6 +2019,7 @@ mod native {
             let nzb = self.nzb_snap(nzb_ptr, false);
             // Live work that ended after the job reached history is no part of it.
             crate::postproc::live_par_time_discard(nzb.id);
+            crate::unpack_progress::clear(nzb.id);
             if !nzb.unpack_cleaned_up_disk {
                 self.nzb_set_unpack_status(nzb_ptr, UnpackStatus::None);
                 self.nzb_set_direct_unpack_status(nzb_ptr, DirectUnpackStatus::None);
@@ -2125,7 +2127,9 @@ mod native {
                 }
             }
             self.disk_discard_files(job);
-            crate::postproc::live_par_time_discard(self.nzb_snap(job, false).id);
+            let job_id = self.nzb_snap(job, false).id;
+            crate::postproc::live_par_time_discard(job_id);
+            crate::unpack_progress::clear(job_id);
             self.nzb_set_move_status(job, MoveStatus::None);
             self.nzb_set_int(job, NZB_INT_UNPACK_CLEANED_UP_DISK, 0);
             self.nzb_set_par_status(job, NzbParStatus::None);

@@ -191,6 +191,7 @@ fn run(dir: &Path, set: &LiveSet, feed: &mut DiskFeed) -> (Outcome, Vec<String>)
         set,
         password: "",
         on_progress: None,
+        on_total: None,
     };
     let boundaries = std::cell::Cell::new(0u32);
     let outcome = extract(
@@ -402,6 +403,7 @@ fn a_hole_in_a_stored_member_is_read_past_and_filled_after_its_repair() {
         set: &set,
         password: "",
         on_progress: None,
+        on_total: None,
     };
     let outcome = extract(
         &req,
@@ -490,6 +492,7 @@ fn a_piece_released_during_a_pass_is_joined_not_failed() {
         set: &set,
         password: "",
         on_progress: None,
+        on_total: None,
     };
     let mut lines = Vec::new();
     let outcome = extract(
@@ -713,6 +716,7 @@ fn volumes_being_written_are_fed_article_by_article() {
         set: &set,
         password: "",
         on_progress: None,
+        on_total: None,
     };
     let outcome = extract(
         &req,
@@ -879,6 +883,7 @@ fn a_set_is_mapped_from_its_first_and_last_volume_while_they_are_written() {
             set: &set,
             password: "",
         on_progress: None,
+        on_total: None,
         };
         let outcome = extract(
             &req,
@@ -1289,6 +1294,7 @@ fn step_aborts_promptly_when_cancelled_mid_burst() {
         set: &set,
         password: "",
         on_progress: Some(&on_progress),
+        on_total: None,
     };
     let mut feed = DiskFeed {
         finished: Arc::new(AtomicBool::new(true)),
@@ -1374,5 +1380,73 @@ fn variable_size_zip_bytes_waits_instead_of_declining() {
     assert!(map.complete);
     let expected_lens: Vec<Option<u64>> = pieces.iter().map(|p| Some(p.len() as u64)).collect();
     assert_eq!(lens, expected_lens);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn byte_split_zip_reports_exact_total_and_written_progress() {
+    use std::sync::atomic::AtomicU64;
+
+    let dir = scratch("zipbytes_progress");
+    let movie = payload(600_000, 17);
+    let nfo = payload(4_096, 23);
+    let expected_total = (movie.len() + nfo.len()) as u64;
+    let zip = stored_zip(&[("movie.mkv", &movie), ("info.nfo", &nfo)]);
+    let pieces: Vec<(String, Vec<u8>)> = zip
+        .chunks(180_000)
+        .enumerate()
+        .map(|(i, c)| (format!("Progress.zip.{:03}", i + 1), c.to_vec()))
+        .collect();
+    let dl = dir.join("dl");
+    for (name, data) in &pieces {
+        std::fs::write(dl.join(name), data).unwrap();
+    }
+    let set = live_set(
+        b"Progress.zip.001",
+        &pieces
+            .iter()
+            .map(|(n, _)| n.as_bytes().to_vec())
+            .collect::<Vec<_>>(),
+    )
+    .unwrap();
+    let reported_total = AtomicU64::new(0);
+    let written = AtomicU64::new(0);
+    let on_total = |tot: u64| {
+        reported_total.store(tot, Ordering::Relaxed);
+    };
+    let on_progress = |delta: u64| {
+        written.fetch_add(delta, Ordering::Relaxed);
+    };
+    let req = Request {
+        dir: &dl,
+        set: &set,
+        password: "",
+        on_progress: Some(&on_progress),
+        on_total: Some(&on_total),
+    };
+    let mut feed = DiskFeed {
+        finished: Arc::new(AtomicBool::new(true)),
+        damaged: Vec::new(),
+    };
+    let dest = dir.join("out");
+    let outcome = extract(
+        &req,
+        &mut feed,
+        &mut || Some((dest.clone(), None)),
+        &mut |_, _| {},
+        &mut || false,
+        &|_| {},
+        &|| {},
+    );
+    assert_eq!(
+        outcome,
+        Outcome::Done {
+            files: 2,
+            dirs: 0,
+            bytes: expected_total,
+        }
+    );
+    assert_eq!(reported_total.load(Ordering::Relaxed), expected_total);
+    assert_eq!(written.load(Ordering::Relaxed), expected_total);
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -8533,3 +8533,74 @@ fn clean_provisional_set_waits_briefly_when_final_flips_after_all_volumes_rename
     );
     assert!(moved(&log), "expected post-loop protection upgrade log\n{log:#?}");
 }
+
+#[test]
+fn rar_extract_emits_member_size_written_and_inline_refill_progress() {
+    let t = TestDir::new("progress_inline_refill");
+    let data = pattern(600_000);
+    let chunk = 100_000;
+    let vols = rar5_volumes("movie.mkv", &data, chunk);
+    let first = write_set(&t.dl(), &vols);
+    let v2 = t.dl().join(volume_name(1, vols.len()));
+    let p2 = payload_offset(&vols[1], chunk) as u64;
+    let mut dmg = vols[1].clone();
+    dmg[(p2 + 10_000) as usize..(p2 + 30_000) as usize].fill(0);
+    std::fs::write(&v2, &dmg).unwrap();
+    let park_name = volume_name(3, vols.len());
+    let waited = Arc::new(AtomicBool::new(false));
+    let feed = RepairedMidway {
+        damaged: v2,
+        holes: vec![(p2 + 10_000, 20_000)],
+        original: vols[1].clone(),
+        park_on: t.dl().join(&park_name),
+        parks: 0,
+        repaired: false,
+        waited: waited.clone(),
+        volumes: vols.len() as u64,
+    };
+
+    let events = Mutex::new(Vec::new());
+    let on_progress = |ev: Progress| events.lock().unwrap().push(ev);
+    let mut log = Vec::new();
+    let req = Request {
+        first_volume: &first,
+        dest: &t.out(),
+        password: "",
+        overwrite: Overwrite::Always,
+        on_wait: None,
+        on_boundary: None,
+        on_progress: Some(&on_progress),
+        meta_parent: None,
+    };
+    let r = extract(
+        &req,
+        Box::new(feed),
+        &mut |_, m: &str| log.push(m.to_string()),
+        &mut || false,
+    );
+    expect_ok(r, &log);
+    assert!(persistent(&log), "{log:?}");
+    assert_eq!(std::fs::read(t.out().join("movie.mkv")).unwrap(), data);
+
+    let evs = events.into_inner().unwrap();
+    let member_sizes: u64 = evs
+        .iter()
+        .filter_map(|e| match *e {
+            Progress::MemberSize(n) => Some(n),
+            _ => None,
+        })
+        .sum();
+    let written_total: u64 = evs
+        .iter()
+        .filter_map(|e| match *e {
+            Progress::Written(n) => Some(n),
+            _ => None,
+        })
+        .sum();
+    assert_eq!(member_sizes, data.len() as u64, "events={evs:?}");
+    assert_eq!(
+        written_total,
+        data.len() as u64,
+        "initial writes + inline hole refill must sum to exact member size: events={evs:?}"
+    );
+}

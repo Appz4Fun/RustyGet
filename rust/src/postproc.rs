@@ -2079,8 +2079,23 @@ impl NzbgetRsUnpackController {
                 }
             }
 
+            let unpack_rar = st.has_rar_files
+                && (st.has_not_unpacked_rar_files || st.unpack_dir_created);
+            let will_unpack = unpack_rar
+                || st.has_seven_zip_files
+                || st.has_seven_zip_multi_files
+                || st.has_splitted_files;
+            if will_unpack {
+                let keep_completed = st.has_live_extracted || (st.has_rar_files && !unpack_rar);
+                let total_bytes = Self::estimate_post_unpack_bytes(&st, unpack_rar);
+                crate::unpack_progress::begin_post_unpack(st.nzb_id, total_bytes, keep_completed);
+                if let Some(pm) = crate::unpack_progress::current_permille(st.nzb_id) {
+                    q.set_stage_progress(pm);
+                }
+            }
+
             if st.has_rar_files {
-                if st.has_not_unpacked_rar_files || st.unpack_dir_created {
+                if unpack_rar {
                     if st.direct_unpack_status == DirectUnpackStatus::Success {
                         let (kind, txt): (i32, &[u8]) = if st.unpack_dir_created {
                             (
@@ -2150,6 +2165,56 @@ impl NzbgetRsUnpackController {
 
         let elapsed = (current_time_sec() - start) as c_int;
         q.finish(elapsed);
+    }
+
+    fn estimate_post_unpack_bytes(st: &UnpackRunState, unpack_rar: bool) -> u64 {
+        let sep = crate::paths::PATH_SEPARATOR;
+        let dl_refs: Vec<&[u8]> = st.downloaded_files.iter().map(Vec::as_slice).collect();
+        let ex_refs: Vec<&[u8]> = st.extracted_archives.iter().map(Vec::as_slice).collect();
+        let mut total = 0u64;
+        let mut add_discovered = |is_seven_zip: bool, multi_volumes: bool| {
+            for arch in crate::unpack::discover_unpack_archives(
+                &st.dest_dir,
+                is_seven_zip,
+                multi_volumes,
+                st.use_temp_unpack_dir,
+                &dl_refs,
+                &ex_refs,
+            ) {
+                let full = [st.dest_dir.as_slice(), &[sep], arch.as_slice()].concat();
+                total = total.saturating_add(crate::unpack::archive_volumes_total_bytes(
+                    crate::fsops::path(&full),
+                ));
+            }
+        };
+        if unpack_rar {
+            add_discovered(false, false);
+        }
+        if st.has_seven_zip_files {
+            add_discovered(true, false);
+        }
+        if st.has_seven_zip_multi_files {
+            add_discovered(true, true);
+        }
+        if st.has_splitted_files {
+            for filename in crate::fsops::list_dir_entries(&st.dest_dir) {
+                if crate::livefeed::in_extracted_set(&filename, &ex_refs) {
+                    continue;
+                }
+                let kind = crate::unpack::classify_archive_file(&filename);
+                if kind == 4 || kind == 6 {
+                    let full = [st.dest_dir.as_slice(), &[sep], filename.as_slice()].concat();
+                    let path = crate::fsops::path(&full);
+                    if kind == 4 && crate::unpack::file_has_rar_signature(path) {
+                        continue;
+                    }
+                    if let Ok(meta) = std::fs::metadata(path) {
+                        total = total.saturating_add(meta.len());
+                    }
+                }
+            }
+        }
+        total
     }
 
     fn create_unpack_dir(
@@ -2337,6 +2402,13 @@ impl NzbgetRsUnpackController {
             })
             .clone();
         let st_cell = std::cell::RefCell::new(&mut *st);
+        let nzb_id = st_cell.borrow().nzb_id;
+        let last_stage_pm = AtomicI32::new(-1);
+        let on_stage_permille = |pm: i32| {
+            if last_stage_pm.swap(pm, Ordering::Relaxed) != pm {
+                q.set_stage_progress(pm);
+            }
+        };
         crate::unpack::cleanup_split_persistent_meta(
             &unpack_dir,
             queue_partial_meta_parent(&q.host.opts().queue_dir).as_deref(),
@@ -2352,6 +2424,8 @@ impl NzbgetRsUnpackController {
             cleanup_disk,
             &dl_refs,
             &ex_refs,
+            Some(nzb_id),
+            Some(&on_stage_permille),
             &mut || st_cell.borrow_mut().all_ok_received = false,
             &mut || st_cell.borrow().all_ok_received,
             &mut |kind, msg| {
@@ -2404,13 +2478,16 @@ impl NzbgetRsUnpackController {
         let ex_snapshot = st.extracted_archives.clone();
         let ex_refs: Vec<&[u8]> = ex_snapshot.iter().map(Vec::as_slice).collect();
 
-        let ok = crate::unpack::join_splitted_files(
+        let nzb_id = st.nzb_id;
+        let last_stage_pm = AtomicI32::new(-1);
+        let ok = crate::unpack::join_splitted_files_with_progress(
             &dest_dir,
             &unpack_dir,
             par_success,
             write_buf,
             &ex_refs,
             &mut joined,
+            Some(nzb_id),
             &mut |kind, msg| {
                 let msg_kind = match kind {
                     0 => MK_INFO,
@@ -2424,7 +2501,7 @@ impl NzbgetRsUnpackController {
                 if let Some(lbl) = label {
                     q.set_progress_label(lbl);
                 }
-                if stage_progress >= 0 {
+                if stage_progress >= 0 && last_stage_pm.swap(stage_progress, Ordering::Relaxed) != stage_progress {
                     q.set_stage_progress(stage_progress);
                 }
             },
@@ -2510,6 +2587,7 @@ impl NzbgetRsUnpackController {
     ) {
         let deleted = q.is_deleted();
         if !st.auto_terminated && !deleted && self.is_stopped_or_terminated(q) {
+            crate::unpack_progress::end_post_unpack(st.nzb_id, UnpackStatus::None);
             q.log(
                 MK_DEBUG,
                 b"Unpack stopped due to reload/shutdown, preserving _unpack directory",
@@ -2550,6 +2628,8 @@ impl NzbgetRsUnpackController {
         if st.unpack_ok && cleanup_success {
             let m = [st.info_name_up.as_slice(), b" successful"].concat();
             self.print_message(q, st, MK_INFO, &m);
+            crate::unpack_progress::end_post_unpack(st.nzb_id, UnpackStatus::Success);
+            q.set_stage_progress(1000);
             q.unpack_succeeded(st.cleaned_up_disk, st.par_rename_opt);
         } else {
             let (par_status, par_full) = q.par_info();
@@ -2571,10 +2651,12 @@ impl NzbgetRsUnpackController {
                 st.pass_list_tried,
             );
             if st.parcheck_enabled && req_par {
+                crate::unpack_progress::end_post_unpack(st.nzb_id, UnpackStatus::None);
                 self.request_par_check(q, st, force_rep);
             } else {
                 let m = [st.info_name_up.as_slice(), b" failed"].concat();
                 self.print_message(q, st, MK_ERROR, &m);
+                crate::unpack_progress::end_post_unpack(st.nzb_id, unpack_status);
                 q.set_unpack_status(unpack_status);
             }
         }
@@ -5483,6 +5565,11 @@ pub struct NzbgetRsDirectUnpack {
     slot_wait_told: AtomicBool,
     /// When `yield_if_wanted` last worked out this download's class.
     yield_check: Mutex<Option<std::time::Instant>>,
+    /// True once `PostInfo` exists for this download (so `PostStageProgress` should mirror live
+    /// extraction permille).
+    post_active: AtomicBool,
+    /// Last permille written to `POST_INT_STAGE_PROGRESS` (avoids redundant queue locks).
+    last_stage_progress: AtomicI32,
 }
 
 /// Gives the direct unpack's slot back when the extraction step that took it ends, however it
@@ -5522,6 +5609,8 @@ impl NzbgetRsDirectUnpack {
             slot: Mutex::new(None),
             slot_wait_told: AtomicBool::new(false),
             yield_check: Mutex::new(None),
+            post_active: AtomicBool::new(false),
+            last_stage_progress: AtomicI32::new(-1),
         }
     }
 
@@ -5692,6 +5781,72 @@ impl NzbgetRsDirectUnpack {
 
     fn set_waiting(&self, waiting: bool) {
         self.account_busy(&self.waiting_volume, waiting);
+        crate::unpack_progress::set_direct_waiting(self.nzb_id, waiting);
+    }
+
+    fn sync_post_stage_progress(&self, host: &QueueSubsysHost, permille: i32) {
+        if !self.post_active.load(Ordering::Acquire) {
+            return;
+        }
+        let clamped = permille.clamp(0, 1000);
+        if self.last_stage_progress.swap(clamped, Ordering::Relaxed) == clamped {
+            return;
+        }
+        host.with_locked_queue(|dq_ptr| {
+            let n = host.queue_find_by_id(dq_ptr, self.nzb_id);
+            if n.is_some() {
+                let ns = host.nzb_snap(n, false);
+                if ns.post_info_ptr.is_some() {
+                    host.post_set_int(
+                        ns.post_info_ptr,
+                        crate::queuesubsys_host::POST_INT_STAGE_PROGRESS,
+                        clamped,
+                    );
+                }
+            }
+        });
+    }
+
+    fn archive_set_total_bytes(
+        &self,
+        host: &QueueSubsysHost,
+        dest_dir: &std::path::Path,
+        ranks: &crate::liveorder::Ranks,
+    ) -> u64 {
+        let (mut total, completed_names) = host.with_locked_queue(|dq_ptr| {
+            let Some(nzb) = self.find_nzb(host, dq_ptr) else {
+                return (0u64, Vec::new());
+            };
+            let mut sum = 0u64;
+            for i in 0..host.nzb_file_len(nzb.ptr) {
+                let f = host.file_snap(host.nzb_file_at(nzb.ptr, i));
+                if !f.deleted && ranks.of(cstr::until_nul(&f.filename)).is_some() {
+                    let est = if f.decoded_file_size > 0 {
+                        f.decoded_file_size as u64
+                    } else if f.size > 0 {
+                        (f.size as u64).saturating_mul(975) / 1000
+                    } else {
+                        0
+                    };
+                    sum = sum.saturating_add(est);
+                }
+            }
+            let mut done = Vec::new();
+            for i in 0..host.nzb_completed_files_len(nzb.ptr) {
+                let cf = host.nzb_completed_file_at(nzb.ptr, i);
+                let name = cstr::until_nul(&cf.filename);
+                if ranks.of(name).is_some() {
+                    done.push(name.to_vec());
+                }
+            }
+            (sum, done)
+        });
+        for name in completed_names {
+            if let Ok(meta) = std::fs::metadata(dest_dir.join(crate::fsops::path(&name))) {
+                total = total.saturating_add(meta.len());
+            }
+        }
+        total
     }
 
     fn set_unpacking(&self, unpacking: bool) {
@@ -6060,8 +6215,21 @@ impl NzbgetRsDirectUnpack {
         self.extra_start_time
             .store(current_time_sec(), Ordering::Release);
         if has_post_info {
+            self.post_active.store(true, Ordering::Release);
             let c_lbl = cstr::nul_terminated(&progress_label);
             Self::post_progress_label(host, nzb_ptr, &c_lbl);
+            if let Some(pm) = crate::unpack_progress::current_permille(self.nzb_id) {
+                let clamped = pm.clamp(0, 1000);
+                self.last_stage_progress.store(clamped, Ordering::Relaxed);
+                let ns = host.nzb_snap(nzb_ptr, false);
+                if ns.post_info_ptr.is_some() {
+                    host.post_set_int(
+                        ns.post_info_ptr,
+                        crate::queuesubsys_host::POST_INT_STAGE_PROGRESS,
+                        clamped,
+                    );
+                }
+            }
         }
     }
 
@@ -6072,6 +6240,7 @@ impl NzbgetRsDirectUnpack {
             MK_DEBUG,
             &[b"NzbDeleted for ", nzb_name.as_slice()].concat(),
         );
+        crate::unpack_progress::clear(self.nzb_id);
         Self::finish_nzb(host, nzb_ptr, DirectUnpackStatus::Failure);
         self.deleted.store(true, Ordering::Release);
         self.stop_with_nzb(host, nzb_ptr);
@@ -6113,6 +6282,9 @@ impl NzbgetRsDirectUnpack {
             let nzb = self.find_nzb(host, dq_ptr);
             let nzb_ptr = nzb.as_ref().map_or(NzbRef::NONE, |n| n.ptr);
             let has_post_info = nzb.as_ref().is_some_and(|n| n.has_post_info);
+            if has_post_info {
+                self.post_active.store(true, Ordering::Release);
+            }
 
             let c_msg = cstr::nul_terminated(&msg_text);
             if nzb_ptr.is_some() {
@@ -6343,9 +6515,15 @@ impl NzbgetRsDirectUnpack {
         self.set_unpacking(true);
 
         let dir = crate::fsops::path(&local.dest_dir).to_path_buf();
-        let initial_downloaded = crate::liveorder::ranks(self.nzb_id)
-            .map_or(0, |ranks| self.archive_downloaded_bytes(host, &dir, &ranks));
+        let ranks_opt = crate::liveorder::ranks(self.nzb_id);
+        let initial_downloaded = ranks_opt
+            .as_ref()
+            .map_or(0, |ranks| self.archive_downloaded_bytes(host, &dir, ranks));
+        let set_packed_bytes = ranks_opt
+            .as_ref()
+            .map_or(0, |ranks| self.archive_set_total_bytes(host, &dir, ranks));
         let nzb_id = self.nzb_id;
+        crate::unpack_progress::begin_direct_archive(nzb_id, set_packed_bytes);
         crate::liveorder::begin_unpack_pacing(nzb_id, initial_downloaded);
         let _end_pace = EndUnpackPacing(nzb_id);
         let password = String::from_utf8_lossy(&local.password).into_owned();
@@ -6353,12 +6531,21 @@ impl NzbgetRsDirectUnpack {
             nzb_id: self.nzb_id,
             expected_volumes: set.volumes.len() as u64,
         };
-        let on_progress = |n: u64| crate::liveorder::note_unpacked(nzb_id, n);
+        let on_progress = |n: u64| {
+            crate::liveorder::note_unpacked(nzb_id, n);
+            if let Some(pm) = crate::unpack_progress::note_written(nzb_id, n) {
+                self.sync_post_stage_progress(host, pm);
+            }
+        };
+        let on_total = |total: u64| {
+            crate::unpack_progress::set_archive_exact_total(nzb_id, total);
+        };
         let req = crate::livefeed::Request {
             dir: &dir,
             set: &set,
             password: &password,
             on_progress: Some(&on_progress),
+            on_total: Some(&on_total),
         };
         let cell = std::cell::RefCell::new(&mut *local);
         let reads = crate::livewrite::read_counts();
@@ -6431,8 +6618,10 @@ impl NzbgetRsDirectUnpack {
                 local.unpack_ok = local.all_ok_received
                     && !self.terminated.load(Ordering::Acquire)
                     && !self.is_stopped(host);
+                crate::unpack_progress::finish_direct_archive(nzb_id, local.unpack_ok, Some(bytes));
             }
             Outcome::Declined(why) => {
+                crate::unpack_progress::finish_direct_archive(nzb_id, false, None);
                 let msg = trunc_1023(
                     [
                         b"Direct unpack leaves ".as_slice(),
@@ -6452,6 +6641,7 @@ impl NzbgetRsDirectUnpack {
                     !self.terminated.load(Ordering::Acquire) && !self.is_stopped(host);
             }
             Outcome::Failed(why) => {
+                crate::unpack_progress::finish_direct_archive(nzb_id, false, None);
                 Self::global_log(
                     MK_DEBUG,
                     format!("Direct unpack stopped: {why}").as_bytes(),
@@ -6521,9 +6711,15 @@ impl NzbgetRsDirectUnpack {
             );
         }
         let nzb_id = self.nzb_id;
-        let initial_downloaded = crate::liveorder::ranks(nzb_id).map_or(0, |ranks| {
-            self.archive_downloaded_bytes(host, crate::fsops::path(&local.dest_dir), &ranks)
-        });
+        let ranks_opt = crate::liveorder::ranks(nzb_id);
+        let dest_path = crate::fsops::path(&local.dest_dir);
+        let initial_downloaded = ranks_opt
+            .as_ref()
+            .map_or(0, |ranks| self.archive_downloaded_bytes(host, dest_path, ranks));
+        let set_packed_bytes = ranks_opt
+            .as_ref()
+            .map_or(0, |ranks| self.archive_set_total_bytes(host, dest_path, ranks));
+        crate::unpack_progress::begin_direct_archive(nzb_id, set_packed_bytes);
         crate::liveorder::begin_unpack_pacing(nzb_id, initial_downloaded);
         let _end_pace = EndUnpackPacing(nzb_id);
         let on_progress = |p: crate::progressive_unpack::Progress| match p {
@@ -6533,9 +6729,13 @@ impl NzbgetRsDirectUnpack {
             crate::progressive_unpack::Progress::Adopted(n) => {
                 crate::liveorder::note_adopted(nzb_id, n);
             }
+            crate::progressive_unpack::Progress::MemberSize(_) => {}
             crate::progressive_unpack::Progress::Reset => {
                 crate::liveorder::reset_unpack_progress(nzb_id);
             }
+        };
+        let on_stage_permille = |pm: i32| {
+            self.sync_post_stage_progress(host, pm);
         };
         let reads = crate::livewrite::read_counts();
         let meta_parent = persistent_meta_parent_for_dest(
@@ -6591,11 +6791,16 @@ impl NzbgetRsDirectUnpack {
                 on_progress: Some(&on_progress),
                 guard: Some(&guard),
                 meta_parent: meta_parent.as_deref(),
+                progress_nzb_id: Some(nzb_id),
+                on_stage_permille: Some(&on_stage_permille),
             },
         );
+        let mut locked = false;
         if let Some(f) = &failure {
             if failure_locks_archive(f, &local.password, crate::options::unpack_pass_file_set()) {
+                locked = true;
                 locked_archives().insert(self.nzb_id);
+                crate::unpack_progress::mark_password_locked(self.nzb_id);
             }
             if f.is_password() || f.is_damage() {
                 self.stop_for_failure(host, f);
@@ -6615,6 +6820,15 @@ impl NzbgetRsDirectUnpack {
             && local.all_ok_received
             && !self.terminated.load(Ordering::Acquire)
             && !self.is_stopped(host);
+        if local.unpack_ok {
+            crate::unpack_progress::finish_direct_archive(
+                nzb_id,
+                true,
+                res.as_ref().ok().map(|s| s.bytes),
+            );
+        } else if !locked && !self.is_stopped_or_terminated(host) {
+            crate::unpack_progress::finish_direct_archive(nzb_id, false, None);
+        }
     }
 
     pub(crate) fn run(&self, host: &QueueSubsysHost) {
@@ -6645,6 +6859,7 @@ impl NzbgetRsDirectUnpack {
         };
 
         let mut completed_files = Vec::new();
+        let mut queued_archive_bytes = 0u64;
         let found = host.with_locked_queue(|dq_ptr| {
             let Some(nzb) = self.find_nzb(host, dq_ptr) else {
                 return false;
@@ -6659,13 +6874,35 @@ impl NzbgetRsDirectUnpack {
             local.inter_dir_opt = nzb.inter_dir_opt;
             local.use_temp_unpack_dir = nzb.use_temp_unpack_dir;
             local.unpack_cleanup_disk = nzb.unpack_cleanup_disk;
+            if nzb.has_post_info {
+                self.post_active.store(true, Ordering::Release);
+            }
             // The set is still downloading: count every RAR file the queue
             // knows of, so the session's volume budget covers the whole set.
             {
-                let queued = (0..host.nzb_file_len(nzb_ptr))
-                    .map(|i| host.file_snap(host.nzb_file_at(nzb_ptr, i)))
-                    .filter(|f| !f.deleted && crate::filetypes::is_rar_file(&f.filename))
-                    .count();
+                let mut queued = 0usize;
+                for i in 0..host.nzb_file_len(nzb_ptr) {
+                    let f = host.file_snap(host.nzb_file_at(nzb_ptr, i));
+                    if f.deleted {
+                        continue;
+                    }
+                    let fname = cstr::until_nul(&f.filename);
+                    if crate::filetypes::is_rar_file(fname) {
+                        queued += 1;
+                    }
+                    if crate::unpack_progress::classify_filename(fname)
+                        == crate::unpack_progress::FileExtractKind::Archive
+                    {
+                        let est = if f.decoded_file_size > 0 {
+                            f.decoded_file_size as u64
+                        } else if f.size > 0 {
+                            (f.size as u64).saturating_mul(975) / 1000
+                        } else {
+                            0
+                        };
+                        queued_archive_bytes = queued_archive_bytes.saturating_add(est);
+                    }
+                }
                 completed_files = (0..host.nzb_completed_files_len(nzb_ptr))
                     .map(|i| host.nzb_completed_file_at(nzb_ptr, i))
                     .collect();
@@ -6689,6 +6926,20 @@ impl NzbgetRsDirectUnpack {
             self.set_unpacking(false);
             return;
         }
+
+        let mut total_archive_bytes = queued_archive_bytes;
+        let dest_path = crate::fsops::path(&local.dest_dir);
+        for cf in &completed_files {
+            let fname = cstr::until_nul(&cf.filename);
+            if crate::unpack_progress::classify_filename(fname)
+                == crate::unpack_progress::FileExtractKind::Archive
+            {
+                if let Ok(meta) = std::fs::metadata(dest_path.join(crate::fsops::path(fname))) {
+                    total_archive_bytes = total_archive_bytes.saturating_add(meta.len());
+                }
+            }
+        }
+        crate::unpack_progress::begin_direct_unpack(self.nzb_id, total_archive_bytes);
 
         hold_damaged_completed_rars(self.nzb_id, &local.dest_dir, &completed_files);
 
@@ -6839,6 +7090,17 @@ impl NzbgetRsDirectUnpack {
             self.add_extra_time(host, nzb_ptr, true);
 
             extracted = status == DirectUnpackStatus::Success;
+            crate::unpack_progress::end_direct_unpack(self.nzb_id, status);
+            if extracted && has_post_info {
+                let ns = host.nzb_snap(nzb_ptr, false);
+                if ns.post_info_ptr.is_some() {
+                    host.post_set_int(
+                        ns.post_info_ptr,
+                        crate::queuesubsys_host::POST_INT_STAGE_PROGRESS,
+                        1000,
+                    );
+                }
+            }
             Self::finish_nzb(host, nzb_ptr, status);
             true
         });
@@ -6848,6 +7110,7 @@ impl NzbgetRsDirectUnpack {
                 MK_DEBUG,
                 &[b"Could not find NzbInfo for ", local.info_name.as_slice()].concat(),
             );
+            crate::unpack_progress::clear(self.nzb_id);
             let _ = take_direct_unpack_spliced(self.nzb_id);
             direct_unpack_forget_holds(self.nzb_id);
             return;

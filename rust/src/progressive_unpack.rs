@@ -831,11 +831,13 @@ pub enum Overwrite {
     Rename,
 }
 
-/// Extraction progress reported to callers (such as download pacing).
+/// Extraction progress reported to callers (such as download pacing and UI progress).
 #[derive(Clone, Copy, Debug)]
 pub enum Progress {
     Written(u64),
     Adopted(u64),
+    /// Known uncompressed size of a member that just started extracting.
+    MemberSize(u64),
     Reset,
 }
 
@@ -1290,11 +1292,18 @@ where
                     .unwrap_or_default();
                 log_cb(4, &format!("Unrar: Extracting from {name}"));
             }
-            ProgressiveEvent::MemberStarted { member, name, .. } => {
+            ProgressiveEvent::MemberStarted {
+                member, name, size, ..
+            } => {
                 // Needed for outputs copied into place (zipfast restores it on what it publishes
                 // itself; a checksum-less member of a final set is still copied). Each volume's
                 // headers are read once.
                 let meta = meta_cache.lookup(&current_volume, req.password, &name);
+                if let Some(sz) = size.filter(|&s| s > 0) {
+                    if let Some(cb) = req.on_progress {
+                        cb(Progress::MemberSize(sz));
+                    }
+                }
                 // Placed where unrar and zipfast place it: a RAR 1.5-4.x backslash separates
                 // directories.
                 let name = if meta.separator_mapped {

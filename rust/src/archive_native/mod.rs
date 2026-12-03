@@ -6,6 +6,91 @@ pub mod lzma;
 
 use std::io::{Read, Seek, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Format-agnostic extraction progress updates emitted by native archive extractors.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ExtractProgress {
+    /// Exact total bytes expected for the current archive (uncompressed sum or input file length).
+    ExactTotal(u64),
+    /// Cumulative bytes processed so far for the current archive (monotonic).
+    Absolute(u64),
+}
+
+pub(crate) type ProgressCb<'a> = Option<&'a dyn Fn(ExtractProgress)>;
+
+/// Minimum byte step between live progress callbacks inside tight decompression loops.
+const PROGRESS_STEP_BYTES: u64 = 256 * 1024;
+
+/// Snapshots regular files in `dir` up to `max_entries` so post-download 7z extraction can
+/// sample newly written output bytes without counting pre-existing files.
+fn snapshot_dir_file_sizes(
+    dir: &Path,
+    max_entries: usize,
+) -> std::collections::HashMap<PathBuf, u64> {
+    let mut out = std::collections::HashMap::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(cur) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&cur) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            if out.len() >= max_entries {
+                return out;
+            }
+            let path = entry.path();
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.is_dir() {
+                stack.push(path);
+            } else if meta.is_file() {
+                out.insert(path, meta.len());
+            }
+        }
+    }
+    out
+}
+
+/// Estimates bytes written inside `dir` since `baseline` was taken (capped at `max_entries`
+/// filesystem entries so archives with thousands of tiny files stay cheap to poll).
+fn sample_dir_new_bytes(
+    dir: &Path,
+    baseline: &std::collections::HashMap<PathBuf, u64>,
+    max_entries: usize,
+) -> u64 {
+    let mut total = 0u64;
+    let mut visited = 0usize;
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(cur) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&cur) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            visited += 1;
+            if visited > max_entries {
+                return total;
+            }
+            let path = entry.path();
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.is_dir() {
+                stack.push(path);
+            } else if meta.is_file() {
+                let prev = baseline.get(&path).copied().unwrap_or(0);
+                total = total.saturating_add(meta.len().saturating_sub(prev));
+            }
+        }
+    }
+    total
+}
 
 #[cfg(test)]
 const MARK4: &[u8] = b"Rar!\x1a\x07\x00";
@@ -314,6 +399,7 @@ fn sz_limits() -> zipfast::sevenzip::SevenZipLimits {
 struct SzEntry {
     name: String,
     dir: bool,
+    size: u64,
     mode: Option<u32>,
     attributes: u64,
 }
@@ -448,6 +534,7 @@ fn sz_list(first: &Path, password: Option<&str>) -> Option<Vec<SzEntry>> {
                     String::from_utf16_lossy(&units)
                 }),
                 dir: m.is_dir,
+                size: m.unpacked_size.unwrap_or(0),
                 mode: m.unix_mode,
                 attributes: m.attributes,
             })
@@ -511,11 +598,13 @@ where
         log_cb,
         is_cancelled,
         None,
+        None,
     )
 }
 
 /// [`extract_7z_cancellable`]; a file that is no archive at all is reported in `not_archive`
 /// (when given) instead of being logged as an error ([`NotAnArchive`]).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn extract_7z_reporting<F>(
     archive_path: &Path,
     output_dir: &Path,
@@ -524,6 +613,7 @@ pub(crate) fn extract_7z_reporting<F>(
     log_cb: &mut F,
     is_cancelled: &mut dyn FnMut() -> bool,
     mut not_archive: NotAnArchiveSlot<'_>,
+    on_progress: ProgressCb<'_>,
 ) -> Result<zipfast::extract::Summary, String>
 where
     F: FnMut(i32, &str),
@@ -764,7 +854,25 @@ where
     };
     let limits = sz_limits();
 
+    let sz_expected_total: u64 = entries
+        .iter()
+        .flatten()
+        .filter(|e| !e.dir)
+        .map(|e| e.size)
+        .fold(0u64, u64::saturating_add);
+    if sz_expected_total > 0 {
+        if let Some(cb) = on_progress {
+            cb(ExtractProgress::ExactTotal(sz_expected_total));
+        }
+    }
+    let sz_baseline = if on_progress.is_some() && sz_expected_total > 0 {
+        Some(snapshot_dir_file_sizes(output_dir, 512))
+    } else {
+        None
+    };
+
     let mut user_cancelled = false;
+    let mut last_progress_sample = std::time::Instant::now();
     let result = std::thread::scope(|scope| {
         let worker_tx = tx;
         let (options, limits, cancel_ref) = (&options, &limits, &cancel);
@@ -779,6 +887,15 @@ where
             if !user_cancelled && is_cancelled() {
                 user_cancelled = true;
                 cancel.cancel();
+            }
+            if let (Some(cb), Some(baseline)) = (on_progress, sz_baseline.as_ref()) {
+                if last_progress_sample.elapsed() >= std::time::Duration::from_millis(250) {
+                    last_progress_sample = std::time::Instant::now();
+                    let bytes = sample_dir_new_bytes(output_dir, baseline, 512);
+                    if bytes > 0 {
+                        cb(ExtractProgress::Absolute(bytes));
+                    }
+                }
             }
             match rx.recv_timeout(std::time::Duration::from_millis(10)) {
                 Ok(SzMsg::Log(kind, line)) => log_cb(kind, &line),
@@ -885,6 +1002,12 @@ where
             return Err(msg);
         }
     };
+
+    if summary.bytes > 0 {
+        if let Some(cb) = on_progress {
+            cb(ExtractProgress::Absolute(summary.bytes));
+        }
+    }
 
     // AutoRename: a name zipfast chose differently from the prediction (a case-insensitive
     // file system, something that appeared meanwhile) was already counted once under the
@@ -1007,11 +1130,13 @@ where
         log_cb,
         is_cancelled,
         None,
+        None,
     )
 }
 
 /// [`extract_zipfast_cancellable`]; a file that is no archive at all is reported in
 /// `not_archive` (when given) instead of being logged as an error ([`NotAnArchive`]).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn extract_zipfast_reporting<F>(
     archive_path: &Path,
     output_dir: &Path,
@@ -1020,6 +1145,7 @@ pub(crate) fn extract_zipfast_reporting<F>(
     log_cb: &mut F,
     is_cancelled: &mut dyn FnMut() -> bool,
     not_archive: NotAnArchiveSlot<'_>,
+    on_progress: ProgressCb<'_>,
 ) -> Result<zipfast::extract::Summary, String>
 where
     F: FnMut(i32, &str),
@@ -1053,15 +1179,17 @@ where
             log_cb,
             is_cancelled,
             not_archive,
+            on_progress,
         );
     }
     if zipfast::stream::Codec::sniff(head_slice).is_some() || zipfast::tar::sniff_tar(head_slice) {
-        return extract_tar_or_stream_cancellable(
+        return extract_tar_or_stream_reporting(
             archive_path,
             output_dir,
             overwrite_mode,
             log_cb,
             is_cancelled,
+            on_progress,
         );
     }
 
@@ -1075,6 +1203,7 @@ where
         log_cb,
         is_cancelled,
         not_archive,
+        on_progress,
     )
 }
 
@@ -1252,6 +1381,8 @@ fn zip_read_member(
     dest: &mut std::fs::File,
     poll: bool,
     is_cancelled: &mut dyn FnMut() -> bool,
+    completed_before: u64,
+    on_progress: ProgressCb<'_>,
 ) -> Result<u64, zipfast::zip::ZipReadError> {
     use std::io::Write;
     let mut overrides = zipfast::zip::EncryptedReadOverrides::default();
@@ -1259,10 +1390,13 @@ fn zip_read_member(
     if let ZipReadMode::Checked(temp_dir) = how {
         overrides.temp_dir = temp_dir;
     }
+    let written_live = AtomicU64::new(0);
     let read = |session: &mut zipfast::zip::ReadSession,
                 dest: &mut std::fs::File,
-                check: &mut dyn FnMut() -> bool| {
+                check: &mut dyn FnMut() -> bool,
+                direct_cb: ProgressCb<'_>| {
         let mut written = 0u64;
+        let mut last_reported = 0u64;
         if in_memory {
             let selected = session.select(id, u64::MAX, cancel.clone()).map_err(|e| {
                 zipfast::zip::ZipReadError::from(zipfast::zip::ReadFault::Session(e))
@@ -1275,6 +1409,15 @@ fn zip_read_member(
                     }
                     dest.write_all(chunk).map_err(zipfast::Error::Io)?;
                     written += chunk.len() as u64;
+                    written_live.store(written, Ordering::Relaxed);
+                    if let Some(cb) = direct_cb {
+                        if written.saturating_sub(last_reported) >= PROGRESS_STEP_BYTES {
+                            last_reported = written;
+                            cb(ExtractProgress::Absolute(
+                                completed_before.saturating_add(written),
+                            ));
+                        }
+                    }
                     Ok(())
                 })
                 .map_err(|e| {
@@ -1302,12 +1445,21 @@ fn zip_read_member(
             dest.write_all(chunk)
                 .map_err(|e| zipfast::zip::ZipSinkFault::Caller(zipfast::Error::Io(e)))?;
             written += chunk.len() as u64;
+            written_live.store(written, Ordering::Relaxed);
+            if let Some(cb) = direct_cb {
+                if written.saturating_sub(last_reported) >= PROGRESS_STEP_BYTES {
+                    last_reported = written;
+                    cb(ExtractProgress::Absolute(
+                        completed_before.saturating_add(written),
+                    ));
+                }
+            }
             Ok(())
         })?;
         Ok(written)
     };
     if !poll {
-        return read(session, dest, is_cancelled);
+        return read(session, dest, is_cancelled, on_progress);
     }
     let spawned = std::thread::scope(|scope| {
         // The worker drops `done` when it returns (or panics), which wakes the wait below at
@@ -1318,12 +1470,22 @@ fn zip_read_member(
             .name("zip-member".into())
             .spawn_scoped(scope, move || {
                 let _done = done;
-                worker_read(worker_session, worker_dest, &mut || false)
+                worker_read(worker_session, worker_dest, &mut || false, None)
             })
             .ok()?;
+        let mut last_reported = 0u64;
         loop {
             if is_cancelled() {
                 cancel.cancel();
+            }
+            if let Some(cb) = on_progress {
+                let cur = written_live.load(Ordering::Relaxed);
+                if cur.saturating_sub(last_reported) >= PROGRESS_STEP_BYTES {
+                    last_reported = cur;
+                    cb(ExtractProgress::Absolute(
+                        completed_before.saturating_add(cur),
+                    ));
+                }
             }
             match finished.recv_timeout(std::time::Duration::from_millis(10)) {
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
@@ -1341,7 +1503,7 @@ fn zip_read_member(
     });
     match spawned {
         Some(result) => result,
-        None => read(session, dest, is_cancelled),
+        None => read(session, dest, is_cancelled, on_progress),
     }
 }
 
@@ -1372,12 +1534,14 @@ where
         log_cb,
         is_cancelled,
         None,
+        None,
     )
 }
 
 /// Extracts a ZIP as described for `extract_zip_cancellable`; a file that is no archive at all
 /// is reported in `not_archive` (when given) instead of being logged as an error
 /// ([`NotAnArchive`]).
+#[allow(clippy::too_many_arguments)]
 fn extract_zip_reporting<F>(
     archive_path: &Path,
     output_dir: &Path,
@@ -1386,6 +1550,7 @@ fn extract_zip_reporting<F>(
     log_cb: &mut F,
     is_cancelled: &mut dyn FnMut() -> bool,
     mut not_archive: NotAnArchiveSlot<'_>,
+    on_progress: ProgressCb<'_>,
 ) -> Result<zipfast::extract::Summary, String>
 where
     F: FnMut(i32, &str),
@@ -1412,6 +1577,17 @@ where
         let msg = format!("{}: invalid UTF-8 filename", e.name);
         log_cb(1, &msg);
         return Err(msg);
+    }
+    let zip_expected_total: u64 = archive
+        .entries
+        .iter()
+        .filter(|e| !e.is_dir())
+        .map(|e| e.size)
+        .fold(0u64, u64::saturating_add);
+    if zip_expected_total > 0 {
+        if let Some(cb) = on_progress {
+            cb(ExtractProgress::ExactTotal(zip_expected_total));
+        }
     }
     drop(archive);
 
@@ -1523,6 +1699,8 @@ where
                 // The in-memory reader decrypts an encrypted member before any output.
                 spooled || (entry_encrypted && matches!(ways[attempt], ZipReadMode::InMemory)),
                 is_cancelled,
+                summary.bytes,
+                on_progress,
             );
             let Err(err) = &res else {
                 break res;
@@ -1620,6 +1798,9 @@ where
         }
         summary.files += 1;
         summary.bytes += written;
+        if let Some(cb) = on_progress {
+            cb(ExtractProgress::Absolute(summary.bytes));
+        }
     }
 
     Ok(summary)
@@ -1752,6 +1933,7 @@ fn tar_single_name(codec: zipfast::stream::Codec, path: &Path) -> String {
     clean(&format!("{file}.out")).unwrap_or_else(|| "file".to_string())
 }
 
+#[cfg(test)]
 fn extract_tar_or_stream_cancellable<F>(
     archive_path: &Path,
     output_dir: &Path,
@@ -1762,14 +1944,43 @@ fn extract_tar_or_stream_cancellable<F>(
 where
     F: FnMut(i32, &str),
 {
+    extract_tar_or_stream_reporting(
+        archive_path,
+        output_dir,
+        overwrite_mode,
+        log_cb,
+        is_cancelled,
+        None,
+    )
+}
+
+fn extract_tar_or_stream_reporting<F>(
+    archive_path: &Path,
+    output_dir: &Path,
+    overwrite_mode: i32,
+    log_cb: &mut F,
+    is_cancelled: &mut dyn FnMut() -> bool,
+    on_progress: ProgressCb<'_>,
+) -> Result<zipfast::extract::Summary, String>
+where
+    F: FnMut(i32, &str),
+{
     if is_cancelled() {
         return Err("Aborted".to_string());
     }
     let mut file = std::fs::File::open(archive_path).map_err(|e| e.to_string())?;
+    let file_len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    if file_len > 0 {
+        if let Some(cb) = on_progress {
+            cb(ExtractProgress::ExactTotal(file_len));
+        }
+    }
     let mut head6 = [0u8; 6];
     let n6 = tar_read_full(&mut file, &mut head6).map_err(|e| e.to_string())?;
     file.rewind().map_err(|e| e.to_string())?;
     let codec = zipfast::stream::Codec::sniff(&head6[..n6]);
+    let mut pos_file = on_progress.and_then(|_| file.try_clone().ok());
+    let mut last_reported = 0u64;
     let buf_reader = std::io::BufReader::with_capacity(256 * 1024, file);
     let mut stream: Box<dyn Read> = match codec {
         Some(c) => c.open(buf_reader, 3).map_err(|e| e.to_string())?,
@@ -1835,6 +2046,30 @@ where
                     .write_all(&io_buf[..got])
                     .map_err(|e| e.to_string())?;
                 total += got as u64;
+                if let Some(cb) = on_progress {
+                    if let Some(cur) = pos_file
+                        .as_mut()
+                        .and_then(|f| f.stream_position().ok())
+                        .map(|p| p.min(file_len))
+                    {
+                        if cur.saturating_sub(last_reported) >= PROGRESS_STEP_BYTES {
+                            last_reported = cur;
+                            cb(ExtractProgress::Absolute(cur));
+                        }
+                    }
+                }
+            }
+            if let Some(cb) = on_progress {
+                if let Some(cur) = pos_file
+                    .as_mut()
+                    .and_then(|f| f.stream_position().ok())
+                    .map(|p| p.min(file_len))
+                {
+                    if cur > last_reported {
+                        last_reported = cur;
+                        cb(ExtractProgress::Absolute(cur));
+                    }
+                }
             }
             Ok(total)
         })();
@@ -2065,8 +2300,32 @@ where
                     .write_all(&io_buf[..got])
                     .map_err(|e| e.to_string())?;
                 left -= got as u64;
+                if let Some(cb) = on_progress {
+                    if let Some(cur) = pos_file
+                        .as_mut()
+                        .and_then(|f| f.stream_position().ok())
+                        .map(|p| p.min(file_len))
+                    {
+                        if cur.saturating_sub(last_reported) >= PROGRESS_STEP_BYTES {
+                            last_reported = cur;
+                            cb(ExtractProgress::Absolute(cur));
+                        }
+                    }
+                }
             }
             skip_bytes(&mut *stream, entry_pad, &mut io_buf, is_cancelled)?;
+            if let Some(cb) = on_progress {
+                if let Some(cur) = pos_file
+                    .as_mut()
+                    .and_then(|f| f.stream_position().ok())
+                    .map(|p| p.min(file_len))
+                {
+                    if cur > last_reported {
+                        last_reported = cur;
+                        cb(ExtractProgress::Absolute(cur));
+                    }
+                }
+            }
             Ok(())
         })();
 
@@ -2085,6 +2344,18 @@ where
         set_file_mtime(&dest_file, mtime, 0);
         summary.files += 1;
         summary.bytes += size;
+    }
+
+    if let Some(cb) = on_progress {
+        if let Some(cur) = pos_file
+            .as_mut()
+            .and_then(|f| f.stream_position().ok())
+            .map(|p| p.min(file_len))
+        {
+            if cur > last_reported {
+                cb(ExtractProgress::Absolute(cur));
+            }
+        }
     }
 
     Ok(summary)
@@ -2663,6 +2934,8 @@ mod tests {
             &mut out,
             true,
             &mut || false,
+            0,
+            None,
         )
         .unwrap();
         assert_eq!(written, size as u64);
@@ -3958,5 +4231,135 @@ mod tests {
             libc::mktime(&mut tm)
         };
         assert_eq!(mtime_secs, expected as u64);
+    }
+
+    #[test]
+    fn test_zip_7z_and_tar_emit_live_extract_progress() {
+        use flate2::write::GzEncoder;
+        use flate2::Compression;
+        use std::sync::Mutex;
+
+        let dir = TempTestDir::new("extract_progress");
+
+        // 1. ZIP: ExactTotal == uncompressed bytes, monotonic Absolute reaching uncompressed bytes.
+        let zip_payload = vec![0x5Au8; 600 * 1024];
+        let zip_crc = crc32(&zip_payload);
+        let zip_path = dir.path().join("sample.zip");
+        std::fs::write(
+            &zip_path,
+            build_single_entry_zip(
+                b"movie.bin",
+                0,
+                0,
+                zip_crc,
+                zip_payload.len() as u32,
+                &[],
+                &zip_payload,
+            ),
+        )
+        .unwrap();
+        let zip_events = Mutex::new(Vec::new());
+        let zip_cb = |ev: ExtractProgress| zip_events.lock().unwrap().push(ev);
+        let zip_summary = extract_zip_reporting(
+            &zip_path,
+            &dir.path().join("zip_out"),
+            "",
+            1,
+            &mut |_, _| {},
+            &mut || false,
+            None,
+            Some(&zip_cb),
+        )
+        .unwrap();
+        assert_eq!(zip_summary.bytes, zip_payload.len() as u64);
+        let zev = zip_events.into_inner().unwrap();
+        assert!(
+            zev.contains(&ExtractProgress::ExactTotal(zip_payload.len() as u64)),
+            "expected exact total for zip: {zev:?}"
+        );
+        let zip_abs: Vec<u64> = zev
+            .iter()
+            .filter_map(|e| match *e {
+                ExtractProgress::Absolute(n) => Some(n),
+                ExtractProgress::ExactTotal(_) => None,
+            })
+            .collect();
+        assert!(zip_abs.len() >= 2, "expected multiple live zip progress steps: {zip_abs:?}");
+        assert!(zip_abs.windows(2).all(|w| w[0] <= w[1]), "non-monotonic zip: {zip_abs:?}");
+        assert_eq!(*zip_abs.last().unwrap(), zip_payload.len() as u64);
+
+        // 2. 7z: ExactTotal == uncompressed bytes, Absolute reaches uncompressed bytes.
+        let sz_payload = vec![0x33u8; 512 * 1024];
+        let sz_path = dir.path().join("sample.7z");
+        std::fs::write(&sz_path, build_solid_lzma2_7z(&[("clip.bin", &sz_payload)])).unwrap();
+        let sz_events = Mutex::new(Vec::new());
+        let sz_cb = |ev: ExtractProgress| sz_events.lock().unwrap().push(ev);
+        let sz_summary = extract_7z_reporting(
+            &sz_path,
+            &dir.path().join("sz_out"),
+            "",
+            1,
+            &mut |_, _| {},
+            &mut || false,
+            None,
+            Some(&sz_cb),
+        )
+        .unwrap();
+        assert_eq!(sz_summary.bytes, sz_payload.len() as u64);
+        let sev = sz_events.into_inner().unwrap();
+        assert!(
+            sev.contains(&ExtractProgress::ExactTotal(sz_payload.len() as u64)),
+            "expected exact total for 7z: {sev:?}"
+        );
+        assert!(
+            sev.contains(&ExtractProgress::Absolute(sz_payload.len() as u64)),
+            "expected final absolute for 7z: {sev:?}"
+        );
+
+        // 3. TAR + TAR.GZ: ExactTotal == input file size, monotonic Absolute reaching file size.
+        let tar_payload: Vec<u8> = (0usize..(600 * 1024))
+            .map(|i| (i.wrapping_mul(31) & 0xFF) as u8)
+            .collect();
+        let mut tar_bytes = Vec::new();
+        tar_bytes.extend_from_slice(&make_tar_header("stream.bin", tar_payload.len() as u64, b'0'));
+        tar_bytes.extend_from_slice(&tar_payload);
+        let pad = (512 - (tar_payload.len() % 512)) % 512;
+        tar_bytes.resize(tar_bytes.len() + pad, 0);
+        tar_bytes.extend_from_slice(&[0u8; 1024]);
+
+        let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
+        enc.write_all(&tar_bytes).unwrap();
+        let gz_bytes = enc.finish().unwrap();
+        let tgz_path = dir.path().join("sample.tar.gz");
+        std::fs::write(&tgz_path, &gz_bytes).unwrap();
+        let tgz_len = gz_bytes.len() as u64;
+
+        let tar_events = Mutex::new(Vec::new());
+        let tar_cb = |ev: ExtractProgress| tar_events.lock().unwrap().push(ev);
+        let tar_summary = extract_tar_or_stream_reporting(
+            &tgz_path,
+            &dir.path().join("tar_out"),
+            1,
+            &mut |_, _| {},
+            &mut || false,
+            Some(&tar_cb),
+        )
+        .unwrap();
+        assert_eq!(tar_summary.bytes, tar_payload.len() as u64);
+        let tev = tar_events.into_inner().unwrap();
+        assert!(
+            tev.contains(&ExtractProgress::ExactTotal(tgz_len)),
+            "expected exact file len for tar.gz: {tev:?}"
+        );
+        let tar_abs: Vec<u64> = tev
+            .iter()
+            .filter_map(|e| match *e {
+                ExtractProgress::Absolute(n) => Some(n),
+                ExtractProgress::ExactTotal(_) => None,
+            })
+            .collect();
+        assert!(!tar_abs.is_empty(), "expected tar.gz progress updates");
+        assert!(tar_abs.windows(2).all(|w| w[0] <= w[1]), "non-monotonic tar.gz: {tar_abs:?}");
+        assert_eq!(*tar_abs.last().unwrap(), tgz_len);
     }
 }

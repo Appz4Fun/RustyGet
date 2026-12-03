@@ -6,7 +6,7 @@
 # Labels and tests: docs/CPU_TIERS.md, "CI tiers".
 #
 # Not a required check. A tier runs only when its name is in the repository
-# variable RUSTYGET_ISA_TIERS (space separated, e.g. "avx512 avx2 neon"),
+# variable RUSTYGET_ISA_TIERS (space separated, e.g. "avx512 avx2 neon apple-m"),
 # so a tier without a registered runner is skipped instead of queueing forever.
 # workflow_dispatch can name tiers itself to try a newly registered runner.
 name: isa
@@ -35,8 +35,11 @@ jobs:
     uses: ./.github/workflows/isa-tier.yml
     with:
       tier: avx512
-      runs-on: '["self-hosted", "Linux", "X64", "avx512"]'
+      runs-on: '"home-linux-avx512"'
     secrets:
+      DEPLOY_KEY_PAR_RS: ${{ secrets.DEPLOY_KEY_PAR_RS }}
+      DEPLOY_KEY_VIDMATCH: ${{ secrets.DEPLOY_KEY_VIDMATCH }}
+      DEPLOY_KEY_NNTP_RS: ${{ secrets.DEPLOY_KEY_NNTP_RS }}
       CRATES_READ_TOKEN: ${{ secrets.CRATES_READ_TOKEN }}
 
   avx2:
@@ -44,8 +47,11 @@ jobs:
     uses: ./.github/workflows/isa-tier.yml
     with:
       tier: avx2
-      runs-on: '["self-hosted", "Linux", "X64", "avx2"]'
+      runs-on: '"home-linux-avx2"'
     secrets:
+      DEPLOY_KEY_PAR_RS: ${{ secrets.DEPLOY_KEY_PAR_RS }}
+      DEPLOY_KEY_VIDMATCH: ${{ secrets.DEPLOY_KEY_VIDMATCH }}
+      DEPLOY_KEY_NNTP_RS: ${{ secrets.DEPLOY_KEY_NNTP_RS }}
       CRATES_READ_TOKEN: ${{ secrets.CRATES_READ_TOKEN }}
 
   neon:
@@ -55,12 +61,13 @@ jobs:
       tier: neon
       runs-on: '["self-hosted", "Linux", "ARM64", "neon"]'
     secrets:
+      DEPLOY_KEY_PAR_RS: ${{ secrets.DEPLOY_KEY_PAR_RS }}
+      DEPLOY_KEY_VIDMATCH: ${{ secrets.DEPLOY_KEY_VIDMATCH }}
+      DEPLOY_KEY_NNTP_RS: ${{ secrets.DEPLOY_KEY_NNTP_RS }}
       CRATES_READ_TOKEN: ${{ secrets.CRATES_READ_TOKEN }}
 
   apple-m:
-    # A self-hosted Mac. No macOS runner is registered (removed 2026-11-29), so
-    # leave apple-m out of RUSTYGET_ISA_TIERS until one is; until then run
-    # `scripts/ci/isa-tests.sh apple-m` on a Mac by hand. Pull requests get it
+    # A self-hosted Mac (Tart macOS VM on Apple Silicon). Pull requests get it
     # only when xbmc4lyfe opened them from this repository, triggered the event
     # and started the run.
     if: >-
@@ -74,4 +81,7 @@ jobs:
       tier: apple-m
       runs-on: '["self-hosted", "macOS", "ARM64", "apple-m"]'
     secrets:
+      DEPLOY_KEY_PAR_RS: ${{ secrets.DEPLOY_KEY_PAR_RS }}
+      DEPLOY_KEY_VIDMATCH: ${{ secrets.DEPLOY_KEY_VIDMATCH }}
+      DEPLOY_KEY_NNTP_RS: ${{ secrets.DEPLOY_KEY_NNTP_RS }}
       CRATES_READ_TOKEN: ${{ secrets.CRATES_READ_TOKEN }}

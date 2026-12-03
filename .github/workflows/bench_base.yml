@@ -28,11 +28,26 @@ jobs:
     if: >-
       ${{ github.repository == 'Appz4Fun/RustyGet' &&
           github.ref == 'refs/heads/main' }}
-    runs-on: ubuntu-latest
+    runs-on: home-linux
     timeout-minutes: 5
     outputs:
       sha: ${{ steps.canonical.outputs.sha }}
     steps:
+      - name: Ensure gh CLI is installed
+        shell: bash
+        run: |
+          if command -v gh >/dev/null 2>&1; then
+            exit 0
+          fi
+          for attempt in 1 2 3; do
+            if sudo apt-get -o Acquire::Retries=3 update \
+              && sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends gh; then
+              exit 0
+            fi
+            sleep $((attempt * 15))
+          done
+          exit 1
+
       - name: Require an immutable evidence reference and current default code
         id: canonical
         env:
@@ -52,7 +67,7 @@ jobs:
   validate:
     name: Validate signed data with canonical code
     needs: canonical
-    runs-on: ubuntu-latest
+    runs-on: home-linux
     timeout-minutes: 10
     outputs:
       ready: ${{ steps.evidence.outputs.ready }}
@@ -100,13 +115,28 @@ jobs:
     name: Publish validated baseline history
     needs: [canonical, validate]
     if: ${{ needs.validate.outputs.ready == 'true' }}
-    runs-on: ubuntu-latest
+    runs-on: home-linux
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           ref: ${{ needs.canonical.outputs.sha }}
           persist-credentials: false
+
+      - name: Ensure gh CLI is installed
+        shell: bash
+        run: |
+          if command -v gh >/dev/null 2>&1; then
+            exit 0
+          fi
+          for attempt in 1 2 3; do
+            if sudo apt-get -o Acquire::Retries=3 update \
+              && sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends gh; then
+              exit 0
+            fi
+            sleep $((attempt * 15))
+          done
+          exit 1
 
       - name: Reject a baseline that became stale during validation
         env:

@@ -1,7 +1,8 @@
 # Informational: scores how idiomatic the Rust is (docs/nativeness/README.md)
 # and puts the report, with deltas against the committed baseline, in the job
 # summary. Not a required check; it never fails a PR on the score.
-# No credentials are used; pull-request code runs with a read-only token.
+# Pull-request code runs with a read-only token; deploy keys are read-only for
+# private git dependencies.
 name: nativeness
 
 on:
@@ -30,7 +31,7 @@ env:
 
 jobs:
   score:
-    runs-on: [self-hosted, Linux, X64, ubuntu-24.04]
+    runs-on: home-linux
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -39,10 +40,14 @@ jobs:
 
       - name: Install build dependencies
         run: |
-          for attempt in 1 2 3; do
+          pkgs="build-essential pkg-config libssl-dev curl ca-certificates mold"
+          if dpkg -s $pkgs >/dev/null 2>&1; then
+            echo "Linux build dependencies already installed"
+            exit 0
+          fi
+          for attempt in 1 2 3 4 5; do
             if sudo apt-get -o Acquire::Retries=3 update \
-              && sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
-                build-essential pkg-config libssl-dev; then
+              && sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends $pkgs; then
               exit 0
             fi
             sleep $((attempt * 30))
@@ -52,8 +57,55 @@ jobs:
       - name: Install Rust toolchain with clippy
         working-directory: rust
         run: |
+          if ! command -v rustup >/dev/null 2>&1 && [ ! -x "$HOME/.cargo/bin/rustup" ]; then
+            curl --proto '=https' --tlsv1.2 -sSf --retry 5 https://sh.rustup.rs \
+              | sh -s -- -y --profile minimal --default-toolchain none --no-modify-path
+          fi
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.cargo/bin:$PATH"
           rustup show active-toolchain || rustup toolchain install
+          rustup default "$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)"
           rustup component add clippy
+
+      - name: Configure deploy keys for private git dependencies
+        env:
+          DEPLOY_KEY_PAR_RS: ${{ secrets.DEPLOY_KEY_PAR_RS }}
+          DEPLOY_KEY_VIDMATCH: ${{ secrets.DEPLOY_KEY_VIDMATCH }}
+          DEPLOY_KEY_NNTP_RS: ${{ secrets.DEPLOY_KEY_NNTP_RS }}
+        run: |
+          set -eu
+          if [ -z "$DEPLOY_KEY_PAR_RS$DEPLOY_KEY_VIDMATCH$DEPLOY_KEY_NNTP_RS" ]; then
+            echo "No deploy key secrets; skipping"
+            exit 0
+          fi
+          dir="$RUNNER_TEMP/ci-ssh"
+          mkdir -p "$dir"
+          chmod 700 "$dir"
+          echo "github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl" \
+            > "$dir/known_hosts"
+          : > "$dir/config"
+          for repo in par-rs vidmatch nntp-rs; do
+            var="DEPLOY_KEY_$(echo "$repo" | tr 'a-z-' 'A-Z_')"
+            key="$(printenv "$var" || true)"
+            [ -n "$key" ] || continue
+            ( umask 077; printf '%s\n' "$key" > "$dir/$repo" )
+            chmod 600 "$dir/$repo"
+            cat >> "$dir/config" <<EOF
+          Host github-$repo
+            HostName github.com
+            User git
+            HostKeyAlias github.com
+            IdentityFile $dir/$repo
+            IdentitiesOnly yes
+            UserKnownHostsFile $dir/known_hosts
+            StrictHostKeyChecking yes
+          EOF
+            git config --global "url.ssh://git@github-$repo/Appz4Fun/$repo.insteadOf" \
+              "https://github.com/Appz4Fun/$repo"
+          done
+          chmod 600 "$dir/config" "$dir/known_hosts"
+          echo "GIT_SSH_COMMAND=ssh -F $dir/config" >> "$GITHUB_ENV"
+          echo "CARGO_NET_GIT_FETCH_WITH_CLI=true" >> "$GITHUB_ENV"
 
       - name: Cache Rust builds
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -80,3 +132,11 @@ jobs:
             nativeness.json
             nativeness.md
           retention-days: 90
+
+      - name: Remove deploy keys
+        if: always()
+        run: |
+          rm -rf "$RUNNER_TEMP/ci-ssh"
+          for repo in par-rs vidmatch nntp-rs; do
+            git config --global --unset-all "url.ssh://git@github-$repo/Appz4Fun/$repo.insteadOf" || true
+          done

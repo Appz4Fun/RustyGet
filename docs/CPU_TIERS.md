@@ -74,10 +74,10 @@ runs one job per instruction-set tier on a self-hosted runner whose labels name 
 
 | Tier | Runner labels | Asserted (fails, never skips) | Caps run | Example host |
 |---|---|---|---|---|
-| `avx512` | `self-hosted, Linux, X64, avx512` | x86-64-v3 + AVX-512 F/BW/CD/DQ/VL, AVX512_VBMI2, GFNI | none, `avx2`, `scalar` | GCE c4d (AMD Zen 5) |
-| `avx2` (floor) | `self-hosted, Linux, X64, avx2` | x86-64-v3, and **no** AVX-512F or GFNI | none, `scalar` | GCE c2d (AMD Zen 3), Coffee Lake |
-| `neon` | `self-hosted, Linux, ARM64, neon` | ASIMD, AES, PMULL, SHA-2, CRC32 | none, `scalar` | GCE n4a (Axion, Neoverse V2) |
-| `apple-m` | `self-hosted, macOS, ARM64, apple-m` | NEON, AES, PMULL, SHA256, CRC32, I8MM, BF16 (the `apple-m4` check) | none, `scalar` | Apple M4/M5 (no runner registered: run `scripts/ci/isa-tests.sh apple-m` on a Mac by hand) |
+| `avx512` | `home-linux-avx512` | x86-64-v3 + AVX-512 F/BW/CD/DQ/VL, AVX512_VBMI2, GFNI | none, `avx2`, `scalar` | `peladn1` (AMD Ryzen 5 7640HS, Zen 4) |
+| `avx2` (floor) | `home-linux-avx2` | x86-64-v3, and **no** AVX-512F or GFNI | none, `scalar` | `server` (Intel Core i7-8700K) |
+| `neon` | `self-hosted, Linux, ARM64, neon` | ASIMD, AES, PMULL, SHA-2, CRC32 | none, `scalar` | Mac OrbStack ARM64 (`m5air` / `m4air`) |
+| `apple-m` | `self-hosted, macOS, ARM64, apple-m` | NEON, AES, PMULL, SHA256, CRC32, I8MM, BF16 (the `apple-m4` check) | none, `scalar` | Tart macOS VM (`m5air` / `m4air`, Apple M4/M5) |
 
 `scripts/ci/isa-assert.sh <tier>` is the assertion (from `/proc/cpuinfo` flags, or
 `sysctl hw.optional.arm.*` on macOS); `scripts/ci/isa-tests.sh <tier> [jobs]` is the
@@ -108,11 +108,11 @@ GF(2^16) kernels; and zipfast's portable AES, SHA-256, CRC-32 and BLAKE2sp on ev
 (each tier's CPU has the accelerated path).
 
 The workflow is not a required check. A tier runs only when its name is in the
-repository variable `RUSTYGET_ISA_TIERS` (space separated, e.g. `avx512 avx2
-neon`), so a tier with no registered runner is skipped instead of queueing;
+repository variable `RUSTYGET_ISA_TIERS` (space separated, e.g. `avx512 avx2 neon
+apple-m`), so a tier with no registered runner is skipped instead of queueing;
 `workflow_dispatch` can name tiers to try a new runner. Runners need `cargo`/`rustup`,
-`just`, `python3`, `par2` and `git`, and either a filled cargo cache for the private git
-dependencies or the optional `CRATES_READ_TOKEN` secret (passed to that step only).
+`just`, `python3`, `par2`, `mold` and `git`, and either a filled cargo cache for the
+private git dependencies or the optional `DEPLOY_KEY_*` / `CRATES_READ_TOKEN` secrets.
 
 ## Measurements (2026-11-26): nntp-rs v0.4.0 decoder
 

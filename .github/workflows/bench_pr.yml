@@ -39,7 +39,7 @@ jobs:
     if: >-
       github.repository == 'Appz4Fun/RustyGet' &&
       github.ref == 'refs/heads/main'
-    runs-on: ubuntu-latest
+    runs-on: home-linux
     outputs:
       prs: ${{ steps.targets.outputs.prs }}
     steps:
@@ -65,7 +65,7 @@ jobs:
     name: Invalidate outdated qualification
     needs: targets
     if: needs.targets.outputs.prs != '' && needs.targets.outputs.prs != '[]'
-    runs-on: ubuntu-latest
+    runs-on: home-linux
     strategy:
       fail-fast: false
       matrix:
@@ -96,7 +96,7 @@ jobs:
     name: Validate immutable paired caller evidence
     needs: lifecycle
     if: github.event_name == 'workflow_dispatch'
-    runs-on: ubuntu-latest
+    runs-on: home-linux
     outputs:
       ready: ${{ steps.proof.outputs.ready }}
       status: ${{ steps.proof.outputs.status }}
@@ -150,7 +150,7 @@ jobs:
     name: Publish validated data as xbmc4lyfe
     needs: validate
     if: needs.validate.outputs.ready == 'true' && needs.validate.outputs.status == 'PASS'
-    runs-on: ubuntu-latest
+    runs-on: home-linux
     outputs:
       published: ${{ steps.publication.outputs.published }}
     concurrency:
@@ -225,7 +225,7 @@ jobs:
     if: >-
       always() && github.event_name == 'workflow_dispatch' &&
       needs.targets.outputs.prs != '' && needs.publish.outputs.published != 'true'
-    runs-on: ubuntu-latest
+    runs-on: home-linux
     concurrency:
       group: bench-publication-pr-${{ inputs.pr_number }}
       cancel-in-progress: false

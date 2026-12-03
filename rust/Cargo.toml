@@ -79,3 +79,8 @@ debug = 1
 [profile.dev]
 panic = "abort"
 debug = "line-tables-only"
+
+# Optimize dependency crates (par-rs, zipfast, flate2, zstd, bzip2, crc32fast, md-5,
+# vidmatch, etc.) in debug/test builds while keeping nzbget-rs itself fast to rebuild.
+[profile.dev.package."*"]
+opt-level = 2

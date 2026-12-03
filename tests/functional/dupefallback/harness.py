@@ -9507,6 +9507,36 @@ def scenario_fleetotherkey(daemon, t):
     return ('fleetotherkey', ok, 'first=%s reply=%s' % (first['Status'], reply))
 
 
+def scenario_fleetdatedepisodes(daemon, t):
+    """appendfleet: two different date-named episodes of a daily show must not
+    collide on ALREADY_DOWNLOADED; resending the downloaded episode still
+    answers ALREADY_DOWNLOADED."""
+    ep_a = 'The.Daily.Show.2026.11.16.Adam.Ad-Rock.Horovitz.1080p.WEB.h264-EDITH'
+    ep_b = 'The.Daily.Show.2026.11.19.Gemma.Chan.1080p.WEB.h264-EDITH'
+    ep_a_resend = 'The Daily Show 2026-11-16 Adam Ad-Rock Horovitz 1080p WEB h264-EDITH'
+    daemon.fake_nntp.alive = set(_fleet_ids('da1')) | set(_fleet_ids('db1')) | set(_fleet_ids('da2'))
+    api = daemon.wait_ready()
+    _ds_append(api, ep_a, _fake_nzb_ids(_fleet_ids('da1'), 400_000).decode(), 'tvdb:1001:2026-11-16', 100, paused=False)
+    first = daemon.wait_history(api, ep_a, timeout=120)
+    reply_b = _fleet(daemon, [(ep_b, _fake_nzb_ids(_fleet_ids('db1'), 410_000).decode())],
+                     key='tvdb:1001:2026-11-19')
+    second = daemon.wait_history(api, ep_b, timeout=120) if reply_b.get('Chosen', 0) > 0 else {}
+    reply_a = _fleet(daemon, [(ep_a_resend, _fake_nzb_ids(_fleet_ids('da2'), 405_000).decode())],
+                     key='fleet:daily-resend')
+    time.sleep(1)
+    ok = (first.get('Status', '').startswith('SUCCESS')
+          and reply_b.get('Chosen', 0) > 0
+          and reply_b.get('Reason') != 'ALREADY_DOWNLOADED'
+          and second.get('Status', '').startswith('SUCCESS')
+          and reply_a.get('Chosen') == 0
+          and reply_a.get('Reason') == 'ALREADY_DOWNLOADED'
+          and reply_a.get('Members', [{}])[0].get('Status') == 'SKIPPED'
+          and reply_a.get('Members', [{}])[0].get('Alive') == -1
+          and not api.listgroups())
+    return ('fleetdatedepisodes', ok, 'first=%s reply_b=%s second=%s reply_a=%s' % (
+        first.get('Status'), reply_b, second.get('Status'), reply_a))
+
+
 def scenario_fleetnokey(daemon, t):
     """appendfleet (F1-d): an empty key is derived from the first member's name
     (as a single append's), not refused."""
@@ -22022,6 +22052,7 @@ SCENARIOS = {
     'fleetshutdown': scenario_fleetshutdown,
     'fleetallerror': scenario_fleetallerror,
     'fleetotherkey': scenario_fleetotherkey,
+    'fleetdatedepisodes': scenario_fleetdatedepisodes,
     'fleetnokey': scenario_fleetnokey,
     'fleetresend': scenario_fleetresend,
     'fleetresendslow': scenario_fleetresendslow,
@@ -22716,6 +22747,7 @@ SCENARIO_OPTIONS = {
     'fleetshutdown': ['DupeArticleFallback=no', 'HealthCheck=dupe'],
     'fleetallerror': ['DupeArticleFallback=no', 'HealthCheck=dupe'],
     'fleetotherkey': ['DupeArticleFallback=no', 'HealthCheck=dupe'],
+    'fleetdatedepisodes': ['DupeArticleFallback=no', 'HealthCheck=dupe'],
     'fleetnokey': ['DupeArticleFallback=no', 'HealthCheck=dupe'],
     'fleetresend': ['DupeArticleFallback=no', 'HealthCheck=dupe'],
     'fleetresendslow': ['DupeArticleFallback=no', 'HealthCheck=dupe'],
@@ -23160,7 +23192,7 @@ SCENARIO_FIRST_FAIL_PROXY = {'recheckfailed': ((b'?5=', b'?10=', b'?15='),),
 # scenarios with a FakeNewznab indexer (DupeSearchUrl points to it)
 
 # scenarios with a FakeNntp news server in place of nserv
-SCENARIO_FAKE_NNTP = {'watchsearchedkey', 'fleetprimaryease', 'fleetleadlender', 'dropfleetasync', 'droppasswordlogs', 'dropdune', 'fleetnzbpassword', 'fleettimeoutunverified', 'watchfleet', 'watchforcepick', 'watchdeadpick', 'watchswap', 'watchborrow', 'watchswaptwin', 'uucache', 'stallquit', 'renameprobelast', 'joingroupreconnect', 'joingroupnogroups', 'fleetparallel', 'fleetslowurlfirst', 'fleetwide', 'fleetsamekey', 'fleetscoremax', 'fleetmerged', 'fleetslowurl', 'fleetpaused', 'fleetmostlydead', 'fleetlarge', 'fleetcopy', 'fleetbusy', 'fleetdeadtwins', 'fleetfailover', 'fleetaddbackup', 'fleetresendslow', 'fleetresend', 'fleetallerror', 'fleetotherkey', 'fleetnokey', 'fleetdeadfirst', 'fleettwins', 'fleettimeout', 'fleetone', 'fleetnodupecheck', 'fleetkindorder', 'fleetkindsingle', 'fleetkindlater', 'fleetintake', 'fleetintakelater', 'fleetencryptedlast', 'fleetencryptedheadless', 'fleetlockedlast', 'fleetencryptedpassword', 'fleetkindslowcheck', 'fleettwinvolumes', 'fleetalldead', 'fleetshutdown'}
+SCENARIO_FAKE_NNTP = {'watchsearchedkey', 'fleetprimaryease', 'fleetleadlender', 'dropfleetasync', 'droppasswordlogs', 'dropdune', 'fleetnzbpassword', 'fleettimeoutunverified', 'watchfleet', 'watchforcepick', 'watchdeadpick', 'watchswap', 'watchborrow', 'watchswaptwin', 'uucache', 'stallquit', 'renameprobelast', 'joingroupreconnect', 'joingroupnogroups', 'fleetparallel', 'fleetslowurlfirst', 'fleetwide', 'fleetsamekey', 'fleetscoremax', 'fleetmerged', 'fleetslowurl', 'fleetpaused', 'fleetmostlydead', 'fleetlarge', 'fleetcopy', 'fleetbusy', 'fleetdeadtwins', 'fleetfailover', 'fleetaddbackup', 'fleetresendslow', 'fleetresend', 'fleetallerror', 'fleetotherkey', 'fleetdatedepisodes', 'fleetnokey', 'fleetdeadfirst', 'fleettwins', 'fleettimeout', 'fleetone', 'fleetnodupecheck', 'fleetkindorder', 'fleetkindsingle', 'fleetkindlater', 'fleetintake', 'fleetintakelater', 'fleetencryptedlast', 'fleetencryptedheadless', 'fleetlockedlast', 'fleetencryptedpassword', 'fleetkindslowcheck', 'fleettwinvolumes', 'fleetalldead', 'fleetshutdown'}
 
 
 # --------------------------------------------------------------------------- #

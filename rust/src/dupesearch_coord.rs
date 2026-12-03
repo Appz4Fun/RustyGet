@@ -10191,6 +10191,20 @@ mod locked_copy_tests {
             (nntp_rs::Work::Download, nntp_rs::Priority::Ahead)
         );
     }
+
+    #[test]
+    fn dated_episodes_are_not_outer_compatible_or_same_key() {
+        let ep_a = b"The.Daily.Show.2026.11.16.Adam.Ad-Rock.Horovitz.1080p.WEB.h264-EDITH";
+        let ep_b = b"The.Daily.Show.2026.11.19.Gemma.Chan.1080p.WEB.h264-EDITH";
+        let ep_a_mixed =
+            b"The.Daily.Show.S31E134.2026.11.16.Adam.Ad-Rock.Horovitz.1080p.WEB.h264-EDITH";
+        assert!(!outer_compatible(ep_a, ep_b));
+        assert!(!outer_compatible(ep_b, ep_a));
+        assert!(!outer_compatible(ep_a, b"The.Daily.Show.2026-11-19.mkv"));
+        assert!(outer_compatible(ep_a, ep_a_mixed));
+        assert!(outer_compatible(ep_a, b"abcdef1234567890.rar"));
+        assert_ne!(effective_key(b"", ep_a), effective_key(b"", ep_b));
+    }
 }
 
 pub(crate) fn donor_exchange_work(light: bool) -> (nntp_rs::Work, nntp_rs::Priority) {

@@ -354,6 +354,14 @@ pub fn patch_empty_server_backbones(
     filename: &[u8],
     updates: &[BackbonePatch<'_>],
 ) -> Result<Vec<i32>, SaveError> {
+    patch_empty_server_backbones_with_limit(filename, updates, MAX_CONFIG_FILE)
+}
+
+fn patch_empty_server_backbones_with_limit(
+    filename: &[u8],
+    updates: &[BackbonePatch<'_>],
+    max_bytes: u64,
+) -> Result<Vec<i32>, SaveError> {
     if updates.is_empty() {
         return Ok(Vec::new());
     }
@@ -370,10 +378,24 @@ pub fn patch_empty_server_backbones(
     if meta.is_dir() {
         return Err(SaveError::Failed(format!("{} is a folder, not a file", path.display())));
     }
-    let mut raw = Vec::with_capacity(meta.len().min(MAX_CONFIG_FILE) as usize);
-    file.take(MAX_CONFIG_FILE)
+    if meta.len() > max_bytes {
+        return Err(SaveError::Failed(format!(
+            "{} is larger than the {} byte limit",
+            path.display(),
+            max_bytes
+        )));
+    }
+    let mut raw = Vec::with_capacity(meta.len() as usize);
+    file.take(max_bytes.saturating_add(1))
         .read_to_end(&mut raw)
         .map_err(|e| failed("read", &e))?;
+    if raw.len() as u64 > max_bytes {
+        return Err(SaveError::Failed(format!(
+            "{} is larger than the {} byte limit",
+            path.display(),
+            max_bytes
+        )));
+    }
 
     let norm = normalize_line_ends(&raw);
     let default_eol: &[u8] = if norm.windows(2).any(|w| w == b"\r\n") {
@@ -1808,6 +1830,46 @@ mod tests {
             "Server1.Host=news.eweka.nl\nServer1.Port=563\nServer1.Backbone=\n"
         );
         let _ = std::fs::set_permissions(&ro_conf, std::fs::Permissions::from_mode(0o600));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn patch_empty_server_backbones_rejects_oversized_file_without_truncating() {
+        use std::os::unix::ffi::OsStrExt as _;
+
+        let dir = std::env::temp_dir().join(format!(
+            "rg_patch_oversized_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let conf = dir.join("oversized.conf");
+        let content = concat!(
+            "Server1.Host=news.example.com\n",
+            "Server1.Port=119\n",
+            "# trailing data past 64 bytes that must not be silently truncated on save\n"
+        );
+        assert!(content.len() > 64);
+        std::fs::write(&conf, content).unwrap();
+
+        let update = BackbonePatch {
+            server_id: 1,
+            expected_host: "news.example.com",
+            expected_port: 119,
+            backbone: "Abavia",
+        };
+        let err = patch_empty_server_backbones_with_limit(
+            conf.as_os_str().as_bytes(),
+            &[update],
+            64,
+        )
+        .unwrap_err();
+        assert!(matches!(err, SaveError::Failed(_)));
+        assert_eq!(std::fs::read_to_string(&conf).unwrap(), content);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

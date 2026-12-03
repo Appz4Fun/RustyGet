@@ -145,7 +145,7 @@ fn read_ebml_id_and_size(bytes: &[u8]) -> Option<(u32, Option<usize>, usize)> {
     if sz_len > 8 || bytes.len() < id_len + sz_len {
         return None;
     }
-    let mask = 0xFFu8 >> sz_len;
+    let mask = (0xFFu16 >> sz_len) as u8;
     let first_data = sb0 & mask;
     let mut val = u64::from(first_data);
     let mut all_ones = first_data == mask;
@@ -1738,5 +1738,28 @@ mod tests {
             ),
             b"other"
         );
+    }
+
+    #[test]
+    fn read_ebml_id_and_size_handles_eight_byte_vint_sizes() {
+        let unknown_cluster = [
+            0x1F, 0x43, 0xB6, 0x75, 0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+        ];
+        assert_eq!(
+            read_ebml_id_and_size(&unknown_cluster),
+            Some((vidmatch::id::CLUSTER, None, 12))
+        );
+
+        let bounded_cluster = [
+            0x1F, 0x43, 0xB6, 0x75, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x20,
+        ];
+        assert_eq!(
+            read_ebml_id_and_size(&bounded_cluster),
+            Some((vidmatch::id::CLUSTER, Some(32), 12))
+        );
+
+        let mut cluster_with_block = unknown_cluster.to_vec();
+        cluster_with_block.extend_from_slice(&[0xA3, 0x84, 0x81, 0x00, 0x00, 0x00]);
+        assert_eq!(first_cluster_block_offset(&cluster_with_block, 100), Some(112));
     }
 }

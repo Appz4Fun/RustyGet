@@ -295,6 +295,7 @@ pub(crate) const FILE_INT_FILENAME_CONFIRMED: FileInt = FileInt::FilenameConfirm
 pub(crate) const FILE_INT_FIRST_CONTENT: FileInt = FileInt::FirstContent;
 pub(crate) const FILE_INT_EXTRA_PRIORITY: FileInt = FileInt::ExtraPriority;
 pub(crate) const FILE_INT_FORCE_DIRECT_WRITE: FileInt = FileInt::ForceDirectWrite;
+pub(crate) const FILE_INT_WRITE_MODE: FileInt = FileInt::WriteMode;
 pub(crate) const FILE_INT_OUTPUT_INITIALIZED: FileInt = FileInt::OutputInitialized;
 pub(crate) const FILE_INT_PARTIAL_STATE: FileInt = FileInt::PartialState;
 pub(crate) const FILE_INT_PARTIAL_CHANGED: FileInt = FileInt::PartialChanged;

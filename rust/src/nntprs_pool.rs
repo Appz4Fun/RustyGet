@@ -484,6 +484,7 @@ impl AttemptLog {
         nntp_rs::Observe::new(LogObserver {
             log: self.clone(),
             ids: shared.servers.iter().map(|s| s.id).collect(),
+            pool_epoch: shared.pool_epoch,
             on_miss,
             on_start,
             wait,
@@ -503,6 +504,7 @@ impl AttemptLog {
 struct LogObserver {
     log: AttemptLog,
     ids: Vec<i32>,
+    pool_epoch: u64,
     on_miss: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
     on_start: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
     wait: Option<WaitMark>,
@@ -543,7 +545,14 @@ impl nntp_rs::Observer for LogObserver {
         if a.wire_bytes > 0 {
             if let (Some(sm), Some(&id)) = (crate::statmeter::active_statmeter(), self.ids.get(a.server)) {
                 let off = crate::ffi::active_workstate().map_or(0, |w| w.local_time_offset());
-                sm.add_server_stats(i32::try_from(a.wire_bytes).unwrap_or(i32::MAX), 0, 0, id, off);
+                sm.add_server_stats_for_epoch(
+                    i32::try_from(a.wire_bytes).unwrap_or(i32::MAX),
+                    0,
+                    0,
+                    id,
+                    self.pool_epoch,
+                    off,
+                );
             }
         }
         if !matches!(a.outcome, Outcome::Have { .. }) {
@@ -1125,6 +1134,7 @@ pub struct Shared {
     /// The server pool generation this pool serves (moves on when only a
     /// server's Active flag changed).
     generation: std::sync::atomic::AtomicI32,
+    pool_epoch: u64,
     /// The RustyGet server behind each nntp-rs server index.
     servers: Vec<std::sync::Arc<RsNewsServer>>,
     /// A rebuild replaced this pool (see [`rebuild`]).
@@ -1160,6 +1170,7 @@ impl Shared {
         std::sync::Arc::new(Shared {
             pool: nntp_rs::BlockingPool::new(pool_config(&servers, 10), 2).expect("test pool"),
             generation: std::sync::atomic::AtomicI32::new(0),
+            pool_epoch: 0,
             servers,
             retired: std::sync::atomic::AtomicBool::new(false),
             config_sig: PoolConfigSig::default(),
@@ -1460,6 +1471,7 @@ pub fn rebuild(pool: &crate::net::NzbgetRsServerPool) {
                 Some(std::sync::Arc::new(Shared {
                     pool: p,
                     generation: std::sync::atomic::AtomicI32::new(generation),
+                    pool_epoch: pool.stats_epoch(),
                     servers,
                     retired: std::sync::atomic::AtomicBool::new(false),
                     config_sig: next_sig,
@@ -1965,7 +1977,7 @@ mod tests {
         let c = std::sync::Arc::new(std::sync::atomic::AtomicI32::new(0));
         let w = WaitMark::start(std::sync::Arc::clone(&c));
         let log = AttemptLog::default();
-        let obs = LogObserver { log: log.clone(), ids: vec![3, 4], on_miss: None, on_start: None, wait: Some(w.clone()), in_hand: std::sync::Mutex::new(Vec::new()), clock: std::sync::Mutex::new((std::time::Instant::now(), Vec::new())) };
+        let obs = LogObserver { log: log.clone(), ids: vec![3, 4], pool_epoch: 0, on_miss: None, on_start: None, wait: Some(w.clone()), in_hand: std::sync::Mutex::new(Vec::new()), clock: std::sync::Mutex::new((std::time::Instant::now(), Vec::new())) };
         obs.started(0, "<a@b>", true);
         assert_eq!(c.load(Ordering::SeqCst), 0, "a connection in hand is the server's time");
         obs.attempt(&nntp_rs::Attempt {
@@ -2196,6 +2208,7 @@ mod tests {
         Shared {
             pool,
             generation: std::sync::atomic::AtomicI32::new(1),
+            pool_epoch: 0,
             servers,
             retired: std::sync::atomic::AtomicBool::new(false),
             config_sig: PoolConfigSig::default(),

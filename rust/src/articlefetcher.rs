@@ -216,7 +216,7 @@ impl NntpHost for NativeNntpHost {
         if bytes_read > 0 {
             if let Some(sm) = crate::statmeter::active_statmeter() {
                 let off = crate::ffi::active_workstate().map_or(0, |w| w.local_time_offset());
-                sm.add_server_stats(bytes_read, 0, 0, c.server.id, off);
+                sm.add_server_stats_for_epoch(bytes_read, 0, 0, c.server.id, c.server.pool_epoch(), off);
             }
         }
         if !keep_connected || c.is_cancelled() {

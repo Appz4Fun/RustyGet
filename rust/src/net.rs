@@ -2444,6 +2444,8 @@ pub struct RsNewsServer {
     pub io_ok: AtomicUsize,
     /// Connects and requests that failed or timed out (not cancelled ones).
     pub io_errors: AtomicUsize,
+    /// Monotonic stats epoch of the server pool that owns this server (`0` outside a pool).
+    pub pool_epoch: AtomicU64,
 }
 
 impl RsNewsServer {
@@ -2499,7 +2501,14 @@ impl RsNewsServer {
             io_ok: AtomicUsize::new(0),
             io_errors: AtomicUsize::new(0),
             cert_verif_level,
+            pool_epoch: AtomicU64::new(0),
         }
+    }
+
+    /// Monotonic stats epoch of the server pool this server belongs to (`0` outside a pool).
+    #[inline]
+    pub fn pool_epoch(&self) -> u64 {
+        self.pool_epoch.load(Ordering::SeqCst)
     }
 
     /// The backbone id: servers with the same id above 0 share one article
@@ -2942,7 +2951,11 @@ pub struct NzbgetRsServerPool {
     /// Retired by a config reload: no more checkouts; freed with its last lease.
     /// Changed only under the pool lock.
     retired: AtomicBool,
+    /// Unique monotonic epoch identifying this pool instance for stat reconciliation.
+    stats_epoch: u64,
 }
+
+static NEXT_POOL_EPOCH: AtomicU64 = AtomicU64::new(1);
 
 /// Generations retired by a config reload whose connections may still be out.
 static RETIRED_POOLS: Mutex<Vec<std::sync::Weak<NzbgetRsServerPool>>> = Mutex::new(Vec::new());
@@ -3021,6 +3034,7 @@ impl NzbgetRsServerPool {
             light_cap_override: AtomicI32::new(-1),
             self_ref: std::sync::OnceLock::new(),
             retired: AtomicBool::new(false),
+            stats_epoch: NEXT_POOL_EPOCH.fetch_add(1, Ordering::SeqCst),
         }
     }
 
@@ -3304,12 +3318,18 @@ impl NzbgetRsServerPool {
 
     pub fn add_server(&self, server: Arc<RsNewsServer>) {
         crate::log::log_active_bytes(3, b"Adding server to ServerPool");
+        server.pool_epoch.store(self.stats_epoch, Ordering::SeqCst);
         if let Ok(mut srvs) = self.servers.write() {
             srvs.push(Arc::clone(&server));
         }
         if let Ok(mut g) = self.inner.lock() {
             g.sorted_servers.push(server);
         }
+    }
+
+    #[inline]
+    pub fn stats_epoch(&self) -> u64 {
+        self.stats_epoch
     }
 
     #[inline]

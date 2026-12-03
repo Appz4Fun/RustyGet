@@ -2641,6 +2641,7 @@ mod tests {
                 filename_confirmed: 1,
                 time: 0,
                 output_initialized: 0,
+                write_mode: 0,
                 size: 16,
                 missed_size: if failed_article { 4 } else { 8 },
                 par_file: 0,
@@ -2839,6 +2840,7 @@ mod tests {
                 par_file: 0,
                 decoded_file_size: 12,
                 output_initialized: 0,
+                write_mode: 0,
             };
             let state_bytes = unsafe {
                 format_file_state_bytes(

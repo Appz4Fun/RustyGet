@@ -509,6 +509,7 @@ pub(crate) enum FileInt {
     ParFile = 22,
     TotalArticles = 65,
     MissedArticles = 66,
+    WriteMode = 67,
 }
 
 /// A 64-bit size or time field of a queued file.
@@ -605,6 +606,7 @@ pub(crate) fn set_int(file: FileRef, field: FileInt, v: i32) {
         FileInt::ParFile => file.set(PAR_FILE, i64::from(v != 0)),
         FileInt::TotalArticles => file.set(TOTAL_ARTICLES, i64::from(v)),
         FileInt::MissedArticles => file.set(MISSED_ARTICLES, i64::from(v)),
+        FileInt::WriteMode => file.set(WRITE_MODE, i64::from(v)),
     }
 }
 

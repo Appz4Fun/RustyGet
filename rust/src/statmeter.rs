@@ -636,6 +636,39 @@ mod runtime {
         }
     }
 
+    struct StatVolumes {
+        vols: Vec<RsServerVolume>,
+        current_epoch: u64,
+        retired_id_maps:
+            std::collections::HashMap<u64, std::collections::HashMap<i32, Option<i32>>>,
+    }
+
+    impl StatVolumes {
+        fn new() -> Self {
+            Self {
+                vols: Vec::new(),
+                current_epoch: 0,
+                retired_id_maps: std::collections::HashMap::new(),
+            }
+        }
+
+        fn resolve_server_slot(&self, server_id: i32, pool_epoch: u64) -> Option<usize> {
+            let mapped_id = if pool_epoch == 0
+                || self.current_epoch == 0
+                || pool_epoch == self.current_epoch
+            {
+                Some(server_id)
+            } else {
+                self.retired_id_maps
+                    .get(&pool_epoch)
+                    .and_then(|m| m.get(&server_id).copied().flatten())
+            }?;
+            usize::try_from(mapped_id)
+                .ok()
+                .filter(|&idx| idx >= 1 && idx < self.vols.len())
+        }
+    }
+
     pub struct NzbgetRsStatMeter {
         speed_bytes: [AtomicI32; SPEEDMETER_SLOTS],
         speed_time: [AtomicI32; SPEEDMETER_SLOTS],
@@ -656,7 +689,7 @@ mod runtime {
         last_time_offset: AtomicI64,
 
         stat_changed: AtomicBool,
-        volumes: Mutex<Vec<RsServerVolume>>,
+        volumes: Mutex<StatVolumes>,
     }
 
     impl NzbgetRsStatMeter {
@@ -682,7 +715,7 @@ mod runtime {
                 last_check: AtomicI64::new(0),
                 last_time_offset: AtomicI64::new(0),
                 stat_changed: AtomicBool::new(false),
-                volumes: Mutex::new(Vec::new()),
+                volumes: Mutex::new(StatVolumes::new()),
             };
             sm.reset_speed_stat();
             sm
@@ -802,11 +835,11 @@ mod runtime {
             log: Option<&NzbgetRsLog>,
         ) -> (i64, i64) {
             let (first_day, days_vec) = {
-                let vols = match self.volumes.lock() {
+                let state = match self.volumes.lock() {
                     Ok(g) => g,
                     Err(e) => e.into_inner(),
                 };
-                if let Some(v0) = vols.first() {
+                if let Some(v0) = state.vols.first() {
                     (v0.first_day, v0.bytes_per_days.clone())
                 } else {
                     (0, Vec::new())
@@ -851,36 +884,48 @@ mod runtime {
             self.calc_quota_usage_inner(local_time_offset, opts, log)
         }
 
-        pub(crate) fn add_server_stats(
+        pub(crate) fn set_current_epoch(&self, epoch: u64) {
+            let mut state = match self.volumes.lock() {
+                Ok(g) => g,
+                Err(e) => e.into_inner(),
+            };
+            state.current_epoch = epoch;
+        }
+
+        pub(crate) fn add_server_stats_for_epoch(
             &self,
             bytes_read: i32,
             failed_articles: u32,
             success_articles: u32,
             server_id: i32,
+            pool_epoch: u64,
             local_time_offset: i32,
         ) {
             let b_u32 = bytes_read.max(0) as u32;
-            let mut vols = match self.volumes.lock() {
+            let mut state = match self.volumes.lock() {
                 Ok(g) => g,
                 Err(e) => e.into_inner(),
             };
-            if let Some(v0) = vols.get_mut(0) {
+            if let Some(v0) = state.vols.get_mut(0) {
                 v0.add_stats(b_u32, failed_articles, success_articles, local_time_offset);
             }
-            if let Some(vs) = usize::try_from(server_id)
-                .ok()
-                .and_then(|idx| vols.get_mut(idx))
-            {
-                vs.add_stats(b_u32, failed_articles, success_articles, local_time_offset);
+            if let Some(idx) = state.resolve_server_slot(server_id, pool_epoch) {
+                if let Some(vs) = state.vols.get_mut(idx) {
+                    vs.add_stats(b_u32, failed_articles, success_articles, local_time_offset);
+                }
             }
             self.stat_changed.store(true, Ordering::SeqCst);
         }
 
         /// Resizes and remaps per-server volume counters across a live server-pool
         /// replacement, preserving slot `0` (total) and surviving servers' counters by
-        /// identity while zero-initializing newly added servers.
+        /// identity while zero-initializing newly added servers and tracking retired-epoch
+        /// ID translations so in-flight requests finishing on retired pools still credit
+        /// the right server (or are dropped if their server was removed).
         pub(crate) fn reconcile_server_volumes(
             &self,
+            old_epoch: u64,
+            new_epoch: u64,
             old_srvs: &[std::sync::Arc<crate::net::RsNewsServer>],
             new_srvs: &[std::sync::Arc<crate::net::RsNewsServer>],
         ) {
@@ -890,14 +935,26 @@ mod runtime {
                 .max()
                 .unwrap_or(0);
             let target_len = 1 + max_id.max(new_srvs.len());
-            let mut vols = match self.volumes.lock() {
+            let mut state = match self.volumes.lock() {
                 Ok(g) => g,
                 Err(e) => e.into_inner(),
             };
             let now = current_unix_time();
             let mut new_vols = Vec::with_capacity(target_len);
-            new_vols.push(vols.first().cloned().unwrap_or_else(|| RsServerVolume::new(now)));
+            new_vols.push(
+                state
+                    .vols
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| RsServerVolume::new(now)),
+            );
             new_vols.resize_with(target_len, || RsServerVolume::new(now));
+
+            let mut step_map: std::collections::HashMap<i32, Option<i32>> =
+                std::collections::HashMap::with_capacity(old_srvs.len());
+            for old_srv in old_srvs {
+                step_map.insert(old_srv.id, None);
+            }
 
             if !old_srvs.is_empty() && !new_srvs.is_empty() {
                 let inputs: Vec<crate::diskstate_format::ServerMatchInput<'_>> = new_srvs
@@ -927,11 +984,12 @@ mod runtime {
                 for (new_srv, &old_slot) in new_srvs.iter().zip(matched_old_slots.iter()) {
                     if old_slot > 0 {
                         let old_srv = &old_srvs[(old_slot - 1) as usize];
+                        step_map.insert(old_srv.id, Some(new_srv.id));
                         if let (Ok(old_id), Ok(new_id)) =
                             (usize::try_from(old_srv.id), usize::try_from(new_srv.id))
                         {
                             if old_id >= 1 && new_id >= 1 && new_id < new_vols.len() {
-                                if let Some(old_vol) = vols.get(old_id) {
+                                if let Some(old_vol) = state.vols.get(old_id) {
                                     new_vols[new_id] = old_vol.clone();
                                 }
                             }
@@ -940,7 +998,21 @@ mod runtime {
                 }
             }
 
-            *vols = new_vols;
+            for old_map in state.retired_id_maps.values_mut() {
+                for dst in old_map.values_mut() {
+                    *dst = dst.and_then(|mid| step_map.get(&mid).copied().flatten());
+                }
+            }
+            if old_epoch != 0 {
+                state.retired_id_maps.insert(old_epoch, step_map);
+                if state.retired_id_maps.len() > 64 {
+                    if let Some(&oldest) = state.retired_id_maps.keys().min() {
+                        state.retired_id_maps.remove(&oldest);
+                    }
+                }
+            }
+            state.current_epoch = new_epoch;
+            state.vols = new_vols;
             self.stat_changed.store(true, Ordering::SeqCst);
         }
     }
@@ -978,9 +1050,12 @@ mod runtime {
         };
         let opts = crate::options::active_options();
         let lg = crate::log::active_log();
-        let srv_cnt = crate::net::active_server_pool()
-            .map(|p| p.servers_snapshot().len() as c_int)
-            .unwrap_or(0);
+        let pool = crate::net::active_server_pool();
+        let (srv_cnt, pool_epoch) = pool
+            .as_ref()
+            .map(|p| (p.servers_snapshot().len() as c_int, p.stats_epoch()))
+            .unwrap_or((0, 0));
+        sm.set_current_epoch(pool_epoch);
         let mut total_offset: c_int = 0;
         unsafe {
             nzbget_rs_statmeter_ctl(
@@ -1185,11 +1260,13 @@ mod runtime {
     }
 
     pub(crate) fn reconcile_active_statmeter_servers(
+        old_epoch: u64,
+        new_epoch: u64,
         old_srvs: &[std::sync::Arc<crate::net::RsNewsServer>],
         new_srvs: &[std::sync::Arc<crate::net::RsNewsServer>],
     ) {
         if let Some(sm) = active_statmeter() {
-            sm.reconcile_server_volumes(old_srvs, new_srvs);
+            sm.reconcile_server_volumes(old_epoch, new_epoch, old_srvs, new_srvs);
         }
     }
 
@@ -1269,23 +1346,28 @@ mod runtime {
                 if !out_ints.is_null() {
                     *out_ints = total_offset;
                 }
-                let mut vols = match s.volumes.lock() {
+                let mut state = match s.volumes.lock() {
                     Ok(g) => g,
                     Err(e) => e.into_inner(),
                 };
                 let target_len = 1usize.saturating_add(a1.max(0) as usize);
-                vols.resize_with(target_len, || RsServerVolume::new(current_unix_time()));
+                state
+                    .vols
+                    .resize_with(target_len, || RsServerVolume::new(current_unix_time()));
                 1
             }
             1 => {
-                let mut vols = match s.volumes.lock() {
+                let mut state = match s.volumes.lock() {
                     Ok(g) => g,
                     Err(e) => e.into_inner(),
                 };
-                if let Some(v0) = vols.get_mut(0) {
+                if let Some(v0) = state.vols.get_mut(0) {
                     v0.add_stats(u1, u2, u3, a2);
                 }
-                if let Some(vs) = usize::try_from(a1).ok().and_then(|idx| vols.get_mut(idx)) {
+                if let Some(vs) = usize::try_from(a1)
+                    .ok()
+                    .and_then(|idx| state.vols.get_mut(idx))
+                {
                     vs.add_stats(u1, u2, u3, a2);
                 }
                 s.stat_changed.store(true, Ordering::SeqCst);
@@ -1441,11 +1523,11 @@ mod runtime {
                         format!("      Bytes[{i}]: {b}, Time[{i}]: {t}").as_bytes(),
                     );
                 }
-                let vols = match s.volumes.lock() {
+                let state = match s.volumes.lock() {
                     Ok(g) => g,
                     Err(e) => e.into_inner(),
                 };
-                for (index, sv) in vols.iter().enumerate() {
+                for (index, sv) in state.vols.iter().enumerate() {
                     lg.emit_bytes(0, opt_ref, format!("      ServerVolume {index}").as_bytes());
                     sv.log_debug_info(lg, opt_ref);
                 }
@@ -1639,12 +1721,12 @@ mod runtime {
                 user: ns.user.as_ptr(),
             })
             .collect();
-        let mut vols = match s.volumes.lock() {
+        let mut state = match s.volumes.lock() {
             Ok(g) => g,
             Err(e) => e.into_inner(),
         };
         let mut bridge = StatDiskBridge {
-            vols: &mut vols,
+            vols: &mut state.vols,
             servers: &srv_items,
             state_ids: vec![-1; srv_items.len()],
             opts: opt_ref,
@@ -1689,7 +1771,7 @@ mod runtime {
                     *inout_perfect = pm;
                 }
                 let off = i64::from(local_time_offset);
-                for sv in vols.iter_mut() {
+                for sv in state.vols.iter_mut() {
                     let loc_t = sv.data_time.wrapping_add(off);
                     sv.calc_slots(loc_t);
                 }
@@ -1714,17 +1796,17 @@ mod runtime {
         let Some(s) = sm.as_ref() else {
             return 0;
         };
-        let mut vols = match s.volumes.lock() {
+        let mut state = match s.volumes.lock() {
             Ok(g) => g,
             Err(e) => e.into_inner(),
         };
-        for sv in vols.iter_mut() {
+        for sv in state.vols.iter_mut() {
             sv.add_stats(0, 0, 0, local_time_offset);
         }
         match op {
             0 => {
                 let mut ok = false;
-                for (idx, sv) in vols.iter_mut().enumerate() {
+                for (idx, sv) in state.vols.iter_mut().enumerate() {
                     if (idx as c_int) == a1 || a1 == -1 {
                         if a2 == 0 {
                             sv.reset();
@@ -1743,7 +1825,7 @@ mod runtime {
                 let Some(out) = out else {
                     return 0;
                 };
-                for (index, sv) in vols.iter().enumerate() {
+                for (index, sv) in state.vols.iter().enumerate() {
                     let articles: &[_] = if a5 != 0 { &sv.articles_per_days } else { &[] };
                     let vf = NzbgetRsRpcServerVolumeItem {
                         server_id: index as c_int,
@@ -2261,7 +2343,7 @@ mod tests {
                 &mut init_off,
                 ptr::null_mut(),
             );
-            (*sm).add_server_stats(1000, 0, 1, 1, init_off);
+            (*sm).add_server_stats_for_epoch(1000, 0, 1, 1, 10, init_off);
 
             let s1 = mk_srv(1, b"S1", b"s1.example");
             let s2 = mk_srv(2, b"S2", b"s2.example");
@@ -2283,23 +2365,39 @@ mod tests {
                 cap.0
             };
 
-            // Add server 2: new slot is allocated so subsequent traffic on server 2 isn't dropped.
+            // Add server 2 (epoch 10 -> epoch 20): new slot is allocated so subsequent traffic isn't dropped.
             let srvs1 = vec![std::sync::Arc::clone(&s1)];
             let srvs2 = vec![std::sync::Arc::clone(&s1), std::sync::Arc::clone(&s2)];
-            (*sm).reconcile_server_volumes(&srvs1, &srvs2);
-            (*sm).add_server_stats(2500, 0, 1, 2, init_off);
+            (*sm).reconcile_server_volumes(10, 20, &srvs1, &srvs2);
+            (*sm).add_server_stats_for_epoch(2500, 0, 1, 2, 20, init_off);
             assert_eq!(read_vols(sm), vec![(0, 3500), (1, 1000), (2, 2500)]);
 
-            // Delete server 1, renumber s2 -> id 1, add s3 at id 2.
+            // Delete server 1, renumber s2 -> id 1, add s3 at id 2 (epoch 20 -> epoch 30).
             let s2_renum = mk_srv(1, b"S2", b"s2.example");
-            let srvs3 = vec![s2_renum, s3];
-            (*sm).reconcile_server_volumes(&srvs2, &srvs3);
+            let srvs3 = vec![std::sync::Arc::clone(&s2_renum), std::sync::Arc::clone(&s3)];
+            (*sm).reconcile_server_volumes(20, 30, &srvs2, &srvs3);
             assert_eq!(read_vols(sm), vec![(0, 3500), (1, 2500), (2, 0)]);
 
-            // Replace surviving server at id 1 with completely new host -> slot resets to 0.
-            let srvs4 = vec![s4];
-            (*sm).reconcile_server_volumes(&srvs3, &srvs4);
-            assert_eq!(read_vols(sm), vec![(0, 3500), (1, 0)]);
+            // In-flight request from retired epoch 20 on removed server 1 (`s1`): must credit
+            // total (slot 0) ONLY, never renumbered survivor `s2` (now at slot 1).
+            (*sm).add_server_stats_for_epoch(100, 0, 1, 1, 20, init_off);
+            assert_eq!(read_vols(sm), vec![(0, 3600), (1, 2500), (2, 0)]);
+
+            // In-flight request from retired epoch 20 on old server 2 (`s2`): must remap to
+            // `s2`'s new slot (slot 1), NOT newly added `s3` at slot 2.
+            (*sm).add_server_stats_for_epoch(200, 0, 1, 2, 20, init_off);
+            assert_eq!(read_vols(sm), vec![(0, 3800), (1, 2700), (2, 0)]);
+
+            // Second reload (epoch 30 -> epoch 40): move `s2` from id 1 -> id 2, replace id 1 with `s4`.
+            let s2_moved = mk_srv(2, b"S2", b"s2.example");
+            let srvs4 = vec![s4, s2_moved];
+            (*sm).reconcile_server_volumes(30, 40, &srvs3, &srvs4);
+            assert_eq!(read_vols(sm), vec![(0, 3800), (1, 0), (2, 2700)]);
+
+            // Ultra-late request from epoch 20 on old id 2 (`s2`) composes through both reloads
+            // and credits slot 2 (`s2`), NOT slot 1 (`s4`).
+            (*sm).add_server_stats_for_epoch(50, 0, 1, 2, 20, init_off);
+            assert_eq!(read_vols(sm), vec![(0, 3850), (1, 0), (2, 2750)]);
 
             nzbget_rs_statmeter_free(sm);
         }

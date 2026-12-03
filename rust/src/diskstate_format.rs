@@ -137,6 +137,7 @@ pub struct NzbgetRsDiskFileInfoInput {
     pub filename_confirmed: c_int,
     pub time: c_int,
     pub output_initialized: c_int,
+    pub write_mode: c_int,
     pub size: i64,
     pub missed_size: i64,
     pub par_file: c_int,
@@ -166,6 +167,7 @@ pub struct NzbgetRsDiskFileStateInput {
     pub par_file: c_int,
     pub decoded_file_size: i64,
     pub output_initialized: c_int,
+    pub write_mode: c_int,
 }
 
 #[repr(C)]
@@ -499,11 +501,19 @@ pub unsafe fn format_file_info_bytes(
     write_sanitized_line(unsafe { input(f.origname) }, &mut out);
     write_sanitized_line(unsafe { input(f.output_filename) }, &mut out);
 
-    let _ = writeln!(
-        out,
-        "{},{},{}",
-        f.filename_confirmed, f.time, f.output_initialized
-    );
+    if f.write_mode != 0 {
+        let _ = writeln!(
+            out,
+            "{},{},{},{}",
+            f.filename_confirmed, f.time, f.output_initialized, f.write_mode
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "{},{},{}",
+            f.filename_confirmed, f.time, f.output_initialized
+        );
+    }
 
     let (sz_hi, sz_lo) = split_i64(f.size);
     let _ = writeln!(out, "{},{}", sz_hi, sz_lo);
@@ -602,6 +612,9 @@ pub unsafe fn format_file_state_bytes(
     let (dec_hi, dec_lo) = split_i64(f.decoded_file_size);
     let _ = writeln!(out, "#decoded {},{}", dec_hi, dec_lo);
     let _ = writeln!(out, "OutputInitialized={}", f.output_initialized);
+    if f.write_mode != 0 {
+        let _ = writeln!(out, "WriteMode={}", f.write_mode);
+    }
 
     out
 }
@@ -2034,6 +2047,13 @@ pub fn parse_legacy_file_state_trailer(line: &[u8]) -> (i32, i64, i32) {
             return (2, 0, if val != 0 { 1 } else { 0 });
         }
     }
+    if let Some(rest) = line.strip_prefix(b"WriteMode=") {
+        if let Some((val, _)) = parse_scanf_i32(rest) {
+            if val == 1 || val == 2 {
+                return (3, 0, val);
+            }
+        }
+    }
     (0, 0, 0)
 }
 
@@ -2614,6 +2634,7 @@ pub unsafe fn load_file_info(
     let mut filename_confirmed: c_int = 0;
     let mut time_val: c_int = 0;
     let mut output_initialized: c_int = 0;
+    let mut write_mode: c_int = 0;
 
     if format_version >= 5 {
         let Some(line) = (unsafe { read_line_bytes(infile_ctx, read_line_cb, 1024) }) else {
@@ -2629,9 +2650,18 @@ pub unsafe fn load_file_info(
             flags |= 2 | 4;
         }
         if let Some(oi) = sc.i32(true) {
+            let parsed_wm = sc.i32(true).filter(|&v| v == 1 || v == 2).unwrap_or(0);
             if file_summary != 0 {
+                write_mode = parsed_wm;
+                if write_mode != 0 {
+                    flags |= 16;
+                }
                 flags |= 8;
-                let dw = direct_write_opt != 0;
+                let dw = match write_mode {
+                    2 => true,
+                    1 => false,
+                    _ => direct_write_opt != 0,
+                };
                 let fdw = force_direct_write != 0;
                 let mut has_own = false;
                 let mut has_tmp = false;
@@ -2721,6 +2751,7 @@ pub unsafe fn load_file_info(
         filename_confirmed,
         time: time_val,
         output_initialized,
+        write_mode,
         size: join_i64(sz_hi, sz_lo),
         missed_size: join_i64(ms_hi, ms_lo),
         par_file,
@@ -3652,6 +3683,7 @@ pub unsafe fn load_nzb_info(
 /// - `4`: `hash16k` and `par_file` present (`format_version >= 5`)
 /// - `8`: `par_set_id` present (`format_version >= 6`)
 /// - `16`: `output_initialized` updated (`< 8` trailer or `DirectWrite` reconciliation)
+/// - `32`: `write_mode` resolved (`1` = assembly, `2` = direct-write)
 #[allow(clippy::too_many_arguments)]
 pub unsafe fn load_file_state(
     infile_ctx: *mut std::ffi::c_void,
@@ -3665,6 +3697,7 @@ pub unsafe fn load_file_state(
     direct_write: c_int,
     force_direct_write: c_int,
     cur_output_initialized: c_int,
+    cur_write_mode: c_int,
     sep: u8,
     temp_dir: &[u8],
     dest_dir: &[u8],
@@ -3780,8 +3813,8 @@ pub unsafe fn load_file_state(
     let comp_bool = completed != 0;
     let dw_bool = direct_write != 0;
     let fdw_bool = force_direct_write != 0;
-    let mut completed_articles = 0;
 
+    let mut raw_articles = Vec::with_capacity(size.max(0) as usize);
     for i in 0..size {
         let meta = unsafe { article_cb(target_ctx, 0, i, 0, 0, 0, 0, 0, std::ptr::null()) };
         let part_number = meta >> 1;
@@ -3819,7 +3852,112 @@ pub unsafe fn load_file_state(
                 }
             }
         }
+        raw_articles.push((
+            i,
+            part_number,
+            has_result_filename,
+            fields,
+            status_int,
+            segment_offset,
+            segment_size,
+            crc,
+            staged_fallback,
+        ));
+    }
 
+    let mut out_init_bool = cur_output_initialized != 0;
+    let mut restored_write_mode = 0i32;
+    while let Some(trailer) = unsafe { read_line_bytes(infile_ctx, read_line_cb, 1024) } {
+        let (kind, dec_size, val) = parse_legacy_file_state_trailer(&trailer);
+        if format_version < 8 && kind == 1 {
+            decoded_file_size = dec_size;
+            flags |= 1;
+        } else if format_version < 8 && kind == 2 {
+            out_init_bool = val != 0;
+            flags |= 16;
+        } else if kind == 3 && (val == 1 || val == 2) {
+            restored_write_mode = val;
+        }
+    }
+
+    let eff_filename = if (flags & 2) != 0 {
+        &filename_c[..filename_c.len() - 1]
+    } else {
+        cur_filename
+    };
+    let has_own_out =
+        !cur_output_filename.is_empty() && crate::fsops::posix_stat(cur_output_filename) == 1;
+    let out_tmp_p = if !dest_dir.is_empty() {
+        crate::artwritercore::article_writer_format_dest_file_path(
+            dest_dir,
+            sep,
+            format!("{file_id}.out.tmp").as_bytes(),
+        )
+    } else {
+        Vec::new()
+    };
+    let has_out_tmp = !out_tmp_p.is_empty() && crate::fsops::posix_stat(&out_tmp_p) == 1;
+    let comp_dest_p = if (comp_bool || fdw_bool)
+        && !dest_dir.is_empty()
+        && !eff_filename.is_empty()
+    {
+        crate::artwritercore::article_writer_format_dest_file_path(dest_dir, sep, eff_filename)
+    } else {
+        Vec::new()
+    };
+    let has_comp_dest = !comp_dest_p.is_empty() && crate::fsops::posix_stat(&comp_dest_p) == 1;
+
+    let effective_write_mode = if fdw_bool {
+        2
+    } else if restored_write_mode == 1 || restored_write_mode == 2 {
+        restored_write_mode
+    } else if cur_write_mode == 1 || cur_write_mode == 2 {
+        cur_write_mode
+    } else if has_own_out || has_out_tmp || (comp_bool && has_comp_dest) {
+        2
+    } else if !comp_bool
+        && success_articles > 0
+        && !temp_dir.is_empty()
+        && raw_articles.iter().any(
+            |&(_, part_number, _, _, status_int, _, _, _, staged_fallback)| {
+                status_int == 2
+                    && staged_fallback == 0
+                    && part_number > 0
+                    && crate::fsops::posix_stat(&diskstate_format_staged_part_path(
+                        temp_dir,
+                        sep,
+                        file_id,
+                        part_number,
+                    )) == 1
+            },
+        )
+    {
+        1
+    } else {
+        0
+    };
+    if effective_write_mode != 0 {
+        flags |= 32;
+    }
+    let eff_dw_bool = match effective_write_mode {
+        2 => true,
+        1 => false,
+        _ => dw_bool,
+    };
+
+    let mut completed_articles = 0;
+    for (
+        i,
+        part_number,
+        has_result_filename,
+        fields,
+        status_int,
+        segment_offset,
+        segment_size,
+        crc,
+        staged_fallback,
+    ) in raw_articles
+    {
         let staged_exists = need_staged_file_check(
             comp_bool,
             format_version,
@@ -3829,7 +3967,7 @@ pub unsafe fn load_file_state(
             segment_size,
             staged_fallback,
             part_number,
-            dw_bool,
+            eff_dw_bool,
             fdw_bool,
         ) && {
             let p = diskstate_format_staged_part_path(temp_dir, sep, file_id, part_number);
@@ -3846,7 +3984,7 @@ pub unsafe fn load_file_state(
             staged_fallback,
             part_number,
             staged_exists,
-            dw_bool,
+            eff_dw_bool,
             fdw_bool,
             has_result_filename,
             completed_articles,
@@ -3880,49 +4018,8 @@ pub unsafe fn load_file_state(
         }
     }
 
-    let mut out_init_bool = cur_output_initialized != 0;
-    if format_version < 8 {
-        while let Some(trailer) = unsafe { read_line_bytes(infile_ctx, read_line_cb, 1024) } {
-            let (kind, dec_size, out_init) = parse_legacy_file_state_trailer(&trailer);
-            if kind == 1 {
-                decoded_file_size = dec_size;
-                flags |= 1;
-            } else if kind == 2 {
-                out_init_bool = out_init != 0;
-                flags |= 16;
-            }
-        }
-    }
-
     let mut new_out_fn_c: Option<Vec<u8>> = None;
-    if has_options != 0 && (dw_bool || fdw_bool) {
-        let eff_filename = if (flags & 2) != 0 {
-            &filename_c[..filename_c.len() - 1]
-        } else {
-            cur_filename
-        };
-        let has_own_out =
-            !cur_output_filename.is_empty() && crate::fsops::posix_stat(cur_output_filename) == 1;
-        let out_tmp_p = if !dest_dir.is_empty() {
-            crate::artwritercore::article_writer_format_dest_file_path(
-                dest_dir,
-                sep,
-                format!("{file_id}.out.tmp").as_bytes(),
-            )
-        } else {
-            Vec::new()
-        };
-        let has_out_tmp = !out_tmp_p.is_empty() && crate::fsops::posix_stat(&out_tmp_p) == 1;
-        let comp_dest_p = if (comp_bool || fdw_bool)
-            && !dest_dir.is_empty()
-            && !eff_filename.is_empty()
-        {
-            crate::artwritercore::article_writer_format_dest_file_path(dest_dir, sep, eff_filename)
-        } else {
-            Vec::new()
-        };
-        let has_comp_dest = !comp_dest_p.is_empty() && crate::fsops::posix_stat(&comp_dest_p) == 1;
-
+    if has_options != 0 && (eff_dw_bool || fdw_bool) {
         let (new_init, pick_kind) = reconcile_direct_write_output(
             out_init_bool,
             has_own_out,
@@ -3957,6 +4054,7 @@ pub unsafe fn load_file_state(
         par_file,
         decoded_file_size,
         output_initialized: c_int::from(out_init_bool),
+        write_mode: effective_write_mode,
     };
 
     unsafe {
@@ -5540,6 +5638,7 @@ struct QueriedFileMeta {
     articles_len: i32,
     force_direct_write: i32,
     output_initialized: i32,
+    write_mode: i32,
     dest_dir: Vec<u8>,
     filename: Vec<u8>,
     output_filename: Vec<u8>,
@@ -5552,6 +5651,7 @@ unsafe fn query_target_file_meta(env: &NzbgetRsDiskStateEnv) -> QueriedFileMeta 
         articles_len: 0,
         force_direct_write: 0,
         output_initialized: 0,
+        write_mode: 0,
         dest_dir: Vec::new(),
         filename: Vec::new(),
         output_filename: Vec::new(),
@@ -5563,6 +5663,7 @@ unsafe fn query_target_file_meta(env: &NzbgetRsDiskStateEnv) -> QueriedFileMeta 
         m.articles_len = exp.articles_len_count;
         m.force_direct_write = exp.force_direct_write;
         m.output_initialized = exp.info.output_initialized;
+        m.write_mode = exp.info.write_mode;
         m.dest_dir = unsafe { cstr::bytes(exp.info.subject) }.to_vec();
         m.filename = unsafe { cstr::bytes(exp.info.filename) }.to_vec();
         m.output_filename = unsafe { cstr::bytes(exp.info.output_filename) }.to_vec();
@@ -5757,6 +5858,7 @@ unsafe fn load_file_state_from_reader(
             env.direct_write,
             meta.force_direct_write,
             meta.output_initialized,
+            meta.write_mode,
             env.sep as u8,
             temp_dir,
             &meta.dest_dir,
@@ -8054,6 +8156,7 @@ fn active_disk_export_file_cb(
         exp.info.filename = fn_c.as_ptr();
         exp.info.output_filename = out_c.as_ptr();
         exp.info.output_initialized = c_int::from(fs.output_initialized);
+        exp.info.write_mode = fs.write_mode;
         sink(&exp);
         return;
     }
@@ -8068,6 +8171,7 @@ fn active_disk_export_file_cb(
             filename_confirmed: c_int::from(fs.filename_confirmed),
             time: fs.time as c_int,
             output_initialized: c_int::from(fs.output_initialized),
+            write_mode: fs.write_mode,
             size: fs.size,
             missed_size: fs.missed_size,
             par_file: c_int::from(fs.par_file),
@@ -8130,6 +8234,7 @@ fn active_disk_export_file_cb(
         par_file: c_int::from(fs.par_file),
         decoded_file_size: fs.decoded_file_size,
         output_initialized: c_int::from(fs.output_initialized),
+        write_mode: fs.write_mode,
     };
     let stlen = qh.file_server_stats_len(fp);
     let mut stats = Vec::with_capacity(stlen);
@@ -8214,6 +8319,9 @@ fn active_disk_apply_file_cb(c: &ActiveDiskExecCtx<'_>, what: FileApply<'_>) -> 
                 }
                 if (flags & 8) != 0 {
                     qh.file_set_int(fp, FILE_INT_OUTPUT_INITIALIZED, finfo.output_initialized);
+                }
+                if (flags & 16) != 0 {
+                    qh.file_set_int(fp, FILE_INT_WRITE_MODE, finfo.write_mode);
                 }
                 qh.file_set_i64(fp, FILE_I64_SIZE, finfo.size);
                 qh.file_set_i64(fp, FILE_I64_MISSED_SIZE, finfo.missed_size);
@@ -8302,6 +8410,9 @@ fn active_disk_apply_file_cb(c: &ActiveDiskExecCtx<'_>, what: FileApply<'_>) -> 
             qh.file_set_int(fp, FILE_INT_COMPLETED_ARTICLES, completed_articles);
             if (flags & 16) != 0 {
                 qh.file_set_int(fp, FILE_INT_OUTPUT_INITIALIZED, fst.output_initialized);
+            }
+            if (flags & 32) != 0 {
+                qh.file_set_int(fp, FILE_INT_WRITE_MODE, fst.write_mode);
             }
             if let Some(out) = output_filename {
                 qh.file_set_str(fp, FILE_STR_OUTPUT_FILENAME, Some(out.to_bytes()));
@@ -8881,6 +8992,7 @@ mod tests {
                 par_file: 0,
                 decoded_file_size: 4096,
                 output_initialized: 1,
+                write_mode: 0,
             };
             let stat = NzbgetRsDiskServerStat {
                 server_id: 1,
@@ -9281,6 +9393,267 @@ mod tests {
         assert!(save_id_floor_file(&qdir, b'/', 12, 34));
         assert!(saved_queue_exists(&qdir, b'/'));
         assert_eq!(max_queue_dir_ids(&qdir, b'/'), (12, 34));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn file_state_roundtrips_and_reconstructs_write_mode_across_direct_write_restart() {
+        use std::ffi::CStr;
+        use std::ptr;
+
+        struct SliceReader<'a> {
+            rest: &'a [u8],
+            buf: Vec<u8>,
+        }
+        unsafe extern "C" fn read_line_slice(
+            ctx: *mut c_void,
+            max_size: c_int,
+        ) -> *const c_char {
+            let reader = &mut *ctx.cast::<SliceReader<'_>>();
+            if reader.rest.is_empty() || max_size <= 0 {
+                return std::ptr::null();
+            }
+            let max_copy = max_size as usize;
+            let nl = reader.rest.iter().position(|&b| b == b'\n');
+            let take = match nl {
+                Some(pos) => (pos + 1).min(max_copy),
+                None => reader.rest.len().min(max_copy),
+            };
+            reader.buf.clear();
+            reader.buf.extend_from_slice(&reader.rest[..take]);
+            reader.buf.push(0);
+            reader.rest = &reader.rest[take..];
+            reader.buf.as_ptr().cast()
+        }
+
+        #[derive(Default)]
+        struct CaptureLoad {
+            part_number: c_int,
+            res_filenames: Vec<String>,
+            fallback_rounds: Vec<c_int>,
+            write_mode: c_int,
+            output_initialized: c_int,
+            flags: c_int,
+            new_output_filename: Option<String>,
+        }
+        unsafe extern "C" fn art_cb(
+            ctx: *mut c_void,
+            op: c_int,
+            _idx: c_int,
+            _status: c_int,
+            _off: i64,
+            _sz: c_int,
+            _crc: u32,
+            fallback_round: c_int,
+            res_fn: *const c_char,
+        ) -> c_int {
+            let cap = &mut *ctx.cast::<CaptureLoad>();
+            if op == 0 {
+                return cap.part_number << 1;
+            }
+            cap.fallback_rounds.push(fallback_round);
+            if !res_fn.is_null() {
+                cap.res_filenames
+                    .push(CStr::from_ptr(res_fn).to_string_lossy().into_owned());
+            }
+            0
+        }
+        unsafe extern "C" fn sum_cb(
+            ctx: *mut c_void,
+            fields: *const NzbgetRsDiskFileStateInput,
+            flags: c_int,
+            _completed: c_int,
+            new_out_fn: *const c_char,
+            _stats: *const NzbgetRsDiskServerStat,
+            _stats_len: usize,
+        ) {
+            let cap = &mut *ctx.cast::<CaptureLoad>();
+            let f = &*fields;
+            cap.write_mode = f.write_mode;
+            cap.output_initialized = f.output_initialized;
+            cap.flags = flags;
+            cap.new_output_filename = if new_out_fn.is_null() {
+                None
+            } else {
+                Some(CStr::from_ptr(new_out_fn).to_string_lossy().into_owned())
+            };
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "rustyget_write_mode_diskstate_{}",
+            std::process::id()
+        ));
+        let tmp = dir.join("tmp");
+        let dst = dir.join("dst");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+
+        let part1 = tmp.join("42.001");
+        std::fs::write(&part1, b"part1-data").unwrap();
+        let out_tmp = dst.join("43.out.tmp");
+        std::fs::write(&out_tmp, b"partial-direct").unwrap();
+
+        let fname = CString::new("part01.rar").unwrap();
+        let empty = CString::new("").unwrap();
+        let art = NzbgetRsDiskArticleState {
+            saved_status: 2,
+            segment_offset: 0,
+            segment_size: 10,
+            crc: 0x1122_3344,
+            staged_fallback: 0,
+        };
+
+        // 1) Assembly-pinned file survives restart even when global DirectWrite=yes.
+        let asm_inp = NzbgetRsDiskFileStateInput {
+            success_articles: 1,
+            failed_articles: 0,
+            remaining_size: 10,
+            success_size: 10,
+            failed_size: 0,
+            filename: fname.as_ptr(),
+            hash16k: empty.as_ptr(),
+            par_set_id: empty.as_ptr(),
+            par_file: 0,
+            decoded_file_size: 20,
+            output_initialized: 1,
+            write_mode: 1,
+        };
+        let asm_bytes = unsafe { format_file_state_bytes(&asm_inp, ptr::null(), 0, &art, 1) };
+        let asm_text = String::from_utf8_lossy(&asm_bytes);
+        assert!(asm_text.contains("WriteMode=1\n"), "{asm_text}");
+
+        let mut cap1 = CaptureLoad {
+            part_number: 1,
+            ..Default::default()
+        };
+        let mut slice1 = SliceReader {
+            rest: asm_bytes.as_slice(),
+            buf: Vec::new(),
+        };
+        let ok1 = unsafe {
+            load_file_state(
+                (&raw mut slice1).cast(),
+                read_line_slice,
+                7,
+                0,
+                42,
+                1,
+                1,
+                1,
+                1, // DirectWrite=yes on restart
+                0,
+                1,
+                0,
+                b'/',
+                tmp.to_string_lossy().as_bytes(),
+                dst.to_string_lossy().as_bytes(),
+                b"part01.rar",
+                b"",
+                (&raw mut cap1).cast(),
+                art_cb,
+                sum_cb,
+            )
+        };
+        assert!(ok1);
+        assert_eq!(cap1.write_mode, 1);
+        assert_ne!(cap1.flags & 32, 0);
+        assert_eq!(cap1.output_initialized, 1);
+        assert_eq!(cap1.fallback_rounds, vec![0]);
+        assert_eq!(
+            cap1.res_filenames,
+            vec![part1.to_string_lossy().into_owned()]
+        );
+
+        // 2) Legacy state without `WriteMode=` reconstructs assembly mode from existing staged part file.
+        let legacy_asm = asm_text.replace("WriteMode=1\n", "").into_bytes();
+        let mut cap2 = CaptureLoad {
+            part_number: 1,
+            ..Default::default()
+        };
+        let mut slice2 = SliceReader {
+            rest: legacy_asm.as_slice(),
+            buf: Vec::new(),
+        };
+        let ok2 = unsafe {
+            load_file_state(
+                (&raw mut slice2).cast(),
+                read_line_slice,
+                7,
+                0,
+                42,
+                1,
+                1,
+                1,
+                1, // DirectWrite=yes
+                0,
+                1,
+                0,
+                b'/',
+                tmp.to_string_lossy().as_bytes(),
+                dst.to_string_lossy().as_bytes(),
+                b"part01.rar",
+                b"",
+                (&raw mut cap2).cast(),
+                art_cb,
+                sum_cb,
+            )
+        };
+        assert!(ok2);
+        assert_eq!(cap2.write_mode, 1);
+        assert_eq!(cap2.fallback_rounds, vec![0]);
+        assert_eq!(
+            cap2.res_filenames,
+            vec![part1.to_string_lossy().into_owned()]
+        );
+
+        // 3) Direct-write-pinned file survives restart even when global DirectWrite=no.
+        let dw_inp = NzbgetRsDiskFileStateInput {
+            write_mode: 2,
+            ..asm_inp
+        };
+        let dw_bytes = unsafe { format_file_state_bytes(&dw_inp, ptr::null(), 0, &art, 1) };
+        let mut cap3 = CaptureLoad {
+            part_number: 1,
+            ..Default::default()
+        };
+        let mut slice3 = SliceReader {
+            rest: dw_bytes.as_slice(),
+            buf: Vec::new(),
+        };
+        let ok3 = unsafe {
+            load_file_state(
+                (&raw mut slice3).cast(),
+                read_line_slice,
+                7,
+                0,
+                43,
+                1,
+                1,
+                1,
+                0, // DirectWrite=no on restart
+                0,
+                0,
+                0,
+                b'/',
+                tmp.to_string_lossy().as_bytes(),
+                dst.to_string_lossy().as_bytes(),
+                b"part01.rar",
+                b"",
+                (&raw mut cap3).cast(),
+                art_cb,
+                sum_cb,
+            )
+        };
+        assert!(ok3);
+        assert_eq!(cap3.write_mode, 2);
+        assert_eq!(cap3.output_initialized, 1);
+        assert!(cap3.res_filenames.is_empty());
+        assert_eq!(
+            cap3.new_output_filename.as_deref(),
+            Some(out_tmp.to_string_lossy().as_ref())
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

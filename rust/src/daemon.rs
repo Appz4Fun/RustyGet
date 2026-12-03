@@ -311,6 +311,16 @@ fn phase3_server_activate() -> c_int {
     0
 }
 
+fn apply_hot_reload_speed_limit(
+    ws: &crate::ffi::NzbgetRsWorkState,
+    prev_download_rate: Option<i32>,
+    next_download_rate: i32,
+) {
+    if prev_download_rate != Some(next_download_rate) {
+        ws.set_speed_limit(next_download_rate);
+    }
+}
+
 /// Applies non-structural configuration edits live without restarting the daemon,
 /// and records any structural option names (`ControlIP`, `QueueDir`, etc.) that
 /// require a full daemon restart to take effect.
@@ -350,12 +360,13 @@ pub(crate) fn hot_reload_config() -> bool {
         crate::options::pin_boot_structural_fields(next_mut, &boot_opts);
     }
 
+    let prev_download_rate = prev_opts.as_ref().map(|o| o.scalars().download_rate);
     *OPTIONS.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::clone(&next_opts));
     crate::options::set_active_options(&next_opts);
 
     let ns = next_opts.scalars();
     if let Some(ws) = crate::ffi::active_workstate() {
-        ws.set_speed_limit(ns.download_rate);
+        apply_hot_reload_speed_limit(&ws, prev_download_rate, ns.download_rate);
     }
     #[cfg(unix)]
     crate::lifecycle::apply_umask_from_options(&next_opts);
@@ -404,9 +415,14 @@ pub(crate) fn hot_reload_config() -> bool {
             }
             *SERVER_POOL.lock().unwrap_or_else(PoisonError::into_inner) =
                 Some(Arc::clone(&new_pool));
-            crate::net::install_existing_server_pool(&new_pool);
             #[cfg(unix)]
-            crate::statmeter::reconcile_active_statmeter_servers(&old_srvs, &new_srvs);
+            crate::statmeter::reconcile_active_statmeter_servers(
+                old_pool.stats_epoch(),
+                new_pool.stats_epoch(),
+                &old_srvs,
+                &new_srvs,
+            );
+            crate::net::install_existing_server_pool(&new_pool);
             new_pool.changed();
         }
     }
@@ -548,4 +564,23 @@ unsafe fn nserv_main(argc: c_int, argv: *mut *mut c_char) -> c_int {
     }
     crate::log::uninstall_log(log);
     rc
+}
+
+#[cfg(test)]
+mod tests {
+    use super::apply_hot_reload_speed_limit;
+
+    #[test]
+    fn hot_reload_preserves_runtime_speed_override_when_download_rate_is_unchanged() {
+        let ws = crate::ffi::NzbgetRsWorkState::new();
+        ws.set_speed_limit(512 * 1024);
+
+        // Saving unrelated settings with `DownloadRate` unchanged keeps the runtime override.
+        apply_hot_reload_speed_limit(&ws, Some(0), 0);
+        assert_eq!(ws.speed_limit(), 512 * 1024);
+
+        // Changing `DownloadRate` applies the newly saved setting.
+        apply_hot_reload_speed_limit(&ws, Some(0), 2048 * 1024);
+        assert_eq!(ws.speed_limit(), 2048 * 1024);
+    }
 }

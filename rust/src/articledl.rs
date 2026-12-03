@@ -3858,7 +3858,14 @@ impl NzbgetRsArticleDownloader {
             let bytes_read = conn.fetch_total_bytes_read();
             if let Some(sm) = crate::statmeter::active_statmeter() {
                 let off = crate::ffi::active_workstate().map_or(0, |ws| ws.local_time_offset());
-                sm.add_server_stats(bytes_read, 0, 0, conn.server.id, off);
+                sm.add_server_stats_for_epoch(
+                    bytes_read,
+                    0,
+                    0,
+                    conn.server.id,
+                    conn.server.pool_epoch(),
+                    off,
+                );
             }
             crate::net::return_connection(cptr, true);
             *downloaded_size = downloaded_size.wrapping_add(bytes_read);
@@ -3875,7 +3882,14 @@ impl NzbgetRsArticleDownloader {
         let bytes_read = conn.fetch_total_bytes_read();
         if let Some(sm) = crate::statmeter::active_statmeter() {
             let off = crate::ffi::active_workstate().map_or(0, |ws| ws.local_time_offset());
-            sm.add_server_stats(bytes_read, 0, 0, conn.server.id, off);
+            sm.add_server_stats_for_epoch(
+                bytes_read,
+                0,
+                0,
+                conn.server.id,
+                conn.server.pool_epoch(),
+                off,
+            );
         }
         *downloaded_size = downloaded_size.wrapping_add(bytes_read);
     }
@@ -4762,7 +4776,13 @@ impl NzbgetRsArticleDownloader {
             if status != AD_FATAL_ERROR {
                 if let Some(srv) = shared.server(d.server) {
                     let ok = status == AD_FINISHED;
-                    self.count_server_article(w, srv.id, i32::from(ok), i32::from(!ok));
+                    self.count_server_article(
+                        w,
+                        srv.id,
+                        srv.pool_epoch(),
+                        i32::from(ok),
+                        i32::from(!ok),
+                    );
                 }
             }
             if status == AD_FINISHED {
@@ -4940,7 +4960,7 @@ impl NzbgetRsArticleDownloader {
                 article_dl_classify_attempt_stat(status, AD_FINISHED, AD_FAILED, AD_NOT_FOUND, AD_CRC_ERROR);
             // a copy that arrived is counted once the writer has taken or rejected it
             if rec && status != AD_FINISHED && !no_answer {
-                self.count_server_article(w, srv.id, succ, fail);
+                self.count_server_article(w, srv.id, srv.pool_epoch(), succ, fail);
             }
             w.downloaded_size = w
                 .downloaded_size
@@ -4951,7 +4971,14 @@ impl NzbgetRsArticleDownloader {
     /// One article success or failure on server `server_id`, for the file's
     /// per-server counts and the statistics.
     #[cfg(unix)]
-    fn count_server_article(&self, w: &mut DlWorker, server_id: i32, succ: i32, fail: i32) {
+    fn count_server_article(
+        &self,
+        w: &mut DlWorker,
+        server_id: i32,
+        pool_epoch: u64,
+        succ: i32,
+        fail: i32,
+    ) {
         if let Some(ent) = w.server_stats.iter_mut().find(|(sid, _, _)| *sid == server_id) {
             let (ns, nf) = crate::downloadinfo::server_stat_apply_op(ent.1, ent.2, succ, fail, 0, 0, 1, 2);
             ent.1 = ns;
@@ -4962,7 +4989,7 @@ impl NzbgetRsArticleDownloader {
         }
         if let Some(sm) = crate::statmeter::active_statmeter() {
             let off = crate::ffi::active_workstate().map_or(0, |ws| ws.local_time_offset());
-            sm.add_server_stats(0, fail as u32, succ as u32, server_id, off);
+            sm.add_server_stats_for_epoch(0, fail as u32, succ as u32, server_id, pool_epoch, off);
         }
     }
 
@@ -5398,6 +5425,7 @@ impl NzbgetRsArticleDownloader {
                 level = srv.norm_level.load(Ordering::SeqCst);
                 let retention = srv.retention;
                 let server_id = srv.id;
+                let server_pool_epoch = srv.pool_epoch();
                 let backbone = srv.group();
                 let join_group = srv.join_group;
                 let mut remained_retries = transient_retries.remained_retries(last_server);
@@ -5526,7 +5554,14 @@ impl NzbgetRsArticleDownloader {
                         if let Some(sm) = crate::statmeter::active_statmeter() {
                             let off = crate::ffi::active_workstate()
                                 .map_or(0, |ws| ws.local_time_offset());
-                            sm.add_server_stats(0, fail as u32, succ as u32, server_id, off);
+                            sm.add_server_stats_for_epoch(
+                                0,
+                                fail as u32,
+                                succ as u32,
+                                server_id,
+                                server_pool_epoch,
+                                off,
+                            );
                         }
                     }
                 }

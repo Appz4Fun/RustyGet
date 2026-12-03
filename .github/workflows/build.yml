@@ -1,9 +1,12 @@
 # Required pre-merge check for main. Builds the daemon (Rust only, with
 # cargo), then runs the Rust unit and integration tests, the daemon tests and a
-# short duplicate-recovery smoke on Linux x86_64 and arm64. macOS has no CI
-# runner; it is validated by the local macOS gate (AGENTS.md). Branch protection requires
-# the aggregate job below, whose check name is exactly `build`.
-# No credentials are used; pull-request code runs with a read-only token.
+# short duplicate-recovery smoke on Linux x86_64, Linux arm64 and macOS.
+# The Linux legs run on the home-linux and home-linux-arm64 runner scale sets;
+# the macOS leg runs in a throwaway macOS VM that is created for one job and
+# deleted afterwards. Branch protection requires the aggregate job below, whose
+# check name is exactly `build`.
+# Pull-request code runs with a read-only token. The only credentials are the
+# optional read-only deploy keys for the private git dependencies.
 name: build
 
 on:
@@ -32,11 +35,17 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - os: ubuntu-24.04
-            runs_on: [self-hosted, Linux, X64, ubuntu-24.04]
-          - os: ubuntu-24.04-arm
-            runs_on: [self-hosted, Linux, ARM64, ubuntu-24.04-arm]
+        # The macOS leg runs on a self-hosted Mac, so a pull request gets it only
+        # when xbmc4lyfe opened it from this repository and is both the actor of
+        # the triggering event (the push, open or reopen) and the one who started
+        # this run (the PR opener alone stays xbmc4lyfe when someone else pushes
+        # to the branch or re-runs the job). Other pull requests still get both
+        # Linux legs, and `build` below passes on those. push (main only),
+        # merge_group and workflow_dispatch need write access.
+        # Defense in depth only: a pull request runs its own copy of this file and
+        # can delete the condition; the org rule that workflows of outside
+        # contributors need approval is the real gate.
+        include: ${{ fromJSON((github.event_name != 'pull_request' || (github.event.pull_request.user.login == 'xbmc4lyfe' && github.event.pull_request.head.repo.full_name == github.repository && github.actor == 'xbmc4lyfe' && github.triggering_actor == 'xbmc4lyfe')) && '[{"os":"ubuntu-24.04","runs_on":"home-linux"},{"os":"ubuntu-24.04-arm","runs_on":"home-linux-arm64"},{"os":"macos-15","runs_on":["self-hosted","macOS","ARM64","macos-15"]}]' || '[{"os":"ubuntu-24.04","runs_on":"home-linux"},{"os":"ubuntu-24.04-arm","runs_on":"home-linux-arm64"}]') }}
     runs-on: ${{ matrix.runs_on }}
     timeout-minutes: 60
     steps:
@@ -52,7 +61,8 @@ jobs:
           for attempt in 1 2 3 4 5; do
             if sudo apt-get -o Acquire::Retries=3 update \
               && sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
-                build-essential pkg-config libssl-dev just python3 par2; then
+                build-essential pkg-config libssl-dev just python3 par2 \
+                mold curl ca-certificates; then
               exit 0
             fi
             echo "apt attempt $attempt failed; retrying in $((attempt * 30))s"
@@ -60,11 +70,38 @@ jobs:
           done
           exit 1
 
+      # The macOS VM image ships these preinstalled; only a runner without them
+      # pays for Homebrew.
+      - name: Install build dependencies (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          [ -x /opt/homebrew/bin/brew ] && echo /opt/homebrew/bin >> "$GITHUB_PATH"
+          export PATH="/opt/homebrew/bin:$PATH"
+          missing=""
+          for f in just par2 openssl@3; do
+            brew list --versions "$f" >/dev/null 2>&1 || missing="$missing $f"
+          done
+          if [ -n "$missing" ]; then
+            brew install $missing
+          else
+            echo "just, par2 and openssl@3 already installed"
+          fi
+
       # rust/rust-toolchain.toml pins the version; rustup installs it on first use.
+      # Runners without rustup (the scale-set runner image has none) get it here.
       - name: Install Rust toolchain
         working-directory: rust
         run: |
+          if ! command -v rustup >/dev/null 2>&1 && [ ! -x "$HOME/.cargo/bin/rustup" ]; then
+            curl --proto '=https' --tlsv1.2 -sSf --retry 5 https://sh.rustup.rs \
+              | sh -s -- -y --profile minimal --default-toolchain none --no-modify-path
+          fi
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.cargo/bin:$PATH"
           rustup show active-toolchain || rustup toolchain install
+          # Make the pinned toolchain the default too, so tools that run outside
+          # rust/ (the rust-cache step calls `rustc -vV` at the repo root) find it.
+          rustup default "$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)"
           rustc -Vv
           uname -sm
 
@@ -76,6 +113,50 @@ jobs:
           for t in avx512 avx2 neon apple-m; do
             sh scripts/ci/isa-assert.sh "$t" 2>&1 | sed "s/^/[$t] /"
           done
+
+      # par-rs, vidmatch and nntp-rs are private. Each has its own read-only
+      # deploy key; with the secrets absent (fork pull requests) this step does
+      # nothing and the build fetches over https as before.
+      - name: Configure deploy keys for private git dependencies
+        env:
+          DEPLOY_KEY_PAR_RS: ${{ secrets.DEPLOY_KEY_PAR_RS }}
+          DEPLOY_KEY_VIDMATCH: ${{ secrets.DEPLOY_KEY_VIDMATCH }}
+          DEPLOY_KEY_NNTP_RS: ${{ secrets.DEPLOY_KEY_NNTP_RS }}
+        run: |
+          set -eu
+          if [ -z "$DEPLOY_KEY_PAR_RS$DEPLOY_KEY_VIDMATCH$DEPLOY_KEY_NNTP_RS" ]; then
+            echo "No deploy key secrets; skipping"
+            exit 0
+          fi
+          dir="$RUNNER_TEMP/ci-ssh"
+          mkdir -p "$dir"
+          chmod 700 "$dir"
+          # GitHub's published ED25519 host key.
+          echo "github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl" \
+            > "$dir/known_hosts"
+          : > "$dir/config"
+          for repo in par-rs vidmatch nntp-rs; do
+            var="DEPLOY_KEY_$(echo "$repo" | tr 'a-z-' 'A-Z_')"
+            key="$(printenv "$var" || true)"
+            [ -n "$key" ] || continue
+            ( umask 077; printf '%s\n' "$key" > "$dir/$repo" )
+            chmod 600 "$dir/$repo"
+            cat >> "$dir/config" <<EOF
+          Host github-$repo
+            HostName github.com
+            User git
+            HostKeyAlias github.com
+            IdentityFile $dir/$repo
+            IdentitiesOnly yes
+            UserKnownHostsFile $dir/known_hosts
+            StrictHostKeyChecking yes
+          EOF
+            git config --global "url.ssh://git@github-$repo/Appz4Fun/$repo.insteadOf" \
+              "https://github.com/Appz4Fun/$repo"
+          done
+          chmod 600 "$dir/config" "$dir/known_hosts"
+          echo "GIT_SSH_COMMAND=ssh -F $dir/config" >> "$GITHUB_ENV"
+          echo "CARGO_NET_GIT_FETCH_WITH_CLI=true" >> "$GITHUB_ENV"
 
       - name: Cache Rust builds
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -130,13 +211,21 @@ jobs:
           if-no-files-found: warn
           retention-days: 30
 
+      - name: Remove deploy keys
+        if: always()
+        run: |
+          rm -rf "$RUNNER_TEMP/ci-ssh"
+          for repo in par-rs vidmatch nntp-rs; do
+            git config --global --unset-all "url.ssh://git@github-$repo/Appz4Fun/$repo.insteadOf" || true
+          done
+
   # The single required status check. It passes only when every leg passed,
   # so a skipped or cancelled leg cannot satisfy branch protection.
   build:
     name: build
     needs: [test]
     if: always()
-    runs-on: [self-hosted, Linux, X64, ubuntu-latest]
+    runs-on: home-linux
     timeout-minutes: 5
     steps:
       - name: All legs passed

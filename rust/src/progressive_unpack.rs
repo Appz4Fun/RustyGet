@@ -849,6 +849,10 @@ pub struct Request<'a> {
     pub on_boundary: Option<&'a dyn Fn()>,
     /// Output byte progress reported while extraction advances.
     pub on_progress: Option<&'a dyn Fn(Progress)>,
+    /// Optional parent directory (typically on a faster local filesystem such as `QueueDir/partial`)
+    /// where persistent partial metadata (`state/`, `anchors/`, `pending-repair`) is placed while
+    /// staged outputs stay under `dest/.rustyget-partial/<hash>/out` for zero-copy rename.
+    pub meta_parent: Option<&'a Path>,
 }
 
 /// Extracts the RAR set starting at `req.first_volume` into `req.dest`.
@@ -2116,6 +2120,7 @@ fn patch_by_reextracting(
             on_wait: None,
             on_boundary: None,
             on_progress: None,
+            meta_parent: None,
         };
         let mut outputs: Outputs = Vec::new();
         match extract_recording(

@@ -2337,6 +2337,10 @@ impl NzbgetRsUnpackController {
             })
             .clone();
         let st_cell = std::cell::RefCell::new(&mut *st);
+        crate::unpack::cleanup_split_persistent_meta(
+            &unpack_dir,
+            queue_partial_meta_parent(&q.host.opts().queue_dir).as_deref(),
+        );
         let all_ok = crate::unpack::extract_discovered_archives(
             &dest_dir,
             crate::fsops::path(&unpack_dir),
@@ -2467,6 +2471,10 @@ impl NzbgetRsUnpackController {
         let has_split = st.has_splitted_files;
         let umask = st.umask;
 
+        crate::unpack::cleanup_split_persistent_meta(
+            &unpack_dir,
+            queue_partial_meta_parent(&q.host.opts().queue_dir).as_deref(),
+        );
         let (ok, cleaned) = crate::unpack::unpack_controller_cleanup(
             &dest_dir,
             &final_dir,
@@ -3294,7 +3302,63 @@ fn is_known_non_rar_file(filename: &[u8]) -> bool {
         .any(|known| ext.eq_ignore_ascii_case(known))
 }
 
-/// True when `nzb_ptr` has at least one completed RAR volume and no remaining queued file that
+/// Returns `<QueueDir>/partial` when `QueueDir` is configured, for cleaning up any matching
+/// split persistent metadata directories.
+fn queue_partial_meta_parent(queue_dir: &[u8]) -> Option<std::path::PathBuf> {
+    let q = cstr::until_nul(queue_dir);
+    if q.is_empty() {
+        return None;
+    }
+    Some(crate::fsops::path(q).join("partial"))
+}
+
+/// Pure device-comparison predicate for [`persistent_meta_parent_for_dest`].
+#[cfg(unix)]
+fn select_split_meta_parent(
+    qpath: &std::path::Path,
+    queue_dev: u64,
+    dest_dev: u64,
+) -> Option<std::path::PathBuf> {
+    (queue_dev != dest_dev).then(|| qpath.join("partial"))
+}
+
+/// Returns `<QueueDir>/partial` when `QueueDir` is configured, exists as a writable directory,
+/// and resides on a different filesystem (`st_dev`) than `dest`. Keeping persistent partial
+/// `state/` + `anchors/` on a faster local device (such as NVMe `QueueDir`) avoids slow fsync
+/// latency on bulk array storage while staged outputs stay on `dest`'s filesystem for rename.
+fn persistent_meta_parent_for_dest(
+    queue_dir: &[u8],
+    dest: &std::path::Path,
+) -> Option<std::path::PathBuf> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::MetadataExt;
+        let q = cstr::until_nul(queue_dir);
+        if q.is_empty() {
+            return None;
+        }
+        let qpath = crate::fsops::path(q);
+        let qmeta = std::fs::metadata(qpath).ok()?;
+        if !qmeta.is_dir() {
+            return None;
+        }
+        let c_qpath = std::ffi::CString::new(qpath.as_os_str().as_bytes()).ok()?;
+        // SAFETY: `c_qpath` is a valid NUL-terminated path.
+        if unsafe { libc::access(c_qpath.as_ptr(), libc::W_OK | libc::X_OK) } != 0 {
+            return None;
+        }
+        let dmeta = std::fs::metadata(dest).ok()?;
+        select_split_meta_parent(qpath, qmeta.dev(), dmeta.dev())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (queue_dir, dest);
+        None
+    }
+}
+
+/// Returns `true` when `nzb_ptr` has at least one completed RAR volume and no remaining queued file that
 /// could be a RAR volume (excluding `finished_file_id` which just completed cleanly).
 fn all_rar_volumes_finished_in_nzb(
     host: &QueueSubsysHost,
@@ -6217,11 +6281,13 @@ impl NzbgetRsDirectUnpack {
         let fin_created = local.final_dir_created;
         let final_dir = local.final_dir.clone();
 
-        crate::unpack::direct_unpack_cleanup(
+        let meta_parent = queue_partial_meta_parent(&host.opts().queue_dir);
+        crate::unpack::direct_unpack_cleanup_with_meta(
             use_temp,
             &unpack_dir,
             fin_created,
             &final_dir,
+            meta_parent.as_deref(),
             &mut |kind, msg| {
                 let mk = if kind == 1 { MK_ERROR } else { MK_INFO };
                 self.add_message(host, mk, msg, local);
@@ -6472,6 +6538,10 @@ impl NzbgetRsDirectUnpack {
             }
         };
         let reads = crate::livewrite::read_counts();
+        let meta_parent = persistent_meta_parent_for_dest(
+            &host.opts().queue_dir,
+            crate::fsops::path(&unpack_dir),
+        );
         let res = crate::unpack::extract_archive_with_feed(
             crate::fsops::path(&full_archive_path),
             crate::fsops::path(&unpack_dir),
@@ -6520,6 +6590,7 @@ impl NzbgetRsDirectUnpack {
                 on_boundary: Some(&|| self.yield_if_wanted(host)),
                 on_progress: Some(&on_progress),
                 guard: Some(&guard),
+                meta_parent: meta_parent.as_deref(),
             },
         );
         if let Some(f) = &failure {
@@ -7861,6 +7932,62 @@ mod live_hold_tests {
         assert!(!super::is_known_non_rar_file(b"Release.r00"));
         assert!(!super::is_known_non_rar_file(b"a7f9c12b4e8d"));
         assert!(!super::is_known_non_rar_file(b"Release.001"));
+    }
+
+    #[test]
+    fn persistent_meta_parent_requires_existing_writable_different_device() {
+        let base = std::env::temp_dir().join(format!(
+            "rg-meta-parent-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let qdir = base.join("queue");
+        let dest = base.join("dest");
+        std::fs::create_dir_all(&qdir).unwrap();
+        std::fs::create_dir_all(&dest).unwrap();
+
+        // Empty or missing or non-directory QueueDir never enables split metadata.
+        assert_eq!(super::queue_partial_meta_parent(b""), None);
+        assert_eq!(super::queue_partial_meta_parent(b"\0"), None);
+        assert_eq!(
+            super::queue_partial_meta_parent(b"/mnt/nvme/queue\0"),
+            Some(std::path::PathBuf::from("/mnt/nvme/queue/partial"))
+        );
+        assert_eq!(super::persistent_meta_parent_for_dest(b"", &dest), None);
+        let missing = base.join("does-not-exist");
+        assert_eq!(
+            super::persistent_meta_parent_for_dest(
+                missing.as_os_str().as_encoded_bytes(),
+                &dest
+            ),
+            None
+        );
+        let file = base.join("not-a-dir");
+        std::fs::write(&file, b"x").unwrap();
+        assert_eq!(
+            super::persistent_meta_parent_for_dest(file.as_os_str().as_encoded_bytes(), &dest),
+            None
+        );
+
+        // Same filesystem (same st_dev) keeps metadata inside dest/.rustyget-partial.
+        assert_eq!(
+            super::persistent_meta_parent_for_dest(qdir.as_os_str().as_encoded_bytes(), &dest),
+            None
+        );
+
+        #[cfg(unix)]
+        {
+            assert_eq!(super::select_split_meta_parent(&qdir, 10, 10), None);
+            assert_eq!(
+                super::select_split_meta_parent(&qdir, 10, 20),
+                Some(qdir.join("partial"))
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

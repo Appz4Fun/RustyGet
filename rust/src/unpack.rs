@@ -1015,6 +1015,7 @@ where
         on_wait,
         on_boundary,
         on_progress,
+        meta_parent,
         ..
     } = rar;
     let feed = feed.unwrap_or_else(|| Box::new(pu::CompleteSet));
@@ -1040,6 +1041,7 @@ where
         on_wait,
         on_boundary,
         on_progress,
+        meta_parent,
     };
     let result = pu::extract(&req, feed, &mut cb, is_cancelled);
     match result {
@@ -1560,6 +1562,9 @@ pub struct RarFeed<'a> {
     /// (`unpacklimits::finish_names`). `None` (an archive that is not a job's download) limits
     /// nothing.
     pub guard: Option<&'a crate::unpacklimits::SharedGuard>,
+    /// Optional parent directory for persistent partial metadata (`state/`, `anchors/`,
+    /// `pending-repair`) when placed on a faster local filesystem than `output_dir`.
+    pub meta_parent: Option<&'a std::path::Path>,
 }
 
 /// [`extract_archive_with_zipfast_cancellable`] with a volume feed for the top-level RAR set.
@@ -2433,6 +2438,42 @@ pub fn direct_unpack_find_archive_files(dest_dir: &[u8]) -> Vec<Vec<u8>> {
     archives
 }
 
+/// Removes split persistent metadata (`<meta_parent>/<hash>`) for every set subdirectory
+/// present under `<unpack_dir>/.rustyget-partial`, plus `<meta_parent>` itself once empty.
+pub fn cleanup_split_persistent_meta(unpack_dir: &[u8], meta_parent: Option<&std::path::Path>) {
+    let Some(meta_parent) = meta_parent else {
+        return;
+    };
+    if unpack_dir.is_empty() {
+        return;
+    }
+    let stage_parent = crate::fsops::path(unpack_dir)
+        .join(crate::progressive_unpack::PERSISTENT_STATE_DIR);
+    let Ok(entries) = std::fs::read_dir(&stage_parent) else {
+        return;
+    };
+    let mut removed_any = false;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let mut comps = std::path::Path::new(&name).components();
+        let valid_single = matches!(
+            (comps.next(), comps.next()),
+            (Some(std::path::Component::Normal(_)), None)
+        );
+        if !valid_single {
+            continue;
+        }
+        let meta_root = meta_parent.join(&name);
+        if meta_root != entry.path() && meta_root.exists() {
+            let _ = std::fs::remove_dir_all(&meta_root);
+            removed_any = true;
+        }
+    }
+    if removed_any {
+        let _ = std::fs::remove_dir(meta_parent);
+    }
+}
+
 /// `DirectUnpack::Cleanup`:
 /// Removes `unpack_dir` (if `use_temp_unpack_dir` is enabled and `unpack_dir` exists) and
 /// `final_dir` (if `final_dir_created` is true).
@@ -2443,9 +2484,32 @@ pub fn direct_unpack_cleanup(
     final_dir: &[u8],
     log_cb: &mut dyn FnMut(i32, &[u8]),
 ) {
+    direct_unpack_cleanup_with_meta(
+        use_temp_unpack_dir,
+        unpack_dir,
+        final_dir_created,
+        final_dir,
+        None,
+        log_cb,
+    );
+}
+
+/// [`direct_unpack_cleanup`] that also removes any matching split persistent metadata under
+/// `meta_parent` (e.g. `<QueueDir>/partial/<hash>`) before deleting
+/// `<unpack_dir>/.rustyget-partial`.
+pub fn direct_unpack_cleanup_with_meta(
+    use_temp_unpack_dir: bool,
+    unpack_dir: &[u8],
+    final_dir_created: bool,
+    final_dir: &[u8],
+    meta_parent: Option<&std::path::Path>,
+    log_cb: &mut dyn FnMut(i32, &[u8]),
+) {
     let sep = crate::paths::PATH_SEPARATOR;
     // Persistent direct-unpack state is kept across a shutdown; a cancelled or failed direct
-    // unpack has no use for it.
+    // unpack has no use for it. Inspect `<unpack_dir>/.rustyget-partial/<hash>` first so
+    // matching split metadata under `meta_parent` is cleaned before the stage dir is removed.
+    cleanup_split_persistent_meta(unpack_dir, meta_parent);
     if !unpack_dir.is_empty() {
         let mut state = unpack_dir.to_vec();
         state.push(sep);
@@ -4407,5 +4471,79 @@ mod persistent_state_cleanup_tests {
             .exists());
         assert!(dir.join("kept.txt").exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn direct_unpack_cleanup_with_meta_removes_both_roots_and_preserves_siblings() {
+        let base = std::env::temp_dir().join(format!(
+            "rg-du-cleanup-split-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let unpack_dir = base.join("job_a/_unpack");
+        let unpack_dir_b = base.join("job_b/_unpack");
+        let meta_parent = base.join("queue/partial");
+
+        let hash_a = "deadbeef01234567";
+        let hash_b = "cafebabe89abcdef";
+
+        let stage_a = unpack_dir
+            .join(crate::progressive_unpack::PERSISTENT_STATE_DIR)
+            .join(hash_a)
+            .join("out");
+        let meta_a = meta_parent.join(hash_a).join("state");
+        let stage_b = unpack_dir_b
+            .join(crate::progressive_unpack::PERSISTENT_STATE_DIR)
+            .join(hash_b)
+            .join("out");
+        let meta_b = meta_parent.join(hash_b).join("state");
+
+        std::fs::create_dir_all(&stage_a).unwrap();
+        std::fs::create_dir_all(&meta_a).unwrap();
+        std::fs::create_dir_all(&stage_b).unwrap();
+        std::fs::create_dir_all(&meta_b).unwrap();
+        std::fs::write(stage_a.join("movie.mkv"), b"stage-a").unwrap();
+        std::fs::write(meta_a.join("bundle"), b"meta-a").unwrap();
+        std::fs::write(stage_b.join("other.mkv"), b"stage-b").unwrap();
+        std::fs::write(meta_b.join("bundle"), b"meta-b").unwrap();
+        std::fs::write(unpack_dir.join("kept.txt"), b"y").unwrap();
+
+        // Cleaning job A removes both job A's stage and split metadata while keeping job B intact.
+        let bytes_a = unpack_dir.as_os_str().as_encoded_bytes().to_vec();
+        super::direct_unpack_cleanup_with_meta(
+            false,
+            &bytes_a,
+            false,
+            b"",
+            Some(&meta_parent),
+            &mut |_, _| {},
+        );
+        assert!(!unpack_dir
+            .join(crate::progressive_unpack::PERSISTENT_STATE_DIR)
+            .exists());
+        assert!(!meta_parent.join(hash_a).exists());
+        assert!(unpack_dir.join("kept.txt").exists());
+        assert!(meta_b.join("bundle").exists());
+
+        // Cleaning job B removes job B's stage, job B's split metadata, and the now-empty parent.
+        let bytes_b = unpack_dir_b.as_os_str().as_encoded_bytes().to_vec();
+        super::direct_unpack_cleanup_with_meta(
+            true,
+            &bytes_b,
+            false,
+            b"",
+            Some(&meta_parent),
+            &mut |_, _| {},
+        );
+        assert!(!unpack_dir_b.exists());
+        assert!(!meta_parent.join(hash_b).exists());
+        assert!(!meta_parent.exists());
+        // QueueDir itself must never be removed.
+        assert!(base.join("queue").exists());
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

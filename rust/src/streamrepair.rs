@@ -26123,6 +26123,7 @@ mod dead_volume_fill_tests {
             on_wait: None,
             on_boundary: None,
             on_progress: None,
+            meta_parent: None,
         };
         let mut log = Vec::new();
         let r = crate::progressive_unpack::extract(
@@ -26318,6 +26319,7 @@ mod dead_volume_fill_tests {
             on_wait: None,
             on_boundary: None,
             on_progress: None,
+            meta_parent: None,
         };
         let mut log = Vec::new();
         let r = crate::progressive_unpack::extract(
@@ -26442,6 +26444,7 @@ mod dead_volume_fill_tests {
             on_wait: None,
             on_boundary: None,
             on_progress: None,
+            meta_parent: None,
         };
         let mut log = Vec::new();
         let r = crate::progressive_unpack::extract(
@@ -26546,6 +26549,7 @@ mod dead_volume_fill_tests {
             on_wait: None,
             on_boundary: None,
             on_progress: None,
+            meta_parent: None,
         };
         let mut log = Vec::new();
         let r = crate::progressive_unpack::extract(

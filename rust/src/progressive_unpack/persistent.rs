@@ -158,11 +158,7 @@ where
         Ok(plan) => plan,
         Err(why) => {
             // State a crashed earlier run left for this set is no use without its outputs.
-            remove_state_root(
-                &req.dest
-                    .join(STATE_DIR)
-                    .join(hex(&binding_for(req).archive[..8])),
-            );
+            remove_roots_for_request(req);
             return Outcome::Fallback(feed, why);
         }
     };
@@ -205,7 +201,7 @@ where
             Outcome::Done(Ok(summary))
         }
         Err(Step::GaveUp) => {
-            remove_state_root(&plan.root);
+            plan.remove_roots();
             Outcome::Done(Err(Error::Failed(Failure::Damaged(
                 "the damaged volumes were not repaired".into(),
             ))))
@@ -215,12 +211,12 @@ where
             // keeps it: a daemon shutdown resumes from it on the next start, and deleting the
             // job removes it with the direct-unpack cleanup (unpack::direct_unpack_cleanup).
             if !matches!(f, Failure::Canceled) {
-                remove_state_root(&plan.root);
+                plan.remove_roots();
             }
             Outcome::Done(Err(Error::Failed(f)))
         }
         Err(Step::Fallback(why)) => {
-            remove_state_root(&plan.root);
+            plan.remove_roots();
             match Arc::try_unwrap(feed) {
                 Ok(m) => {
                     let inner = m.into_inner().unwrap_or_else(|e| e.into_inner());
@@ -266,10 +262,16 @@ enum Step {
 struct Plan {
     dir: PathBuf,
     names: Vec<OsString>,
-    root: PathBuf,
+    /// Per-set staging root under `req.dest/.rustyget-partial/<hash>` (holds `out/` on `dest`'s
+    /// filesystem so publishing is a zero-copy rename).
+    stage_root: PathBuf,
+    /// Per-set metadata root holding `state/`, `anchors/`, and `pending-repair`. Points to
+    /// `<meta_parent>/<hash>` when `req.meta_parent` is set and no legacy in-dest state exists;
+    /// otherwise equals `stage_root`.
+    meta_root: PathBuf,
     binding: ArchiveBinding,
-    /// Where the session writes its outputs, inside `root`: nothing reaches the destination
-    /// until every member verified, and anything left on failure goes with `root`.
+    /// Where the session writes its outputs, inside `stage_root`: nothing reaches the destination
+    /// until every member verified, and anything left on failure goes with `stage_root`.
     stage: PathBuf,
 }
 
@@ -306,15 +308,23 @@ impl Plan {
             return Err("not enough file descriptors".into());
         }
         let binding = binding_for(req);
-        let root = req.dest.join(STATE_DIR).join(hex(&binding.archive[..8]));
-        let stage = root.join("out");
+        let (stage_root, meta_root) = set_roots(req, &binding);
+        let stage = stage_root.join("out");
         Ok(Self {
             dir,
             names,
-            root,
+            stage_root,
+            meta_root,
             binding,
             stage,
         })
+    }
+
+    fn remove_roots(&self) {
+        if self.meta_root != self.stage_root {
+            remove_state_root(&self.meta_root);
+        }
+        remove_state_root(&self.stage_root);
     }
 
     fn inventory(&self) -> ProtectionDeclaration {
@@ -337,16 +347,40 @@ impl Plan {
     }
 }
 
+/// Computes `(stage_root, meta_root)` for `req`. Preserves legacy in-dest `state/`/`anchors/`
+/// when resuming a mid-job upgrade even if `req.meta_parent` is now configured.
+fn set_roots(req: &Request<'_>, binding: &ArchiveBinding) -> (PathBuf, PathBuf) {
+    let set_id = hex(&binding.archive[..8]);
+    let stage_root = req.dest.join(STATE_DIR).join(&set_id);
+    let has_legacy_meta = stage_root.join("state").exists()
+        || stage_root.join("anchors").exists()
+        || stage_root.join(PENDING_REPAIR).exists();
+    let meta_root = match req.meta_parent {
+        Some(parent) if !has_legacy_meta => parent.join(&set_id),
+        _ => stage_root.clone(),
+    };
+    (stage_root, meta_root)
+}
+
+/// Removes both the in-dest staging root and any split metadata root for `req`.
+fn remove_roots_for_request(req: &Request<'_>) {
+    let set_id = hex(&binding_for(req).archive[..8]);
+    let stage_root = req.dest.join(STATE_DIR).join(&set_id);
+    if stage_root.exists() {
+        remove_state_root(&stage_root);
+    }
+    if let Some(meta_parent) = req.meta_parent {
+        let meta_root = meta_parent.join(&set_id);
+        if meta_root != stage_root && meta_root.exists() {
+            remove_state_root(&meta_root);
+        }
+    }
+}
+
 /// Removes state a crashed or killed earlier persistent run left for this set, when the
 /// persistent path is not taken now.
 pub(super) fn forget_state(req: &Request<'_>) {
-    let root = req
-        .dest
-        .join(STATE_DIR)
-        .join(hex(&binding_for(req).archive[..8]));
-    if root.exists() {
-        remove_state_root(&root);
-    }
+    remove_roots_for_request(req);
 }
 
 /// Zipfast's hard cap on `PartialResource::CrcLeaves` (64 KiB leaves across a member + per-part).
@@ -528,30 +562,46 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 /// Creates `dir` and every missing ancestor, syncing each new link's parent so the trusted
-/// anchor store's directory is durable before it is opened.
+/// anchor store's directory is durable before it is opened. Retries on `NotFound` in case a
+/// concurrent job's cleanup removed an empty shared parent directory between scan and `create_dir`.
 fn provision_dir(dir: &Path) -> std::io::Result<()> {
-    let mut missing = Vec::new();
-    let mut p = dir;
-    while !p.exists() {
-        missing.push(p.to_path_buf());
-        match p.parent() {
-            Some(parent) => p = parent,
-            None => break,
-        }
-    }
-    for d in missing.iter().rev() {
-        std::fs::create_dir(d).or_else(|e| {
-            if e.kind() == std::io::ErrorKind::AlreadyExists {
-                Ok(())
-            } else {
-                Err(e)
+    for attempt in 0..4 {
+        let mut missing = Vec::new();
+        let mut p = dir;
+        while !p.exists() {
+            missing.push(p.to_path_buf());
+            match p.parent() {
+                Some(parent) => p = parent,
+                None => break,
             }
-        })?;
-        if let Some(parent) = d.parent() {
-            std::fs::File::open(parent)?.sync_all()?;
+        }
+        let mut retry = false;
+        for d in missing.iter().rev() {
+            match std::fs::create_dir(d) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound && attempt < 3 => {
+                    retry = true;
+                    break;
+                }
+                Err(e) => return Err(e),
+            }
+            if let Some(parent) = d.parent() {
+                match std::fs::File::open(parent).and_then(|f| f.sync_all()) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound && attempt < 3 => {
+                        retry = true;
+                        break;
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        if !retry {
+            return Ok(());
         }
     }
-    Ok(())
+    unreachable!()
 }
 
 /// Holes handed to the session, by volume path, until a repair succeeds.
@@ -1214,7 +1264,7 @@ fn note_damaged(
     merged.extend_from_slice(add);
     merged.sort_unstable();
     merged.dedup();
-    record_damaged(damaged, saved, &plan.root.join(PENDING_REPAIR), path, &merged, true);
+    record_damaged(damaged, saved, &plan.meta_root.join(PENDING_REPAIR), path, &merged, true);
 }
 
 /// A `DeclaredBad` hole (a stored part that failed its own check): holds each of its volumes,
@@ -1423,8 +1473,8 @@ impl<'a> Run<'a> {
     {
         // An earlier run's state for this set (a restart) is kept: zipfast adopts the members it
         // anchored and resumes the one that was mid-extraction from its committed output.
-        let state_dir = self.plan.root.join("state");
-        let anchor_dir = self.plan.root.join("anchors");
+        let state_dir = self.plan.meta_root.join("state");
+        let anchor_dir = self.plan.meta_root.join("anchors");
         provision_dir(&state_dir)
             .and_then(|_| provision_dir(&anchor_dir))
             .and_then(|_| provision_dir(&self.plan.stage))
@@ -1450,7 +1500,7 @@ impl<'a> Run<'a> {
             pending: pending.clone(),
             declaration: self.plan.inventory(),
             damaged: self.damaged.clone(),
-            pending_repair: self.plan.root.join(PENDING_REPAIR),
+            pending_repair: self.plan.meta_root.join(PENDING_REPAIR),
             saved: self.saved.clone(),
         };
         let first_name = self.plan.names[0].clone();
@@ -1850,7 +1900,7 @@ impl<'a> Run<'a> {
     where
         F: FnMut(i32, &str),
     {
-        let saved = load_pending_repair(&self.plan.root.join(PENDING_REPAIR), &self.plan.dir);
+        let saved = load_pending_repair(&self.plan.meta_root.join(PENDING_REPAIR), &self.plan.dir);
         if saved.is_empty() {
             return;
         }
@@ -1892,7 +1942,7 @@ impl<'a> Run<'a> {
             );
             let mut damaged = self.damaged.lock().unwrap_or_else(|e| e.into_inner());
             damaged.clear();
-            save_pending_repair(&self.plan.root.join(PENDING_REPAIR), &damaged);
+            save_pending_repair(&self.plan.meta_root.join(PENDING_REPAIR), &damaged);
             return Ok(());
         }
         let mut damaged: Vec<String> = self
@@ -1932,7 +1982,7 @@ impl<'a> Run<'a> {
             // The holes are really gone now: a later fallback reads the repaired bytes.
             let mut damaged = self.damaged.lock().unwrap_or_else(|e| e.into_inner());
             damaged.clear();
-            save_pending_repair(&self.plan.root.join(PENDING_REPAIR), &damaged);
+            save_pending_repair(&self.plan.meta_root.join(PENDING_REPAIR), &damaged);
         }
         if let Some(cb) = self.req.on_wait {
             cb(false);
@@ -2235,7 +2285,7 @@ impl<'a> Run<'a> {
         {
             let mut damaged = self.damaged.lock().unwrap_or_else(|e| e.into_inner());
             damaged.clear();
-            save_pending_repair(&self.plan.root.join(PENDING_REPAIR), &damaged);
+            save_pending_repair(&self.plan.meta_root.join(PENDING_REPAIR), &damaged);
         }
         for (i, v, _) in &declared {
             let path = self.plan.dir.join(&self.plan.names[*v as usize]);
@@ -2382,7 +2432,7 @@ impl<'a> Run<'a> {
             {
                 let mut damaged = self.damaged.lock().unwrap_or_else(|e| e.into_inner());
                 damaged.clear();
-                save_pending_repair(&self.plan.root.join(PENDING_REPAIR), &damaged);
+                save_pending_repair(&self.plan.meta_root.join(PENDING_REPAIR), &damaged);
             }
             self.spliced = true;
             return Ok(SpliceInPlace::Spliced {
@@ -2520,7 +2570,7 @@ impl<'a> Run<'a> {
         // publishes just its intact files and leaves no empty folders behind.
         let dirs = std::mem::take(&mut self.dirs);
         if keep.is_some() {
-            remove_state_root(&self.plan.root);
+            self.plan.remove_roots();
             return Ok(());
         }
         let mut placed = Vec::new();
@@ -2535,7 +2585,7 @@ impl<'a> Run<'a> {
             }
         }
         super::set_directory_times(placed);
-        remove_state_root(&self.plan.root);
+        self.plan.remove_roots();
         Ok(())
     }
 }
@@ -2560,6 +2610,11 @@ fn set_copy_path_mode(path: &Path, stored: Option<u32>) {
     }
     #[cfg(not(unix))]
     let _ = (path, stored);
+}
+
+#[cfg(test)]
+pub(super) fn set_id_for_test(req: &Request<'_>) -> String {
+    hex(&binding_for(req).archive[..8])
 }
 
 #[cfg(test)]

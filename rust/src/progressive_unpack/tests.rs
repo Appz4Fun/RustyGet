@@ -6856,7 +6856,13 @@ impl VolumeFeed for WrittenFeed {
         self.handed.lock().unwrap().push(live.clone());
         Some(live)
     }
-    fn wait_repaired(&mut self, _is_cancelled: &mut dyn FnMut() -> bool) -> bool {
+    fn wait_repaired(&mut self, is_cancelled: &mut dyn FnMut() -> bool) -> bool {
+        while !self.done.load(Ordering::Acquire) {
+            if is_cancelled() {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
         for (p, bytes) in &self.repair {
             std::fs::write(p, bytes).unwrap();
         }

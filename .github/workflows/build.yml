@@ -99,6 +99,9 @@ jobs:
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
           export PATH="$HOME/.cargo/bin:$PATH"
           rustup show active-toolchain || rustup toolchain install
+          # Make the pinned toolchain the default too, so tools that run outside
+          # rust/ (the rust-cache step calls `rustc -vV` at the repo root) find it.
+          rustup default "$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)"
           rustc -Vv
           uname -sm
 

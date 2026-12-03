@@ -1457,9 +1457,11 @@ def scenario_backendauto(daemon, t):
     """Backend identification (nntp-rs): Server1 (priority 1) and Server2
     (priority 2) are the same host and port with no Backbone configured;
     Server3 (priority 2) is reached as "localhost" (another endpoint). The
-    daemon identifies Server1 and Server2 as one article store at start and
-    puts them on one backbone, so the 430s from Server1 for the two missing
-    articles are not asked again on Server2: only Server3 is asked."""
+    daemon identifies Server1 and Server2 as one article store at start,
+    puts them on one backbone, persists Server1.Backbone and Server2.Backbone
+    into rustyget.conf (leaving Server3 blank), and exposes the persisted
+    state via the backbones RPC."""
+    import json
     size, seg = 1_000_000, 100_000
     data = _payload(size, 9701)
     pp = _place_copy(t, 'baA', data, 'file.bin')
@@ -1467,6 +1469,33 @@ def scenario_backendauto(daemon, t):
     deadline = time.time() + 60
     while time.time() < deadline and _grep_log(t, 'backbone Store of Server1 (backend identification)') < 2:
         time.sleep(0.2)
+    # Wait briefly for disk persistence right after backend identification logs.
+    conf_text = ''
+    rpc_servers = {}
+    pdeadline = time.time() + 10
+    while time.time() < pdeadline:
+        conf_text = t.read_file(daemon.conf_rel).decode('utf-8', 'replace')
+        rpc_bb = json.loads(api.backbones(''))
+        rpc_servers = {s['Id']: s for s in rpc_bb.get('Servers', [])}
+        if (
+            not rpc_bb.get('Identifying')
+            and 'Server1.Backbone=Store of Server1' in conf_text
+            and 'Server2.Backbone=Store of Server1' in conf_text
+            and 1 in rpc_servers
+            and 2 in rpc_servers
+        ):
+            break
+        time.sleep(0.1)
+    persisted_ok = (
+        'Server1.Backbone=Store of Server1' in conf_text
+        and 'Server2.Backbone=Store of Server1' in conf_text
+        and 'Server3.Backbone=Store of Server1' not in conf_text
+        and rpc_servers.get(1, {}).get('Backbone') == 'Store of Server1'
+        and rpc_servers.get(1, {}).get('Persisted') is True
+        and rpc_servers.get(2, {}).get('Backbone') == 'Store of Server1'
+        and rpc_servers.get(2, {}).get('Persisted') is True
+        and 3 not in rpc_servers
+    )
     grouped = _grep_log(t, 'backbone Store of Server1 (backend identification)')
     daemon.append(api, 'RelBA', build_nzb(pp, 'BA.bin', size, seg, {3, 4}), False, 'ba-key', 100)
     h = daemon.wait_history(api, 'RelBA')
@@ -1474,9 +1503,48 @@ def scenario_backendauto(daemon, t):
     on_server2 = _grep_log(t, '@ Server2 (')
     on_server3 = _grep_log(t, '@ Server3 (')
     shared = _grep_log(t, 'Backend of Server1: store 0 shared with Server2')
-    ok = grouped == 2 and shared >= 1 and skipped >= 2 and on_server2 == 0 and on_server3 >= 2
-    return ('backendauto', ok, 'status=%s grouped=%d shared=%d skipped_logs=%d server2_logs=%d server3_logs=%d'
-            % (h['Status'], grouped, shared, skipped, on_server2, on_server3))
+    ok = persisted_ok and grouped == 2 and shared >= 1 and skipped >= 2 and on_server2 == 0 and on_server3 >= 2
+    return ('backendauto', ok, 'status=%s persisted=%s grouped=%d shared=%d skipped_logs=%d server2_logs=%d server3_logs=%d'
+            % (h['Status'], persisted_ok, grouped, shared, skipped, on_server2, on_server3))
+
+
+def scenario_backendpersistreadonly(daemon, t):
+    """Read-only configuration file: discovered backbone still applies in memory
+    (Persisted=False in backbones RPC) and leaves the file untouched on disk."""
+    import json
+    size, seg = 1_000_000, 100_000
+    data = _payload(size, 9702)
+    pp = _place_copy(t, 'bprA', data, 'file.bin')
+    api = daemon.wait_ready()
+    deadline = time.time() + 60
+    while time.time() < deadline and _grep_log(t, 'backbone Store of Server1 (backend identification)') < 2:
+        time.sleep(0.2)
+    conf_text = ''
+    rpc_servers = {}
+    pdeadline = time.time() + 10
+    while time.time() < pdeadline:
+        conf_text = t.read_file(daemon.conf_rel).decode('utf-8', 'replace')
+        rpc_bb = json.loads(api.backbones(''))
+        rpc_servers = {s['Id']: s for s in rpc_bb.get('Servers', [])}
+        if not rpc_bb.get('Identifying') and 1 in rpc_servers and 2 in rpc_servers:
+            break
+        time.sleep(0.1)
+    ro_ok = (
+        'Server1.Backbone=Store of Server1' not in conf_text
+        and 'Server2.Backbone=Store of Server1' not in conf_text
+        and rpc_servers.get(1, {}).get('Backbone') == 'Store of Server1'
+        and rpc_servers.get(1, {}).get('Persisted') is False
+        and rpc_servers.get(2, {}).get('Backbone') == 'Store of Server1'
+        and rpc_servers.get(2, {}).get('Persisted') is False
+    )
+    daemon.append(api, 'RelBPR', build_nzb(pp, 'BPR.bin', size, seg, {3, 4}), False, 'bpr-key', 100)
+    h = daemon.wait_history(api, 'RelBPR')
+    skipped = _grep_log(t, 'not asking other servers on backbone Store of Server1')
+    on_server2 = _grep_log(t, '@ Server2 (')
+    on_server3 = _grep_log(t, '@ Server3 (')
+    ok = ro_ok and skipped >= 2 and on_server2 == 0 and on_server3 >= 2
+    return ('backendpersistreadonly', ok, 'status=%s ro_ok=%s skipped_logs=%d server2_logs=%d server3_logs=%d'
+            % (h['Status'], ro_ok, skipped, on_server2, on_server3))
 
 
 def scenario_nzbgapborrow(daemon, t):
@@ -22021,6 +22089,7 @@ SCENARIOS = {
     'rejectnextserver': scenario_rejectnextserver,
     'backbonemiss': scenario_backbonemiss,
     'backendauto': scenario_backendauto,
+    'backendpersistreadonly': scenario_backendpersistreadonly,
     'cutover': scenario_cutover,
     'transientretry': scenario_transientretry,
     'transientexhausted': scenario_transientexhausted,
@@ -22718,6 +22787,7 @@ SCENARIO_OPTIONS = {
                        'ParRepair=yes', 'Server1.Connections=4'],
     'backbonemiss': ['DupeCheck=no', 'ArticleRetries=0', 'DetailTarget=log', 'Server1.Backbone=TestBone'],
     'backendauto': ['DupeCheck=no', 'ArticleRetries=0', 'DetailTarget=log'],
+    'backendpersistreadonly': ['DupeCheck=no', 'ArticleRetries=0', 'DetailTarget=log'],
     'nzbgapborrow': ['DupeArticleFallback=article'],
     'sidefilenorepair': ['DupeArticleFallback=stream'],
     'partialnzb': ['DupeArticleFallback=stream'],
@@ -23410,6 +23480,10 @@ def main():
             results.append((name, None, 'SKIP: target-side archive extractor is not provisioned on Android'))
             print('[SKIP] %s  (target-side archive extractor is not provisioned on Android)' % name)
             continue
+        if args.target == 'adb' and name == 'backendpersistreadonly':
+            results.append((name, None, 'SKIP: read-only config chmod runs on local target'))
+            print('[SKIP] %s  (read-only config chmod runs on local target)' % name)
+            continue
         for key in SCENARIO_ENV_KEYS:
             os.environ.pop(key, None)
         os.environ.update(SCENARIO_ENV.get(name, {}))
@@ -23486,7 +23560,7 @@ def main():
                                 'Server%d.Port=%d' % (number, nserv_port), 'Server%d.Connections=1' % number,
                                 'Server%d.Level=1' % number, 'Server%d.Encryption=no' % number,
                                 'Server%d.Backbone=Bone%d' % (number, number)]
-            if name in ('backbonemiss', 'backendauto'):
+            if name in ('backbonemiss', 'backendauto', 'backendpersistreadonly'):
                 bone = 'TestBone' if name == 'backbonemiss' else ''
                 for number, backbone, host in ((2, bone, '127.0.0.1'), (3, '', 'localhost')):
                     options += ['Server%d.Active=yes' % number, 'Server%d.Host=%s' % (number, host),
@@ -23509,6 +23583,8 @@ def main():
                 options += (['ArticleRetries=0', 'ArticleInterval=0'] if name == 'authrejected'
                             else ['ArticleRetries=10', 'ArticleInterval=1'])
             daemon.write_config(options)
+            if name == 'backendpersistreadonly':
+                os.chmod(target.path(daemon.conf_rel), 0o444)
             nserv_proc = None
             if name in SCENARIO_FAKE_NNTP:
                 daemon.fake_nntp = FakeNntp(nserv_port)

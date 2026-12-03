@@ -29,6 +29,7 @@ var Setup = (new function($)
 	var checkTimers = {};
 	var tested = null; // the server values that tested OK
 	var testing = false;
+	var detectedBackbone = { host: '', value: '' };
 	var SKIP_KEY = 'RustyGetSetupSkipped';
 	var HIDE_NOTES_KEY = 'RustyGetConfigNotesHidden';
 	var HIDE_PASSWORD_KEY = 'RustyGetPasswordHintHidden';
@@ -648,12 +649,21 @@ var Setup = (new function($)
 				if (errtext === '' || errtext === null)
 				{
 					tested = serverKey(v);
+					detectedBackbone = { host: v.host, value: '' };
+					RPC.call('backbones', [v.host], function(info)
+					{
+						if (!info || detectedBackbone.host !== v.host) return;
+						var picked = info.Match === 'confirmed' && info.Matches && info.Matches.length ?
+							info.Matches[0] : $.trim(String(info.DetectedBackbone || ''));
+						if (picked) detectedBackbone.value = picked;
+					}, function() {}, { timeout: 3000 });
 					$('#SetupTestResult').removeClass('is-bad').addClass('is-ok')
 						.text(t('setup_test_ok', 'Connected to %1 and signed in. You can go on.').replace('%1', v.host));
 				}
 				else
 				{
 					tested = null;
+					detectedBackbone = { host: '', value: '' };
 					$('#SetupTestResult').removeClass('is-ok').addClass('is-bad')
 						.html('<strong>' + esc(explainError(errtext)) + '</strong><br><span class="setup-raw">' + esc(t('setup_test_detail', 'Server said: ')) + esc(errtext) + '</span>');
 				}
@@ -663,6 +673,7 @@ var Setup = (new function($)
 			{
 				testing = false;
 				tested = null;
+				detectedBackbone = { host: '', value: '' };
 				$('#SetupTest').prop('disabled', false).text(t('setup_test', 'Test connection'));
 				var text = result && result.error && result.error.message ? result.error.message : message;
 				$('#SetupTestResult').removeClass('is-ok').addClass('is-bad')
@@ -723,6 +734,10 @@ var Setup = (new function($)
 		changes[p + 'Username'] = v.user;
 		changes[p + 'Password'] = v.pass;
 		changes[p + 'Connections'] = v.conns;
+		if (detectedBackbone.host === v.host && detectedBackbone.value)
+		{
+			changes[p + 'Backbone'] = detectedBackbone.value;
+		}
 		var request = [], done = {};
 		(config || []).forEach(function(o)
 		{

@@ -702,6 +702,9 @@
 	text-overflow: ellipsis;
 	white-space: nowrap;
 }
+#ConfigContent.server-pane-open .config-list-row .config-list-backbone {
+	max-width: 170px;
+}
 
 /* ---------------------------------------------------------------- HTTPS and certificates */
 

@@ -812,6 +812,14 @@ var Config = (new function($)
 	this.hide = function()
 	{
 		Options.cleanup();
+		clearTimeout(changeTimer);
+		changeTimer = null;
+		clearTimeout(backboneWatchTimer);
+		backboneWatchTimer = null;
+		backboneWatchAttempts = 0;
+		liveServerBackbones = {};
+		backboneList = null;
+		backboneListWaiters = [];
 		config = null;
 		serverEditing = 0;
 		$ConfigContent.removeClass('server-editing server-pane-open server-page-open');
@@ -878,6 +886,10 @@ var Config = (new function($)
 
 	function findOptionById(formId)
 	{
+		if (!config)
+		{
+			return null;
+		}
 		for (var k=0; k < config.length; k++)
 		{
 			var sections = config[k].sections;
@@ -902,6 +914,10 @@ var Config = (new function($)
 		if (sectionId === DUPE_SECTION.id)
 		{
 			return DUPE_SECTION;
+		}
+		if (!config)
+		{
+			return null;
 		}
 		for (var k=0; k < config.length; k++)
 		{
@@ -1460,7 +1476,9 @@ var Config = (new function($)
 		{
 			return '<div class="config-settitle config-list-row ' + section.id + ' multiid' + multiid +
 				' multiset" data-section="' + section.id + '" data-multiid="' + multiid + '"><strong class="config-list-name"></strong>' +
-				'<span class="config-list-host"></span><span class="config-list-status"></span>' +
+				'<span class="config-list-host"></span>' +
+				(section.id === 'NEWS-SERVERS' ? '<span class="config-list-backbone"></span>' : '') +
+				'<span class="config-list-status"></span>' +
 				'<span class="config-list-connections"></span><span class="config-list-health"></span>' +
 				'<button type="button" class="btn config-button config-list-edit" data-multiid="' + multiid +
 				'" aria-expanded="false" onclick="Config.editList(this)"></button></div>';
@@ -4021,6 +4039,10 @@ var Config = (new function($)
 
 	function refreshChangeState()
 	{
+		if (!config)
+		{
+			return;
+		}
 		ensureSaveBar();
 		var state = changedOptions();
 		$ConfigData.find('.control-group.is-changed').removeClass('is-changed');
@@ -4301,6 +4323,10 @@ var Config = (new function($)
 		$ConfigTitleStatus.hide();
 
 		$Body.animate({ scrollTop: 0 }, { duration: animateScroll ? 'slow' : 0, easing: 'swing' });
+		if (sectionId === 'NEWS-SERVERS')
+		{
+			refreshLiveBackbones();
+		}
 	}
 
 	this.deleteSet = function(control, setname, sectionId)
@@ -4577,10 +4603,20 @@ var Config = (new function($)
 				return option ? getOptionValue(option) || '' : '';
 			}
 			var name = value('Name') || prefix + multiid;
-			var secondary = '', status = '', extra = '';
+			var secondary = '', backbone = '', backboneTitle = '', status = '', extra = '';
 			if (prefix === 'Server')
 			{
 				secondary = value('Host') + (value('Port') ? ':' + value('Port') : '');
+				backbone = $.trim(value('Backbone'));
+				if (!backbone)
+				{
+					var live = liveBackboneEntry(multiid, value('Host'), value('Port'));
+					if (live && live.backbone)
+					{
+						backbone = live.backbone;
+						backboneTitle = live.persisted ? '' : backboneText('live_unsaved', 'Detected while running');
+					}
+				}
 				status = I18n.translate(value('Active') === 'yes' ? 'label_active' : 'label_disabled');
 				extra = value('Connections') + ' ' + I18n.translate('stat_server_connections');
 			}
@@ -4603,6 +4639,10 @@ var Config = (new function($)
 			}
 			row.find('.config-list-name').text(name);
 			row.find('.config-list-host').text(secondary).toggle(!!secondary);
+			if (prefix === 'Server')
+			{
+				row.find('.config-list-backbone').text(backbone).attr('title', backboneTitle || backbone).toggle(!!backbone);
+			}
 			row.find('.config-list-status').text(status).toggle(!!status);
 			row.find('.config-list-connections').text(extra).toggle(!!extra);
 			var details = $('.config-list-detail.' + sectionId + '.multiid' + multiid, $ConfigData);
@@ -4929,58 +4969,96 @@ var Config = (new function($)
 		setServerSaving(true);
 		$('.config-server-save, .config-cipher__optimize', $ConfigData).prop('disabled', true);
 		setServerStatus(serverText('saving', 'Saving…'), 'busy');
-		var request = serverOnlySaveRequest();
-		var moved = forgetMovedCiphers(request);
-		var structure = serverStructure();
 		var editor = config;
-		RPC.call('saveconfig', [Config.withCipherBaseline(request)], function(ok)
+		var finishSave = function()
 		{
 			if (config !== editor)
 			{
-				// Settings was closed or read again while saving: the file is written,
-				// so put it to use, but leave the editor that is gone alone.
-				if (ok)
+				setServerSaving(false);
+				return;
+			}
+			var request = serverOnlySaveRequest();
+			var moved = forgetMovedCiphers(request);
+			var structure = serverStructure();
+			RPC.call('saveconfig', [Config.withCipherBaseline(request)], function(ok)
+			{
+				if (config !== editor)
 				{
-					applySavedServers();
+					// Settings was closed or read again while saving: the file is written,
+					// so put it to use, but leave the editor that is gone alone.
+					if (ok)
+					{
+						applySavedServers();
+					}
+					else
+					{
+						setServerSaving(false);
+					}
+					return;
+				}
+				if (!ok)
+				{
+					serverSaveFailed(serverText('save_failed', 'Could not write the configuration file.'));
+					return;
+				}
+				// the written cipher was cleared: show that in the editor too, unless it was edited while saving
+				moved.forEach(function(item)
+				{
+					var cipher = findOptionByName('Server' + item.id + '.Cipher');
+					if (cipher && String(getOptionValue(cipher)) === item.old)
+					{
+						setOptionValue(cipher, '');
+						syncCipher($('#' + cipher.formId).siblings('select.config-cipher__menu'));
+					}
+				});
+				markServersSaved(request, structure);
+				var encryption = findOptionByName('Server' + multiid + '.Encryption');
+				var cipher = findOptionByName('Server' + multiid + '.Cipher');
+				var wantsCipher = encryption && cipher && String(getOptionValue(encryption)).toLowerCase() === 'yes' &&
+					(forceOptimize || !getOptionValue(cipher));
+				if (wantsCipher)
+				{
+					optimizeSavedServer(multiid, !!forceOptimize);
 				}
 				else
 				{
-					setServerSaving(false);
+					applySavedServers();
 				}
-				return;
-			}
-			if (!ok)
+			}, function(value, result)
 			{
-				serverSaveFailed(serverText('save_failed', 'Could not write the configuration file.'));
-				return;
-			}
-			// the written cipher was cleared: show that in the editor too, unless it was edited while saving
-			moved.forEach(function(item)
-			{
-				var cipher = findOptionByName('Server' + item.id + '.Cipher');
-				if (cipher && String(getOptionValue(cipher)) === item.old)
-				{
-					setOptionValue(cipher, '');
-					syncCipher($('#' + cipher.formId).siblings('select.config-cipher__menu'));
-				}
+				serverSaveFailed(result && result.error ? result.error.message : String(value));
 			});
-			markServersSaved(request, structure);
-			var encryption = findOptionByName('Server' + multiid + '.Encryption');
-			var cipher = findOptionByName('Server' + multiid + '.Cipher');
-			var wantsCipher = encryption && cipher && String(getOptionValue(encryption)).toLowerCase() === 'yes' &&
-				(forceOptimize || !getOptionValue(cipher));
-			if (wantsCipher)
-			{
-				optimizeSavedServer(multiid, !!forceOptimize);
-			}
-			else
-			{
-				applySavedServers();
-			}
-		}, function(value, result)
+		};
+		var activeOption = findOptionByName('Server' + multiid + '.Active');
+		var connOption = findOptionByName('Server' + multiid + '.Connections');
+		var bbOption = findOptionByName('Server' + multiid + '.Backbone');
+		var hostOption = findOptionByName('Server' + multiid + '.Host');
+		var bbInput = bbOption ? $('#' + bbOption.formId) : $();
+		var bbActive = activeOption && String(getOptionValue(activeOption) || '').toLowerCase() === 'yes';
+		var bbConns = connOption ? parseInt(getOptionValue(connOption), 10) : 1;
+		var bbHost = hostOption ? $.trim(getOptionValue(hostOption) || '') : '';
+		var hostChanged = hostOption && normBackboneHost(bbHost) !== normBackboneHost(hostOption.value);
+		var bbCurrent = bbOption ? $.trim(getOptionValue(bbOption) || '') : '';
+		var bbBaseline = bbOption ? $.trim(String(bbOption.value || '')) : '';
+		if (bbOption && bbActive && !(bbConns <= 0) && bbHost && !/\$\{/.test(bbHost) && hostChanged &&
+			!bbCurrent && !bbBaseline && !bbInput.data('userPickedEmpty'))
 		{
-			serverSaveFailed(result && result.error ? result.error.message : String(value));
-		});
+			RPC.call('backbones', [bbHost], function(result)
+			{
+				if (config && config === editor && result)
+				{
+					var picked = result.Match === 'confirmed' && result.Matches && result.Matches.length ?
+						result.Matches[0] : $.trim(String(result.DetectedBackbone || ''));
+					if (picked && !$.trim(getOptionValue(bbOption) || '') && !bbInput.data('userPickedEmpty'))
+					{
+						setBackbone(bbInput, picked, true);
+					}
+				}
+				finishSave();
+			}, finishSave, { timeout: 1500 });
+			return;
+		}
+		finishSave();
 	};
 
 	// A cipher chosen for another host, port or encryption setting says nothing
@@ -5135,10 +5213,84 @@ var Config = (new function($)
 		setTimeout(function() { optimizeSavedServer(cipherWaitServer, cipherWaitForced); }, 2000);
 	}
 
-	// RustyGet applies server edits live when rustyget.conf is saved, so fetch updated status & config directly.
+	// RustyGet applies server edits live when rustyget.conf is saved, then watches for any newly discovered backbones.
+	function hasBlankActiveServer()
+	{
+		if (!config)
+		{
+			return false;
+		}
+		var section = findSectionById('NEWS-SERVERS');
+		if (!section)
+		{
+			return false;
+		}
+		var active = {}, hosts = {}, backbones = {};
+		section.options.forEach(function(option)
+		{
+			if (option.template) return;
+			if (/^Server\d+\.Active$/i.test(option.name)) active[option.multiid] = String(getOptionValue(option) || '').toLowerCase() === 'yes';
+			else if (/^Server\d+\.Host$/i.test(option.name)) hosts[option.multiid] = $.trim(getOptionValue(option) || '');
+			else if (/^Server\d+\.Backbone$/i.test(option.name)) backbones[option.multiid] = $.trim(getOptionValue(option) || '');
+		});
+		return Object.keys(active).some(function(id)
+		{
+			return active[id] && hosts[id] && !backbones[id];
+		});
+	}
+
+	function waitForDiscoveredBackbones(editor, onDone)
+	{
+		var waitStart = new Date().getTime();
+		setServerStatus(serverText('identifying_backbone', 'Saved. Identifying backbone…'), 'busy');
+		var poll = function()
+		{
+			if (config !== editor)
+			{
+				onDone(false);
+				return;
+			}
+			RPC.call('backbones', [''], function(result)
+			{
+				if (config !== editor)
+				{
+					onDone(false);
+					return;
+				}
+				if (result && result.Backbones && !backboneList)
+				{
+					backboneList = result.Backbones.map(function(b) { return b.Name; });
+				}
+				applyLiveBackbones(result);
+				var stillIdentifying = !!(result && result.Identifying);
+				if (!stillIdentifying || !hasBlankActiveServer())
+				{
+					onDone(false);
+					return;
+				}
+				if (new Date().getTime() - waitStart >= 5000)
+				{
+					onDone(true);
+					return;
+				}
+				setTimeout(poll, 500);
+			}, function()
+			{
+				if (config !== editor || new Date().getTime() - waitStart >= 5000)
+				{
+					onDone(false);
+					return;
+				}
+				setTimeout(poll, 500);
+			}, { timeout: 2500 });
+		};
+		poll();
+	}
+
 	function applySavedServers(note)
 	{
 		var prefix = note ? note + ' ' : '';
+		var editor = config;
 		setServerStatus(prefix + serverText('applying', 'Saved. Putting it to use\u2026'), 'busy');
 		var done = function(text, kind, isRestartReq)
 		{
@@ -5154,6 +5306,30 @@ var Config = (new function($)
 				showHotToast(isRestartReq);
 			}
 		};
+		var okMsg = I18n.defaultValue('config_server_saved_applied', 'Saved and applied.');
+		var finishBackboneWait = function(isRestartReq)
+		{
+			if (!config || config !== editor || !hasBlankActiveServer())
+			{
+				if (config && config === editor)
+				{
+					refreshLiveBackbones(function() { done(okMsg, 'ok', isRestartReq); });
+				}
+				else
+				{
+					done(okMsg, 'ok', isRestartReq);
+				}
+				return;
+			}
+			waitForDiscoveredBackbones(editor, function(stillIdentifying)
+			{
+				if (stillIdentifying && config && config === editor)
+				{
+					scheduleBackboneWatch();
+				}
+				done(okMsg, 'ok', isRestartReq);
+			});
+		};
 		RPC.call('status', [], function(status)
 		{
 			if (typeof Status !== 'undefined' && status)
@@ -5164,13 +5340,13 @@ var Config = (new function($)
 			var isRestartReq = !!(status && status.RestartRequired && status.RestartRequired.length);
 			Options.refreshRuntime(function()
 			{
-				done(I18n.defaultValue('config_server_saved_applied', 'Saved and applied.'), 'ok', isRestartReq);
+				finishBackboneWait(isRestartReq);
 			});
 		}, function()
 		{
 			Options.refreshRuntime(function()
 			{
-				done(I18n.defaultValue('config_server_saved_applied', 'Saved and applied.'), 'ok', false);
+				finishBackboneWait(false);
 			});
 		});
 	}
@@ -5252,6 +5428,16 @@ var Config = (new function($)
 		input.on('input.lookup change.lookup', function(e)
 		{
 			scheduleHostLookup(box, e.type === 'change' ? 0 : 700, e.type === 'change');
+			if (e.type === 'input')
+			{
+				$(this).removeData('backboneSuggestedFor');
+				var bbOpt = findOptionByName('Server' + option.multiid + '.Backbone');
+				if (bbOpt) $('#' + bbOpt.formId).removeData('userPickedEmpty');
+			}
+			else if ($(this).data('backboneSuggestedFor') === $.trim($(this).val() || ''))
+			{
+				return;
+			}
 			scheduleBackboneSuggestion(this, e.type === 'change' ? 0 : 700, true);
 		});
 	}
@@ -5267,10 +5453,175 @@ var Config = (new function($)
 	var BACKBONE_CUSTOM = '\u0001custom';
 	var backboneList = null;
 	var backboneListWaiters = [];
+	var liveServerBackbones = {};
+	var backboneWatchTimer = null;
+	var backboneWatchAttempts = 0;
 
 	function backboneText(key, text)
 	{
 		return I18n.defaultValue('config_backbone_' + key, text);
+	}
+
+	function normBackboneHost(host)
+	{
+		return $.trim(String(host || '')).replace(/\.+$/, '').toLowerCase();
+	}
+
+	function liveBackboneEntry(multiid, host, port)
+	{
+		var nh = normBackboneHost(host);
+		var np = String($.trim(String(port || '')) || '119');
+		if (!nh)
+		{
+			return null;
+		}
+		var byId = liveServerBackbones[String(multiid)];
+		if (byId && normBackboneHost(byId.host) === nh && String(byId.port || '119') === np)
+		{
+			return byId;
+		}
+		var matches = [];
+		Object.keys(liveServerBackbones).forEach(function(k)
+		{
+			var e = liveServerBackbones[k];
+			if (e && e.backbone && normBackboneHost(e.host) === nh && String(e.port || '119') === np)
+			{
+				matches.push(e);
+			}
+		});
+		if (matches.length && matches.every(function(m) { return sameBackbone(m.backbone, matches[0].backbone); }))
+		{
+			return matches[0];
+		}
+		return null;
+	}
+
+	function applyLiveBackbones(result)
+	{
+		if (!config || !result)
+		{
+			return;
+		}
+		var servers = result.Servers || [];
+		var nextMap = {};
+		servers.forEach(function(srv)
+		{
+			var bb = $.trim(String(srv.Backbone || ''));
+			nextMap[String(srv.Id)] = {
+				host: srv.Host || '',
+				port: srv.Port != null ? String(srv.Port) : '',
+				backbone: bb,
+				persisted: !!srv.Persisted
+			};
+			if (!srv.Persisted || !bb)
+			{
+				return;
+			}
+			var prefix = 'Server' + srv.Id + '.';
+			var option = findOptionByName(prefix + 'Backbone');
+			var hostOpt = findOptionByName(prefix + 'Host');
+			var portOpt = findOptionByName(prefix + 'Port');
+			if (!option || !hostOpt || !portOpt)
+			{
+				return;
+			}
+			var hostMatch = normBackboneHost(getOptionValue(hostOpt)) === normBackboneHost(srv.Host);
+			var portMatch = String($.trim(getOptionValue(portOpt) || '') || '119') === String(srv.Port || '119');
+			if (!hostMatch || !portMatch)
+			{
+				return;
+			}
+			var current = $.trim(getOptionValue(option) || '');
+			var baseline = $.trim(String(option.value || ''));
+			if (!current && !baseline)
+			{
+				setOptionValue(option, bb);
+				option.value = bb;
+				var input = $('#' + option.formId);
+				syncBackbone(input);
+				input.siblings('.config-backbone__hint').empty().prop('hidden', true);
+				var saved = (config.values || []).filter(function(v) { return v.Name.toLowerCase() === option.name.toLowerCase(); });
+				if (saved.length)
+				{
+					saved.forEach(function(v) { v.Value = bb; });
+				}
+				else if (config.values)
+				{
+					config.values.push({ Name: option.name, Value: bb });
+				}
+			}
+		});
+		liveServerBackbones = nextMap;
+		refreshListRows();
+		refreshChangeState();
+	}
+
+	function scheduleBackboneWatch()
+	{
+		clearTimeout(backboneWatchTimer);
+		if (!config || backboneWatchAttempts >= 15)
+		{
+			backboneWatchAttempts = 0;
+			return;
+		}
+		var editor = config;
+		backboneWatchAttempts++;
+		backboneWatchTimer = setTimeout(function()
+		{
+			if (config !== editor)
+			{
+				return;
+			}
+			RPC.call('backbones', [''], function(result)
+			{
+				if (config !== editor)
+				{
+					return;
+				}
+				if (result && result.Backbones && !backboneList)
+				{
+					backboneList = result.Backbones.map(function(b) { return b.Name; });
+				}
+				applyLiveBackbones(result);
+				if (result && result.Identifying && hasBlankActiveServer())
+				{
+					scheduleBackboneWatch();
+				}
+				else
+				{
+					backboneWatchAttempts = 0;
+				}
+			}, function()
+			{
+				backboneWatchAttempts = 0;
+			});
+		}, 2000);
+	}
+
+	function refreshLiveBackbones(onDone)
+	{
+		var editor = config;
+		RPC.call('backbones', [''], function(result)
+		{
+			if (config !== editor)
+			{
+				if (onDone) onDone();
+				return;
+			}
+			if (result && result.Backbones && !backboneList)
+			{
+				backboneList = result.Backbones.map(function(b) { return b.Name; });
+			}
+			applyLiveBackbones(result);
+			if (result && result.Identifying && hasBlankActiveServer())
+			{
+				scheduleBackboneWatch();
+			}
+			if (onDone) onDone();
+		}, function()
+		{
+			if (onDone) onDone();
+		});
 	}
 
 	function withBackboneList(done)
@@ -5285,12 +5636,21 @@ var Config = (new function($)
 		{
 			return;
 		}
+		var editor = config;
 		RPC.call('backbones', [''], function(result)
 		{
 			backboneList = (result && result.Backbones || []).map(function(b) { return b.Name; });
 			var waiters = backboneListWaiters;
 			backboneListWaiters = [];
 			waiters.forEach(function(w) { w(backboneList); });
+			if (config && config === editor && result)
+			{
+				applyLiveBackbones(result);
+				if (result.Identifying && hasBlankActiveServer())
+				{
+					scheduleBackboneWatch();
+				}
+			}
 		}, function()
 		{
 			backboneList = [];
@@ -5320,12 +5680,13 @@ var Config = (new function($)
 			if (this.value === BACKBONE_CUSTOM)
 			{
 				// keep the current name to edit; the menu stays on Other while typing
-				input.data('customMode', true).prop('hidden', false).trigger('focus');
+				input.removeData('userPickedEmpty').data('customMode', true).prop('hidden', false).trigger('focus');
 			}
 			else
 			{
-				input.removeData('customMode').val(this.value).prop('hidden', true);
+				input.removeData('customMode').data('userPickedEmpty', this.value === '').val(this.value).prop('hidden', true);
 			}
+			cancelBackboneSuggestion(option.multiid, input);
 			input.removeData('autoValue').trigger('input').trigger('change');
 			refreshChangeState();
 		});
@@ -5398,6 +5759,22 @@ var Config = (new function($)
 		refreshChangeState();
 	}
 
+	function cancelBackboneSuggestion(multiid, input)
+	{
+		if (input && input.length)
+		{
+			input.data('suggestSeq', (input.data('suggestSeq') || 0) + 1);
+		}
+		var hostOption = findOptionByName('Server' + multiid + '.Host');
+		var hostEl = hostOption && document.getElementById(hostOption.formId);
+		if (hostEl)
+		{
+			var $host = $(hostEl);
+			clearTimeout($host.data('backboneTimer'));
+			$host.data('backboneSuggestedFor', $.trim($host.val() || ''));
+		}
+	}
+
 	// `edited`: the host was just typed, so a confirmed backbone may be filled in. When the
 	// page opens it is only offered: an empty Backbone may be a deliberate Independent.
 	function scheduleBackboneSuggestion(hostControl, delay, edited)
@@ -5423,6 +5800,7 @@ var Config = (new function($)
 		var input = $('#' + backboneOption.formId);
 		var hint = input.siblings('.config-backbone__hint');
 		var host = $.trim(getOptionValue(hostOption) || '');
+		$('#' + hostOption.formId).data('backboneSuggestedFor', host);
 		var seq = (input.data('suggestSeq') || 0) + 1;
 		input.data('suggestSeq', seq);
 		if (!host || /\$\{/.test(host))
@@ -5447,12 +5825,15 @@ var Config = (new function($)
 	{
 		var current = $.trim(input.val() || '');
 		var filled = input.data('autoValue');
-		if (edited && result.Match !== 'confirmed' && filled !== undefined && sameBackbone(current, filled))
+		var detected = $.trim(String(result.DetectedBackbone || ''));
+		var isAuto = filled !== undefined && sameBackbone(current, filled);
+		if (edited && result.Match !== 'confirmed' && !detected && isAuto)
 		{
 			// filled in for the previous host, which this one is not: back to empty
 			input.removeData('autoValue');
 			setBackbone(input, '', false);
 			current = '';
+			isAuto = false;
 		}
 		var matches = result.Matches || [];
 		hint.empty().removeAttr('data-state').prop('hidden', true);
@@ -5484,6 +5865,23 @@ var Config = (new function($)
 			}
 			return;
 		}
+		if (detected)
+		{
+			if (edited && (!current || isAuto))
+			{
+				setBackbone(input, detected, true);
+				note('ok', host + ' ' + backboneText('identified_as', 'was identified as') + ' ' + detected + '. ' +
+					backboneText('filled', 'Filled in for you.'));
+				return;
+			}
+			if (!current)
+			{
+				note('suggest', host + ' ' + backboneText('identified_as', 'was identified as') + ' ' + detected + '. ' +
+					backboneText('confirm', 'Use it?'));
+				addBackboneButtons(input, hint, [detected]);
+				return;
+			}
+		}
 		if (result.Match === 'suggested' && matches.length)
 		{
 			if (matches.some(function(name) { return sameBackbone(name, current); }))
@@ -5514,6 +5912,8 @@ var Config = (new function($)
 				.text(backboneText('use', 'Use') + ' ' + name)
 				.on('click', function()
 				{
+					var option = findOptionById(input.attr('id'));
+					if (option) cancelBackboneSuggestion(option.multiid, input);
 					setBackbone(input, name, false);
 					hint.empty().prop('hidden', true);
 				})
@@ -5987,6 +6387,15 @@ var Config = (new function($)
 						if (errtext == '')
 						{
 							PopupNotification.show('#Notif_Config_TestConnectionOK');
+							if (typeof config !== 'undefined' && config)
+							{
+								var bbOpt = findOptionByName('Server' + multiid + '.Backbone');
+								var bbIn = bbOpt ? $('#' + bbOpt.formId) : $();
+								if (bbOpt && (!$.trim(getOptionValue(bbOpt) || '') || bbIn.data('autoValue') !== undefined))
+								{
+									suggestBackbone(multiid, true);
+								}
+							}
 						}
 						else
 						{

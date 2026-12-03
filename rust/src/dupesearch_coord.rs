@@ -3212,13 +3212,16 @@ fn fleet_intake_later(host_ctx: *mut c_void, host_cb: DupeHostFn, job: IntakeLat
         ));
     }
     for (((id, _, _), p), verdict) in job.pending.iter().zip(&prints).zip(&verdicts) {
-        if let Some(p) = p {
-            if !(*verdict == Verdict::Same && p.size != fleet.size) {
-                digests.push((
-                    *id,
-                    crate::dupeintake::inner_param_value(p, job.samples, job.seed),
-                ));
-            }
+        if let Some(d) = p.as_ref().and_then(|p| {
+            crate::dupeintake::inner_param_for_member(
+                p,
+                Some(&fleet),
+                *verdict == Verdict::Same,
+                job.samples,
+                job.seed,
+            )
+        }) {
+            digests.push((*id, d));
         }
     }
     #[cfg(unix)]
@@ -9232,13 +9235,15 @@ pub unsafe fn fleet_append(
                 params.push((crate::donorkind::LOCKED_PARAM, b"yes"));
             }
             // the video inside, for TwinCheck to tell an alt from a different video
-            let inner = intake_prints[idx]
-                .as_ref()
-                .filter(|p| {
-                    !(cand.video == Some(true)
-                        && intake_print.as_ref().is_some_and(|f| p.size != f.size))
-                })
-                .map(|p| crate::dupeintake::inner_param_value(p, intake_samples, intake_seed));
+            let inner = intake_prints[idx].as_ref().and_then(|p| {
+                crate::dupeintake::inner_param_for_member(
+                    p,
+                    intake_print.as_ref(),
+                    cand.video == Some(true),
+                    intake_samples,
+                    intake_seed,
+                )
+            });
             if let Some(d) = inner.as_deref() {
                 params.push((crate::dupeintake::INNER_PARAM, d.as_bytes()));
             }

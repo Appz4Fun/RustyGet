@@ -93,6 +93,7 @@
 
 					var config = {};
 					config = $.extend(config, defaults, options);
+					config.followsRowSelect = !!(options && Object.prototype.hasOwnProperty.call(options, 'rowSelect'));
 
 					config.filterInput = $(config.filterInput);
 					config.filterClearButton = $(config.filterClearButton);
@@ -215,6 +216,18 @@
 		setPageSize : setPageSize,
 
 		setCurPage : setCurPage,
+
+		setRowSelect : function(enabled)
+		{
+			return this.each(function()
+			{
+				var data = $(this).data('fasttable');
+				if (data && data.config && data.config.followsRowSelect)
+				{
+					data.config.rowSelect = !!enabled;
+				}
+			});
+		},
 
 		applyFilter : function(filter)
 		{

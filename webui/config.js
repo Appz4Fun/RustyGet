@@ -6870,6 +6870,14 @@ var Config = (new function($)
 			UISettings[optname] = optvalue;
 		}
 		UISettings.save();
+		$('table').each(function()
+		{
+			var $t = $(this);
+			if ($t.data('fasttable'))
+			{
+				$t.fasttable('setRowSelect', UISettings.rowSelect);
+			}
+		});
 	}
 
 	this.canLeaveTab = function(target)

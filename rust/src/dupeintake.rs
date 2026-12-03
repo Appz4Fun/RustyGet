@@ -366,6 +366,23 @@ pub fn inner_param_value(print: &Print, samples: usize, seed: u64) -> String {
     format!("{samples}.{seed:x}.{}", print.digest())
 }
 
+/// Formats [`INNER_PARAM`] for a copy, suppressing a conflicting raw-offset
+/// digest when `same_video` was proven by timestamp-aligned comparison rather
+/// than equal raw byte-offset samples (including equal-size MKVs with shifted
+/// framing).
+pub fn inner_param_for_member(
+    print: &Print,
+    fleet: Option<&Print>,
+    same_video: bool,
+    samples: usize,
+    seed: u64,
+) -> Option<String> {
+    if same_video && fleet.is_some_and(|f| print.size != f.size || print.samples != f.samples) {
+        return None;
+    }
+    Some(inner_param_value(print, samples, seed))
+}
+
 /// How two [`INNER_PARAM`] values compare: `Some(true)` the same video,
 /// `Some(false)` another video, `None` not comparable (one is missing or they
 /// were sampled at other offsets).
@@ -1633,5 +1650,93 @@ mod tests {
         assert_eq!(compare_prints(&pa, &pe), Verdict::Different);
         // If no-cues copy didn't overlap timestamps with cued copy, it stays Unverified (never Different).
         assert!(matches!(compare_prints(&pa, &pd), Verdict::Same | Verdict::Unverified));
+    }
+
+    #[test]
+    fn equal_size_timeline_match_with_different_raw_samples_suppresses_inner_digest() {
+        let mkv = MkvPrint {
+            tracks: vec![(1, 1, "V_MPEGH/ISO/HEVC".to_string())],
+            timed_samples: vec![(1_000_000, 0x11223344), (2_000_000, 0x55667788)],
+        };
+        let fleet = Print {
+            size: 100_000,
+            samples: vec![1, 2, 3],
+            mkv: Some(mkv.clone()),
+        };
+        // Equal total file size, shifted container framing -> raw samples differ, timeline matches.
+        let shifted_same_size = Print {
+            size: 100_000,
+            samples: vec![1, 9, 3],
+            mkv: Some(mkv.clone()),
+        };
+        let exact_match = Print {
+            size: 100_000,
+            samples: vec![1, 2, 3],
+            mkv: Some(mkv.clone()),
+        };
+        let different_size_match = Print {
+            size: 100_256,
+            samples: vec![4, 5, 6],
+            mkv: Some(mkv),
+        };
+        let different_video = Print {
+            size: 100_000,
+            samples: vec![7, 8, 9],
+            mkv: Some(MkvPrint {
+                tracks: vec![(1, 1, "V_MPEGH/ISO/HEVC".to_string())],
+                timed_samples: vec![(1_000_000, 0x99aabbcc)],
+            }),
+        };
+
+        assert_eq!(compare_prints(&shifted_same_size, &fleet), Verdict::Same);
+        assert_eq!(compare_prints(&exact_match, &fleet), Verdict::Same);
+        assert_eq!(compare_prints(&different_size_match, &fleet), Verdict::Same);
+        assert_eq!(compare_prints(&different_video, &fleet), Verdict::Different);
+
+        let primary_digest = inner_param_value(&fleet, 4, 0xdeadbeef);
+        assert_eq!(
+            inner_param_for_member(&shifted_same_size, Some(&fleet), true, 4, 0xdeadbeef),
+            None
+        );
+        assert_eq!(
+            inner_param_for_member(&different_size_match, Some(&fleet), true, 4, 0xdeadbeef),
+            None
+        );
+        let exact_digest = inner_param_for_member(&exact_match, Some(&fleet), true, 4, 0xdeadbeef)
+            .expect("exact raw match keeps DupeInner");
+        let diff_digest = inner_param_for_member(&different_video, Some(&fleet), false, 4, 0xdeadbeef)
+            .expect("different video keeps DupeInner");
+
+        assert_eq!(
+            crate::twin::verify_alt_keyed(
+                b"alt".to_vec(),
+                primary_digest.as_bytes(),
+                b"",
+                b"",
+                b"",
+            ),
+            b"container",
+            "suppressed same-size timeline match must stay container (borrowable via live check), never other"
+        );
+        assert_eq!(
+            crate::twin::verify_alt_keyed(
+                b"alt".to_vec(),
+                primary_digest.as_bytes(),
+                exact_digest.as_bytes(),
+                b"",
+                b"",
+            ),
+            b"alt"
+        );
+        assert_eq!(
+            crate::twin::verify_alt_keyed(
+                b"alt".to_vec(),
+                primary_digest.as_bytes(),
+                diff_digest.as_bytes(),
+                b"",
+                b"",
+            ),
+            b"other"
+        );
     }
 }

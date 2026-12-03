@@ -1493,6 +1493,26 @@ pub fn rebuild(pool: &crate::net::NzbgetRsServerPool) {
     }
 }
 
+/// Refreshes the active `nntp-rs` pool when global connection options
+/// (`ArticleTimeout`, `ArticleInterval`, `LightConnections`, `CertCheck`,
+/// `CertStore`, or server IP pins) or speed limits change while the server list
+/// itself is unchanged. Returns `true` when the `nntp-rs` pool was rebuilt.
+#[cfg(unix)]
+pub fn sync_global_options(pool: &crate::net::NzbgetRsServerPool) -> bool {
+    let servers = pool.servers_snapshot();
+    let next_sig = current_config_sig(&servers, pool.retry_interval());
+    if let Some(cur) = shared() {
+        let same = cur.servers.len() == servers.len()
+            && cur.servers.iter().zip(&servers).all(|(a, b)| std::sync::Arc::ptr_eq(a, b));
+        if same && cur.config_sig == next_sig {
+            cur.pool.set_speed_limit(active_speed_limit_bps());
+            return false;
+        }
+    }
+    rebuild(pool);
+    true
+}
+
 /// Identifies which servers read one article store (nntp-rs
 /// `identify_backends`, backbone "auto" for servers without one) on a thread
 /// of its own, logs the grouping and puts the servers of one store on one
@@ -2628,5 +2648,63 @@ mod tests {
             assert_ne!(out_solo.in_memory[0], 0);
             assert_eq!(out_solo.persist, vec![Some("Giganews".into()), None]);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sync_global_options_rebuilds_only_when_config_signature_changes() {
+        let pool = crate::net::build_server_pool_from_staged(
+            &[crate::options::StagedNewsServer {
+                id: 991,
+                active: false,
+                name: b"test-srv".to_vec(),
+                host: b"127.0.0.1".to_vec(),
+                port: 119,
+                ip_version: 0,
+                user: Vec::new(),
+                pass: Vec::new(),
+                join_group: false,
+                tls: false,
+                cipher: Vec::new(),
+                max_connections: 2,
+                retention: 0,
+                level: 0,
+                group: 0,
+                optional: false,
+                cert_verif_level: 0,
+            }],
+            None,
+            60,
+            10,
+        );
+        rebuild(&pool);
+        let first = shared().expect("initial shared pool installed");
+        assert!(!first.is_retired());
+        assert_eq!(first.config_sig.retry_interval, 10);
+
+        // Unchanged global options: keeps the same pool without retiring it.
+        assert!(!sync_global_options(&pool));
+        let still_same = shared().expect("shared pool present");
+        assert!(std::sync::Arc::ptr_eq(&first, &still_same));
+        assert!(!first.is_retired());
+
+        // Changing a global option (ArticleInterval -> retry_interval) with identical servers
+        // forces a rebuild and retires the old pool.
+        pool.set_retry_interval(25);
+        assert!(sync_global_options(&pool));
+        let refreshed = shared().expect("rebuilt shared pool present");
+        assert!(!std::sync::Arc::ptr_eq(&first, &refreshed));
+        assert!(first.is_retired());
+        assert!(!refreshed.is_retired());
+        assert_eq!(refreshed.config_sig.retry_interval, 25);
+
+        // Tear down process-wide test state cleanly.
+        if let Ok(mut g) = SHARED.write() {
+            if let Some(old) = g.take() {
+                old.pool.retire();
+                old.retired.store(true, Ordering::SeqCst);
+            }
+        }
+        crate::net::release_server_pool(pool);
     }
 }

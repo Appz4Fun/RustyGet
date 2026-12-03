@@ -360,6 +360,16 @@ pub(crate) fn hot_reload_config() -> bool {
     #[cfg(unix)]
     crate::lifecycle::apply_umask_from_options(&next_opts);
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    if !crate::ffi::build_tls_disabled() {
+        let cert_store = if ns.cert_check != 0 {
+            next_opts.str_bytes(OptStr::CertStore)
+        } else {
+            &[]
+        };
+        crate::tlssock::init_options(cert_store);
+    }
+
     let old_pool = SERVER_POOL
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
@@ -369,6 +379,10 @@ pub(crate) fn hot_reload_config() -> bool {
         if crate::net::server_configs_identical(&old_srvs, &staged.servers) {
             old_pool.set_timeout(ns.article_timeout);
             old_pool.set_retry_interval(ns.article_interval);
+            #[cfg(unix)]
+            if crate::nntprs_pool::sync_global_options(&old_pool) {
+                old_pool.close_unused_connections();
+            }
         } else if crate::net::server_configs_match_except_active(&old_srvs, &staged.servers) {
             old_pool.set_timeout(ns.article_timeout);
             old_pool.set_retry_interval(ns.article_interval);
@@ -409,16 +423,6 @@ pub(crate) fn hot_reload_config() -> bool {
     crate::ffi::reload_script_templates();
     if crate::articledl::memory_monitor_active() {
         crate::articledl::memory_monitor_init_options(false);
-    }
-
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    if !crate::ffi::build_tls_disabled() {
-        let cert_store = if ns.cert_check != 0 {
-            next_opts.str_bytes(OptStr::CertStore)
-        } else {
-            &[]
-        };
-        crate::tlssock::init_options(cert_store);
     }
 
     if boot_opts.daemon_subsystems()

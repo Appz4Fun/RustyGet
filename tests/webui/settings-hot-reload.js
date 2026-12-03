@@ -245,6 +245,49 @@ function writeConfig(file, port, work) {
       await waitFor(async () => await page.locator('#ConfigSaveBar').isHidden(), 5000, 'save bar hides after re-enable');
     });
 
+    await check('RowSelect browser preference updates existing Fasttable instances live without reload', async () => {
+      const before = await page.evaluate(() => ({
+        dl: $('#DownloadsTable').data('fasttable').config.rowSelect,
+        hist: $('#HistoryTable').data('fasttable').config.rowSelect,
+        msg: $('#MessagesTable').data('fasttable').config.rowSelect,
+      }));
+      assert.equal(before.dl, false);
+      assert.equal(before.hist, false);
+      assert.equal(before.msg, false);
+
+      await page.evaluate(() => {
+        var opt = Config.findOptionByName('RowSelect');
+        if (!opt) throw new Error('RowSelect option not found');
+        Config.setMode && Config.setMode('expert');
+        Config.showSection('WEB-INTERFACE', false);
+      });
+      await page.locator('#S_RowSelect').click();
+      await page.locator('#ConfigSaveBar_Save').click();
+      await page.locator('#ConfigHotToast').waitFor({ state: 'visible', timeout: 8000 });
+      await waitFor(async () => await page.locator('#ConfigSaveBar').isHidden(), 5000, 'save bar hides after RowSelect enable');
+
+      const enabled = await page.evaluate(() => ({
+        ui: UISettings.rowSelect,
+        dl: $('#DownloadsTable').data('fasttable').config.rowSelect,
+        hist: $('#HistoryTable').data('fasttable').config.rowSelect,
+        msg: $('#MessagesTable').data('fasttable').config.rowSelect,
+      }));
+      assert.equal(enabled.ui, true);
+      assert.equal(enabled.dl, true, 'DownloadsTable rowSelect updated live');
+      assert.equal(enabled.hist, true, 'HistoryTable rowSelect updated live');
+      assert.equal(enabled.msg, false, 'MessagesTable stays non-row-selectable');
+
+      await page.locator('#S_RowSelect').click();
+      await page.locator('#ConfigSaveBar_Save').click();
+      await waitFor(async () => await page.locator('#ConfigSaveBar').isHidden(), 5000, 'save bar hides after RowSelect disable');
+      const disabled = await page.evaluate(() => ({
+        dl: $('#DownloadsTable').data('fasttable').config.rowSelect,
+        hist: $('#HistoryTable').data('fasttable').config.rowSelect,
+      }));
+      assert.equal(disabled.dl, false);
+      assert.equal(disabled.hist, false);
+    });
+
     await check('structural change triggers persistent RestartRequired banner until Restart now', async () => {
       const stBefore = await rpc(base, 'status');
       await page.evaluate(() => Config.showSection('PATHS', false));

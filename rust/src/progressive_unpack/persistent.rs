@@ -60,10 +60,6 @@ const GROUP_COMMIT_BYTES: u64 = 16 << 30;
 /// A group also commits once it has been open this long (zipfast's maximum is 3600 s), and
 /// before the session waits for a volume when it is older than this.
 const GROUP_COMMIT_INTERVAL: Duration = Duration::from_secs(3600);
-/// Asynchronous Linux writeback hint cadence during persistent extraction so dirty page cache
-/// drains smoothly without blocking on storage flush barriers.
-#[cfg(target_os = "linux")]
-const WRITEBACK_HINT_BYTES: u64 = 64 << 20;
 /// Bytes of one extraction write and of one `refill_from_packed` step (zipfast's default is
 /// 1 MiB). Each refill step is its own durable transaction.
 const FILL_BYTES: u32 = 8 << 20;
@@ -78,6 +74,10 @@ thread_local! {
     pub(super) static LEGACY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Benchmarks: false leaves `PartialLimits::group_refills` off.
     pub(super) static GROUP_REFILLS: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+    /// Tests: `(verify_calls, verify_skips, anchor_syncs)` observed in the last `try_extract` run
+    /// on this thread (isolated from concurrent test threads).
+    pub(super) static LAST_RUN_STATS: std::cell::Cell<(usize, usize, u64)> =
+        const { std::cell::Cell::new((0, 0, 0)) };
 }
 
 fn group_refills() -> bool {
@@ -171,6 +171,8 @@ where
     let mut run = Run::new(req, &plan, feed.clone());
     let damaged = run.damaged.clone();
     let result = run.extract(log_cb, is_cancelled);
+    #[cfg(test)]
+    let anchors_for_stats = run.anchors.clone();
     let outcome = match result {
         Ok(summary) => run.publish().map(|()| summary).map_err(|why| {
             if run.spliced {
@@ -183,7 +185,16 @@ where
     };
     let written = run.written;
     let spliced = run.spliced;
+    #[cfg(test)]
+    let (verify_calls, verify_skips) = (run.verify_calls, run.verify_skips);
     drop(run);
+    #[cfg(test)]
+    LAST_RUN_STATS.with(|s| {
+        let anchor_syncs = anchors_for_stats
+            .as_ref()
+            .map_or(0, |a| a.instance_sync_count());
+        s.set((verify_calls, verify_skips, anchor_syncs));
+    });
     if spliced {
         feed.lock().unwrap_or_else(|e| e.into_inner()).splice_placed(outcome.is_ok());
     }
@@ -594,6 +605,9 @@ impl VolumeFeed for RememberedHoles {
     fn set_became_final(&self) -> bool {
         self.inner.set_became_final()
     }
+    fn rar_set_became_final(&self) -> bool {
+        self.inner.rar_set_became_final()
+    }
     fn has_borrowed(&self) -> bool {
         self.inner.has_borrowed()
     }
@@ -809,88 +823,6 @@ fn missing_ranges(good: &[std::ops::Range<u64>], size: u64) -> Vec<(u64, u64)> {
     holes
 }
 
-/// Tracks sequential output progress of the active persistent member on Linux and issues
-/// non-blocking page-cache writeback hints without leaving descriptors open past member end.
-#[derive(Default)]
-struct WritebackTracker {
-    #[cfg(target_os = "linux")]
-    path: Option<PathBuf>,
-    #[cfg(target_os = "linux")]
-    file: Option<std::fs::File>,
-    #[cfg(target_os = "linux")]
-    written: u64,
-    #[cfg(target_os = "linux")]
-    hinted: u64,
-}
-
-impl WritebackTracker {
-    fn start(&mut self, stage: &Path, name: &[u8], windows_names: bool) {
-        self.clear();
-        #[cfg(target_os = "linux")]
-        {
-            self.path = zipfast::path::sanitize(&String::from_utf8_lossy(name), windows_names)
-                .ok()
-                .map(|rel| stage.join(rel));
-        }
-        #[cfg(not(target_os = "linux"))]
-        let _ = (stage, name, windows_names);
-    }
-
-    fn adopt(&mut self, produced: u64) {
-        #[cfg(target_os = "linux")]
-        {
-            self.written = produced;
-            self.hinted = produced;
-        }
-        #[cfg(not(target_os = "linux"))]
-        let _ = produced;
-    }
-
-    fn skip_to(&mut self, end: u64) {
-        #[cfg(target_os = "linux")]
-        {
-            self.written = self.written.max(end);
-            self.hinted = self.hinted.max(end);
-        }
-        #[cfg(not(target_os = "linux"))]
-        let _ = end;
-    }
-
-    fn advance(&mut self, valid_bytes: u64) {
-        #[cfg(target_os = "linux")]
-        {
-            self.written = self.written.saturating_add(valid_bytes);
-            if self.written.saturating_sub(self.hinted) >= WRITEBACK_HINT_BYTES {
-                if self.file.is_none() {
-                    if let Some(path) = self.path.as_ref() {
-                        self.file = std::fs::File::open(path).ok();
-                    }
-                }
-                if let Some(file) = self.file.as_ref() {
-                    crate::fsops::hint_writeback(
-                        file,
-                        self.hinted,
-                        self.written - self.hinted,
-                    );
-                    self.hinted = self.written;
-                }
-            }
-        }
-        #[cfg(not(target_os = "linux"))]
-        let _ = valid_bytes;
-    }
-
-    fn clear(&mut self) {
-        #[cfg(target_os = "linux")]
-        {
-            self.file = None;
-            self.path = None;
-            self.written = 0;
-            self.hinted = 0;
-        }
-    }
-}
-
 struct Run<'a> {
     req: &'a Request<'a>,
     plan: &'a Plan,
@@ -921,6 +853,13 @@ struct Run<'a> {
     reverified: bool,
     /// True once a held or mid-member partial file was spliced in place via another copy's video.
     spliced: bool,
+    /// Members that `zipfast` already verified `Verdict::Ok` when finishing cleanly, so
+    /// `Run::verify` skips redundant `poll_verify` + anchor/state syncs on them.
+    verified: Vec<MemberKey>,
+    #[cfg(test)]
+    verify_calls: usize,
+    #[cfg(test)]
+    verify_skips: usize,
     /// Cancellation control shared with `PartialOptions` / `PartialFile`.
     control: SessionControl,
 }
@@ -1349,6 +1288,7 @@ fn declare_late_damage<F>(
     checked: &mut Option<std::time::Instant>,
     inline: &mut InlineRefill,
     holes: &mut Vec<HoleReport>,
+    verified: &mut Vec<MemberKey>,
     damaged: &HandedHoles,
     saved: &SavedRepairs,
     plan: &Plan,
@@ -1400,6 +1340,7 @@ fn declare_late_damage<F>(
             match session.declare_hole(v as u32, off..off + l) {
                 Ok(receipt) => {
                     for report in receipt.holes {
+                        verified.retain(|k| k != &report.member);
                         inline.pending.extend(
                             report
                                 .packed
@@ -1463,6 +1404,11 @@ impl<'a> Run<'a> {
             saved: Arc::new(Mutex::new(std::collections::HashSet::new())),
             reverified: false,
             spliced: false,
+            verified: Vec::new(),
+            #[cfg(test)]
+            verify_calls: 0,
+            #[cfg(test)]
+            verify_skips: 0,
             control: SessionControl::default(),
         }
     }
@@ -1595,7 +1541,6 @@ impl<'a> Run<'a> {
             let mut current_member = Member::default();
             let mut current_volume = self.req.first_volume.to_path_buf();
             let mut meta_cache = MetaCache::default();
-            let mut writeback = WritebackTracker::default();
             // Set once a volume was opened or a member finished: the next turn, after that
             // event was handled and before the session works again, is a safe point
             // (`Request::on_boundary`).
@@ -1634,6 +1579,7 @@ impl<'a> Run<'a> {
                     &mut self.late,
                     &mut self.inline,
                     &mut self.holes,
+                    &mut self.verified,
                     &self.damaged,
                     &self.saved,
                     self.plan,
@@ -1673,7 +1619,6 @@ impl<'a> Run<'a> {
                             ordinal: 0,
                             occurrence: 0,
                         };
-                        writeback.start(&self.plan.stage, &name, meta.windows_names);
                         current = Some(name.to_vec());
                     }
                     Ok(Some(ProgressiveEvent::PartialReady { member, .. })) => {
@@ -1705,7 +1650,6 @@ impl<'a> Run<'a> {
                             self.adopted_holed.push(member.clone());
                         }
                         self.adopted.push(member.clone());
-                        writeback.adopt(produced);
                         if let Some(cb) = self.req.on_progress {
                             cb(Progress::Adopted(produced));
                         }
@@ -1722,6 +1666,7 @@ impl<'a> Run<'a> {
                                 report.cause
                             ),
                         );
+                        self.verified.retain(|k| k != &report.member);
                         if report.cause == zipfast::partial::HoleCause::DeclaredBad {
                             self.inline.declared.extend(report.packed.iter().map(|s| {
                                 (report.member.clone(), s.volume, s.range.clone())
@@ -1744,13 +1689,11 @@ impl<'a> Run<'a> {
                                 .iter()
                                 .map(|s| (report.member.clone(), s.volume, s.range.clone())),
                         );
-                        writeback.skip_to(report.out.end);
                         self.holes.push(report);
                     }
                     Ok(Some(ProgressiveEvent::BytesWritten { valid_bytes, .. })) => {
                         summary.bytes += valid_bytes;
                         self.written += valid_bytes;
-                        writeback.advance(valid_bytes);
                         if let Some(cb) = self.req.on_progress {
                             cb(Progress::Written(valid_bytes));
                         }
@@ -1759,7 +1702,6 @@ impl<'a> Run<'a> {
                         outcome: zipfast::progressive::MemberOutcome::Refused { reason },
                         ..
                     })) => {
-                        writeback.clear();
                         // zipfast wrote nothing for this member: an ordinary session extracts it.
                         return Err(Step::Fallback(format!(
                             "zipfast refused {}: {reason:?}",
@@ -1777,28 +1719,39 @@ impl<'a> Run<'a> {
                         outcome: zipfast::progressive::MemberOutcome::Directory { .. },
                         ..
                     })) => {
-                        writeback.clear();
                         summary.dirs += 1;
                         if current.is_some() {
                             self.dirs.push(current_member.clone());
                         }
                         current = None;
                     }
+                    Ok(Some(ProgressiveEvent::MemberFinished {
+                        outcome:
+                            zipfast::progressive::MemberOutcome::PersistentComplete {
+                                member,
+                                verdict: Verdict::Ok { .. },
+                                ..
+                            },
+                        ..
+                    })) => {
+                        if !self.verified.contains(&member) {
+                            self.verified.push(member);
+                        }
+                        summary.files += 1;
+                        current = None;
+                    }
                     Ok(Some(ProgressiveEvent::MemberFinished { .. })) => {
-                        writeback.clear();
                         summary.files += 1;
                         current = None;
                     }
                     Ok(Some(ProgressiveEvent::SessionTerminated { failure, .. }))
                     | Err(failure) => {
-                        writeback.clear();
                         terminated = Some((failure, current.clone()));
                         break;
                     }
                     Ok(Some(_)) => {}
                 }
             }
-            writeback.clear();
         }
         drop(session);
         if let Some((failure, member)) = terminated {
@@ -2112,8 +2065,31 @@ impl<'a> Run<'a> {
     {
         let mut bad: Vec<(usize, Option<u32>)> = Vec::new();
         for i in 0..self.handles.len() {
+            if is_cancelled() {
+                return Err(Step::Fail(Failure::Canceled));
+            }
+            let key = &self.handles[i].0;
+            if self.verified.contains(key)
+                && !self.holes.iter().any(|h| &h.member == key)
+                && !self.adopted_holed.contains(key)
+            {
+                #[cfg(test)]
+                {
+                    self.verify_skips += 1;
+                }
+                continue;
+            }
+            #[cfg(test)]
+            {
+                self.verify_calls += 1;
+            }
             match self.verify_one(i, is_cancelled)? {
-                Ok(Verdict::Ok { .. }) => {}
+                Ok(Verdict::Ok { .. }) => {
+                    let key = self.handles[i].0.clone();
+                    if !self.verified.contains(&key) {
+                        self.verified.push(key);
+                    }
+                }
                 Ok(Verdict::PartBad { volume, .. }) => bad.push((i, Some(volume))),
                 Ok(Verdict::Bad { .. }) => bad.push((i, None)),
                 // Holes left or no stored checksum: the progressive path decides and reports
@@ -2167,13 +2143,14 @@ impl<'a> Run<'a> {
                 if len == 0 {
                     continue;
                 }
-                let file = &mut self.handles[*i].1;
+                let (key, file, _) = &mut self.handles[*i];
                 let reports = file.declare_hole(v, 0..len).map_err(|e| {
                     Step::Fallback(format!("declaring {} damaged: {:?}", path.display(), e.kind))
                 })?;
                 if reports.is_empty() {
                     continue;
                 }
+                self.verified.retain(|k| k != key);
                 let spans: Vec<(u64, u64)> = reports
                     .iter()
                     .flat_map(|r| r.packed.iter())
@@ -2344,6 +2321,7 @@ impl<'a> Run<'a> {
             return Ok(SpliceInPlace::Fallback);
         };
         let (key, file, member) = self.handles.remove(idx);
+        self.verified.retain(|k| k != &key);
         let splice_name = super::splice_file_name(&member.name);
         log_cb(
             2,
@@ -2458,10 +2436,17 @@ impl<'a> Run<'a> {
             if self.inline.pending.iter().any(|(k, _, _)| *k == key) {
                 continue;
             }
-            let intact = match self.verify_one(i, is_cancelled) {
-                Ok(Ok(Verdict::Ok { .. })) => true,
-                Ok(Ok(Verdict::Incomplete { holes, .. })) => holes.is_empty(),
-                _ => false,
+            let intact = if self.verified.contains(&key)
+                && !self.holes.iter().any(|h| h.member == key)
+                && !self.adopted_holed.contains(&key)
+            {
+                true
+            } else {
+                match self.verify_one(i, is_cancelled) {
+                    Ok(Ok(Verdict::Ok { .. })) => true,
+                    Ok(Ok(Verdict::Incomplete { holes, .. })) => holes.is_empty(),
+                    _ => false,
+                }
             };
             if intact {
                 let m = &self.handles[i].2;

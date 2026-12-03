@@ -90,6 +90,13 @@ pub trait VolumeFeed: Send + 'static {
     fn set_became_final(&self) -> bool {
         false
     }
+    /// True once all RAR volumes of the download are complete on disk with no active holds and
+    /// nothing will modify them again (even if auxiliary files such as `.par2` or `.nfo` are still
+    /// downloading). Used only for RAR `LateProtection` upgrades; non-RAR callers (`livefeed`)
+    /// continue to use [`Self::set_became_final`].
+    fn rar_set_became_final(&self) -> bool {
+        self.set_became_final()
+    }
     /// True once the download has ended (volumes may still be held for their repair).
     fn download_finished(&self) -> bool {
         false
@@ -1103,17 +1110,18 @@ where
         .map_or(expected, |inv| (inv.volumes.len() as u64).max(expected));
     let protection: ProtectionSlot = Arc::new(Mutex::new(protected));
     let opened: OpenedVolumes = Arc::new(Mutex::new(Vec::new()));
+    let written_damaged = Arc::new(AtomicBool::new(false));
     let mut provider = FeedProvider {
         dir: dir.clone(),
         feed: feed.clone(),
         pending: pending.clone(),
         protection: protection.clone(),
         opened: opened.clone(),
-        written_damaged: Arc::new(AtomicBool::new(false)),
+        written_damaged: written_damaged.clone(),
         late: LateProtection {
             first: req.first_volume.to_path_buf(),
             password: req.password.to_string(),
-            allowed: req.overwrite == Overwrite::Always,
+            allowed: declare_at_start && req.overwrite == Overwrite::Always,
             handle_limit: 0,
             saw_holes: false,
             refused: false,
@@ -1345,8 +1353,6 @@ where
                     MemberOutcome::Skipped(_) => summary.skipped += 1,
                     MemberOutcome::Tested(_) => {}
                     MemberOutcome::Provisional(mut a) => {
-                        // Already verified by the session: move it into place now, so the file
-                        // is available while later members extract and its slot is freed.
                         // Outside overwrite mode an earlier pending member with the same name
                         // goes first: skip keeps the first, rename numbers them in archive order
                         // (and zipfast refuses to verify a member whose target path changed).
@@ -1354,12 +1360,31 @@ where
                         // Verified, or decoded whole with no checksum stored.
                         let complete = matches!(a.evidence(), ArtifactEvidence::Verified(_))
                             || (a.holes().is_empty() && a.size() == Some(a.produced_extent()));
-                        if complete && !behind_earlier {
+                        // When late protection is still eligible, hold clean verified outputs in
+                        // `provisional` until the session finishes so post-loop
+                        // `upgrade_protection` + `poll_verify` lets zipfast rename them into place
+                        // instead of byte-for-byte copying them out of the stage. If a multi-member
+                        // archive hits the session's retained artifact limit, `CapacityNeeded`
+                        // flushes older provisional outputs on demand.
+                        let defer_for_late_publish = DECLARE_PROTECTION
+                            && declare_at_start
+                            && req.overwrite == Overwrite::Always
+                            && matches!(a.evidence(), ArtifactEvidence::Verified(_))
+                            && !member_names_differ(&member)
+                            && !written_damaged.load(Ordering::Acquire)
+                            && first_failure.is_none()
+                            && !superseded(&placed, &member, req)
+                            && !placed.contains_key(&member.name)
+                            && occurrences.get(&member.name).copied().unwrap_or(0) <= 1
+                            && !provisional.iter().any(|(m, _)| m.name == member.name)
+                            && !partial.iter().any(|(m, _)| m.name == member.name);
+                        if complete && !behind_earlier && !defer_for_late_publish {
                             match publish_copy(
                                 drive.session,
                                 &mut a,
                                 req,
                                 &member,
+                                false,
                                 false,
                                 is_cancelled,
                                 &mut published,
@@ -1431,6 +1456,7 @@ where
                         req,
                         &member,
                         false,
+                        false,
                         is_cancelled,
                         &mut published,
                     ) {
@@ -1469,6 +1495,7 @@ where
                                 &mut a,
                                 req,
                                 &member,
+                                false,
                                 false,
                                 is_cancelled,
                                 &mut published,
@@ -1581,23 +1608,75 @@ where
             });
         }
     }
-    // zipfast reads the declaration at its next publication; from then on every read step
-    // rechecks every protected volume. Upgrade only for a single remaining output, so only its
-    // own publication pays that, and nothing waits behind it.
+    // If the session finished reading the last volume through `WrittenSource` (from its
+    // `.out.tmp` file) just milliseconds before the downloader renamed it into place and fired
+    // `file_downloaded`, wait briefly so post-loop `upgrade_protection` sees the final volume.
     if DECLARE_PROTECTION
-        && deferred.len() == 1
-        // zipfast names a Windows-made member with Windows path rules (a backslash splits or
-        // Windows-reserved chars map to `_`); skip upgrade only when the path actually differs.
-        && !(deferred[0].0.meta.windows_names
-            && deferred[0]
-                .0
-                .name
+        && declare_at_start
+        && !patch
+        && !deferred.is_empty()
+        && first_failure.is_none()
+        && req.overwrite == Overwrite::Always
+        && !written_damaged.load(Ordering::Acquire)
+        && protection.lock().unwrap_or_else(|e| e.into_inner()).is_none()
+    {
+        let has_unrenamed_volume = || {
+            opened
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
                 .iter()
-                .any(|b| b"\\<>:\"|?*".contains(b)))
+                .any(|(p, _)| !p.is_file())
+        };
+        if has_unrenamed_volume() {
+            let deadline = std::time::Instant::now() + Duration::from_millis(500);
+            while !is_cancelled() && std::time::Instant::now() < deadline {
+                let final_now = {
+                    let f = feed.lock().unwrap_or_else(|e| e.into_inner());
+                    f.rar_set_became_final() || f.set_is_final()
+                };
+                if !has_unrenamed_volume() && final_now {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+    }
+    // zipfast names a Windows-made member with Windows path rules (a backslash splits or
+    // Windows-reserved chars map to `_`); skip upgrade when any deferred member's path differs or
+    // has duplicate names.
+    let no_duplicates_or_win_diff = deferred.iter().all(|(m, _, _)| {
+        !member_names_differ(m)
+            && !placed.contains_key(&m.name)
+            && occurrences.get(&m.name).copied().unwrap_or(0) <= 1
+    });
+    let clean_set_final = !patch && {
+        let f = feed.lock().unwrap_or_else(|e| e.into_inner());
+        (f.rar_set_became_final() || f.set_is_final())
+            && !f.has_borrowed()
+            && !written_damaged.load(Ordering::Acquire)
+    };
+    let was_protected = protection.lock().unwrap_or_else(|e| e.into_inner()).is_some();
+    // zipfast reads the declaration at its next verification/publication; upgrade when all
+    // remaining outputs can safely be renamed into place by zipfast (either after repairing
+    // holes or once all RAR volumes of a clean set are final on disk).
+    let steps: u64 = deferred
+        .iter()
+        .map(|(m, _, _)| 20u64.saturating_add(path_depth(&m.name).saturating_mul(14)))
+        .sum();
+    let upgraded = !was_protected
+        && DECLARE_PROTECTION
+        && declare_at_start
+        && !deferred.is_empty()
+        && no_duplicates_or_win_diff
         && first_failure.is_none()
         // zipfast publishes by rename only when it may replace; skip mode would need hard
         // links, which some destinations (exFAT, SMB) do not support.
         && req.overwrite == Overwrite::Always
+        // Repaired sets upgrade only when a single member needs patching (multiple repaired
+        // outputs on huge sets can exhaust SourceBookkeeping mid-verify, see
+        // `two_repaired_outputs_keep_copying`). Clean deferred sets upgrade once all RAR volumes
+        // are final on disk.
+        && ((patch && damaged.len() == 1) || clean_set_final)
         // A dead volume rebuilt from a duplicate is no file of the set: the declaration would
         // cover only the files before it, and the publication then trips over the rest.
         && !rar_set_members_with(req.first_volume, &mut |path: &Path| {
@@ -1609,19 +1688,22 @@ where
         .1
         .iter()
         .any(Option::is_some)
-        && upgrade_protection(
-            req.first_volume,
-            &protection,
-            &opened,
-            handle_limit,
-            16u64.saturating_add(path_depth(&deferred[0].0.name).saturating_mul(14)),
-        )
-    {
+        && upgrade_protection(req.first_volume, &protection, &opened, handle_limit, steps);
+    if upgraded {
+        if patch && damaged.len() == 1 && deferred.len() > 1 {
+            // Patch and verify the single repaired member before any clean provisional member
+            // loads the protection declaration into zipfast (safe because names are distinct).
+            deferred.sort_by_key(|(m, _, is_partial)| (!*is_partial, m.ordinal));
+        }
         log_cb(
             4,
             "Unrar: all volumes on disk; verified files are moved into place instead of copied",
         );
     }
+    let can_session_publish = (was_protected || upgraded)
+        && no_duplicates_or_win_diff
+        && first_failure.is_none()
+        && req.overwrite == Overwrite::Always;
     for (member, mut a, is_partial) in deferred {
         let name = member.name.clone();
         if is_partial && splice_partials && !superseded(&placed, &member, req) {
@@ -1665,6 +1747,7 @@ where
                     req,
                     &member,
                     true,
+                    can_session_publish,
                     is_cancelled,
                     &mut published,
                 )
@@ -1676,6 +1759,7 @@ where
                 req,
                 &member,
                 false,
+                can_session_publish,
                 is_cancelled,
                 &mut published,
             )
@@ -2296,14 +2380,23 @@ fn superseded(
             .is_some_and(|&ord| ord > member.ordinal)
 }
 
+fn member_names_differ(member: &Member) -> bool {
+    member.meta.windows_names
+        && member.name.iter().any(|b| b"\\<>:\"|?*".contains(b))
+}
+
 /// `repaired` outputs (patched after a hole) must verify against an archive checksum; an output
 /// the session decoded whole is accepted without one when the archive stores none, as before.
+/// When `try_session_publish` is true on an already-verified artifact (after late protection
+/// upgraded), `poll_verify` lets zipfast rename the staged output into place without copying it.
+#[allow(clippy::too_many_arguments)]
 fn publish_copy(
     session: &mut ProgressiveSession,
     artifact: &mut Artifact,
     req: &Request<'_>,
     member: &Member,
     repaired: bool,
+    try_session_publish: bool,
     is_cancelled: &mut dyn FnMut() -> bool,
     published: &mut Outputs,
 ) -> Result<(), Failure> {
@@ -2312,6 +2405,7 @@ fn publish_copy(
         fix_published_mode(req.dest, member);
         return Ok(());
     }
+    let already_verified = matches!(artifact.evidence(), ArtifactEvidence::Verified(_));
     let verified = match artifact.evidence() {
         ArtifactEvidence::Verified(_) => true,
         ArtifactEvidence::Provisional => {
@@ -2321,7 +2415,7 @@ fn publish_copy(
                 && artifact.size() == Some(artifact.produced_extent())
         }
     };
-    if !verified {
+    if !verified || (try_session_publish && already_verified) {
         // zipfast yields once per bounded chunk and wakes the task when it can go on; park only
         // when it has not, and never sleep a fixed time per chunk.
         let parker = Arc::new(Parker {
@@ -2330,6 +2424,7 @@ fn publish_copy(
         });
         let waker = Waker::from(parker.clone());
         let mut cx = Context::from_waker(&waker);
+        let mut poll_failed_soft = false;
         loop {
             if is_cancelled() {
                 session.control().cancel();
@@ -2345,6 +2440,20 @@ fn publish_copy(
                         fix_published_mode(req.dest, member);
                         return Ok(());
                     }
+                    // If the member was already checksum-verified during extraction and late
+                    // publication failed for a non-integrity reason (e.g. protection drift or a
+                    // session bookkeeping limit), fall back to copying the verified stage file.
+                    if already_verified
+                        && !matches!(
+                            e.kind,
+                            FailureKind::Canceled
+                                | FailureKind::Rar(_)
+                                | FailureKind::ChecksumMismatch { .. }
+                        )
+                    {
+                        poll_failed_soft = true;
+                        break;
+                    }
                     let _ = artifact.discard();
                     return Err(Failure::from_progressive(&e));
                 }
@@ -2359,22 +2468,24 @@ fn publish_copy(
             fix_published_mode(req.dest, member);
             return Ok(());
         }
-        // A repaired encrypted member verifies on its plaintext only; with the volumes
-        // protected zipfast can still publish it itself. The file can be in place even when
-        // cleanup afterwards reports an error, so the publication decides.
-        if matches!(artifact.evidence(), ArtifactEvidence::Verified(_)) {
-            let _ = session.publish_recovered(artifact);
-            if artifact.publication() != ArtifactPublication::Unpublished {
-                fix_published_mode(req.dest, member);
-                return Ok(());
+        if !poll_failed_soft {
+            // A repaired encrypted member verifies on its plaintext only; with the volumes
+            // protected zipfast can still publish it itself. The file can be in place even when
+            // cleanup afterwards reports an error, so the publication decides.
+            if matches!(artifact.evidence(), ArtifactEvidence::Verified(_)) {
+                let _ = session.publish_recovered(artifact);
+                if artifact.publication() != ArtifactPublication::Unpublished {
+                    fix_published_mode(req.dest, member);
+                    return Ok(());
+                }
             }
-        }
-        if !matches!(artifact.evidence(), ArtifactEvidence::Verified(_)) {
-            let _ = artifact.discard();
-            return Err(Failure::Checksum(format!(
-                " in {}: no archive checksum to verify against",
-                String::from_utf8_lossy(name)
-            )));
+            if !already_verified && !matches!(artifact.evidence(), ArtifactEvidence::Verified(_)) {
+                let _ = artifact.discard();
+                return Err(Failure::Checksum(format!(
+                    " in {}: no archive checksum to verify against",
+                    String::from_utf8_lossy(name)
+                )));
+            }
         }
     }
     let rel = zipfast::path::sanitize(&String::from_utf8_lossy(name), false)
@@ -3192,7 +3303,7 @@ impl FeedProvider {
             .feed
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .set_became_final();
+            .rar_set_became_final();
         if !became_final {
             return;
         }

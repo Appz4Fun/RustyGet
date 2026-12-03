@@ -7822,3 +7822,239 @@ fn protected_read_budget_covers_large_multivolume_sets() {
         "165-volume set must fit protected read budget for move-in-place upgrade"
     );
 }
+
+#[test]
+fn clean_provisional_set_becoming_final_after_member_finish_is_moved_not_copied() {
+    let t = TestDir::new("late_after_finish");
+    let data = pattern(600_000);
+    let vols = rar5_volumes("movie.mkv", &data, 100_000);
+    let first = write_set(&t.dl(), &vols);
+
+    let became = Arc::new(AtomicBool::new(false));
+    struct FlipOnEnd {
+        became: Arc<AtomicBool>,
+        volumes: u64,
+    }
+    impl VolumeFeed for FlipOnEnd {
+        fn volume(&mut self, path: &Path) -> VolumeView {
+            if path.is_file() {
+                VolumeView::Ready { holes: Vec::new() }
+            } else {
+                VolumeView::Missing
+            }
+        }
+        fn set_became_final(&self) -> bool {
+            self.became.load(Ordering::Acquire)
+        }
+        fn expected_volumes(&self) -> u64 {
+            self.volumes
+        }
+    }
+
+    let boundaries = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let became_cb = became.clone();
+    let boundaries_cb = boundaries.clone();
+    let vol_count = vols.len();
+    // Flip `became` only AFTER all volumes have been opened (at the MemberFinished boundary),
+    // so during extraction the member finishes as Provisional and only post-loop upgrade moves it.
+    let on_boundary = move || {
+        let n = boundaries_cb.fetch_add(1, Ordering::AcqRel) + 1;
+        if n > vol_count {
+            became_cb.store(true, Ordering::Release);
+        }
+    };
+    let req = Request {
+        first_volume: &first,
+        dest: &t.out(),
+        password: "",
+        overwrite: Overwrite::Always,
+        on_wait: None,
+        on_boundary: Some(&on_boundary),
+        on_progress: None,
+    };
+    let mut log = Vec::new();
+    let mut copied: Outputs = Vec::new();
+    let r = extract_recording(
+        &req,
+        Box::new(FlipOnEnd {
+            became,
+            volumes: vol_count as u64,
+        }),
+        &mut |_, m: &str| log.push(m.to_string()),
+        &mut || false,
+        Some(&mut copied),
+    );
+    expect_ok(r, &log);
+    assert_eq!(std::fs::read(t.out().join("movie.mkv")).unwrap(), data);
+    assert!(
+        copied.is_empty(),
+        "clean provisional member should be renamed into place, not copied: {copied:?}\n{log:#?}"
+    );
+    assert!(moved(&log), "expected post-loop protection upgrade log\n{log:#?}");
+}
+
+#[test]
+fn clean_rar_set_with_par2_still_downloading_is_moved_not_copied() {
+    let t = TestDir::new("late_rar_only_final");
+    let data = pattern(600_000);
+    let vols = rar5_volumes("movie.mkv", &data, 100_000);
+    let first = write_set(&t.dl(), &vols);
+
+    struct RarOnlyFinal(u64);
+    impl VolumeFeed for RarOnlyFinal {
+        fn volume(&mut self, path: &Path) -> VolumeView {
+            if path.is_file() {
+                VolumeView::Ready { holes: Vec::new() }
+            } else {
+                VolumeView::Missing
+            }
+        }
+        fn set_became_final(&self) -> bool {
+            false
+        }
+        fn rar_set_became_final(&self) -> bool {
+            true
+        }
+        fn expected_volumes(&self) -> u64 {
+            self.0
+        }
+    }
+
+    let (_log, copied) = run_late(
+        &first,
+        &t.out(),
+        Box::new(RarOnlyFinal(vols.len() as u64)),
+        Overwrite::Always,
+    );
+    assert_eq!(std::fs::read(t.out().join("movie.mkv")).unwrap(), data);
+    assert!(
+        copied.is_empty(),
+        "RAR-only final set should move instead of copy: {copied:?}"
+    );
+}
+
+#[test]
+fn multi_member_downloading_set_moves_earlier_provisional_members_too() {
+    let t = TestDir::new("late_multimember");
+    let nfo = b"Release info text for multi-member late protection test.\n".repeat(128);
+    let movie = pattern(350_000);
+    let chunk = 120_000;
+    let whole_crc = crc32fast::hash(&movie);
+    let p0 = &movie[..chunk];
+    let p1 = &movie[chunk..2 * chunk];
+    let p2 = &movie[2 * chunk..];
+
+    let mut v0 = SIG.to_vec();
+    v0.extend(main_block(true, None));
+    v0.extend(file_block("small.nfo", nfo.len() as u64, &nfo, crc32fast::hash(&nfo), false, false));
+    v0.extend(file_block("movie.mkv", movie.len() as u64, p0, crc32fast::hash(p0), false, true));
+    v0.extend(end_block(true));
+
+    let mut v1 = SIG.to_vec();
+    v1.extend(main_block(true, Some(1)));
+    v1.extend(file_block("movie.mkv", movie.len() as u64, p1, crc32fast::hash(p1), true, true));
+    v1.extend(end_block(true));
+
+    let mut v2 = SIG.to_vec();
+    v2.extend(main_block(true, Some(2)));
+    v2.extend(file_block("movie.mkv", movie.len() as u64, p2, whole_crc, true, false));
+    v2.extend(end_block(false));
+
+    let vols = vec![v0, v1, v2];
+    let first = write_set(&t.dl(), &vols);
+    let last_vol = t.dl().join(volume_name(2, 3));
+
+    struct FinalOnLastVol {
+        last: PathBuf,
+        saw_last: AtomicBool,
+    }
+    impl VolumeFeed for FinalOnLastVol {
+        fn volume(&mut self, path: &Path) -> VolumeView {
+            if path == self.last {
+                self.saw_last.store(true, Ordering::Release);
+            }
+            if path.is_file() {
+                VolumeView::Ready { holes: Vec::new() }
+            } else {
+                VolumeView::Missing
+            }
+        }
+        fn rar_set_became_final(&self) -> bool {
+            self.saw_last.load(Ordering::Acquire)
+        }
+        fn expected_volumes(&self) -> u64 {
+            3
+        }
+    }
+
+    let (log, copied) = run_late(
+        &first,
+        &t.out(),
+        Box::new(FinalOnLastVol {
+            last: last_vol,
+            saw_last: AtomicBool::new(false),
+        }),
+        Overwrite::Always,
+    );
+    assert_eq!(std::fs::read(t.out().join("small.nfo")).unwrap(), nfo);
+    assert_eq!(std::fs::read(t.out().join("movie.mkv")).unwrap(), movie);
+    assert!(
+        copied.is_empty(),
+        "both small.nfo and movie.mkv should be moved, not copied: {copied:?}\n{log:#?}"
+    );
+}
+
+#[test]
+fn clean_persistent_extract_avoids_redundant_verify_and_anchor_syncs() {
+    let t = TestDir::new("persist_sync_budget");
+    let data = pattern(400_000);
+    let vols = rar5_volumes("movie.mkv", &data, 100_000);
+    let first = write_set(&t.dl(), &vols);
+    let req = Request {
+        first_volume: &first,
+        dest: &t.out(),
+        password: "",
+        overwrite: Overwrite::Always,
+        on_wait: None,
+        on_boundary: None,
+        on_progress: None,
+    };
+    let mut log = Vec::new();
+    let r = extract(
+        &req,
+        Box::new(LateFinal {
+            became: false,
+            volumes: vols.len() as u64,
+        }),
+        &mut |_, m: &str| log.push(m.to_string()),
+        &mut || false,
+    );
+    expect_ok(r, &log);
+    assert_eq!(std::fs::read(t.out().join("movie.mkv")).unwrap(), data);
+    // Parse "with N durable syncs (Z output and state, A anchor store; ...)"
+    let line = log
+        .iter()
+        .find(|l| l.contains("persistent partial files wrote"))
+        .unwrap_or_else(|| panic!("missing persistent throughput log line:\n{log:#?}"));
+    assert!(
+        line.contains("anchor store"),
+        "expected sync breakdown in log line: {line}"
+    );
+    let (verify_calls, verify_skips, anchor_syncs) =
+        persistent::LAST_RUN_STATS.with(|s| s.get());
+    assert_eq!(
+        verify_calls, 0,
+        "Run::verify should skip redundant verify_one on already-verified clean member ({line})"
+    );
+    assert_eq!(
+        verify_skips, 1,
+        "expected Run::verify to record 1 skipped clean member ({line})"
+    );
+    // Previously a clean 4-volume extraction issued 21 anchor syncs (1 initial open dir sync +
+    // 7 CASes * 2 syncs + 6 redundant current() dir syncs across commits and Run::verify). With
+    // dir_dirty tracking and skipping redundant Run::verify, only 1 + 7 * 2 = 15 remain.
+    assert_eq!(
+        anchor_syncs, 15,
+        "expected exactly 15 anchor syncs (1 open dir sync + 7 CASes * 2) for clean 4-volume extract, got {anchor_syncs} ({line})"
+    );
+}

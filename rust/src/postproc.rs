@@ -2625,6 +2625,9 @@ struct DirectUnpackHoldState {
     holes: std::collections::HashMap<Vec<u8>, Vec<(u64, u64)>>,
     /// The download finished: a volume that is not on disk now never will be.
     download_finished: bool,
+    /// Every RAR volume in the NZB has finished downloading (even while auxiliary files such as
+    /// `.par2` or `.nfo` remain queued). Used only by [`DirectUnpackFeed::rar_set_became_final`].
+    rar_volumes_finished: bool,
     /// Dead volumes rebuilt from a duplicate (see `deadvolume`), by full path: the extraction
     /// reads these instead of the missing files.
     virtuals: std::collections::HashMap<Vec<u8>, crate::deadvolume::VirtualVolume>,
@@ -2798,6 +2801,13 @@ impl crate::progressive_unpack::VolumeFeed for DirectUnpackFeed {
 
     fn set_became_final(&self) -> bool {
         direct_unpack_download_finished(self.nzb_id)
+            && !direct_unpack_has_holds(self.nzb_id)
+            && !direct_unpack_abandoned(self.nzb_id)
+    }
+
+    fn rar_set_became_final(&self) -> bool {
+        (direct_unpack_download_finished(self.nzb_id)
+            || direct_unpack_rar_volumes_finished(self.nzb_id))
             && !direct_unpack_has_holds(self.nzb_id)
             && !direct_unpack_abandoned(self.nzb_id)
     }
@@ -3248,6 +3258,66 @@ fn direct_unpack_download_finished(nzb_id: i32) -> bool {
     direct_unpack_holds()
         .get(&nzb_id)
         .is_some_and(|st| st.download_finished)
+}
+
+fn direct_unpack_mark_rar_volumes_finished(nzb_id: i32) {
+    direct_unpack_holds()
+        .entry(nzb_id)
+        .or_default()
+        .rar_volumes_finished = true;
+}
+
+fn direct_unpack_rar_volumes_finished(nzb_id: i32) -> bool {
+    direct_unpack_holds()
+        .get(&nzb_id)
+        .is_some_and(|st| st.rar_volumes_finished)
+}
+
+/// True only for filenames with a known non-RAR extension. Unknown or obfuscated names return
+/// `false` so `rar_volumes_finished` stays conservative until they are renamed or downloaded.
+fn is_known_non_rar_file(filename: &[u8]) -> bool {
+    if crate::filetypes::is_rar_file(filename) {
+        return false;
+    }
+    let Some(dot) = filename.iter().rposition(|&b| b == b'.') else {
+        return false;
+    };
+    let ext = &filename[dot + 1..];
+    const KNOWN_NON_RAR: &[&[u8]] = &[
+        b"par2", b"par", b"nfo", b"sfv", b"srr", b"srs", b"nzb", b"txt", b"jpg", b"jpeg", b"png",
+        b"gif", b"bmp", b"srt", b"sub", b"idx", b"sup", b"ass", b"ssa", b"mkv", b"mp4", b"avi",
+        b"m4v", b"mov", b"wmv", b"ts", b"m2ts", b"flac", b"mp3", b"xml", b"diz", b"url", b"htm",
+        b"html", b"md5", b"sha1", b"sha256", b"log", b"cue", b"m3u", b"m3u8",
+    ];
+    KNOWN_NON_RAR
+        .iter()
+        .any(|known| ext.eq_ignore_ascii_case(known))
+}
+
+/// True when `nzb_ptr` has at least one completed RAR volume and no remaining queued file that
+/// could be a RAR volume (excluding `finished_file_id` which just completed cleanly).
+fn all_rar_volumes_finished_in_nzb(
+    host: &QueueSubsysHost,
+    nzb_ptr: NzbRef,
+    finished_file_id: Option<i32>,
+    finished_was_rar: bool,
+) -> bool {
+    let has_completed_rar = finished_was_rar
+        || (0..host.nzb_completed_files_len(nzb_ptr))
+            .any(|i| crate::filetypes::is_rar_file(&host.nzb_completed_file_at(nzb_ptr, i).filename));
+    if !has_completed_rar {
+        return false;
+    }
+    for i in 0..host.nzb_file_len(nzb_ptr) {
+        let f = host.file_snap(host.nzb_file_at(nzb_ptr, i));
+        if f.deleted || f.par_file || finished_file_id == Some(f.id) {
+            continue;
+        }
+        if !is_known_non_rar_file(&f.filename) {
+            return false;
+        }
+    }
+    true
 }
 
 /// True once post-processing gave the damaged volumes of `nzb_id` up: for a splice, or abandoned.
@@ -5855,7 +5925,20 @@ impl NzbgetRsDirectUnpack {
         }
 
         if crate::unpack::direct_unpack_is_main_archive(&filename) {
-            v.archives.push_back(filename);
+            v.archives.push_back(filename.clone());
+        }
+        drop(v);
+
+        if failed_articles == 0
+            && nzb_ptr.is_some()
+            && all_rar_volumes_finished_in_nzb(
+                host,
+                nzb_ptr,
+                Some(fs.id),
+                crate::filetypes::is_rar_file(&filename),
+            )
+        {
+            direct_unpack_mark_rar_volumes_finished(self.nzb_id);
         }
     }
 
@@ -6520,6 +6603,9 @@ impl NzbgetRsDirectUnpack {
                     .filter(|f| crate::filetypes::is_rar_file(&f.filename))
                     .count();
                 local.expected_volumes = (queued + completed) as u64;
+                if completed > 0 && all_rar_volumes_finished_in_nzb(host, nzb_ptr, None, false) {
+                    direct_unpack_mark_rar_volumes_finished(self.nzb_id);
+                }
             }
             true
         });
@@ -7735,6 +7821,46 @@ mod live_hold_tests {
         // Absent once the end was seen: really missing.
         assert!(matches!(feed.volume_on_disk(vol, &mut |_| false), VolumeView::Missing));
         super::direct_unpack_forget_holds(id);
+    }
+
+    #[test]
+    fn rar_set_became_final_tracks_rar_completion_without_changing_set_became_final() {
+        use crate::progressive_unpack::VolumeFeed;
+        let id = 917_313;
+        let feed = super::DirectUnpackFeed {
+            nzb_id: id,
+            expected_volumes: 4,
+        };
+        assert!(!feed.set_became_final());
+        assert!(!feed.rar_set_became_final());
+
+        // Once all RAR volumes finish (while .par2/.nfo may still be downloading),
+        // `rar_set_became_final` flips true while `set_became_final` stays false for livefeed.
+        super::direct_unpack_mark_rar_volumes_finished(id);
+        assert!(feed.rar_set_became_final());
+        assert!(!feed.set_became_final());
+
+        // An active damaged-volume hold blocks `rar_set_became_final` until released.
+        super::direct_unpack_hold(id, b"/dl/set.part02.rar");
+        assert!(!feed.rar_set_became_final());
+        assert!(super::direct_unpack_release_path(b"/dl/set.part02.rar"));
+        assert!(feed.rar_set_became_final());
+
+        // Abandoning the holds blocks `rar_set_became_final`.
+        super::direct_unpack_abandon(id);
+        assert!(!feed.rar_set_became_final());
+        super::direct_unpack_forget_holds(id);
+        assert!(!feed.rar_set_became_final());
+
+        // Conservative non-RAR filename check: known auxiliary extensions pass, RAR/unknown fail.
+        assert!(super::is_known_non_rar_file(b"Release.vol01+02.par2"));
+        assert!(super::is_known_non_rar_file(b"Release.nfo"));
+        assert!(super::is_known_non_rar_file(b"Release.sfv"));
+        assert!(super::is_known_non_rar_file(b"Release.srt"));
+        assert!(!super::is_known_non_rar_file(b"Release.part01.rar"));
+        assert!(!super::is_known_non_rar_file(b"Release.r00"));
+        assert!(!super::is_known_non_rar_file(b"a7f9c12b4e8d"));
+        assert!(!super::is_known_non_rar_file(b"Release.001"));
     }
 
     #[test]

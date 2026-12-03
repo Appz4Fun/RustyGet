@@ -874,10 +874,6 @@ impl FeedSink for OutFile {
     }
 }
 
-/// Asynchronous Linux writeback hint cadence while streaming output into `Member::out` so
-/// dirty page cache stays bounded and final `sync_all()` only flushes a small tail.
-const WRITEBACK_HINT_BYTES: u64 = 64 << 20;
-
 /// A member being fed.
 struct Member {
     name: String,
@@ -885,7 +881,6 @@ struct Member {
     decoder: Option<FeedDecoder>,
     size: u64,
     out: OutFile,
-    flushed: u64,
     tmp: PathBuf,
     target: PathBuf,
     mtime: Option<(i64, u32)>,
@@ -1190,7 +1185,6 @@ fn feed_members(
                 file,
                 written: Ranges::default(),
             },
-            flushed: 0,
             tmp,
             target,
             mtime: p.mtime,
@@ -1281,10 +1275,6 @@ fn step(
                         cb(written - reported);
                     }
                     reported = written;
-                }
-                if written.saturating_sub(m.flushed) >= WRITEBACK_HINT_BYTES {
-                    crate::fsops::hint_writeback(&m.out.file, m.flushed, written - m.flushed);
-                    m.flushed = written;
                 }
                 if s.more {
                     if is_cancelled() {
@@ -1469,7 +1459,6 @@ fn join_live(
             if let Err(e) = copy_range(src, len, &out, offset) {
                 return fail(format!("cannot write {}: {e}", target.display()));
             }
-            crate::fsops::hint_writeback(&out, offset, len);
             if let Some(cb) = req.on_progress {
                 cb(len);
             }

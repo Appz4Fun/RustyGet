@@ -290,7 +290,7 @@ const HOSTS = {
         liveRpcState.identifying = false;
         liveRpcState.servers = [{ Id: 1, Host: 'super.ngd.example', Port: 563, Backbone: 'Giganews', Persisted: true }];
         await saveDone;
-        await page.waitForFunction(() => /Saved and in use/.test($('.multiset-toolbar.NEWS-SERVERS.multiid1 .config-server-status').text()), null, { timeout: 5000 });
+        await page.waitForFunction(() => /Saved and applied/.test($('.multiset-toolbar.NEWS-SERVERS.multiid1 .config-server-status').text()), null, { timeout: 5000 });
         await page.waitForFunction(() => $('.config-list-row.NEWS-SERVERS.multiid1 .config-list-backbone').text() === 'Giganews', null, { timeout: 5000 });
         assert.equal(await value(), 'Giganews');
       });
@@ -304,7 +304,7 @@ const HOSTS = {
         liveRpcState.servers = [];
         const saveBefore = writes.filter(w => w.method === 'saveconfig').length;
         await page.evaluate(() => Config.saveServer(1));
-        await page.waitForFunction(() => /Saved and in use/.test($('.multiset-toolbar.NEWS-SERVERS.multiid1 .config-server-status').text()), null, { timeout: 5000 });
+        await page.waitForFunction(() => /Saved and applied/.test($('.multiset-toolbar.NEWS-SERVERS.multiid1 .config-server-status').text()), null, { timeout: 5000 });
         const explicitSave = writes.filter(w => w.method === 'saveconfig').slice(saveBefore).pop();
         assert.equal(explicitSave.params[0].find(o => o.Name === 'Server1.Backbone').Value, '');
 

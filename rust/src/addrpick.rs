@@ -108,6 +108,10 @@ pub fn pinned(id: i32) -> Option<String> {
     pins().lock().unwrap_or_else(|e| e.into_inner()).get(&id).cloned()
 }
 
+pub fn pinned_ip(id: i32) -> Option<IpAddr> {
+    pinned(id).and_then(|s| s.parse::<IpAddr>().ok())
+}
+
 /// Whether `host` gets an address plan: a name other than localhost.
 pub fn wants_plan(host: &str) -> bool {
     let h = host.trim();

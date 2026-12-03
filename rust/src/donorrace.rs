@@ -228,6 +228,7 @@ impl Race {
                 // repair probes: download slots at top priority ahead of kind probes and bulk (#823)
                 work,
                 priority,
+                unthrottled: true,
                 ..Default::default()
             };
             let id = String::from_utf8_lossy(crate::cstr::until_nul(key)).into_owned();

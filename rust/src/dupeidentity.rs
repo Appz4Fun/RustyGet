@@ -26,6 +26,7 @@ pub fn is_media(name: &[u8]) -> bool {
         b"m2ts",
         b"wmv",
         b"mov",
+        b"webm",
     ]
     .contains(&ext.as_slice())
     {

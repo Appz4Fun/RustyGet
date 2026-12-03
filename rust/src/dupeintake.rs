@@ -76,11 +76,282 @@ pub enum Verdict {
     Unverified,
 }
 
+/// Timeline alignment fingerprint for MKV/WebM copies whose container framing
+/// (`Void`, `Tags`, `Cues`) shifts file offsets within [`crate::twinfields::HEADER_SIZED_DIFF`]:
+/// matching track layout plus timestamp-keyed sample CRCs means the same video.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MkvPrint {
+    pub tracks: Vec<(u64, u64, String)>,
+    pub timed_samples: Vec<(u64, u32)>,
+}
+
 /// The payload of a copy: its size and a checksum of each sample.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Print {
     pub size: i64,
     pub samples: Vec<u32>,
+    pub mkv: Option<MkvPrint>,
+}
+
+struct MapSource<'a> {
+    map: &'a ContentMap,
+    sources: &'a dyn ContentSourceSet,
+    total: u64,
+}
+
+impl vidmatch::Source for MapSource<'_> {
+    fn read(&mut self, offset: u64, buf: &mut [u8]) -> vidmatch::Read {
+        if offset >= self.total || buf.is_empty() {
+            return vidmatch::Read::End;
+        }
+        let want = (self.total - offset).min(buf.len() as u64) as i64;
+        let mut tmp = Vec::new();
+        match self.map.read_donor_inner(
+            self.sources,
+            NzbgetRsByteRange {
+                offset: offset as i64,
+                size: want,
+            },
+            &mut tmp,
+        ) {
+            Ok(()) if !tmp.is_empty() => {
+                let n = tmp.len().min(buf.len());
+                buf[..n].copy_from_slice(&tmp[..n]);
+                vidmatch::Read::Data(n)
+            }
+            _ => vidmatch::Read::Hole(want as u64),
+        }
+    }
+}
+
+fn read_ebml_id_and_size(bytes: &[u8]) -> Option<(u32, Option<usize>, usize)> {
+    let b0 = *bytes.first()?;
+    if b0 == 0 {
+        return None;
+    }
+    let id_len = b0.leading_zeros() as usize + 1;
+    if id_len > 4 || bytes.len() < id_len {
+        return None;
+    }
+    let mut id = 0u32;
+    for &b in &bytes[..id_len] {
+        id = (id << 8) | u32::from(b);
+    }
+    let sb0 = *bytes.get(id_len)?;
+    if sb0 == 0 {
+        return None;
+    }
+    let sz_len = sb0.leading_zeros() as usize + 1;
+    if sz_len > 8 || bytes.len() < id_len + sz_len {
+        return None;
+    }
+    let mask = 0xFFu8 >> sz_len;
+    let first_data = sb0 & mask;
+    let mut val = u64::from(first_data);
+    let mut all_ones = first_data == mask;
+    for &b in &bytes[id_len + 1..id_len + sz_len] {
+        val = (val << 8) | u64::from(b);
+        all_ones &= b == 0xFF;
+    }
+    let size = if all_ones {
+        None
+    } else {
+        usize::try_from(val).ok()
+    };
+    Some((id, size, id_len + sz_len))
+}
+
+fn first_cluster_block_offset(bytes: &[u8], cluster_off: u64) -> Option<u64> {
+    let (id, size, hdr_len) = read_ebml_id_and_size(bytes)?;
+    if id != vidmatch::id::CLUSTER {
+        return None;
+    }
+    let limit = size
+        .and_then(|s| hdr_len.checked_add(s))
+        .unwrap_or(bytes.len())
+        .min(bytes.len());
+    let mut at = hdr_len;
+    for _ in 0..64 {
+        if at >= limit {
+            break;
+        }
+        let (cid, csize, chdr) = read_ebml_id_and_size(&bytes[at..])?;
+        if cid == vidmatch::id::SIMPLE_BLOCK || cid == vidmatch::id::BLOCK_GROUP {
+            return Some(cluster_off + at as u64);
+        }
+        let body = csize?;
+        at = at.checked_add(chdr)?.checked_add(body)?;
+    }
+    None
+}
+
+fn read_mkv_print(
+    map: &ContentMap,
+    sources: &dyn ContentSourceSet,
+    size: i64,
+) -> Option<MkvPrint> {
+    let total = u64::try_from(size).ok()?;
+    let limits = vidmatch::Limits {
+        head_bytes: 4 << 20,
+        scan_bytes: 4 << 20,
+        ..vidmatch::Limits::default()
+    };
+    let mut src = MapSource { map, sources, total };
+    let head = vidmatch::read_head(&mut src, &limits).ok()?;
+    let tracks: Vec<(u64, u64, String)> = head
+        .tracks
+        .iter()
+        .map(|t| (t.number, t.kind, t.codec_id.clone()))
+        .collect();
+    if tracks.is_empty() {
+        return None;
+    }
+    let cues = if !head.cues.is_empty() {
+        head.cues.clone()
+    } else if let Some(cues_off) = head.cues_offset() {
+        let cap = (total.saturating_sub(cues_off)).min(limits.head_bytes) as i64;
+        let mut cues_buf = Vec::new();
+        if cap > 0
+            && map
+                .read_donor_inner(
+                    sources,
+                    NzbgetRsByteRange {
+                        offset: cues_off as i64,
+                        size: cap,
+                    },
+                    &mut cues_buf,
+                )
+                .is_ok()
+        {
+            vidmatch::parse_cues(&cues_buf, cues_off, &limits).unwrap_or_default()
+        } else {
+            Vec::new()
+        }
+    } else {
+        Vec::new()
+    };
+    let scale = head.info.timestamp_scale.max(1);
+    let mut timed_samples = Vec::new();
+    let mut tmp = Vec::new();
+    let mut sample_cluster = |cluster_off: u64, time_ns: u64| {
+        if timed_samples.iter().any(|&(t, _)| t == time_ns) {
+            return;
+        }
+        let read_len = total.saturating_sub(cluster_off).min(SAMPLE_BYTES as u64 + 256) as i64;
+        if read_len <= 0
+            || map
+                .read_donor_inner(
+                    sources,
+                    NzbgetRsByteRange {
+                        offset: cluster_off as i64,
+                        size: read_len,
+                    },
+                    &mut tmp,
+                )
+                .is_err()
+        {
+            return;
+        }
+        let block_off = first_cluster_block_offset(&tmp, cluster_off).unwrap_or(cluster_off);
+        let sample_len = total.saturating_sub(block_off).min(SAMPLE_BYTES as u64) as i64;
+        if sample_len <= 0 {
+            return;
+        }
+        if map
+            .read_donor_inner(
+                sources,
+                NzbgetRsByteRange {
+                    offset: block_off as i64,
+                    size: sample_len,
+                },
+                &mut tmp,
+            )
+            .is_ok()
+            && !tmp.is_empty()
+        {
+            timed_samples.push((time_ns, crate::dupefallback::crc32_ieee(&tmp)));
+        }
+    };
+    let video_track = head.tracks.iter().find(|t| t.kind == 1).map(|t| t.number);
+    let span_ns = head
+        .info
+        .duration
+        .filter(|d| d.is_finite() && *d > 0.0)
+        .map(|d| (d * scale as f64) as u64)
+        .or_else(|| cues.last().map(|c| c.time.saturating_mul(scale)));
+    if !cues.is_empty() {
+        if let Some(span_ns) = span_ns.filter(|&s| s > 0) {
+            for target_ns in [span_ns / 3, span_ns / 2, (span_ns * 2) / 3] {
+                if let Some((cluster_off, cue_ns)) =
+                    vidmatch::cluster_for_time(&cues, head.segment_data, scale, target_ns, video_track)
+                        .or_else(|| {
+                            vidmatch::cluster_for_time(
+                                &cues,
+                                head.segment_data,
+                                scale,
+                                target_ns,
+                                None,
+                            )
+                        })
+                {
+                    sample_cluster(cluster_off, cue_ns);
+                }
+            }
+        } else {
+            let cue = cues[cues.len() / 2];
+            let target_ns = cue.time.saturating_mul(scale);
+            if let Some((cluster_off, cue_ns)) =
+                vidmatch::cluster_for_time(&cues, head.segment_data, scale, target_ns, Some(cue.track))
+            {
+                sample_cluster(cluster_off, cue_ns);
+            }
+        }
+    } else if let Ok(Some(pos)) =
+        vidmatch::position_in(&mut src, total / 2, &cues, head.segment_data, Some(scale), &limits)
+    {
+        let cluster_ns = pos.cluster_timestamp.saturating_mul(scale);
+        sample_cluster(pos.cluster, cluster_ns);
+    }
+    (!timed_samples.is_empty()).then_some(MkvPrint {
+        tracks,
+        timed_samples,
+    })
+}
+
+fn compare_prints(a: &Print, b: &Print) -> Verdict {
+    if a.size == b.size && a.samples == b.samples {
+        return Verdict::Same;
+    }
+    let (Ok(sa), Ok(sb)) = (u64::try_from(a.size), u64::try_from(b.size)) else {
+        return Verdict::Different;
+    };
+    if sa.abs_diff(sb) > crate::twinfields::HEADER_SIZED_DIFF {
+        return Verdict::Different;
+    }
+    let (Some(ma), Some(mb)) = (&a.mkv, &b.mkv) else {
+        return Verdict::Different;
+    };
+    if ma.tracks != mb.tracks || ma.tracks.is_empty() {
+        return Verdict::Different;
+    }
+    let mut hits = 0usize;
+    for &(ta, ca) in &ma.timed_samples {
+        if let Some(&(_, cb)) = mb.timed_samples.iter().find(|&&(tb, _)| tb == ta) {
+            if ca != cb {
+                return Verdict::Different;
+            }
+            hits += 1;
+        }
+    }
+    if hits > 0 {
+        Verdict::Same
+    } else {
+        Verdict::Unverified
+    }
+}
+
+fn prints_match(a: &Print, b: &Print) -> bool {
+    compare_prints(a, b) == Verdict::Same
 }
 
 /// The nzb parameter that keeps a copy's [`inner_param_value`]: where its
@@ -524,6 +795,7 @@ pub fn print_copy(
     }
     let mut samples = Vec::with_capacity(count + 1);
     let mut buf = Vec::new();
+    let mut mkv_sniffed = false;
     for offset in sample_offsets(size, count, seed) {
         let range = NzbgetRsByteRange {
             offset,
@@ -534,11 +806,23 @@ pub fn print_copy(
         }
         // Only a video's own bytes may drop a copy: an archive under an
         // obfuscated name maps as a bare file, and its bytes say nothing.
-        if offset == 0 && !crate::donorkind::media_magic(&buf) {
-            return Err("payload does not start like a video".to_string());
+        if offset == 0 {
+            let container = vidmatch::sniff(&buf);
+            if container.is_none() {
+                return Err("payload does not start like a video".to_string());
+            }
+            mkv_sniffed = matches!(
+                container,
+                Some(vidmatch::Container::Matroska | vidmatch::Container::Webm)
+            );
         }
         samples.push(crate::dupefallback::crc32_ieee(&buf));
     }
+    let mkv = if mkv_sniffed {
+        read_mkv_print(&map, &sources, size)
+    } else {
+        None
+    };
     // Articles that tell another file size than the nzb lists (by more than
     // the yEnc overhead) are not the posted file: nothing to compare.
     for (m, f) in sources.members.iter().zip(&files) {
@@ -555,7 +839,7 @@ pub fn print_copy(
             ));
         }
     }
-    Ok(Print { size, samples })
+    Ok(Print { size, samples, mkv })
 }
 
 /// The fleet's video: the print most copies share; between equally many, the
@@ -565,7 +849,7 @@ pub fn fleet_print(prints: &[Option<Print>]) -> Option<Print> {
     let mut groups: Vec<(&Print, usize, usize)> = Vec::new(); // print, count, first
     for (i, p) in prints.iter().enumerate() {
         let Some(p) = p else { continue };
-        match groups.iter_mut().find(|g| g.0 == p) {
+        match groups.iter_mut().find(|g| prints_match(p, g.0)) {
             Some(g) => g.1 += 1,
             None => groups.push((p, 1, i)),
         }
@@ -583,8 +867,7 @@ pub fn judge_against(prints: &[Option<Print>], fleet: Option<&Print>) -> Vec<Ver
         .iter()
         .map(|p| match (p, fleet) {
             (None, _) | (_, None) => Verdict::Unverified,
-            (Some(p), Some(f)) if p == f => Verdict::Same,
-            _ => Verdict::Different,
+            (Some(p), Some(f)) => compare_prints(p, f),
         })
         .collect()
 }
@@ -610,6 +893,7 @@ mod tests {
         let a = Print {
             size: 10,
             samples: vec![1, 2, 3],
+            mkv: None,
         };
         assert_eq!(a.digest(), a.clone().digest());
         assert_eq!(a.digest().len(), 16);
@@ -617,7 +901,8 @@ mod tests {
             a.digest(),
             Print {
                 size: 10,
-                samples: vec![1, 2, 4]
+                samples: vec![1, 2, 4],
+                mkv: None,
             }
             .digest()
         );
@@ -625,7 +910,8 @@ mod tests {
             a.digest(),
             Print {
                 size: 11,
-                samples: vec![1, 2, 3]
+                samples: vec![1, 2, 3],
+                mkv: None,
             }
             .digest()
         );
@@ -661,7 +947,7 @@ mod tests {
     }
 
     fn video(len: usize, seed: u8) -> Vec<u8> {
-        let mut v = b"\x1aE\xdf\xa3".to_vec();
+        let mut v = b"\x1a\x45\xdf\xa3\x8b\x42\x82\x88matroska".to_vec();
         let mut x = u32::from(seed).wrapping_mul(2_654_435_761).wrapping_add(7);
         while v.len() < len {
             x ^= x << 13;
@@ -669,6 +955,7 @@ mod tests {
             x ^= x << 5;
             v.push(x as u8);
         }
+        v.truncate(len);
         v
     }
 
@@ -1004,6 +1291,7 @@ mod tests {
             Some(Print {
                 size: s,
                 samples: vec![1],
+                mkv: None,
             })
         };
         assert_eq!(
@@ -1024,10 +1312,12 @@ mod tests {
         let a = Print {
             size: 10,
             samples: vec![1],
+            mkv: None,
         };
         let b = Print {
             size: 10,
             samples: vec![2],
+            mkv: None,
         };
         assert_eq!(
             fleet_print(&[None, Some(b.clone()), Some(a.clone()), Some(a.clone())]),
@@ -1065,5 +1355,283 @@ mod tests {
             ids: vec![b"gone-0".to_vec()],
         }];
         assert!(print_copy(&files, &mem, None, 2, 1).is_err());
+    }
+
+    fn ebml_vint_id(id: u32) -> Vec<u8> {
+        let b = id.to_be_bytes();
+        let skip = b.iter().position(|&x| x != 0).unwrap_or(3);
+        b[skip..].to_vec()
+    }
+
+    fn ebml_vint_size(n: u64) -> Vec<u8> {
+        for len in 1..=8u32 {
+            let max = (1u64 << (7 * len)) - 2;
+            if n <= max {
+                let out = (n | (1u64 << (7 * len))).to_be_bytes();
+                return out[8 - len as usize..].to_vec();
+            }
+        }
+        vec![0xFF]
+    }
+
+    fn ebml_el(id: u32, data: &[u8]) -> Vec<u8> {
+        let mut out = ebml_vint_id(id);
+        out.extend(ebml_vint_size(data.len() as u64));
+        out.extend_from_slice(data);
+        out
+    }
+
+    fn ebml_uint(id: u32, val: u64) -> Vec<u8> {
+        if val == 0 {
+            return ebml_el(id, &[0]);
+        }
+        let b = val.to_be_bytes();
+        let skip = b.iter().position(|&x| x != 0).unwrap_or(7);
+        ebml_el(id, &b[skip..])
+    }
+
+    fn synthetic_mkv(extra_void: usize, payload_seed: u8) -> Vec<u8> {
+        let ebml = ebml_el(
+            vidmatch::id::EBML,
+            &ebml_el(vidmatch::id::DOC_TYPE, b"matroska"),
+        );
+        let seg_head = [
+            ebml_el(
+                vidmatch::id::INFO,
+                &ebml_uint(vidmatch::id::TIMESTAMP_SCALE, 1_000_000),
+            ),
+            ebml_el(
+                vidmatch::id::TRACKS,
+                &ebml_el(
+                    vidmatch::id::TRACK_ENTRY,
+                    &[
+                        ebml_uint(vidmatch::id::TRACK_NUMBER, 1),
+                        ebml_uint(vidmatch::id::TRACK_TYPE, 1),
+                        ebml_el(vidmatch::id::CODEC_ID, b"V_MPEG4/ISO/AVC"),
+                    ]
+                    .concat(),
+                ),
+            ),
+            if extra_void > 0 {
+                ebml_el(vidmatch::id::VOID, &vec![0u8; extra_void])
+            } else {
+                Vec::new()
+            },
+        ]
+        .concat();
+        let make_cluster = |ci: u64| {
+            let ts = ci * 1000;
+            let payload: Vec<u8> = (0..6000usize)
+                .map(|i| (i as u8).wrapping_mul(29) ^ payload_seed ^ (ci as u8))
+                .collect();
+            let mut blk = vec![0x81, 0x00, 0x00, 0x80];
+            blk.extend_from_slice(&payload);
+            ebml_el(
+                vidmatch::id::CLUSTER,
+                &[
+                    ebml_uint(vidmatch::id::TIMESTAMP, ts),
+                    ebml_el(vidmatch::id::SIMPLE_BLOCK, &blk),
+                ]
+                .concat(),
+            )
+        };
+        let real_clusters: Vec<Vec<u8>> = (0..4u64).map(make_cluster).collect();
+        let cues = {
+            // Fixed-width 8-byte CUE_CLUSTER_POSITION keeps exact Cues length across shifts.
+            let cue_entry = |ci: u64, cluster_pos: u64| {
+                ebml_el(
+                    vidmatch::id::CUE_POINT,
+                    &[
+                        ebml_uint(vidmatch::id::CUE_TIME, ci * 1000),
+                        ebml_el(
+                            vidmatch::id::CUE_TRACK_POSITIONS,
+                            &[
+                                ebml_uint(vidmatch::id::CUE_TRACK, 1),
+                                ebml_el(vidmatch::id::CUE_CLUSTER_POSITION, &cluster_pos.to_be_bytes()),
+                            ]
+                            .concat(),
+                        ),
+                    ]
+                    .concat(),
+                )
+            };
+            let dummy = ebml_el(
+                vidmatch::id::CUES,
+                &(0..4u64).flat_map(|ci| cue_entry(ci, 0)).collect::<Vec<_>>(),
+            );
+            let shift = seg_head.len() + dummy.len();
+            let mut off = 0usize;
+            let entries: Vec<u8> = (0..4u64)
+                .flat_map(|ci| {
+                    let pos = (shift + off) as u64;
+                    off += real_clusters[ci as usize].len();
+                    cue_entry(ci, pos)
+                })
+                .collect();
+            ebml_el(vidmatch::id::CUES, &entries)
+        };
+        let seg_body = [
+            seg_head,
+            cues,
+            real_clusters.concat(),
+        ]
+        .concat();
+        [ebml, ebml_el(vidmatch::id::SEGMENT, &seg_body)].concat()
+    }
+
+    #[test]
+    fn mkv_header_sized_diff_matches_by_timestamp_alignment() {
+        let mut mem = Memory {
+            files: HashMap::new(),
+            fetched: Cell::new(0),
+        };
+        let a_bytes = synthetic_mkv(0, 0x11);
+        let b_bytes = synthetic_mkv(2048, 0x11); // shifted by 2 KiB Void element
+        let c_bytes = synthetic_mkv(2048, 0x22); // same size as b, different video frames
+        assert_ne!(a_bytes.len(), b_bytes.len());
+        let a = copy(&mut mem, "ma", "Movie.mkv", a_bytes, 4096);
+        let b = copy(&mut mem, "mb", "Movie.repack.mkv", b_bytes, 4096);
+        let c = copy(&mut mem, "mc", "Other.mkv", c_bytes, 4096);
+        let prints: Vec<Option<Print>> = [&a, &b, &c]
+            .iter()
+            .map(|f| print_copy(f, &mem, None, 2, 19).ok())
+            .collect();
+        assert!(prints.iter().all(Option::is_some));
+        assert!(prints[0].as_ref().unwrap().mkv.is_some());
+        assert_eq!(
+            judge(&prints),
+            vec![Verdict::Same, Verdict::Same, Verdict::Different]
+        );
+    }
+
+    fn build_custom_mkv(
+        extra_void: usize,
+        cluster_crc_prev: bool,
+        with_cues: bool,
+        extra_audio_cues: bool,
+        payload_seed: u8,
+    ) -> Vec<u8> {
+        let ebml = ebml_el(
+            vidmatch::id::EBML,
+            &ebml_el(vidmatch::id::DOC_TYPE, b"matroska"),
+        );
+        let seg_head = [
+            ebml_el(
+                vidmatch::id::INFO,
+                &ebml_uint(vidmatch::id::TIMESTAMP_SCALE, 1_000_000),
+            ),
+            ebml_el(
+                vidmatch::id::TRACKS,
+                &[
+                    ebml_el(
+                        vidmatch::id::TRACK_ENTRY,
+                        &[
+                            ebml_uint(vidmatch::id::TRACK_NUMBER, 1),
+                            ebml_uint(vidmatch::id::TRACK_TYPE, 1),
+                            ebml_el(vidmatch::id::CODEC_ID, b"V_MPEG4/ISO/AVC"),
+                        ]
+                        .concat(),
+                    ),
+                    ebml_el(
+                        vidmatch::id::TRACK_ENTRY,
+                        &[
+                            ebml_uint(vidmatch::id::TRACK_NUMBER, 2),
+                            ebml_uint(vidmatch::id::TRACK_TYPE, 2),
+                            ebml_el(vidmatch::id::CODEC_ID, b"A_AAC"),
+                        ]
+                        .concat(),
+                    ),
+                ]
+                .concat(),
+            ),
+            if extra_void > 0 {
+                ebml_el(vidmatch::id::VOID, &vec![0u8; extra_void])
+            } else {
+                Vec::new()
+            },
+        ]
+        .concat();
+        let make_cluster = |ci: u64| {
+            let ts = ci * 1000;
+            let payload: Vec<u8> = (0..6000usize)
+                .map(|i| (i as u8).wrapping_mul(29) ^ payload_seed ^ (ci as u8))
+                .collect();
+            let mut blk = vec![0x81, 0x00, 0x00, 0x80];
+            blk.extend_from_slice(&payload);
+            let mut children = Vec::new();
+            if cluster_crc_prev {
+                children.extend_from_slice(&ebml_el(vidmatch::id::CRC32, &[0x11, 0x22, 0x33, 0x44]));
+                children.extend_from_slice(&ebml_uint(vidmatch::id::PREV_SIZE, 12345));
+                children.extend_from_slice(&ebml_uint(vidmatch::id::POSITION, 99999));
+            }
+            children.extend_from_slice(&ebml_uint(vidmatch::id::TIMESTAMP, ts));
+            children.extend_from_slice(&ebml_el(vidmatch::id::SIMPLE_BLOCK, &blk));
+            ebml_el(vidmatch::id::CLUSTER, &children)
+        };
+        let real_clusters: Vec<Vec<u8>> = (0..6u64).map(make_cluster).collect();
+        let cues = if with_cues {
+            let cue_entry = |time: u64, track: u64, cluster_pos: u64| {
+                ebml_el(
+                    vidmatch::id::CUE_POINT,
+                    &[
+                        ebml_uint(vidmatch::id::CUE_TIME, time),
+                        ebml_el(
+                            vidmatch::id::CUE_TRACK_POSITIONS,
+                            &[
+                                ebml_uint(vidmatch::id::CUE_TRACK, track),
+                                ebml_el(vidmatch::id::CUE_CLUSTER_POSITION, &cluster_pos.to_be_bytes()),
+                            ]
+                            .concat(),
+                        ),
+                    ]
+                    .concat(),
+                )
+            };
+            let build_cues = |shift: usize| {
+                let mut off = 0usize;
+                let mut entries = Vec::new();
+                for ci in 0..6u64 {
+                    let pos = (shift + off) as u64;
+                    off += real_clusters[ci as usize].len();
+                    entries.extend_from_slice(&cue_entry(ci * 1000, 1, pos));
+                    if extra_audio_cues {
+                        entries.extend_from_slice(&cue_entry(ci * 1000 + 250, 2, pos));
+                        entries.extend_from_slice(&cue_entry(ci * 1000 + 500, 2, pos));
+                    }
+                }
+                ebml_el(vidmatch::id::CUES, &entries)
+            };
+            let dummy = build_cues(0);
+            build_cues(seg_head.len() + dummy.len())
+        } else {
+            Vec::new()
+        };
+        let seg_body = [seg_head, cues, real_clusters.concat()].concat();
+        [ebml, ebml_el(vidmatch::id::SEGMENT, &seg_body)].concat()
+    }
+
+    #[test]
+    fn mkv_header_sized_diff_handles_cluster_headers_cue_density_and_no_cues() {
+        let mut mem = Memory {
+            files: HashMap::new(),
+            fetched: Cell::new(0),
+        };
+        let a = copy(&mut mem, "ca", "A.mkv", build_custom_mkv(0, false, true, false, 0x33), 4096);
+        let b_crc_prev = copy(&mut mem, "cb", "B.mkv", build_custom_mkv(1024, true, true, false, 0x33), 4096);
+        let c_dense_cues = copy(&mut mem, "cc", "C.mkv", build_custom_mkv(512, false, true, true, 0x33), 4096);
+        let d_no_cues = copy(&mut mem, "cd", "D.mkv", build_custom_mkv(128, false, false, false, 0x33), 4096);
+        let e_diff = copy(&mut mem, "ce", "E.mkv", build_custom_mkv(1024, true, true, true, 0x77), 4096);
+
+        let pa = print_copy(&a, &mem, None, 2, 7).unwrap();
+        let pb = print_copy(&b_crc_prev, &mem, None, 2, 7).unwrap();
+        let pc = print_copy(&c_dense_cues, &mem, None, 2, 7).unwrap();
+        let pd = print_copy(&d_no_cues, &mem, None, 2, 7).unwrap();
+        let pe = print_copy(&e_diff, &mem, None, 2, 7).unwrap();
+
+        assert_eq!(compare_prints(&pa, &pb), Verdict::Same);
+        assert_eq!(compare_prints(&pa, &pc), Verdict::Same);
+        assert_eq!(compare_prints(&pa, &pe), Verdict::Different);
+        // If no-cues copy didn't overlap timestamps with cued copy, it stays Unverified (never Different).
+        assert!(matches!(compare_prints(&pa, &pd), Verdict::Same | Verdict::Unverified));
     }
 }

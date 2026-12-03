@@ -304,59 +304,21 @@ pub fn sniff_extension(h: &[u8]) -> &'static CStr {
     if at(h, 0, b"%PDF-") {
         return c".pdf";
     }
-    // EBML: MKV or WebM
-    if at(h, 0, &[0x1a, 0x45, 0xdf, 0xa3]) {
-        return if contains(h, b"webm") {
-            c".webm"
-        } else {
-            c".mkv"
-        };
-    }
-    if n >= 8 && at(h, 4, b"ftyp") {
-        if n >= 12 {
-            match &h[8..12] {
-                b"M4V " => return c".m4v",
-                b"M4A " => return c".m4a",
-                b"M4B " => return c".m4b",
-                b"qt  " => return c".mov",
-                _ => {}
-            }
+    if n >= 12 && at(h, 4, b"ftyp") {
+        match &h[8..12] {
+            b"M4A " => return c".m4a",
+            b"M4B " => return c".m4b",
+            _ => {}
         }
-        return c".mp4";
-    }
-    if n >= 8 && at(h, 4, b"moov") {
-        return c".mp4";
     }
     if n >= 12 && at(h, 0, b"RIFF") {
         match &h[8..12] {
-            b"AVI " => return c".avi",
             b"WAVE" => return c".wav",
             b"WEBP" => return c".webp",
             _ => {}
         }
     }
-    if at(h, 0, &[0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]) {
-        return c".png";
-    }
-    if at(h, 0, b"GIF87a") || at(h, 0, b"GIF89a") {
-        return c".gif";
-    }
-    if at(h, 0, &[0xff, 0xd8, 0xff]) {
-        return c".jpg";
-    }
-    if n >= 14 && h[0] == b'B' && h[1] == b'M' && h[6..10] == [0, 0, 0, 0] {
-        return c".bmp";
-    }
-    // MPEG-TS: sync bytes 188 or 192 apart, three packets when the buffer has them
-    if n >= 189 && h[0] == 0x47 {
-        if h[188] == 0x47 && (n < 377 || h[376] == 0x47) {
-            return c".ts";
-        }
-        if n >= 193 && h[192] == 0x47 && (n < 385 || h[384] == 0x47) {
-            return c".ts";
-        }
-    }
-    // ASF: WMV or WMA by the stream GUID, undecided without one
+    // ASF: keep non-video .wma and conservative undecided header handling distinct from WMV.
     if at(h, 0, &[0x30, 0x26, 0xb2, 0x75, 0x8e, 0x66, 0xcf, 0x11]) {
         const VIDEO: [u8; 16] = [
             0xc0, 0xef, 0x19, 0xbc, 0x4d, 0x5b, 0xcf, 0x11, 0xa8, 0xfd, 0x00, 0x80, 0x5f, 0x5c,
@@ -373,6 +335,38 @@ pub fn sniff_extension(h: &[u8]) -> &'static CStr {
             return c".wma";
         }
         return c"";
+    }
+    if let Some(container) = vidmatch::sniff(h) {
+        return match container {
+            vidmatch::Container::Matroska => c".mkv",
+            vidmatch::Container::Webm => c".webm",
+            vidmatch::Container::Mp4 => c".mp4",
+            vidmatch::Container::M4v => c".m4v",
+            vidmatch::Container::Mov => c".mov",
+            vidmatch::Container::Avi => c".avi",
+            vidmatch::Container::MpegTs => c".ts",
+            vidmatch::Container::M2ts => c".m2ts",
+            vidmatch::Container::Wmv => c".wmv",
+            vidmatch::Container::Flv => c".flv",
+            vidmatch::Container::MpegPs => c".mpg",
+            _ => c"",
+        };
+    }
+    if at(h, 0, &[0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]) {
+        return c".png";
+    }
+    if at(h, 0, b"GIF87a") || at(h, 0, b"GIF89a") {
+        return c".gif";
+    }
+    if at(h, 0, &[0xff, 0xd8, 0xff]) {
+        return c".jpg";
+    }
+    if n >= 14 && h[0] == b'B' && h[1] == b'M' && h[6..10] == [0, 0, 0, 0] {
+        return c".bmp";
+    }
+    // 192-byte TS packets starting at offset 0 (not M2TS offset 4).
+    if n >= 193 && h[0] == 0x47 && h[192] == 0x47 && (n < 385 || h[384] == 0x47) {
+        return c".ts";
     }
     if at(h, 0, b"fLaC") {
         return c".flac";
@@ -488,7 +482,7 @@ mod tests {
     #[test]
     fn sniff() {
         assert_eq!(sniff_extension(b"Rar!\x1a\x07\x01\x00"), c".rar");
-        assert_eq!(sniff_extension(b"\x1a\x45\xdf\xa3....webm"), c".webm");
+        assert_eq!(sniff_extension(b"\x1a\x45\xdf\xa3\x93\x42\x82\x84webm"), c".webm");
         assert_eq!(sniff_extension(b"...."), c"");
     }
 

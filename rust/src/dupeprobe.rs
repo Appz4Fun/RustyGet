@@ -343,6 +343,8 @@ struct ActiveProbeEntry {
     count_all: bool,
     started: i64,
     stopped: Arc<AtomicBool>,
+    #[cfg(unix)]
+    cancel: nntp_rs::CancelHandle,
     conn_ptr: usize,
     /// Set once the probe got its first connection, or gave up waiting for it (see
     /// [`probe_waiting_for_connection`]).
@@ -491,6 +493,8 @@ pub fn probe_stop_all() {
     for entry in reg.entries.values() {
         entry.stopped.store(true, Ordering::SeqCst);
         #[cfg(unix)]
+        entry.cancel.cancel();
+        #[cfg(unix)]
         if has_pool && entry.conn_ptr != 0 {
             unsafe {
                 let c = &*(entry.conn_ptr as *const crate::net::PooledNntpConn);
@@ -516,6 +520,8 @@ pub struct NzbgetRsDupeProbe {
     found: Vec<bool>,
     found_on: Vec<u8>,
     stopped: Arc<AtomicBool>,
+    #[cfg(unix)]
+    cancel: nntp_rs::CancelHandle,
     registered: bool,
 }
 
@@ -530,6 +536,8 @@ impl NzbgetRsDupeProbe {
             found: Vec::new(),
             found_on: Vec::new(),
             stopped: Arc::new(AtomicBool::new(false)),
+            #[cfg(unix)]
+            cancel: nntp_rs::CancelHandle::new(),
             registered: false,
         }
     }
@@ -553,6 +561,8 @@ impl NzbgetRsDupeProbe {
                 count_all: self.count_all,
                 started: now_sec(),
                 stopped: Arc::clone(&self.stopped),
+                #[cfg(unix)]
+                cancel: self.cancel.clone(),
                 conn_ptr: 0,
                 connected: false,
             },
@@ -614,15 +624,17 @@ impl NzbgetRsDupeProbe {
         let n = self.samples.len();
         let pending = |found: &[bool]| found.iter().filter(|&&f| !f).count() as i32;
         let timeout = Duration::from_secs(crate::light_pool::LIGHT_IO_TIMEOUT_SECS as u64);
-        let opts = nntp_rs::FetchOptions {
-            timeout: Some(timeout),
-            ..Default::default()
-        };
         // a light RustyGet slot runs in nntp-rs's light reserve; otherwise the
         // walk takes a download slot ahead of bulk downloads while yielding to
         // writer-waiting Next and live repair traffic (#823)
         let (work, priority) = probe_checkout_work(light);
-        let opts = nntp_rs::FetchOptions { priority, ..opts };
+        let opts = nntp_rs::FetchOptions {
+            cancel: Some(self.cancel.clone()),
+            timeout: Some(timeout),
+            priority,
+            unthrottled: true,
+            ..Default::default()
+        };
         let mut co = match shared.pool.checkout(idx, work, &opts) {
             Ok(c) => c,
             Err(e) => {

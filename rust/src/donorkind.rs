@@ -201,8 +201,8 @@ pub fn unknown_kind_is_labelled_alt(
     }
 }
 
-const MEDIA_EXTS: [&[u8]; 8] = [
-    b"mkv", b"mp4", b"m4v", b"avi", b"ts", b"m2ts", b"wmv", b"mov",
+const MEDIA_EXTS: [&[u8]; 9] = [
+    b"mkv", b"mp4", b"m4v", b"avi", b"ts", b"m2ts", b"wmv", b"mov", b"webm",
 ];
 
 fn extension(name: &[u8]) -> Vec<u8> {
@@ -228,12 +228,7 @@ fn split_base(name: &[u8]) -> Option<&[u8]> {
 /// Media containers recognisable from their first bytes.
 /// The bytes start like a video file. Fleet intake uses it too.
 pub(crate) fn media_magic(data: &[u8]) -> bool {
-    data.starts_with(&[0x1a, 0x45, 0xdf, 0xa3]) // Matroska / WebM (EBML)
-        || data.get(4..8) == Some(b"ftyp") // MP4 / MOV
-        || (data.starts_with(b"RIFF") && data.get(8..12) == Some(b"AVI "))
-        || (data.len() > 188 && data[0] == 0x47 && data[188] == 0x47) // MPEG-TS
-        || (data.len() > 196 && data[4] == 0x47 && data[196] == 0x47) // M2TS
-        || data.starts_with(&[0x30, 0x26, 0xb2, 0x75]) // ASF / WMV
+    vidmatch::sniff(data).is_some()
 }
 
 struct MemSource<'a>(&'a [u8]);

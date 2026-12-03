@@ -691,15 +691,31 @@ pub(crate) fn note_bad_body_since(message_id: &[u8], server_id: i32, epoch: u64)
     note_bad_body_at(&mut set, id, server_id, Instant::now())
 }
 
-/// The RustyGet server ids recorded by [`note_bad_body_since`] for
-/// `message_id` (with or without angle brackets).
+/// The RustyGet server ids recorded by [`note_bad_body_since`] or the active
+/// nntp-rs pool for `message_id` (with or without angle brackets).
 pub(crate) fn bad_body_servers(message_id: &[u8]) -> Vec<i32> {
     let id = bare_message_id(message_id);
     if id.is_empty() {
         return Vec::new();
     }
-    let mut set = bad_bodies().lock().unwrap_or_else(|e| e.into_inner());
-    bad_body_servers_at(&mut set, id, Instant::now())
+    let mut out = {
+        let mut set = bad_bodies().lock().unwrap_or_else(|e| e.into_inner());
+        bad_body_servers_at(&mut set, id, Instant::now())
+    };
+    #[cfg(unix)]
+    if crate::net::active_server_pool().is_some() {
+        if let Some(shared) = crate::nntprs_pool::shared().filter(|s| !s.is_retired()) {
+            let bracketed = format!("<{}>", String::from_utf8_lossy(id));
+            for idx in shared.pool.bad_body_servers(&bracketed) {
+                if let Some(srv) = shared.server(idx) {
+                    if !out.contains(&srv.id) {
+                        out.push(srv.id);
+                    }
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Forgets every recorded bad body, for when the server configuration
@@ -890,76 +906,19 @@ pub fn download_must_wait(limit: i64, cur_speed: i64, mom_speed: i64) -> bool {
     )
 }
 
-/// The speed limit as one token bucket for every connection of the shared
-/// pool: `bytes` (counted `weight` times, so the download leaves most of the
-/// line to repair fetches that wait) are owed at the limit's rate, and the
-/// time until they are paid off is returned for the caller to wait before
-/// its next read. No limit: no wait. Credit never builds up beyond a moment.
-#[cfg(unix)]
-pub(crate) fn paced_delay(bytes: usize, class: PaceClass) -> Duration {
-    static ALL: Mutex<Option<Instant>> = Mutex::new(None);
-    static DOWNLOAD: Mutex<Option<Instant>> = Mutex::new(None);
-    let limit = crate::ffi::active_workstate().map_or(0, |w| i64::from(w.speed_limit()));
-    if limit <= 0 {
-        return Duration::ZERO;
-    }
-    let now = Instant::now();
-    // owe `bytes` to a bucket draining at `rate` bytes/s; when it is paid off
-    let owe = |bucket: &Mutex<Option<Instant>>, rate: f64| -> Instant {
-        let cost = Duration::from_secs_f64(bytes as f64 / rate);
-        let mut g = bucket.lock().unwrap_or_else(|e| e.into_inner());
-        let start = match *g {
-            Some(t) if t > now => t,
-            _ => now,
-        };
-        *g = Some(start + cost);
-        start + cost
-    };
-    let all = owe(&ALL, limit as f64);
-    let until = match class {
-        // reads past the limit still count, so the others back off
-        PaceClass::Unthrottled => return Duration::ZERO,
-        PaceClass::Repair => all,
-        PaceClass::Download if repair_waiting() => all.max(owe(&DOWNLOAD, limit as f64 / DOWNLOAD_SHARE_DURING_REPAIR as f64)),
-        PaceClass::Download => all,
-    };
-    until.saturating_duration_since(now + Duration::from_millis(5))
-}
-
-/// Who a read through the shared pool is paced as ([`paced_delay`]).
-#[cfg(unix)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum PaceClass {
-    /// A download: a quarter of the line while repair fetches wait.
-    Download,
-    /// A repair or donor read.
-    Repair,
-    /// A read past the limit (fleet classification): counted, never held.
-    Unthrottled,
-}
-
 /// The pacer for repair-class reads outside an [`ArticleFetcher`] (donor
-/// body checks): the speed meter, repair traffic and the speed limit.
+/// body checks): counts read bytes on the speed meter and repair traffic
+/// while `nntp-rs` handles speed-limit pacing.
 #[cfg(unix)]
 pub(crate) fn repair_pace() -> nntp_rs::Pace {
-    nntp_rs::Pace::new(RepairPacer { unthrottled: false })
+    nntp_rs::Pace::new(RepairPacer)
 }
 
-/// Whether a repair fetch was held back by the speed limit just now (the
-/// download then yields most of the line, see [`download_must_wait`]).
+/// Counts read bytes for a repair or donor fetch through the shared pool on
+/// the speed meter and as repair traffic; rate limiting itself is enforced by
+/// `nntp-rs`'s `BandwidthLimiter`.
 #[cfg(unix)]
-pub(crate) fn repair_waiting() -> bool {
-    unix_now_ms() - REPAIR_WAITED_AT_MS.load(Ordering::SeqCst) <= REPAIR_DEMAND_MS
-}
-
-/// Paces a repair or donor fetch through the shared pool as the raw read
-/// loop did: every read counts on the speed meter and as repair traffic;
-/// over the speed limit the next read waits (and the download yields its
-/// share, see [`download_must_wait`]) unless the fetcher is unthrottled.
-#[cfg(unix)]
-struct RepairPacer {
-    unthrottled: bool,
-}
+struct RepairPacer;
 
 #[cfg(unix)]
 impl nntp_rs::Pacer for RepairPacer {
@@ -968,14 +927,7 @@ impl nntp_rs::Pacer for RepairPacer {
             sm.add_speed_reading_locked(c_int::try_from(bytes).unwrap_or(c_int::MAX));
         }
         note_repair_bytes(bytes);
-        if self.unthrottled {
-            return paced_delay(bytes, PaceClass::Unthrottled);
-        }
-        let wait = paced_delay(bytes, PaceClass::Repair);
-        if !wait.is_zero() {
-            REPAIR_WAITED_AT_MS.store(unix_now_ms(), Ordering::SeqCst);
-        }
-        wait
+        Duration::ZERO
     }
 }
 
@@ -1414,14 +1366,9 @@ impl ArticleFetcher {
             }
         }
         let wait_done = FinishWait(wait.clone());
-        // A fetch that follows another caller's read of the same article
-        // (nntp-rs single flight) never hears started(), so it would count as
-        // waiting for all of that read and hide a stalled stream from the
-        // watchdog. A counted fetch (stream repair) therefore reads on its own,
-        // as the per-server path did: a skip list naming no server makes
-        // nntp-rs go to the network (the body still lands in the shared cache
-        // for later borrows). OPEN ITEM: a follower signal from nntp-rs.
-        // A body already cached is taken from the cache (no flight to follow).
+        // A fetch that joins an in-flight single-flight leader clears WaitMark
+        // via LogObserver::joined_in_flight so it does not hide a stalled
+        // stream from the watchdog.
         let cached = shared.pool.cached(&id).is_some();
         if only_server.is_none()
             && !cached
@@ -1453,10 +1400,7 @@ impl ArticleFetcher {
             result.transient = false;
             return result;
         }
-        let mut skip_servers = bad.clone();
-        if wait.is_some() && !cached && skip_servers.is_empty() {
-            skip_servers.push(usize::MAX);
-        }
+        let skip_servers = bad.clone();
         let epoch = missing_epoch();
         let attempts = crate::nntprs_pool::AttemptLog::default();
         let opts = nntp_rs::FetchOptions {
@@ -1468,9 +1412,8 @@ impl ArticleFetcher {
             only_server,
             priority,
             observer: Some(attempts.observer_with(shared, None, None, wait)),
-            pacer: Some(nntp_rs::Pace::new(RepairPacer {
-                unthrottled: self.unthrottled.load(Ordering::Relaxed),
-            })),
+            pacer: Some(nntp_rs::Pace::new(RepairPacer)),
+            unthrottled: self.unthrottled.load(Ordering::Relaxed),
             ..Default::default()
         };
         let got = shared.pool.fetch_shared(&id, &opts);
@@ -1547,14 +1490,18 @@ impl ArticleFetcher {
                     && only_server.is_none()
                     && crate::nntprs_pool::shared().is_some_and(|now| std::ptr::eq(&*now, shared))
                     // a server skipped for its bad body was not asked: a 430 of
-                    // its backbone sibling must not stand in for it
+                    // its backbone sibling must not stand in for it; and require
+                    // live attempts so cached 451s are never promoted to KNOWN_MISSING
                     && bad.is_empty()
-                    && crate::nntprs_pool::missing_everywhere(shared, &recs)
+                    && !recs.is_empty()
+                    && crate::nntprs_pool::missing_everywhere_for(shared, &id, None, &recs)
                 {
                     note_missing_everywhere_since(message_id, epoch);
                 }
             }
-            Err(nntp_rs::Error::Unavailable) if crate::nntprs_pool::missing_on_usable(shared, &recs) => {
+            Err(nntp_rs::Error::Unavailable)
+                if crate::nntprs_pool::missing_on_usable_for(shared, &id, None, &recs) =>
+            {
                 // every server switched on said 430 (or 451); switched-off ones were
                 // never asked. Only an all-430 answer is 430 proof, and none
                 // when a server was skipped for its bad body.
@@ -1574,10 +1521,12 @@ impl ArticleFetcher {
             Err(nntp_rs::Error::Decode(_)) => {
                 // A body that did not decode is final on its server (asking it
                 // again brings the same bytes); a retry, which skips it, helps
-                // only if another server failed for a passing reason, or was
-                // passed over while blocked.
+                // only if another server failed for a passing reason, was
+                // passed over while blocked, or a joined single-flight leader's
+                // failure left other usable servers unrecorded here.
                 result.transient = crate::nntprs_pool::other_server_failed_passingly(&recs)
-                    || crate::nntprs_pool::unasked_server_may_return(shared, &recs, &bad);
+                    || crate::nntprs_pool::unasked_server_may_return(shared, &recs, &bad)
+                    || (recs.is_empty() && !crate::nntprs_pool::every_usable_server_in(shared, &bad));
             }
             Err(nntp_rs::Error::TooLarge { .. }) => {
                 // larger than this caller takes, on every server

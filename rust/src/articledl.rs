@@ -3514,9 +3514,6 @@ impl nntp_rs::Pacer for DownloadPacer {
         if let Some(sm) = crate::statmeter::active_statmeter() {
             sm.add_speed_reading_locked(i32::try_from(bytes).unwrap_or(i32::MAX));
         }
-        // the speed limit as one bucket for all connections; while repair
-        // fetches wait, the download takes a quarter of the line
-        let mut wait = crate::articlefetcher::paced_delay(bytes, crate::articlefetcher::PaceClass::Download);
         let unpack_wait = if self.skip_unpack_pace {
             std::time::Duration::ZERO
         } else {
@@ -3525,14 +3522,19 @@ impl nntp_rs::Pacer for DownloadPacer {
         if !unpack_wait.is_zero() {
             self.dl
                 .shift_running_since_ms(unpack_wait.as_millis() as u64);
-            wait = wait.max(unpack_wait);
         }
-        // running, and fresh until the wait ends (the hanging-download check
-        // must not take a paced download for a stalled one)
-        let until = now_sec() + i64::try_from(wait.as_secs()).unwrap_or(i64::MAX / 2) + 1;
+        // nntp-rs's BandwidthLimiter paces both global and per-server rates
+        // (up to MAX_DEBT = 1 s); keep the deadline fresh past both that and
+        // any unpack pace wait so the hanging-download check never mistakes a
+        // paced read for a stall.
+        let until = now_sec()
+            + i64::try_from(unpack_wait.as_secs())
+                .unwrap_or(i64::MAX / 2)
+                .max(1)
+            + 1;
         self.dl.last_update_time.store(until, Ordering::SeqCst);
         self.dl.status.store(AD_RUNNING, Ordering::SeqCst);
-        wait
+        unpack_wait
     }
 }
 
@@ -4688,7 +4690,7 @@ impl NzbgetRsArticleDownloader {
                     }
                     continue;
                 }
-                Err(e) if e.is_retryable() && !matches!(e, nntp_rs::Error::Decode(_)) => {
+                Err(e) if e.is_retryable() => {
                     let (max_retries, base_interval) =
                         effective_transient_limits(is_side_file, job.retries, job.interval_sec);
                     transient_errors += 1;

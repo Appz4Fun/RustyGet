@@ -127,9 +127,9 @@ pub fn yencoder_write_segment<F>(
 
     let scaled = ((size as f64) * 1.1) as usize;
     let reserve_size = 2048.max(scaled.min(MAX_SEGMENT_BUFFER));
-    let inbuf_size = (size as usize).min(MAX_SEGMENT_BUFFER);
+    let inbuf_size = (size as usize).min(128 * 1024);
 
-    let mut outbuf = Vec::with_capacity(reserve_size + 1);
+    let mut outbuf = Vec::with_capacity(reserve_size.min(256 * 1024) + 1);
     outbuf.extend_from_slice(&format_yenc_begin_headers(
         part,
         file_size,
@@ -140,51 +140,28 @@ pub fn yencoder_write_segment<F>(
 
     let mut crc = Crc32::new();
     let mut inbuf = vec![0u8; inbuf_size.max(1)];
-    let mut line_buf = [0u8; 260];
-    let mut lnsz = 0usize;
     let mut pos = offset;
     let target_end = offset.saturating_add(i64::from(size));
 
     while pos < target_end {
         let need_bytes = (inbuf.len() as i64).min(target_end - pos) as usize;
-        let read_bytes = match file.read(&mut inbuf[..need_bytes]) {
-            Ok(0) | Err(_) => {
-                handle.file = Some(file);
-                return;
-            }
-            Ok(n) => n,
-        };
-        pos += read_bytes as i64;
-        let last_block = pos == target_end;
-
-        let chunk = &inbuf[..read_bytes];
-        crc.append(chunk);
-
-        for (idx, &raw) in chunk.iter().enumerate() {
-            let mut ch = raw.wrapping_add(42);
-            if matches!(ch, b'\0' | b'\n' | b'\r' | b'=' | b' ' | b'\t') {
-                line_buf[lnsz] = b'=';
-                lnsz += 1;
-                ch = ch.wrapping_add(64);
-            }
-            if ch == b'.' && lnsz == 0 {
-                line_buf[lnsz] = b'.';
-                lnsz += 1;
-            }
-            line_buf[lnsz] = ch;
-            lnsz += 1;
-
-            if lnsz >= 128 || (idx + 1 == read_bytes && last_block) {
-                line_buf[lnsz] = b'\r';
-                line_buf[lnsz + 1] = b'\n';
-                lnsz += 2;
-                outbuf.extend_from_slice(&line_buf[..lnsz]);
-                lnsz = 0;
-
-                if outbuf.len() > reserve_size.saturating_sub(200) {
-                    flush_nul_terminated(&mut outbuf, &mut write_fn);
+        let mut got = 0usize;
+        while got < need_bytes {
+            match file.read(&mut inbuf[got..need_bytes]) {
+                Ok(0) | Err(_) => {
+                    handle.file = Some(file);
+                    return;
                 }
+                Ok(n) => got += n,
             }
+        }
+        pos += need_bytes as i64;
+
+        let chunk = &inbuf[..need_bytes];
+        crc.append(chunk);
+        nntp_rs::yenc_encode::encode_lines(chunk, 128, &mut outbuf);
+        if outbuf.len() >= 256 * 1024 || outbuf.len() > reserve_size.saturating_sub(200) {
+            flush_nul_terminated(&mut outbuf, &mut write_fn);
         }
     }
 
@@ -1859,6 +1836,14 @@ mod tests {
             "=ybegin part=1 line=128 size=6 name=sample.dat\r\n=ypart begin=1 end=6\r\n"
         ));
         assert!(text.ends_with("=yend size=6 part=0 pcrc32=a30bff0d\r\n"));
+
+        let mut dec = crate::decoder::Decoder::new(crate::decoder::yenc_decode_piece, crate::decoder::yenc_crc);
+        dec.crc_check = true;
+        let mut buf = encoded.clone();
+        buf.extend_from_slice(b".\r\n");
+        let n = dec.decode_buffer(&mut buf, encoded.len());
+        assert_eq!(dec.check(), crate::decoder::Status::Finished);
+        assert_eq!(&buf[..n], b"nzbget");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

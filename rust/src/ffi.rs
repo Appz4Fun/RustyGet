@@ -1280,6 +1280,8 @@ impl NzbgetRsWorkState {
     pub(crate) fn set_speed_limit(&self, val: i32) {
         self.speed_limit
             .store(val, std::sync::atomic::Ordering::SeqCst);
+        #[cfg(unix)]
+        crate::nntprs_pool::sync_speed_limit();
         self.notify();
     }
 

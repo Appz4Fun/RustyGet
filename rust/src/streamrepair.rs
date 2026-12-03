@@ -70,7 +70,8 @@ pub fn is_stream_eligible(filename: &[u8]) -> bool {
     };
     let ext = c_lower_bytes(&filename[dot..]);
     const MEDIA_EXTS: &[&[u8]] = &[
-        b".mkv", b".mp4", b".m4v", b".avi", b".ts", b".mov", b".wmv", b".mpg", b".mpeg", b".webm",
+        b".mkv", b".mp4", b".m4v", b".avi", b".ts", b".m2ts", b".mov", b".wmv", b".mpg", b".mpeg",
+        b".webm",
     ];
     MEDIA_EXTS.iter().any(|&m| ext.as_slice() == m)
 }
@@ -5329,108 +5330,12 @@ impl ContentMap {
         true
     }
 
-    /// Bytes of the target's video in `inner_range` when every byte of it is
-    /// on disk and outside the holes still to fill (the context a borrowed
-    /// range is checked against must be good), else None.
-    fn read_target_good(
-        &self,
-        target_files: &mut dyn TargetFileSet,
-        target_holes: &[Vec<NzbgetRsByteRange>],
-        member_targets: &[i32],
-        inner_range: NzbgetRsByteRange,
-    ) -> Option<Vec<u8>> {
-        if inner_range.size <= 0 || inner_range.offset < 0 {
-            return None;
-        }
-        let mut buf = vec![0u8; usize::try_from(inner_range.size).ok()?];
-        let mut covered = 0i64;
-        for piece in self.map_from_inner(inner_range) {
-            let piece_range = NzbgetRsByteRange {
-                offset: piece.offset,
-                size: piece.size,
-            };
-            let target_idx = *member_targets.get(piece.member_index as usize)?;
-            let holes = target_holes.get(usize::try_from(target_idx).ok()?)?;
-            if holes.iter().any(|h| {
-                h.size > 0 && h.offset < piece.offset + piece.size && piece.offset < h.offset + h.size
-            }) {
-                return None;
-            }
-            let [inner_pos] = self.map_to_inner(piece.member_index, piece_range)[..] else {
-                return None;
-            };
-            if !target_files.has_file(piece.member_index) {
-                return None;
-            }
-            let rel = usize::try_from(inner_pos.offset - inner_range.offset).ok()?;
-            let len = usize::try_from(piece.size).ok()?;
-            target_files
-                .read_file(piece.member_index, piece.offset, buf.get_mut(rel..rel + len)?)
-                .ok()?;
-            covered += piece.size;
-        }
-        (covered == inner_range.size).then_some(buf)
-    }
-
-    /// The context a borrowed range of the video is checked with (F12): the
-    /// target's good bytes before it (as far back as they are good, at most
-    /// [`BORROW_CONTEXT_BEFORE`], so the Cluster holding the range starts in
-    /// them), the good bytes after it, and the video's first bytes for its
-    /// Tracks, when held.
-    fn borrow_context(
-        &self,
-        target_files: &mut dyn TargetFileSet,
-        target_holes: &[Vec<NzbgetRsByteRange>],
-        member_targets: &[i32],
-        inner_range: NzbgetRsByteRange,
-    ) -> (u64, Vec<u8>, Vec<u8>, Option<Vec<u8>>) {
-        let mut read = |offset: i64, size: i64| {
-            self.read_target_good(target_files, target_holes, member_targets, NzbgetRsByteRange { offset, size })
-        };
-        let mut before = (inner_range.offset.max(0) as u64, Vec::new());
-        for window in [BORROW_CONTEXT_BEFORE, BORROW_CONTEXT_BEFORE / 4, BORROW_CONTEXT_BEFORE / 16] {
-            let from = (inner_range.offset - window).max(0);
-            if let Some(bytes) = read(from, inner_range.offset - from) {
-                before = (from as u64, bytes);
-                break;
-            }
-        }
-        let end = inner_range.offset + inner_range.size;
-        let mut after = Vec::new();
-        for window in [BORROW_CONTEXT_AFTER, BORROW_CONTEXT_AFTER / 4, BORROW_CONTEXT_AFTER / 16] {
-            if let Some(bytes) = read(end, window) {
-                after = bytes;
-                break;
-            }
-        }
-        // the head up to the first Cluster: one window, a larger one if it
-        // stops short of the Tracks
-        let mut head = None;
-        for size in [BORROW_HEAD_BYTES, BORROW_HEAD_BYTES * 16] {
-            if size > inner_range.offset {
-                break;
-            }
-            match read(0, size) {
-                Some(bytes) => {
-                    let truncated = matches!(
-                        vidmatch::parse_head(&bytes, &vidmatch::Limits::default()),
-                        Err(vidmatch::Error::Truncated { .. })
-                    );
-                    head = Some(bytes);
-                    if !truncated {
-                        break;
-                    }
-                }
-                None => break,
-            }
-        }
-        (before.0, before.1, after, head)
-    }
-
     /// Writes `data` (bytes of `inner_range`) through the target map with M2 containment guards
-    /// (`StreamRepairController::WriteInnerRange` in `StreamRepair.cpp`).
+    /// (`StreamRepairController::WriteInnerRange` in `StreamRepair.cpp`). Callers writing
+    /// borrowed media bytes must validate plaintext through `vidmatch` before calling this
+    /// (never pass ciphertext into `vidmatch`).
     /// Returns the number of bytes written, or `-1` when a write was blocked or failed.
-    pub fn write_inner_range(
+    pub fn write_inner_range_unchecked(
         &self,
         target_files: &mut dyn TargetFileSet,
         target_holes: &mut [Vec<NzbgetRsByteRange>],
@@ -5439,24 +5344,6 @@ impl ContentMap {
         inner_range: NzbgetRsByteRange,
         data: &[u8],
     ) -> i64 {
-        // bytes borrowed by the video's offset (an alt): checked structurally
-        // first, with the target's own good bytes around them as context; a
-        // range the check rejects is never written, so the caller tries
-        // another donor or fetches again
-        let (before_at, before, after, head) =
-            self.borrow_context(target_files, target_holes, member_targets, inner_range);
-        let ctx = BorrowContext {
-            before: (before_at, &before),
-            after: &after,
-            head: head.as_deref(),
-        };
-        if validate_borrowed_range(inner_range, data, &ctx) == RangeVerdict::Bad {
-            target_files.on_message_bytes(
-                TargetMessageKind::Warning,
-                b"Stream repair: borrowed bytes failed the media structure check, not written",
-            );
-            return -1;
-        }
         let mut written: i64 = 0;
         for piece in self.map_from_inner(inner_range) {
             let piece_range = NzbgetRsByteRange {
@@ -5539,22 +5426,214 @@ pub struct BorrowContext<'a> {
     pub head: Option<&'a [u8]>,
 }
 
+/// Counts of `vidmatch::validate_in` verdicts during a repair pass.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct VidmatchStats {
+    pub ok: usize,
+    pub bad: usize,
+    pub unknown: usize,
+}
+
+/// [`vidmatch::Source`] reading already-good plaintext bytes of the target's
+/// video (outside `original_inner_holes`), including intact non-repair members
+/// such as volume 1 (`member_targets[m] == -1`) and encrypted targets via
+/// block-aligned AES-CBC decryption.
+struct TargetGoodSource<'a> {
+    map: &'a ContentMap,
+    target_files: &'a mut dyn TargetFileSet,
+    original_inner_holes: &'a [NzbgetRsByteRange],
+    crypto: Option<&'a RarCryptoContext>,
+    inner_size: u64,
+}
+
+impl TargetGoodSource<'_> {
+    fn span_hits_hole(&self, from: i64, end: i64) -> bool {
+        self.original_inner_holes
+            .iter()
+            .any(|h| h.size > 0 && h.offset < end && from < range_end(*h))
+    }
+
+    fn hole_covering(&self, off: i64) -> Option<u64> {
+        self.original_inner_holes
+            .iter()
+            .filter(|h| h.size > 0 && h.offset <= off && off < range_end(**h))
+            .map(|h| (range_end(*h) - off) as u64)
+            .max()
+    }
+
+    fn next_hole_start(&self, off: i64) -> u64 {
+        self.original_inner_holes
+            .iter()
+            .filter(|h| h.size > 0 && h.offset > off)
+            .map(|h| h.offset as u64)
+            .min()
+            .unwrap_or(self.inner_size)
+            .min(self.inner_size)
+    }
+}
+
+impl vidmatch::Source for TargetGoodSource<'_> {
+    fn read(&mut self, offset: u64, buf: &mut [u8]) -> vidmatch::Read {
+        if offset >= self.inner_size || buf.is_empty() {
+            return vidmatch::Read::End;
+        }
+        let off = offset as i64;
+        if let Some(hole_len) = self.hole_covering(off) {
+            return vidmatch::Read::Hole(hole_len.max(1));
+        }
+        let limit = self.next_hole_start(off);
+        let avail = limit.saturating_sub(offset).min(buf.len() as u64);
+        if avail == 0 {
+            return vidmatch::Read::Hole(1);
+        }
+
+        if let Some(crypto) = self.crypto {
+            const BS: u64 = RarCryptoContext::CRYPTO_BLOCK_SIZE as u64;
+            let block_start = (offset / BS) * BS;
+            if block_start < offset && self.span_hits_hole(block_start as i64, offset as i64) {
+                return vidmatch::Read::Hole((block_start + BS).saturating_sub(offset).max(1));
+            }
+            let mut block_end = (offset + avail).div_ceil(BS) * BS;
+            if limit < self.inner_size && block_end > limit {
+                block_end = (limit / BS) * BS;
+            }
+            if block_end <= block_start {
+                return vidmatch::Read::Hole(limit.saturating_sub(offset).max(1));
+            }
+            let prev = if block_start >= BS {
+                let ps = (block_start - BS) as i64;
+                let pe = block_start as i64;
+                if self.span_hits_hole(ps, pe) {
+                    return vidmatch::Read::Hole((block_start + BS).saturating_sub(offset).max(1));
+                }
+                let mut pv = [0u8; RarCryptoContext::CRYPTO_BLOCK_SIZE];
+                if !self.map.read_target_cipher(
+                    self.target_files,
+                    NzbgetRsByteRange {
+                        offset: ps,
+                        size: BS as i64,
+                    },
+                    &mut pv,
+                ) {
+                    return vidmatch::Read::Hole((block_start + BS).saturating_sub(offset).max(1));
+                }
+                Some(pv)
+            } else {
+                None
+            };
+            let cipher_len = (block_end - block_start) as usize;
+            let mut cipher = vec![0u8; cipher_len];
+            if !self.map.read_target_cipher(
+                self.target_files,
+                NzbgetRsByteRange {
+                    offset: block_start as i64,
+                    size: cipher_len as i64,
+                },
+                &mut cipher,
+            ) {
+                return vidmatch::Read::Hole(limit.saturating_sub(offset).max(1));
+            }
+            let mut plain = vec![0u8; cipher_len];
+            let blocks = (cipher_len / RarCryptoContext::CRYPTO_BLOCK_SIZE) as i64;
+            if !crypto.decrypt_range(prev.as_ref(), &cipher, &mut plain, blocks) {
+                return vidmatch::Read::Hole(limit.saturating_sub(offset).max(1));
+            }
+            let skip = (offset - block_start) as usize;
+            let n = plain.len().saturating_sub(skip).min(avail as usize);
+            if n == 0 {
+                return vidmatch::Read::Hole(limit.saturating_sub(offset).max(1));
+            }
+            buf[..n].copy_from_slice(&plain[skip..skip + n]);
+            return vidmatch::Read::Data(n);
+        }
+
+        let range = NzbgetRsByteRange {
+            offset: off,
+            size: avail as i64,
+        };
+        let mut covered = 0usize;
+        let mut hole_len = avail.max(1);
+        for piece in self.map.map_from_inner(range) {
+            let piece_range = NzbgetRsByteRange {
+                offset: piece.offset,
+                size: piece.size,
+            };
+            let inner_pos = self.map.map_to_inner(piece.member_index, piece_range);
+            let [inner_pos] = inner_pos[..] else {
+                break;
+            };
+            let rel = match usize::try_from(inner_pos.offset - off) {
+                Ok(r) if r == covered => r,
+                Ok(r) if covered == 0 && r > 0 => {
+                    hole_len = (r as u64).min(avail);
+                    break;
+                }
+                _ => break,
+            };
+            let len = usize::try_from(piece.size).unwrap_or(0);
+            if len == 0
+                || rel.saturating_add(len) > avail as usize
+                || !self.target_files.has_file(piece.member_index)
+                || self
+                    .target_files
+                    .read_file(piece.member_index, piece.offset, &mut buf[rel..rel + len])
+                    .is_err()
+            {
+                if covered == 0 && len > 0 {
+                    hole_len = (len as u64).min(avail);
+                }
+                break;
+            }
+            covered += len;
+        }
+        if covered > 0 {
+            vidmatch::Read::Data(covered)
+        } else {
+            vidmatch::Read::Hole(hole_len.max(1))
+        }
+    }
+}
+
+fn read_cues_from_source(
+    source: &mut dyn vidmatch::Source,
+    cues_off: u64,
+    inner_size: u64,
+    limits: &vidmatch::Limits,
+) -> Option<Vec<vidmatch::CuePoint>> {
+    let cap = inner_size.saturating_sub(cues_off).min(limits.head_bytes);
+    if cap == 0 {
+        return None;
+    }
+    let mut buf = Vec::new();
+    let mut chunk = vec![0u8; (cap as usize).min(256 << 10)];
+    while (buf.len() as u64) < cap {
+        let want = (cap as usize - buf.len()).min(chunk.len());
+        match source.read(cues_off + buf.len() as u64, &mut chunk[..want]) {
+            vidmatch::Read::Data(n) if n > 0 && n <= want => {
+                buf.extend_from_slice(&chunk[..n]);
+                if let Ok(parsed) = vidmatch::parse_cues(&buf, cues_off, limits) {
+                    return Some(parsed);
+                }
+            }
+            _ => break,
+        }
+    }
+    vidmatch::parse_cues(&buf, cues_off, limits).ok()
+}
+
 /// Checks bytes borrowed from an alt by the video's offset (`inner_range` of
 /// the video, `data` its bytes) that no par2 slice or archive hash covers,
-/// with `vidmatch::validate` (no ffmpeg): the walk starts at the Cluster
-/// holding the range (found in the good bytes before it with
-/// `vidmatch::find_cluster`), checks every element through the range and its
-/// seams, block headers against the Tracks (`vidmatch::parse_head` on the
-/// video's head), lacing, and any CRC-32 element held whole. Bad rejects the
-/// range; Unknown lets it through with the whole-file CRC32/BLAKE2 or par2 as
-/// the gate; Ok proves the structure only.
+/// using `vidmatch::validate_in` over `vidmatch::Held`.
 pub fn validate_borrowed_range(
     inner_range: NzbgetRsByteRange,
     data: &[u8],
     ctx: &BorrowContext<'_>,
 ) -> RangeVerdict {
     let limits = vidmatch::Limits::default();
-    if inner_range.offset < 0 || inner_range.size <= 0 || data.len() as i64 != inner_range.size {
+    let (Ok(start), Ok(len)) = (u64::try_from(inner_range.offset), u64::try_from(inner_range.size)) else {
+        return RangeVerdict::Unknown;
+    };
+    if len == 0 || data.len() as u64 != len {
         return RangeVerdict::Unknown;
     }
     let Some(head) = ctx.head.and_then(|h| vidmatch::parse_head(h, &limits).ok()) else {
@@ -5563,33 +5642,17 @@ pub fn validate_borrowed_range(
     if head.tracks.is_empty() {
         return RangeVerdict::Unknown;
     }
-    let start = inner_range.offset as u64;
-    let (before_at, before) = if ctx.before.0.saturating_add(ctx.before.1.len() as u64) == start {
-        ctx.before
-    } else {
-        (start, &[][..])
-    };
-    // the last Cluster that starts in the good bytes before the range
-    let scale = head.info.timestamp_scale;
-    let mut from = 0usize;
-    let mut cluster = None;
-    while from < before.len() {
-        let Some(hit) = vidmatch::find_cluster(&before[from..], before_at + from as u64, Some(scale), &limits) else {
-            break;
-        };
-        if hit.offset >= start || hit.offset < before_at {
-            break;
-        }
-        cluster = Some(hit.offset);
-        from = (hit.offset - before_at) as usize + 1;
+    let end = start + len;
+    let mut pieces: Vec<(u64, &[u8])> = Vec::new();
+    if !ctx.before.1.is_empty() {
+        pieces.push((ctx.before.0, ctx.before.1));
     }
-    let context_at = cluster.unwrap_or(before_at);
-    let skip = (context_at - before_at) as usize;
-    let mut bytes = Vec::with_capacity(before.len() - skip + data.len() + ctx.after.len());
-    bytes.extend_from_slice(&before[skip..]);
-    bytes.extend_from_slice(data);
-    bytes.extend_from_slice(ctx.after);
-    match vidmatch::validate(&bytes, context_at, start..start + inner_range.size as u64, &head.tracks, &limits) {
+    if !ctx.after.is_empty() {
+        pieces.push((end, ctx.after));
+    }
+    let total_len = end.saturating_add(ctx.after.len() as u64);
+    let mut src = vidmatch::Held::new(&pieces, total_len);
+    match vidmatch::validate_in(&mut src, start..end, data, Some(&head), &head.cues, &limits) {
         vidmatch::Verdict::Ok => RangeVerdict::Ok,
         vidmatch::Verdict::Bad { .. } => RangeVerdict::Bad,
         _ => RangeVerdict::Unknown,
@@ -5773,11 +5836,105 @@ pub struct RepairSetData {
     /// Another file of the set than its payload (a sample beside the movie): base name and
     /// size, which a duplicate's map looks for at any layer of its containers.
     pub want: Option<(Vec<u8>, i64)>,
+    pub(crate) vidmatch_cache: Option<Option<(vidmatch::Head, Vec<vidmatch::CuePoint>)>>,
+    pub(crate) vidmatch_stats: VidmatchStats,
 }
 
 impl RepairSetData {
     pub const PROBE_COUNT: i32 = 2;
     pub const MIN_PROBE_COMPARE_BYTES: i64 = 16 * 1024;
+
+    fn ensure_vidmatch_cache(&mut self, target_files: &mut dyn TargetFileSet) {
+        if self.vidmatch_cache.is_some() {
+            return;
+        }
+        let parsed = self.map.as_ref().and_then(|target_map| {
+            let inner_size = u64::try_from(target_map.inner_size()).ok()?;
+            let crypto = target_map.run_crypto(0).and_then(|rc| rc.crypto.as_deref());
+            let mut src = TargetGoodSource {
+                map: target_map,
+                target_files,
+                original_inner_holes: &self.original_inner_holes,
+                crypto,
+                inner_size,
+            };
+            let limits = vidmatch::Limits::default();
+            let head = vidmatch::read_head(&mut src, &limits).ok()?;
+            if head.tracks.is_empty() {
+                return None;
+            }
+            let cues = if !head.cues.is_empty() {
+                head.cues.clone()
+            } else if let Some(cues_off) = head.cues_offset() {
+                read_cues_from_source(&mut src, cues_off, inner_size, &limits).unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            Some((head, cues))
+        });
+        self.vidmatch_cache = Some(parsed);
+    }
+
+    fn validate_borrowed_plaintext(
+        &mut self,
+        inner_range: NzbgetRsByteRange,
+        plaintext: &[u8],
+        target_files: &mut dyn TargetFileSet,
+    ) -> RangeVerdict {
+        let (Ok(start), Ok(len)) =
+            (u64::try_from(inner_range.offset), u64::try_from(inner_range.size))
+        else {
+            self.vidmatch_stats.unknown += 1;
+            return RangeVerdict::Unknown;
+        };
+        if len == 0 || plaintext.len() as u64 != len {
+            self.vidmatch_stats.unknown += 1;
+            return RangeVerdict::Unknown;
+        }
+        self.ensure_vidmatch_cache(target_files);
+        let verdict = match (&self.map, &self.vidmatch_cache) {
+            (Some(target_map), Some(Some((head, cues)))) => {
+                let Some(inner_size) = u64::try_from(target_map.inner_size()).ok() else {
+                    self.vidmatch_stats.unknown += 1;
+                    return RangeVerdict::Unknown;
+                };
+                let crypto = target_map.run_crypto(0).and_then(|rc| rc.crypto.as_deref());
+                let mut src = TargetGoodSource {
+                    map: target_map,
+                    target_files,
+                    original_inner_holes: &self.original_inner_holes,
+                    crypto,
+                    inner_size,
+                };
+                let limits = vidmatch::Limits::default();
+                match vidmatch::validate_in(
+                    &mut src,
+                    start..start + len,
+                    plaintext,
+                    Some(head),
+                    cues,
+                    &limits,
+                ) {
+                    vidmatch::Verdict::Ok => RangeVerdict::Ok,
+                    vidmatch::Verdict::Bad { .. } => RangeVerdict::Bad,
+                    _ => RangeVerdict::Unknown,
+                }
+            }
+            _ => RangeVerdict::Unknown,
+        };
+        match verdict {
+            RangeVerdict::Ok => self.vidmatch_stats.ok += 1,
+            RangeVerdict::Bad => {
+                self.vidmatch_stats.bad += 1;
+                target_files.on_message_bytes(
+                    TargetMessageKind::Warning,
+                    b"Stream repair: borrowed bytes failed the media structure check, not written",
+                );
+            }
+            RangeVerdict::Unknown => self.vidmatch_stats.unknown += 1,
+        }
+        verdict
+    }
 
     /// Builds probe windows hugging each current hole, clipped against `original_inner_holes`
     /// (`StreamRepairController::BuildProbeWindows` in `StreamRepair.cpp`).
@@ -6197,7 +6354,15 @@ impl RepairSetData {
                 for part in hole_parts {
                     let rel_start = (part.offset - block_from) as usize;
                     let part_len = part.size as usize;
-                    let wrote = target_map.write_inner_range(
+                    if self.validate_borrowed_plaintext(
+                        part,
+                        &donor_data[rel_start..rel_start + part_len],
+                        target_files,
+                    ) == RangeVerdict::Bad
+                    {
+                        return written;
+                    }
+                    let wrote = target_map.write_inner_range_unchecked(
                         target_files,
                         target_holes,
                         member_targets,
@@ -6361,7 +6526,12 @@ impl RepairSetData {
                 }
                 failed_pieces = 0;
                 size = FULL_CHUNK;
-                let wrote = target_map.write_inner_range(
+                if self.validate_borrowed_plaintext(chunk_range, &donor_data, target_files)
+                    == RangeVerdict::Bad
+                {
+                    return (written, false);
+                }
+                let wrote = target_map.write_inner_range_unchecked(
                     target_files,
                     target_holes,
                     member_targets,
@@ -6490,7 +6660,12 @@ impl RepairSetData {
                     offset: pos,
                     size: chunk,
                 };
-                let wrote = target_map.write_inner_range(
+                if self.validate_borrowed_plaintext(chunk_range, &donor_data, target_files)
+                    == RangeVerdict::Bad
+                {
+                    return (written, holes_filled, false);
+                }
+                let wrote = target_map.write_inner_range_unchecked(
                     target_files,
                     target_holes,
                     member_targets,
@@ -8910,6 +9085,8 @@ impl ContentMapper {
                 original_inner_holes: Vec::new(),
                 skip_reason: String::new(),
                 want: None,
+                vidmatch_cache: None,
+                vidmatch_stats: VidmatchStats::default(),
             };
             let mut others = Vec::new();
             match Self::build_map_with_tls(members, &set, sources, password, tls_enabled) {
@@ -9037,6 +9214,8 @@ impl ContentMapper {
                 inner_holes,
                 skip_reason: String::new(),
                 want: Some(want),
+                vidmatch_cache: None,
+                vidmatch_stats: VidmatchStats::default(),
             });
         }
         out
@@ -11237,6 +11416,8 @@ fn plan_dead_fills(
             inner_holes,
             skip_reason: DEAD_VOLUME_SET.to_string(),
             want: None,
+            vidmatch_cache: None,
+            vidmatch_stats: VidmatchStats::default(),
         };
         match existing {
             Some(e) if repair_sets[e].map.is_none() => repair_sets[e] = data,
@@ -12522,6 +12703,23 @@ impl CrossPackRepairSession {
         }
     }
 
+    /// Overrides a tentative pre-patch `DonorCheck::Same` when `vidmatch` proves
+    /// actual payload bytes from this donor differ.
+    fn note_donor_media_bad(&mut self, repair_set_idx: usize) {
+        self.note_donor_identity(repair_set_idx, DonorCheck::Differs);
+        if !self
+            .media_repair_set
+            .is_some_and(|media| media != repair_set_idx)
+            && !self
+                .repair_sets
+                .get(repair_set_idx)
+                .is_some_and(|r| r.want.is_some())
+        {
+            self.donor_identity = Some(false);
+            self.video_confirmed = false;
+        }
+    }
+
     /// A 7-Zip set of the download whose end header (or the packed header it points to) was
     /// in a lost article cannot be mapped ("archive header unreadable", soak c08 and c11: the
     /// last article of the last volume), so nothing could be borrowed for it and, without par2
@@ -12716,6 +12914,8 @@ impl CrossPackRepairSession {
                         inner_holes,
                         skip_reason: DEAD_VOLUME_SET.to_string(),
                         want: None,
+                        vidmatch_cache: None,
+                        vidmatch_stats: VidmatchStats::default(),
                     };
                     let existing = self.repair_sets.iter().position(|r| {
                         r.set.format == MemberFormat::Rar && r.set.members.contains(&wait.set.members[0])
@@ -13975,7 +14175,6 @@ impl CrossPackRepairSession {
                         }
                     }
                 }
-                self.note_donor_identity(repair_set_idx, check);
                 if self
                     .prepare_splice_tail_if_needed(
                         repair_set_idx,
@@ -13986,6 +14185,7 @@ impl CrossPackRepairSession {
                     )
                     .is_err()
                 {
+                    self.note_donor_identity(repair_set_idx, check);
                     continue;
                 }
                 donor_sources.take_served_parts();
@@ -14008,10 +14208,13 @@ impl CrossPackRepairSession {
                     self.repair_sets[repair_set_idx].holes_by_first_member()
                 };
                 let (mut written, mut credit_recovery) = (0i64, false);
+                self.repair_sets[repair_set_idx].vidmatch_stats = VidmatchStats::default();
                 let holes_before = self.target_holes.clone();
                 let mut left_over: Vec<NzbgetRsByteRange> = Vec::new();
                 for (g, group) in groups.into_iter().enumerate() {
-                    if g > 0 && env_cell.borrow_mut().is_stopped() {
+                    if self.repair_sets[repair_set_idx].vidmatch_stats.bad > 0
+                        || (g > 0 && env_cell.borrow_mut().is_stopped())
+                    {
                         left_over.extend(group);
                         continue;
                     }
@@ -14048,11 +14251,29 @@ impl CrossPackRepairSession {
                     // Also for a pass that is stopping (a volume went dead meanwhile): the
                     // re-offer records what was borrowed, so the next pass resumes from there
                     // instead of from the first byte.
-                    if w > 0 && !self.dead_fills.is_empty() {
+                    if w > 0
+                        && !self.dead_fills.is_empty()
+                        && self.repair_sets[repair_set_idx].vidmatch_stats.bad == 0
+                    {
                         self.finish_dead_fills(&env_cell);
                     }
                 }
                 self.repair_sets[repair_set_idx].inner_holes = left_over;
+                let vm_stats = self.repair_sets[repair_set_idx].vidmatch_stats;
+                if vm_stats.ok + vm_stats.bad + vm_stats.unknown > 0 {
+                    let msg = format!(
+                        "Stream repair media check from duplicate {donor_info_str}: ok={} bad={} unknown={}",
+                        vm_stats.ok, vm_stats.bad, vm_stats.unknown
+                    );
+                    env_cell
+                        .borrow_mut()
+                        .emit_message_bytes(TargetMessageKind::Detail, msg.as_bytes());
+                }
+                if vm_stats.bad > 0 {
+                    self.note_donor_media_bad(repair_set_idx);
+                } else {
+                    self.note_donor_identity(repair_set_idx, check);
+                }
                 if !self.flush_splice_sink_or_restore(
                     repair_set_idx,
                     saved_inner_holes,
@@ -17749,6 +17970,8 @@ mod tests {
             original_inner_holes: Vec::new(),
             skip_reason: String::new(),
             want: None,
+            vidmatch_cache: None,
+            vidmatch_stats: VidmatchStats::default(),
         };
         assert_eq!(
             data.holes_by_first_member(),
@@ -22704,6 +22927,8 @@ mod tests {
             original_inner_holes: vec![hole],
             skip_reason: String::new(),
             want: None,
+            vidmatch_cache: None,
+            vidmatch_stats: VidmatchStats::default(),
         };
 
         let mut donor_map = ContentMap::default();
@@ -24521,6 +24746,16 @@ mod tests {
         session.set_donor_known_same(Some(1));
         assert!(!session.donor_accepted(0, DonorCheck::Inconclusive));
         session.set_donor_known_same(Some(32768));
+        // Confirmed earlier, then vidmatch proves actual media bytes differ:
+        // overrides both donor_identity and video_confirmed.
+        session.note_donor_identity(0, DonorCheck::Same);
+        assert_eq!(session.donor_identity(), Some(true));
+        session.note_donor_media_bad(0);
+        assert_eq!(session.donor_identity(), Some(false));
+        assert!(session.donor_differed());
+        assert_eq!(session.video_confirmed_size(), None);
+        session.donor_differed = false;
+        session.donor_identity = Some(true);
         // Confirmed earlier: a check that cannot run in full lends the video ...
         assert!(session.donor_accepted(0, DonorCheck::Inconclusive));
         // ... but a check that compares and differs still refuses it, and the confirmation
@@ -26515,19 +26750,43 @@ mod completion_tests {
     /// Cluster starts, and where the payload of its second block starts.
     fn crc_mkv() -> (Vec<u8>, usize, usize) {
         let ebml = el(
-            0x1A45_DFA3,
-            &[uint_el(0x4286, 1), uint_el(0x42F7, 1), uint_el(0x42F2, 4), uint_el(0x42F3, 8),
-              el(0x4282, b"matroska"), uint_el(0x4287, 4), uint_el(0x4285, 2)]
-                .concat(),
+            vidmatch::id::EBML,
+            &[
+                uint_el(0x4286, 1),
+                uint_el(0x42F7, 1),
+                uint_el(0x42F2, 4),
+                uint_el(0x42F3, 8),
+                el(vidmatch::id::DOC_TYPE, b"matroska"),
+                uint_el(0x4287, 4),
+                uint_el(0x4285, 2),
+            ]
+            .concat(),
         );
-        let info = el(0x1549_A966, &[uint_el(0x2A_D7B1, 1_000_000), el(0x4D80, b"t"), el(0x5741, b"t")].concat());
+        let info = el(
+            vidmatch::id::INFO,
+            &[
+                uint_el(vidmatch::id::TIMESTAMP_SCALE, 1_000_000),
+                el(vidmatch::id::MUXING_APP, b"t"),
+                el(vidmatch::id::WRITING_APP, b"t"),
+            ]
+            .concat(),
+        );
         let tracks = el(
-            0x1654_AE6B,
-            &el(0xAE, &[uint_el(0xD7, 1), uint_el(0x73C5, 7), uint_el(0x83, 1), el(0x86, b"V_MPEG4/ISO/AVC")].concat()),
+            vidmatch::id::TRACKS,
+            &el(
+                vidmatch::id::TRACK_ENTRY,
+                &[
+                    uint_el(vidmatch::id::TRACK_NUMBER, 1),
+                    uint_el(vidmatch::id::TRACK_UID, 7),
+                    uint_el(vidmatch::id::TRACK_TYPE, 1),
+                    el(vidmatch::id::CODEC_ID, b"V_MPEG4/ISO/AVC"),
+                ]
+                .concat(),
+            ),
         );
         let mut payload_at = 0usize;
         let cluster = |ts: u64, seed: u8, payload_at: &mut usize| {
-            let mut kids = uint_el(0xE7, ts);
+            let mut kids = uint_el(vidmatch::id::TIMESTAMP, ts);
             for b in 0..3u8 {
                 let payload: Vec<u8> = (0..900u32).map(|i| (i as u8).wrapping_mul(31) ^ seed ^ b).collect();
                 let mut block = ebml_size(1);
@@ -26538,14 +26797,14 @@ mod completion_tests {
                     *payload_at = kids.len() + 1 + ebml_size((block.len() + payload.len()) as u64).len() + block.len();
                 }
                 block.extend(&payload);
-                kids.extend(el(0xA3, &block));
+                kids.extend(el(vidmatch::id::SIMPLE_BLOCK, &block));
             }
             let crc = crc32fast::hash(&kids);
-            let mut data = el(0xBF, &crc.to_le_bytes());
+            let mut data = el(vidmatch::id::CRC32, &crc.to_le_bytes());
             let crc_len = data.len();
             data.extend(kids);
             *payload_at += crc_len;
-            el(0x1F43_B675, &data)
+            el(vidmatch::id::CLUSTER, &data)
         };
         let mut segment_data = info.clone();
         segment_data.extend(&tracks);
@@ -26561,11 +26820,312 @@ mod completion_tests {
         let mut throwaway = 0;
         segment_data.extend(cluster(2000, 9, &mut throwaway));
         let mut file = ebml;
-        file.extend(ebml_id(0x1853_8067));
+        file.extend(ebml_id(vidmatch::id::SEGMENT));
         file.extend(ebml_size(segment_data.len() as u64));
         let segment_start = file.len();
         file.extend(segment_data);
         (file, segment_start + first_cluster_rel, segment_start + first_cluster_rel + payload_in_c1)
+    }
+
+    struct PlainMemSource(Vec<u8>);
+    impl ContentSource for PlainMemSource {
+        fn size(&self) -> i64 {
+            self.0.len() as i64
+        }
+        fn read(&self, offset: i64, buf: &mut [u8]) -> ReadResult {
+            let start = usize::try_from(offset).map_err(|_| ReadError::OutOfRange)?;
+            let end = start.checked_add(buf.len()).ok_or(ReadError::OutOfRange)?;
+            let slice = self.0.get(start..end).ok_or(ReadError::OutOfRange)?;
+            buf.copy_from_slice(slice);
+            Ok(())
+        }
+    }
+
+    struct MemTargetFileSet {
+        files: Vec<Vec<u8>>,
+    }
+    impl MemTargetFileSet {
+        fn new(files: Vec<Vec<u8>>) -> Self {
+            Self { files }
+        }
+    }
+    impl TargetFileSet for MemTargetFileSet {
+        fn has_file(&mut self, member_index: i32) -> bool {
+            usize::try_from(member_index).is_ok_and(|i| i < self.files.len())
+        }
+        fn read_file(&mut self, member_index: i32, offset: i64, buf: &mut [u8]) -> std::io::Result<()> {
+            let i = usize::try_from(member_index).map_err(|_| std::io::ErrorKind::InvalidInput)?;
+            let start = usize::try_from(offset).map_err(|_| std::io::ErrorKind::InvalidInput)?;
+            let f = self.files.get(i).ok_or(std::io::ErrorKind::NotFound)?;
+            let slice = f.get(start..start + buf.len()).ok_or(std::io::ErrorKind::UnexpectedEof)?;
+            buf.copy_from_slice(slice);
+            Ok(())
+        }
+        fn write_file(&mut self, member_index: i32, offset: i64, data: &[u8]) -> std::io::Result<()> {
+            let i = usize::try_from(member_index).map_err(|_| std::io::ErrorKind::InvalidInput)?;
+            let start = usize::try_from(offset).map_err(|_| std::io::ErrorKind::InvalidInput)?;
+            let f = self.files.get_mut(i).ok_or(std::io::ErrorKind::NotFound)?;
+            let dst = f.get_mut(start..start + data.len()).ok_or(std::io::ErrorKind::UnexpectedEof)?;
+            dst.copy_from_slice(data);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn intact_vol1_supplies_head_for_vol2_validation() {
+        let (file, _, payload) = crc_mkv();
+        let split = payload - 64;
+        assert!(split > 0 && split < file.len());
+        let hole = NzbgetRsByteRange {
+            offset: (payload + 100) as i64,
+            size: 300,
+        };
+        let vol2_hole = NzbgetRsByteRange {
+            offset: hole.offset - split as i64,
+            size: hole.size,
+        };
+        let mut target_map = ContentMap::default();
+        target_map.set_inner_name("movie.mkv");
+        target_map.set_inner_size(file.len() as i64);
+        target_map.runs_mut().push(NzbgetRsContentRun {
+            inner_offset: 0,
+            member_index: 0,
+            member_offset: 0,
+            size: split as i64,
+        });
+        target_map.runs_mut().push(NzbgetRsContentRun {
+            inner_offset: split as i64,
+            member_index: 1,
+            member_offset: 0,
+            size: (file.len() - split) as i64,
+        });
+
+        let mut repair_set = RepairSetData {
+            set: MemberSet {
+                format: MemberFormat::Rar,
+                members: vec![0, 1],
+            },
+            map: Some(target_map),
+            inner_holes: vec![hole],
+            original_inner_holes: vec![hole],
+            skip_reason: String::new(),
+            want: None,
+            vidmatch_cache: None,
+            vidmatch_stats: VidmatchStats::default(),
+        };
+
+        let mut vol2 = file[split..].to_vec();
+        let hole_rel = vol2_hole.offset as usize;
+        vol2[hole_rel..hole_rel + vol2_hole.size as usize].fill(0);
+        let mut target_files = MemTargetFileSet::new(vec![file[..split].to_vec(), vol2]);
+
+        // Intact vol 1 uses member_targets[0] = -1, yet TargetGoodSource reads Head from it!
+        let _member_targets = [-1i32, 0];
+        let good = &file[hole.offset as usize..(hole.offset + hole.size) as usize];
+        assert_eq!(
+            repair_set.validate_borrowed_plaintext(hole, good, &mut target_files),
+            RangeVerdict::Ok
+        );
+        let mut bad = good.to_vec();
+        bad[150] ^= 0x10;
+        assert_eq!(
+            repair_set.validate_borrowed_plaintext(hole, &bad, &mut target_files),
+            RangeVerdict::Bad
+        );
+        assert_eq!(repair_set.vidmatch_stats, VidmatchStats { ok: 1, bad: 1, unknown: 0 });
+    }
+
+    #[test]
+    fn encrypted_patch_validates_plaintext_before_encrypting() {
+        let (file, _, payload) = crc_mkv();
+        let padded_len = (file.len() + 15) / 16 * 16;
+        let mut padded_plain = file.clone();
+        padded_plain.resize(padded_len, 0);
+        let key = vec![0x3Cu8; 32];
+        let iv = [0xA5u8; 16];
+        let crypto = std::sync::Arc::new(RarCryptoContext::from_key_iv(&key, iv).unwrap());
+        let mut cipher = vec![0u8; padded_len];
+        assert!(crypto.encrypt_range(None, &padded_plain, &mut cipher, (padded_len / 16) as i64));
+
+        // 16-byte aligned hole right inside the CRC-covered block payload.
+        let hole_off = ((payload as i64 + 128) / 16) * 16;
+        let hole = NzbgetRsByteRange {
+            offset: hole_off,
+            size: 256,
+        };
+        let make_repair = |target_cipher: &[u8], holes: Vec<NzbgetRsByteRange>| {
+            let mut target_map = ContentMap::default();
+            target_map.set_inner_name("movie.mkv");
+            target_map.set_inner_size(file.len() as i64);
+            target_map.runs_mut().push(NzbgetRsContentRun {
+                inner_offset: 0,
+                member_index: 0,
+                member_offset: 0,
+                size: file.len() as i64,
+            });
+            target_map.run_cryptos_mut().push(RunCrypto {
+                crypto: Some(std::sync::Arc::clone(&crypto)),
+                cipher_data_offset: 0,
+                cipher_size: padded_len as i64,
+            });
+            let holes_vec = vec![holes.clone()];
+            let mut damaged = target_cipher.to_vec();
+            for h in &holes {
+                damaged[h.offset as usize..(h.offset + h.size) as usize].fill(0);
+            }
+            let target_files = MemTargetFileSet::new(vec![damaged]);
+            let set_members = vec![SetMember::new(b"part01.rar", padded_len as i64)];
+            let rs = RepairSetData {
+                set: MemberSet {
+                    format: MemberFormat::Rar,
+                    members: vec![0],
+                },
+                map: Some(target_map),
+                inner_holes: holes.clone(),
+                original_inner_holes: holes,
+                skip_reason: String::new(),
+                want: None,
+                vidmatch_cache: None,
+                vidmatch_stats: VidmatchStats::default(),
+            };
+            (rs, target_files, holes_vec, set_members)
+        };
+
+        // 1. Corrupt MKV block header spanning hole fails validation BEFORE encryption.
+        // Note: on AES-CBC encrypted targets, the 16B ciphertext at the end of `hole` is missing
+        // on disk prior to writing, creating a 16B CBC gap at `after[0..16]`, so structural checks
+        // rely on Cluster element/track framing spanning into `hole`. Place hole right across the
+        // second SimpleBlock header (`payload`..`payload+256`, aligned).
+        let hdr_hole_off = (((payload as i64 - 16).max(0)) / 16) * 16;
+        let hdr_hole = NzbgetRsByteRange {
+            offset: hdr_hole_off,
+            size: 256,
+        };
+        let (mut rs_bad, mut tf_bad, mut hv_bad, members) = make_repair(&cipher, vec![hdr_hole]);
+        let mut corrupt_plain = padded_plain.clone();
+        // Overwrite bytes inside `hdr_hole` with invalid EBML / unknown track block header.
+        let bad_rel = payload - hdr_hole_off as usize;
+        corrupt_plain[hdr_hole.offset as usize + bad_rel - 4] = 0x89; // invalid VINT track = 9 (not in Tracks!)
+        let bad_src = PlainMemSource(corrupt_plain);
+        let written_bad = rs_bad.patch_encrypted_from_source(
+            &bad_src,
+            &mut tf_bad,
+            &mut hv_bad,
+            &[0],
+            &members,
+            "alt-bad",
+        );
+        assert_eq!(written_bad, 0);
+        assert_eq!(rs_bad.vidmatch_stats.bad, 1);
+
+        // 2. Valid plaintext passes validation, is encrypted, and writes cleanly.
+        let (mut rs_ok, mut tf_ok, mut hv_ok, _) = make_repair(&cipher, vec![hole]);
+        let ok_src = PlainMemSource(padded_plain);
+        let written_ok = rs_ok.patch_encrypted_from_source(
+            &ok_src,
+            &mut tf_ok,
+            &mut hv_ok,
+            &[0],
+            &members,
+            "alt-ok",
+        );
+        assert_eq!(written_ok, hole.size);
+        assert!(rs_ok.vidmatch_stats.ok + rs_ok.vidmatch_stats.unknown == 1);
+        assert_eq!(rs_ok.vidmatch_stats.bad, 0);
+        assert_eq!(tf_ok.files[0], cipher);
+    }
+
+    #[test]
+    fn bad_donor_chunk_stops_remaining_holes_and_marks_differs() {
+        let (file, first_cluster, payload) = crc_mkv();
+        // Hole 1 is the only hole inside Cluster 1 (so Cluster 1 CRC-32 catches any bit flip).
+        // Hole 2 is in Cluster 2 (after the end of Cluster 1) and must never be reached.
+        let hole1 = NzbgetRsByteRange {
+            offset: (payload + 100) as i64,
+            size: 200,
+        };
+        let c2_off = file.windows(4).enumerate().skip(first_cluster + 16).find(|(_, w)| *w == [0x1F, 0x43, 0xB6, 0x75]).unwrap().0;
+        let hole2 = NzbgetRsByteRange {
+            offset: (c2_off + 64).min(file.len() - 64) as i64,
+            size: 48,
+        };
+        let mut target_map = ContentMap::default();
+        target_map.set_inner_name("movie.mkv");
+        target_map.set_inner_size(file.len() as i64);
+        target_map.runs_mut().push(NzbgetRsContentRun {
+            inner_offset: 0,
+            member_index: 0,
+            member_offset: 0,
+            size: file.len() as i64,
+        });
+        let mut damaged = file.clone();
+        damaged[hole1.offset as usize..(hole1.offset + hole1.size) as usize].fill(0);
+        damaged[hole2.offset as usize..(hole2.offset + hole2.size) as usize].fill(0);
+        let mut target_files = MemTargetFileSet::new(vec![damaged]);
+        let mut holes_vec = vec![vec![hole1, hole2]];
+        let members = vec![SetMember::new(b"movie.mkv", file.len() as i64)];
+        let mut rs = RepairSetData {
+            set: MemberSet {
+                format: MemberFormat::Rar,
+                members: vec![0],
+            },
+            map: Some(target_map),
+            inner_holes: vec![hole1, hole2],
+            original_inner_holes: vec![hole1, hole2],
+            skip_reason: String::new(),
+            want: None,
+            vidmatch_cache: None,
+            vidmatch_stats: VidmatchStats::default(),
+        };
+        let mut corrupt = file.clone();
+        corrupt[hole1.offset as usize + 50] ^= 0x40;
+        let donor_src = PlainMemSource(corrupt);
+        let (written, holes_filled, credit) =
+            rs.patch_from_donor_inner_file(&donor_src, &mut target_files, &mut holes_vec, &[0], &members);
+        assert_eq!((written, holes_filled, credit), (0, 0, false));
+        assert_eq!(rs.vidmatch_stats.bad, 1);
+        assert_eq!(rs.inner_holes, vec![hole1, hole2]);
+    }
+
+    #[test]
+    fn encrypted_unaligned_hole_skips_partial_and_following_cbc_block() {
+        let plain: Vec<u8> = (0..512usize).map(|i| (i * 17 + 5) as u8).collect();
+        let key = vec![0x42u8; 32];
+        let iv = [0x99u8; 16];
+        let crypto = std::sync::Arc::new(RarCryptoContext::from_key_iv(&key, iv).unwrap());
+        let mut cipher = vec![0u8; 512];
+        assert!(crypto.encrypt_range(None, &plain, &mut cipher, (512 / 16) as i64));
+
+        let hole = NzbgetRsByteRange { offset: 80, size: 20 }; // ends at 100 (100 % 16 == 4)
+        cipher[80..100].fill(0);
+        let mut map = ContentMap::default();
+        map.set_inner_name("movie.mkv");
+        map.set_inner_size(512);
+        map.runs_mut().push(NzbgetRsContentRun {
+            inner_offset: 0,
+            member_index: 0,
+            member_offset: 0,
+            size: 512,
+        });
+        map.run_cryptos_mut().push(RunCrypto {
+            crypto: Some(std::sync::Arc::clone(&crypto)),
+            cipher_data_offset: 0,
+            cipher_size: 512,
+        });
+        let mut tf = MemTargetFileSet::new(vec![cipher]);
+        let holes = vec![hole];
+        let mut src = TargetGoodSource {
+            map: &map,
+            target_files: &mut tf,
+            original_inner_holes: &holes,
+            inner_size: 512,
+            crypto: Some(&crypto),
+        };
+        let mut buf = [0u8; 256];
+        assert_eq!(<TargetGoodSource<'_> as vidmatch::Source>::read(&mut src, 100, &mut buf), vidmatch::Read::Hole(12));
+        assert_eq!(<TargetGoodSource<'_> as vidmatch::Source>::read(&mut src, 112, &mut buf), vidmatch::Read::Hole(16));
+        assert_eq!(<TargetGoodSource<'_> as vidmatch::Source>::read(&mut src, 128, &mut buf), vidmatch::Read::Data(256));
+        assert_eq!(&buf[..256], &plain[128..384]);
     }
 
     /// F12: borrowed alt bytes go through vidmatch's structural check with the

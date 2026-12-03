@@ -59,7 +59,7 @@ jobs:
     uses: ./.github/workflows/isa-tier.yml
     with:
       tier: neon
-      runs-on: '["self-hosted", "Linux", "ARM64", "neon"]'
+      runs-on: '["self-hosted", "Linux", "ARM64", "neon", "orbstack-vm"]'
     secrets:
       DEPLOY_KEY_PAR_RS: ${{ secrets.DEPLOY_KEY_PAR_RS }}
       DEPLOY_KEY_VIDMATCH: ${{ secrets.DEPLOY_KEY_VIDMATCH }}
@@ -79,7 +79,7 @@ jobs:
     uses: ./.github/workflows/isa-tier.yml
     with:
       tier: apple-m
-      runs-on: '["self-hosted", "macOS", "ARM64", "apple-m"]'
+      runs-on: '["self-hosted", "macOS", "ARM64", "apple-m", "tart"]'
     secrets:
       DEPLOY_KEY_PAR_RS: ${{ secrets.DEPLOY_KEY_PAR_RS }}
       DEPLOY_KEY_VIDMATCH: ${{ secrets.DEPLOY_KEY_VIDMATCH }}

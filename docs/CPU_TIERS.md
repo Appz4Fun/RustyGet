@@ -76,8 +76,8 @@ runs one job per instruction-set tier on a self-hosted runner whose labels name 
 |---|---|---|---|---|
 | `avx512` | `home-linux-avx512` | x86-64-v3 + AVX-512 F/BW/CD/DQ/VL, AVX512_VBMI2, GFNI | none, `avx2`, `scalar` | `peladn1` (AMD Ryzen 5 7640HS, Zen 4) |
 | `avx2` (floor) | `home-linux-avx2` | x86-64-v3, and **no** AVX-512F or GFNI | none, `scalar` | `server` (Intel Core i7-8700K) |
-| `neon` | `self-hosted, Linux, ARM64, neon` | ASIMD, AES, PMULL, SHA-2, CRC32 | none, `scalar` | Mac OrbStack ARM64 (`m5air` / `m4air`) |
-| `apple-m` | `self-hosted, macOS, ARM64, apple-m` | NEON, AES, PMULL, SHA256, CRC32, I8MM, BF16 (the `apple-m4` check) | none, `scalar` | Tart macOS VM (`m5air` / `m4air`, Apple M4/M5) |
+| `neon` | `self-hosted, Linux, ARM64, neon, orbstack-vm` | ASIMD, AES, PMULL, SHA-2, CRC32 | none, `scalar` | OrbStack Linux VM (`m5air` / `m4air`) |
+| `apple-m` | `self-hosted, macOS, ARM64, apple-m, tart` | NEON, AES, PMULL, SHA256, CRC32, I8MM, BF16 (the `apple-m4` check) | none, `scalar` | Ephemeral Tart macOS VM (`m5air` / `m4air`, Apple M4/M5) |
 
 `scripts/ci/isa-assert.sh <tier>` is the assertion (from `/proc/cpuinfo` flags, or
 `sysctl hw.optional.arm.*` on macOS); `scripts/ci/isa-tests.sh <tier> [jobs]` is the

@@ -790,6 +790,7 @@ Change DestDir in Settings > Paths (or in the config file)."
 
     #[test]
     fn unusable_paths_warn_once_each_and_count_as_config_errors() {
+        let _opt_s = test_options_serial();
         let _turn = super::PATH_WARNING_TESTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let base = std::env::temp_dir().join(format!("rustyget_badpaths_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
@@ -5837,6 +5838,12 @@ pub(crate) fn release_options(opts: std::sync::Arc<NzbgetRsOptions>) {
 }
 
 #[cfg(test)]
+pub(crate) fn test_options_serial() -> std::sync::MutexGuard<'static, ()> {
+    static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+#[cfg(test)]
 mod options_full_suite_port_from_cpp {
     use super::*;
 
@@ -6495,6 +6502,7 @@ mod options_full_suite_port_from_cpp {
             }
         }
 
+        let _opt_s = test_options_serial();
         let cap = std::sync::Arc::new(std::sync::Mutex::new(Cap::default()));
         let cmd_opts = [
             c"BogusEarlyOption=1",
@@ -6538,6 +6546,7 @@ mod options_full_suite_port_from_cpp {
 
     #[test]
     fn options_serve_entries_and_categories() {
+        let _opt_s = test_options_serial();
         assert!(option_restricted(c"Server1.Password", true));
         assert!(!option_restricted(c"Server1.Host", true));
 
@@ -6576,6 +6585,7 @@ mod options_full_suite_port_from_cpp {
 
     #[test]
     fn diff_and_pin_structural_options_for_hot_reload() {
+        let _opt_s = test_options_serial();
         let _guard = RELOAD_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         reset_reload_state();
         assert_eq!(config_generation(), 1);

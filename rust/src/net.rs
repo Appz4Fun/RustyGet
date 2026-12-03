@@ -4105,8 +4105,8 @@ pub(crate) fn update_active_flags_from_staged(
     pool.changed();
 }
 
-/// Builds a fresh `NzbgetRsServerPool` from `staged`, preserving `state_id`s from `prev`
-/// for matching server identities (`id`, `port`, `name`, `host`, `user`).
+/// Builds a fresh `NzbgetRsServerPool` from `staged`, preserving `generation` progression
+/// and `state_id`s from `prev` for matching server identities.
 pub(crate) fn build_server_pool_from_staged(
     staged: &[crate::options::StagedNewsServer],
     prev: Option<&NzbgetRsServerPool>,
@@ -4114,11 +4114,15 @@ pub(crate) fn build_server_pool_from_staged(
     retry_interval: i32,
 ) -> Arc<NzbgetRsServerPool> {
     let arc = NzbgetRsServerPool::new_shared(crate::ffi::tls_host());
+    if let Some(prev_pool) = prev {
+        arc.generation.store(prev_pool.generation(), Ordering::SeqCst);
+    }
     arc.set_timeout(timeout);
     arc.set_retry_interval(retry_interval);
     let prev_srvs = prev.map_or_else(Vec::new, NzbgetRsServerPool::servers_snapshot);
+    let mut new_srvs = Vec::with_capacity(staged.len());
     for st in staged {
-        let srv = Arc::new(RsNewsServer::new(
+        new_srvs.push(Arc::new(RsNewsServer::new(
             st.id,
             st.active,
             &st.name,
@@ -4136,17 +4140,42 @@ pub(crate) fn build_server_pool_from_staged(
             st.group,
             st.optional,
             st.cert_verif_level,
-        ));
-        if let Some(old) = prev_srvs.iter().find(|o| {
-            o.id == srv.id
-                && o.port == srv.port
-                && o.name == srv.name
-                && o.host == srv.host
-                && o.user == srv.user
-        }) {
-            srv.state_id
-                .store(old.state_id.load(Ordering::SeqCst), Ordering::SeqCst);
+        )));
+    }
+    if !prev_srvs.is_empty() && !new_srvs.is_empty() {
+        let inputs: Vec<crate::diskstate_format::ServerMatchInput<'_>> = new_srvs
+            .iter()
+            .map(|srv| crate::diskstate_format::ServerMatchInput {
+                name: srv.name.to_bytes(),
+                host: srv.host.to_bytes(),
+                port: srv.port,
+                user: srv.user.to_bytes(),
+            })
+            .collect();
+        let mut refs: Vec<crate::diskstate_format::ServerRefEntry<'_>> = prev_srvs
+            .iter()
+            .enumerate()
+            .map(|(idx, old)| crate::diskstate_format::ServerRefEntry {
+                state_id: (idx + 1) as i32,
+                name: old.name.to_bytes(),
+                host: old.host.to_bytes(),
+                port: old.port,
+                user: old.user.to_bytes(),
+                matched: false,
+                perfect: false,
+            })
+            .collect();
+        let mut matched_old_slots = vec![0i32; new_srvs.len()];
+        crate::diskstate_format::match_servers(&inputs, &mut refs, &mut matched_old_slots);
+        for (srv, &old_slot) in new_srvs.iter().zip(matched_old_slots.iter()) {
+            if old_slot > 0 {
+                let old = &prev_srvs[(old_slot - 1) as usize];
+                srv.state_id
+                    .store(old.state_id.load(Ordering::SeqCst), Ordering::SeqCst);
+            }
         }
+    }
+    for srv in new_srvs {
         arc.add_server(srv);
     }
     arc
@@ -5620,6 +5649,7 @@ mod tests {
 
     #[test]
     fn staged_server_pool_matching_active_toggle_and_state_id_preservation() {
+        let _opt_s = crate::options::test_options_serial();
         let s1 = crate::options::StagedNewsServer {
             id: 1,
             active: true,
@@ -5670,5 +5700,55 @@ mod tests {
             orig_state_id + 42
         );
         assert_eq!(rebuilt_srvs[0].max_connections, 20);
+    }
+
+    #[test]
+    fn build_server_pool_from_staged_advances_generation_past_previous_pool() {
+        let _opt_s = crate::options::test_options_serial();
+        let mk_server = |id: i32, name: &[u8], host: &[u8], conns: i32| crate::options::StagedNewsServer {
+            id,
+            active: true,
+            name: name.to_vec(),
+            host: host.to_vec(),
+            port: 563,
+            ip_version: 0,
+            user: b"alice".to_vec(),
+            pass: b"pw".to_vec(),
+            join_group: true,
+            tls: true,
+            cipher: Vec::new(),
+            max_connections: conns,
+            retention: 0,
+            level: 0,
+            group: 0,
+            optional: false,
+            cert_verif_level: 2,
+        };
+        let s1 = mk_server(1, b"Primary", b"one.example.com", 4);
+        let s2 = mk_server(2, b"Secondary", b"two.example.com", 8);
+
+        let old_pool = build_server_pool_from_staged(&[s1.clone(), s2.clone()], None, 60, 10);
+        old_pool.init_connections();
+        assert_eq!(old_pool.generation(), 1);
+        let old_srvs = old_pool.servers_snapshot();
+        let s2_orig_state = old_srvs[1].state_id.load(Ordering::SeqCst) + 77;
+        old_srvs[1].state_id.store(s2_orig_state, Ordering::SeqCst);
+
+        // Delete Server1 and renumber Server2 -> Server1 with bumped connections.
+        let mut s2_renumbered = s2;
+        s2_renumbered.id = 1;
+        s2_renumbered.max_connections = 50;
+        let new_pool = build_server_pool_from_staged(&[s2_renumbered.clone()], Some(&old_pool), 60, 10);
+        new_pool.changed();
+        assert_eq!(new_pool.generation(), 2);
+        assert!(new_pool.generation() > old_pool.generation());
+        assert_eq!(
+            new_pool.servers_snapshot()[0].state_id.load(Ordering::SeqCst),
+            s2_orig_state
+        );
+
+        let third_pool = build_server_pool_from_staged(&[s2_renumbered], Some(&new_pool), 60, 10);
+        third_pool.changed();
+        assert_eq!(third_pool.generation(), 3);
     }
 }

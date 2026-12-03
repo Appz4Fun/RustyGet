@@ -1082,8 +1082,8 @@ fn daemon_article_cache_run() {
             direct_write,
         );
         // A live extraction waits for articles held here: write them out now, not at the next
-        // periodic flush (see `livewrite`).
-        should_flush |= direct_write && allocated > 0 && crate::livewrite::any_wanted();
+        // periodic flush (see `livewrite`), even if `DirectWrite` was toggled off mid-file.
+        should_flush |= allocated > 0 && crate::livewrite::any_wanted();
         if should_flush {
             just_flushed = daemon_article_cache_check_flush(allocated, flush_everything);
             trim_pending |= just_flushed;
@@ -1617,6 +1617,7 @@ struct RsArticleWriter {
     article_size: i32,
     article_ptr: i32,
     duplicate: bool,
+    started_direct_write: bool,
     commit_error: bool,
     out_file: Option<BufferedDiskFile>,
     proc_info_path: Vec<u8>,
@@ -1688,6 +1689,7 @@ impl Default for RsArticleWriter {
             article_size: 0,
             article_ptr: 0,
             duplicate: false,
+            started_direct_write: false,
             commit_error: false,
             out_file: None,
             proc_info_path: Vec::new(),
@@ -1730,11 +1732,11 @@ impl RsArticleWriter {
     /// `dest_dir` is the collection's folder, read under the queue lock before the output
     /// lock (held here) was taken.
     fn build_filenames_locked(&mut self, host: &DlHost<'_>, dest_dir: &[u8]) {
-        let mut ints = [0i32; 4];
+        let mut ints = [0i32; 5];
         let mut strs = [std::ptr::null::<c_char>(); 3];
         host.op45(
             1,
-            0,
+            1,
             host.article_ptr,
             std::ptr::null(),
             std::ptr::null(),
@@ -1746,10 +1748,10 @@ impl RsArticleWriter {
         let part_num = ints[1];
         let force_direct_write = ints[2] != 0;
         let output_initialized = ints[3] != 0;
-        let (direct_write, tmp_dir) = match crate::options::active_options() {
-            Some(opts) => (opts.scalars().direct_write != 0, opts.str_bytes(OptStr::TempDir).to_vec()),
-            None => (false, Vec::new()),
-        };
+        let direct_write = ints[4] != 0;
+        let tmp_dir = crate::options::active_options()
+            .map(|opts| opts.str_bytes(OptStr::TempDir).to_vec())
+            .unwrap_or_default();
         let existing_out = unsafe { cstr_or_empty(strs[1]) };
         let file_filename = unsafe { cstr_or_empty(strs[2]) };
 
@@ -1845,6 +1847,7 @@ impl RsArticleWriter {
                 (fsnap, nzb, host.qh.article_snap(host.article_ptr), context)
             });
         self.out_file = None;
+        self.started_direct_write = false;
         self.drop_cached();
         self.live_tee = None;
         self.recovery_tee = None;
@@ -1876,13 +1879,16 @@ impl RsArticleWriter {
         };
         let dupe_mode = nzb.dupe_mode;
         let many_dupe_files = nzb.many_dupe_files;
-        let force_direct_write = fsnap.force_direct_write;
         let skip_disk_write = nzb.skip_disk_write || skip_write_opt;
         let art_info_size = art.size;
         let is_dupe_fallback = art.dupe_fallback_round > 0;
+        let file_direct_write = fsnap.effective_direct_write(direct_write_opt);
+        let effective_direct_write =
+            file_direct_write && format == Format::Yenc && !is_dupe_fallback;
         let dest_dir = nzb.dest_dir;
 
         self.format = format;
+        self.started_direct_write = effective_direct_write;
         self.article_offset = article_offset;
         self.article_size = if article_size > 0 {
             article_size
@@ -1926,7 +1932,7 @@ impl RsArticleWriter {
                 }
             }
 
-            if direct_write_opt && !is_dupe_fallback {
+            if file_direct_write && !is_dupe_fallback {
                 let out_fn_ref = &self.output_filename;
                 let created = std::cell::Cell::new(false);
                 // printed after the output lock is released (see `DlHost::log_nzb`)
@@ -2094,9 +2100,7 @@ impl RsArticleWriter {
                     Vec::with_capacity(usize::try_from(self.article_size).unwrap_or(0)),
                 ));
             }
-            let direct_write = (direct_write_opt || force_direct_write)
-                && self.format == Format::Yenc
-                && !is_dupe_fallback;
+            let direct_write = effective_direct_write;
             let out_filename = if direct_write {
                 &self.output_filename
             } else {
@@ -2229,29 +2233,20 @@ impl RsArticleWriter {
 
         // Snapshots copy strings out of the queue; hold its lock so a concurrent
         // edit (for example a new dupe key) cannot free them mid-copy.
-        let (fsnap, nzb, art) = host.qh.with_locked_queue(|_| {
+        let (fsnap, nzb) = host.qh.with_locked_queue(|_| {
             let fsnap = host.qh.file_snap(host.file_ptr);
             let nzb = host.qh.nzb_snap(fsnap.nzb_ptr, false);
-            (fsnap, nzb, host.qh.article_snap(host.article_ptr))
+            (fsnap, nzb)
         });
-        let (direct_write_opt, skip_write_opt, raw_article) = match crate::options::active_options()
-        {
+        let (skip_write_opt, raw_article) = match crate::options::active_options() {
             Some(opts) => {
                 let sc = opts.scalars();
-                (
-                    sc.direct_write != 0,
-                    sc.skip_write != 0,
-                    sc.raw_article != 0,
-                )
+                (sc.skip_write != 0, sc.raw_article != 0)
             }
-            None => (false, false, false),
+            None => (false, false),
         };
-        let force_direct_write = fsnap.force_direct_write;
         let skip_disk_write = nzb.skip_disk_write || skip_write_opt;
-        let is_dupe_fallback = art.dupe_fallback_round > 0;
-        let direct_write = (direct_write_opt || force_direct_write)
-            && self.format == Format::Yenc
-            && !is_dupe_fallback;
+        let direct_write = self.started_direct_write;
         let has_cached = !self.cached_ptr.is_null();
 
         article_writer_finish_disk_ops(
@@ -6315,6 +6310,80 @@ mod tests {
         );
         assert_eq!(effective_transient_limits(true, 1, 2), (1, 2));
         assert_eq!(effective_transient_limits(true, 0, -5), (1, 0));
+    }
+
+    #[test]
+    fn article_writer_finish_preserves_started_write_mode_across_direct_write_toggle() {
+        use crate::qqueue;
+        let _opt_s = crate::options::test_options_serial();
+        let _s = qqueue::tests::serial();
+        qqueue::daemon_queue_init();
+
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "rustyget-writer-mode-{}-{nonce}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let qh = QueueSubsysHost::active();
+        let (hn, nzb_addr) = qqueue::new_nzb_handle();
+        let nzb = NzbRef::from_addr(nzb_addr);
+        qqueue::with_current_locked(|dq| unsafe {
+            qqueue::queue_add_handle(dq, hn);
+        });
+        crate::qnzb::add_stub_file(nzb, 9_002, false, None, false);
+        let file = qh.nzb_file_at(nzb, 0);
+        let stopped = AtomicBool::new(false);
+        let host = DlHost {
+            qh: &qh,
+            file_ptr: file,
+            article_ptr: 0,
+            stopped: &stopped,
+        };
+
+        // Case 1: article started in assembly mode (`started_direct_write = false`), then global
+        // `DirectWrite` toggles to `yes` before `finish(true)` -> must still rename temp -> result.
+        let opts_yes = crate::options::test_options(&[c"WriteLog=none", c"DirectWrite=yes"]);
+        let tmp_path = dir.join("1.001.tmp");
+        let res_path = dir.join("1.001");
+        std::fs::write(&tmp_path, b"article-bytes").unwrap();
+        let mut w_asm = RsArticleWriter::default();
+        w_asm.format = Format::Yenc;
+        w_asm.started_direct_write = false;
+        w_asm.temp_filename = tmp_path.as_os_str().as_bytes().to_vec();
+        w_asm.result_filename = res_path.as_os_str().as_bytes().to_vec();
+        assert!(w_asm.finish(&host, true));
+        assert!(!tmp_path.exists());
+        assert_eq!(std::fs::read(&res_path).unwrap(), b"article-bytes");
+
+        // Case 2: article started in direct-write mode (`started_direct_write = true`), then global
+        // `DirectWrite` toggles to `no` before `finish(true)` -> must NOT rename temp -> result.
+        let opts_no = crate::options::test_options(&[c"WriteLog=none", c"DirectWrite=no"]);
+        let tmp_dw = dir.join("2.001.tmp");
+        let res_dw = dir.join("2.001");
+        std::fs::write(&tmp_dw, b"should-stay").unwrap();
+        let mut w_dw = RsArticleWriter::default();
+        w_dw.format = Format::Yenc;
+        w_dw.started_direct_write = true;
+        w_dw.temp_filename = tmp_dw.as_os_str().as_bytes().to_vec();
+        w_dw.result_filename = res_dw.as_os_str().as_bytes().to_vec();
+        assert!(w_dw.finish(&host, true));
+        assert!(tmp_dw.exists());
+        assert!(!res_dw.exists());
+
+        crate::options::release_options(opts_no);
+        crate::options::release_options(opts_yes);
+        qqueue::with_current_locked(|dq| {
+            while qqueue::queue_len(dq) > 0 {
+                qqueue::queue_remove(dq, qqueue::queue_at(dq, 0));
+            }
+        });
+        qqueue::daemon_queue_final();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

@@ -60,7 +60,12 @@ pub mod field {
     pub const FLUSH_LOCKED: i32 = 33;
     pub const DECODED_FILE_SIZE: i32 = 34;
     pub const NZB: i32 = 35;
+    pub const WRITE_MODE: i32 = 36;
 }
+
+pub(crate) const WRITE_MODE_UNSET: i64 = 0;
+pub(crate) const WRITE_MODE_ASSEMBLY: i64 = 1;
+pub(crate) const WRITE_MODE_DIRECT: i64 = 2;
 
 /// String fields, by id.
 pub mod text {
@@ -75,7 +80,7 @@ pub mod text {
 }
 
 struct Data {
-    ints: [i64; 36],
+    ints: [i64; 37],
     texts: [CString; text::COUNT],
     groups: Vec<CString>,
     // (server id, success, failed)
@@ -85,7 +90,7 @@ struct Data {
 impl Default for Data {
     fn default() -> Self {
         Self {
-            ints: [0; 36],
+            ints: [0; 37],
             texts: Default::default(),
             groups: Vec::new(),
             server_stats: Vec::new(),
@@ -166,7 +171,7 @@ impl File {
         match id {
             field::CACHED_ARTICLES => i64::from(self.cached_articles.load(Ordering::SeqCst)),
             field::DECODED_FILE_SIZE => self.decoded_file_size.load(Ordering::SeqCst),
-            0..=35 => self.lock().ints[id as usize],
+            0..=36 => self.lock().ints[id as usize],
             _ => 0,
         }
     }
@@ -185,8 +190,42 @@ impl File {
                 d.ints[field::SIZE as usize] = v;
                 d.ints[field::REMAINING_SIZE as usize] = v;
             }
-            0..=35 => self.lock().ints[id as usize] = v,
+            0..=36 => self.lock().ints[id as usize] = v,
             _ => {}
+        }
+    }
+
+    /// Resolves the effective `DirectWrite` mode for this file, pinning it once the
+    /// first article/write path commits (`pin == true`) so hot-reloading `DirectWrite`
+    /// mid-file cannot mix direct-write output with per-article assembly temps.
+    fn resolve_direct_write(&self, opts_direct_write: bool, pin: bool) -> bool {
+        let mut d = self.lock();
+        if d.ints[field::FORCE_DIRECT_WRITE as usize] != 0 {
+            if pin {
+                d.ints[field::WRITE_MODE as usize] = WRITE_MODE_DIRECT;
+            }
+            return true;
+        }
+        match d.ints[field::WRITE_MODE as usize] {
+            WRITE_MODE_DIRECT => true,
+            WRITE_MODE_ASSEMBLY => false,
+            _ => {
+                let effective = if d.ints[field::OUTPUT_INITIALIZED as usize] != 0
+                    && !d.texts[text::OUTPUT_FILENAME as usize].is_empty()
+                {
+                    true
+                } else {
+                    opts_direct_write
+                };
+                if pin {
+                    d.ints[field::WRITE_MODE as usize] = if effective {
+                        WRITE_MODE_DIRECT
+                    } else {
+                        WRITE_MODE_ASSEMBLY
+                    };
+                }
+                effective
+            }
         }
     }
 
@@ -542,7 +581,13 @@ pub(crate) fn set_int(file: FileRef, field: FileInt, v: i32) {
             file.set(EXTRA_PRIORITY, i64::from(extra));
         }
         FileInt::ForceDirectWrite => file.set(FORCE_DIRECT_WRITE, i64::from(v != 0)),
-        FileInt::OutputInitialized => file.set(OUTPUT_INITIALIZED, i64::from(v != 0)),
+        FileInt::OutputInitialized => {
+            let mut d = file.lock();
+            d.ints[OUTPUT_INITIALIZED as usize] = i64::from(v != 0);
+            if v == 0 {
+                d.ints[WRITE_MODE as usize] = WRITE_MODE_UNSET;
+            }
+        }
         FileInt::PartialState => file.set(PARTIAL_STATE, i64::from(v)),
         FileInt::PartialChanged => file.set(PARTIAL_CHANGED, i64::from(v != 0)),
         FileInt::DupeCutover => file.set(DUPE_CUTOVER, i64::from(v != 0)),
@@ -827,8 +872,8 @@ pub(crate) unsafe fn host_cache_op(
                 }
                 r
             };
-            let direct = opts.as_ref().is_some_and(|o| o.scalars().direct_write != 0)
-                || file.get(FORCE_DIRECT_WRITE) != 0;
+            let opts_direct = opts.as_ref().is_some_and(|o| o.scalars().direct_write != 0);
+            let direct = file.resolve_direct_write(opts_direct, false);
             unsafe {
                 *ints = i32::from(direct && out_init);
                 *ints.add(1) = i32::from(skip_write());
@@ -1065,6 +1110,9 @@ pub(crate) unsafe fn host_output_op(
                 ) as c_int;
                 *ints.add(2) = flag(file.get(FORCE_DIRECT_WRITE) != 0);
                 *ints.add(3) = flag(file.get(OUTPUT_INITIALIZED) != 0);
+                if a2 != 0 {
+                    *ints.add(4) = flag(file.resolve_direct_write(direct_write, true));
+                }
                 // No collection folder: it can't be read safely here. The caller holds the
                 // output lock, which a file snapshot takes under the queue lock, so the queue
                 // lock can't be taken here, and without it a merge may free the collection.
@@ -1129,24 +1177,25 @@ pub(crate) unsafe fn host_output_op(
         }
         5 => {
             let force = || file.get(FORCE_DIRECT_WRITE) != 0;
-            let out_init = {
+            let (out_init, is_own) = {
                 let _g = OutputGuard::take(file);
+                let effective_direct = file.resolve_direct_write(direct_write, true);
                 let out_init = file.get(OUTPUT_INITIALIZED) != 0;
-                if !direct_write && !force() {
+                if !effective_direct {
                     file.set(OUTPUT_INITIALIZED, 1);
                 }
-                out_init
-            };
-            let mut is_own = false;
-            if direct_write || force() {
-                let _g = OutputGuard::take(file);
-                is_own = force() || {
-                    let out = file.lock().texts[text::OUTPUT_FILENAME as usize].clone();
-                    !s1.is_null()
-                        && !out.as_bytes().is_empty()
-                        && out.as_c_str() == unsafe { CStr::from_ptr(s1) }
+                let is_own = if effective_direct {
+                    force() || {
+                        let out = file.lock().texts[text::OUTPUT_FILENAME as usize].clone();
+                        !s1.is_null()
+                            && !out.as_bytes().is_empty()
+                            && out.as_c_str() == unsafe { CStr::from_ptr(s1) }
+                    }
+                } else {
+                    false
                 };
-            }
+                (out_init, is_own)
+            };
             unsafe {
                 *ints = flag(out_init);
                 *ints.add(1) = flag(is_own);
@@ -1154,7 +1203,11 @@ pub(crate) unsafe fn host_output_op(
             0
         }
         6 => {
-            file.set(OUTPUT_INITIALIZED, 1);
+            let mut d = file.lock();
+            d.ints[OUTPUT_INITIALIZED as usize] = 1;
+            if d.ints[WRITE_MODE as usize] == WRITE_MODE_UNSET {
+                d.ints[WRITE_MODE as usize] = WRITE_MODE_DIRECT;
+            }
             0
         }
         7 => {
@@ -1184,10 +1237,11 @@ pub(crate) unsafe fn host_output_op(
                     (NzbSide::read_locked(file, inter), cstr(text(text::FILENAME)))
                 };
                 let f_out = file.lock().texts[text::OUTPUT_FILENAME as usize].clone();
+                let effective_direct = file.resolve_direct_write(direct_write, false);
                 let skip_write = side.skip_disk_write
                     || opts.as_ref().is_some_and(|o| o.scalars().skip_write != 0);
                 unsafe {
-                    *ints = flag(direct_write);
+                    *ints = flag(effective_direct);
                     *ints.add(1) = flag(file.get(FORCE_DIRECT_WRITE) != 0);
                     *ints.add(2) = flag(file.get(OUTPUT_INITIALIZED) != 0);
                     *ints.add(3) = file.get(CACHED_ARTICLES) as c_int;
@@ -1323,7 +1377,7 @@ pub(crate) unsafe fn host_output_op(
 /// `f` is a live file.
 pub(crate) unsafe fn host_snapshot(
     f: *const File,
-    ints: &mut [i32; 28],
+    ints: &mut [i32; 29],
     i64s: &mut [i64; 8],
     texts: Option<&mut [Vec<u8>; 7]>,
 ) -> usize {
@@ -1359,6 +1413,7 @@ pub(crate) unsafe fn host_snapshot(
         g(ACTIVE_DOWNLOADS) as i32,
         g(CACHED_ARTICLES) as i32,
         g(CRC) as u32 as i32,
+        g(WRITE_MODE) as i32,
     ];
     *i64s = [
         g(SIZE),
@@ -1494,7 +1549,7 @@ mod tests {
             guard_rx.recv().unwrap();
             crate::qqueue::with_current_locked(|_| {
                 queue_tx.send(()).unwrap();
-                let mut ints = [0i32; 28];
+                let mut ints = [0i32; 29];
                 let mut i64s = [0i64; 8];
                 let mut texts: [Vec<u8>; 7] = Default::default();
                 let f = file as *const File;
@@ -1530,7 +1585,9 @@ mod tests {
 
     #[test]
     fn output_op_matches_the_cpp_host() {
-        // 9/0 and 9/2 take the current queue's lock, which other tests set up and free
+        // 9/0 and 9/2 take the current queue's lock, which other tests set up and free;
+        // 9/8 reads active options (which this test expects absent for InterDir).
+        let _opt_s = crate::options::test_options_serial();
         let _s = crate::qqueue::tests::serial();
         let f = nzbget_rs_file_new(0);
         let (ni, nl, ns) = (
@@ -1813,5 +1870,149 @@ mod tests {
             nzbget_rs_file_op(f, 21, 0, ptr::null(), ptr::null_mut(), ptr::null_mut());
             nzbget_rs_file_free(f);
         }
+    }
+
+    #[test]
+    fn pinned_write_mode_survives_direct_write_hot_reload_in_both_directions() {
+        let _opt_s = crate::options::test_options_serial();
+        let _s = crate::qqueue::tests::serial();
+        crate::qqueue::daemon_queue_init();
+
+        let opts_on = crate::options::test_options(&[c"WriteLog=none", c"DirectWrite=yes"]);
+        let f_a = nzbget_rs_file_new(0);
+        let f_b = nzbget_rs_file_new(0);
+        let f_c = nzbget_rs_file_new(0);
+
+        let query_direct = |f: *const File| -> (bool, bool, bool) {
+            unsafe {
+                let mut ints1 = [0 as c_int; 5];
+                let mut strs1 = [ptr::null::<c_char>(); 3];
+                host_output_op(
+                    f,
+                    1,
+                    1,
+                    0,
+                    ptr::null(),
+                    ptr::null(),
+                    ints1.as_mut_ptr(),
+                    ptr::null_mut(),
+                    strs1.as_mut_ptr(),
+                );
+                let mut c_ints = [0 as c_int; 2];
+                let mut c_i64s = [0i64; 2];
+                let mut c_strs = [ptr::null::<c_char>(); 1];
+                host_cache_op(
+                    f,
+                    4,
+                    0,
+                    0,
+                    ptr::null(),
+                    c_ints.as_mut_ptr(),
+                    c_i64s.as_mut_ptr(),
+                    c_strs.as_mut_ptr(),
+                );
+                let mut f_ints = [0 as c_int; 16];
+                let mut f_strs = [ptr::null::<c_char>(); 4];
+                host_output_op(
+                    f,
+                    9,
+                    0,
+                    0,
+                    ptr::null(),
+                    ptr::null(),
+                    f_ints.as_mut_ptr(),
+                    ptr::null_mut(),
+                    f_strs.as_mut_ptr(),
+                );
+                (ints1[4] != 0, c_ints[0] != 0, f_ints[0] != 0)
+            }
+        };
+
+        // File A starts under DirectWrite=yes (`host_cache_op` sub-op 4 stays false until OUTPUT_INITIALIZED=1).
+        assert_eq!(query_direct(f_a), (true, false, true));
+        unsafe {
+            host_output_op(
+                f_a,
+                6,
+                0,
+                0,
+                ptr::null(),
+                ptr::null(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+            );
+            let out = CString::new("/tmp/a.out.tmp").unwrap();
+            host_output_op(
+                f_a,
+                8,
+                0,
+                0,
+                out.as_ptr(),
+                ptr::null(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+            );
+        }
+        assert_eq!(query_direct(f_a), (true, true, true));
+
+        // Toggle DirectWrite=no: File A remains direct-write everywhere, while File B pins to assembly.
+        let opts_off = crate::options::test_options(&[c"WriteLog=none", c"DirectWrite=no"]);
+        assert_eq!(query_direct(f_a), (true, true, true));
+        assert_eq!(query_direct(f_b), (false, false, false));
+        unsafe {
+            let mut d_ints = [0 as c_int; 2];
+            host_output_op(
+                f_b,
+                5,
+                0,
+                0,
+                ptr::null(),
+                ptr::null(),
+                d_ints.as_mut_ptr(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+            );
+            assert_eq!(nzbget_rs_file_get(f_b, field::OUTPUT_INITIALIZED), 1);
+        }
+
+        // Toggle DirectWrite=yes again: File B remains assembly (even with OUTPUT_INITIALIZED=1),
+        // while new File C pins to direct-write.
+        let opts_on2 = crate::options::test_options(&[c"WriteLog=none", c"DirectWrite=yes"]);
+        assert_eq!(query_direct(f_b), (false, false, false));
+        assert_eq!(query_direct(f_c), (true, false, true));
+        unsafe {
+            host_output_op(
+                f_c,
+                6,
+                0,
+                0,
+                ptr::null(),
+                ptr::null(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+            );
+        }
+        assert_eq!(query_direct(f_c), (true, true, true));
+
+        // Resetting a file clears OUTPUT_INITIALIZED and unpins WRITE_MODE so it follows current options.
+        set_int(
+            FileRef::from_addr(f_b as usize),
+            FileInt::OutputInitialized,
+            0,
+        );
+        assert_eq!(query_direct(f_b), (true, false, true));
+
+        crate::options::release_options(opts_on2);
+        crate::options::release_options(opts_off);
+        crate::options::release_options(opts_on);
+        unsafe {
+            nzbget_rs_file_free(f_c);
+            nzbget_rs_file_free(f_b);
+            nzbget_rs_file_free(f_a);
+        }
+        crate::qqueue::daemon_queue_final();
     }
 }

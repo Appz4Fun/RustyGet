@@ -1793,6 +1793,7 @@ mod tests {
     /// Loads `text` as a configuration file (no disk access besides reading
     /// it) and returns every message the options reported.
     fn load_messages(dir: &Path, name: &str, text: &[u8]) -> Vec<String> {
+        let _opt_s = crate::options::test_options_serial();
         use crate::options::{OptMsg, OptionsListener, OptionsSource};
         struct Collect(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
         impl OptionsListener for Collect {
@@ -1863,6 +1864,7 @@ mod tests {
 
     #[test]
     fn folders_of_an_existing_config_are_never_moved() {
+        let _opt_s = crate::options::test_options_serial();
         // nzbget's rule stays: a default folder is expanded with the MainDir
         // of its time, and an explicit value is used as written
         let d = tmp("defaults");

@@ -875,6 +875,74 @@ mod runtime {
             }
             self.stat_changed.store(true, Ordering::SeqCst);
         }
+
+        /// Resizes and remaps per-server volume counters across a live server-pool
+        /// replacement, preserving slot `0` (total) and surviving servers' counters by
+        /// identity while zero-initializing newly added servers.
+        pub(crate) fn reconcile_server_volumes(
+            &self,
+            old_srvs: &[std::sync::Arc<crate::net::RsNewsServer>],
+            new_srvs: &[std::sync::Arc<crate::net::RsNewsServer>],
+        ) {
+            let max_id = new_srvs
+                .iter()
+                .filter_map(|s| usize::try_from(s.id).ok())
+                .max()
+                .unwrap_or(0);
+            let target_len = 1 + max_id.max(new_srvs.len());
+            let mut vols = match self.volumes.lock() {
+                Ok(g) => g,
+                Err(e) => e.into_inner(),
+            };
+            let now = current_unix_time();
+            let mut new_vols = Vec::with_capacity(target_len);
+            new_vols.push(vols.first().cloned().unwrap_or_else(|| RsServerVolume::new(now)));
+            new_vols.resize_with(target_len, || RsServerVolume::new(now));
+
+            if !old_srvs.is_empty() && !new_srvs.is_empty() {
+                let inputs: Vec<crate::diskstate_format::ServerMatchInput<'_>> = new_srvs
+                    .iter()
+                    .map(|srv| crate::diskstate_format::ServerMatchInput {
+                        name: srv.name.to_bytes(),
+                        host: srv.host.to_bytes(),
+                        port: srv.port,
+                        user: srv.user.to_bytes(),
+                    })
+                    .collect();
+                let mut refs: Vec<crate::diskstate_format::ServerRefEntry<'_>> = old_srvs
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, old)| crate::diskstate_format::ServerRefEntry {
+                        state_id: (idx + 1) as i32,
+                        name: old.name.to_bytes(),
+                        host: old.host.to_bytes(),
+                        port: old.port,
+                        user: old.user.to_bytes(),
+                        matched: false,
+                        perfect: false,
+                    })
+                    .collect();
+                let mut matched_old_slots = vec![0i32; new_srvs.len()];
+                crate::diskstate_format::match_servers(&inputs, &mut refs, &mut matched_old_slots);
+                for (new_srv, &old_slot) in new_srvs.iter().zip(matched_old_slots.iter()) {
+                    if old_slot > 0 {
+                        let old_srv = &old_srvs[(old_slot - 1) as usize];
+                        if let (Ok(old_id), Ok(new_id)) =
+                            (usize::try_from(old_srv.id), usize::try_from(new_srv.id))
+                        {
+                            if old_id >= 1 && new_id >= 1 && new_id < new_vols.len() {
+                                if let Some(old_vol) = vols.get(old_id) {
+                                    new_vols[new_id] = old_vol.clone();
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            *vols = new_vols;
+            self.stat_changed.store(true, Ordering::SeqCst);
+        }
     }
 
     static ACTIVE_STATMETER: std::sync::RwLock<Option<std::sync::Weak<NzbgetRsStatMeter>>> =
@@ -1113,6 +1181,15 @@ mod runtime {
     pub(crate) fn add_speed_reading_active_statmeter(bytes: i32) {
         if let Some(sm) = active_statmeter() {
             sm.add_speed_reading_locked(bytes);
+        }
+    }
+
+    pub(crate) fn reconcile_active_statmeter_servers(
+        old_srvs: &[std::sync::Arc<crate::net::RsNewsServer>],
+        new_srvs: &[std::sync::Arc<crate::net::RsNewsServer>],
+    ) {
+        if let Some(sm) = active_statmeter() {
+            sm.reconcile_server_volumes(old_srvs, new_srvs);
         }
     }
 
@@ -1707,7 +1784,8 @@ pub(crate) use runtime::{
     active_statmeter, add_speed_reading_active_statmeter, create_daemon_statmeter,
     enter_leave_standby_active_statmeter, init_daemon_statmeter, interval_check_active_statmeter,
     load_active_statmeter, log_active_statmeter_debug_info, nzbget_rs_statmeter_rpc,
-    save_active_statmeter, save_active_statmeter_if_changed, shutdown_daemon_statmeter,
+    reconcile_active_statmeter_servers, save_active_statmeter, save_active_statmeter_if_changed,
+    shutdown_daemon_statmeter,
 };
 #[cfg(all(unix, test))]
 pub(crate) use runtime::{
@@ -1957,6 +2035,7 @@ mod tests {
         let _ = std::fs::create_dir_all(&qdir);
         let _ = std::fs::create_dir_all(&tdir);
 
+        let _opt_s = crate::options::test_options_serial();
         let q_opt = CString::new(format!("QueueDir={}", qdir.to_str().unwrap())).unwrap();
         let t_opt = CString::new(format!("TempDir={}", tdir.to_str().unwrap())).unwrap();
         let cmd = [
@@ -2137,5 +2216,92 @@ mod tests {
             uninstall_log(log_arc);
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reconcile_server_volumes_resizes_and_remaps_surviving_servers() {
+        use crate::xmlrpc_format::{NzbgetRsRpcServerVolumeItem, RpcEmit};
+        use std::ptr;
+
+        let mk_srv = |id: i32, name: &[u8], host: &[u8]| {
+            std::sync::Arc::new(crate::net::RsNewsServer::new(
+                id,
+                true,
+                name,
+                host,
+                563,
+                0,
+                b"user",
+                b"pass",
+                false,
+                true,
+                b"",
+                10,
+                0,
+                0,
+                0,
+                false,
+                2,
+            ))
+        };
+        unsafe {
+            let sm = nzbget_rs_statmeter_new(ptr::null(), ptr::null());
+            let mut init_off = 0i32;
+            nzbget_rs_statmeter_ctl(
+                sm,
+                0,
+                1,
+                0,
+                0,
+                0,
+                0,
+                ptr::null(),
+                ptr::null(),
+                &mut init_off,
+                ptr::null_mut(),
+            );
+            (*sm).add_server_stats(1000, 0, 1, 1, init_off);
+
+            let s1 = mk_srv(1, b"S1", b"s1.example");
+            let s2 = mk_srv(2, b"S2", b"s2.example");
+            let s3 = mk_srv(2, b"S3", b"s3.example");
+            let s4 = mk_srv(1, b"S4", b"s4.example");
+
+            struct CaptureVols(Vec<(i32, i64)>);
+            impl RpcEmit for CaptureVols {
+                fn server_volume(&mut self, vf: &NzbgetRsRpcServerVolumeItem) {
+                    self.0.push((vf.server_id, vf.total_bytes));
+                }
+            }
+            let read_vols = |ptr| -> Vec<(i32, i64)> {
+                let mut cap = CaptureVols(Vec::new());
+                assert_eq!(
+                    nzbget_rs_statmeter_rpc(ptr, 1, init_off, 0, 0, 0, 0, 0, Some(&mut cap)),
+                    1
+                );
+                cap.0
+            };
+
+            // Add server 2: new slot is allocated so subsequent traffic on server 2 isn't dropped.
+            let srvs1 = vec![std::sync::Arc::clone(&s1)];
+            let srvs2 = vec![std::sync::Arc::clone(&s1), std::sync::Arc::clone(&s2)];
+            (*sm).reconcile_server_volumes(&srvs1, &srvs2);
+            (*sm).add_server_stats(2500, 0, 1, 2, init_off);
+            assert_eq!(read_vols(sm), vec![(0, 3500), (1, 1000), (2, 2500)]);
+
+            // Delete server 1, renumber s2 -> id 1, add s3 at id 2.
+            let s2_renum = mk_srv(1, b"S2", b"s2.example");
+            let srvs3 = vec![s2_renum, s3];
+            (*sm).reconcile_server_volumes(&srvs2, &srvs3);
+            assert_eq!(read_vols(sm), vec![(0, 3500), (1, 2500), (2, 0)]);
+
+            // Replace surviving server at id 1 with completely new host -> slot resets to 0.
+            let srvs4 = vec![s4];
+            (*sm).reconcile_server_volumes(&srvs3, &srvs4);
+            assert_eq!(read_vols(sm), vec![(0, 3500), (1, 0)]);
+
+            nzbget_rs_statmeter_free(sm);
+        }
     }
 }

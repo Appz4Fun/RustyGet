@@ -6470,8 +6470,19 @@ pub(crate) fn streaming_session_poll(nzb_id: i32, force: bool) -> Option<LiveSta
     }
     // Hold `entry.operation` across `unpause` / `set_max_syndrome_slots` so re-absorbing
     // turned-away recovery slices cannot race with `streaming_session_follow_par_rename`.
+    // Non-forced coordinator polls must not block behind a background repair holding
+    // `entry.operation`; returning `None` clears `_poll_guard` and leaves `LIVE_POLLS`
+    // unchanged so the next tick retries once the operation finishes.
     let status = {
-        let _operation = entry.operation.lock().unwrap_or_else(|e| e.into_inner());
+        let _operation = if force {
+            entry.operation.lock().unwrap_or_else(|e| e.into_inner())
+        } else {
+            match entry.operation.try_lock() {
+                Ok(guard) => guard,
+                Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => return None,
+            }
+        };
         let mut status = entry.session.status();
         if status.needed_recovery_blocks > 0 {
             entry.release_held_volumes(&status);
@@ -11223,6 +11234,28 @@ mod tests {
         // Once clear and due, non-forced poll succeeds once and suppresses an immediate repeat.
         assert!(streaming_session_poll(nzb_id, false).is_some());
         assert!(streaming_session_poll(nzb_id, false).is_none());
+
+        drop(entry);
+        streaming_session_forget(nzb_id);
+        crate::parlive::forget_download_writes(nzb_id);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn non_forced_poll_skips_when_operation_lock_is_held() {
+        let (dir, entry, _f0, _volumes) = five_volume_session(-42_903);
+        let nzb_id = -42_903;
+        LIVE_POLLS.lock().unwrap().remove(&nzb_id);
+
+        // Background repair / operation holds `entry.operation`: non-forced poll must
+        // return None immediately instead of blocking the coordinator.
+        let op_guard = entry.operation.lock().unwrap();
+        assert!(streaming_session_poll(nzb_id, false).is_none());
+        assert!(!entry.poll_running.load(Ordering::Acquire));
+        drop(op_guard);
+
+        // Once the operation lock is released, the deferred poll runs normally.
+        assert!(streaming_session_poll(nzb_id, false).is_some());
 
         drop(entry);
         streaming_session_forget(nzb_id);

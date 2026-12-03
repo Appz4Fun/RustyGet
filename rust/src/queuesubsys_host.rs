@@ -659,6 +659,7 @@ pub(crate) struct FileSnap {
     pub first_content: i32,
     pub extra_priority: bool,
     pub force_direct_write: bool,
+    pub write_mode: i32,
     pub output_initialized: bool,
     pub is_hard_linked: bool,
     pub partial_state: i32,
@@ -693,6 +694,25 @@ pub(crate) struct FileSnap {
     pub origname: Vec<u8>,
     pub hash16k: Vec<u8>,
     pub par_set_id: Vec<u8>,
+}
+
+impl FileSnap {
+    pub fn effective_direct_write(&self, opts_direct_write: bool) -> bool {
+        if self.force_direct_write {
+            return true;
+        }
+        match i64::from(self.write_mode) {
+            crate::qfile::WRITE_MODE_DIRECT => true,
+            crate::qfile::WRITE_MODE_ASSEMBLY => false,
+            _ => {
+                if self.output_initialized && !self.output_filename.is_empty() {
+                    true
+                } else {
+                    opts_direct_write
+                }
+            }
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -2028,7 +2048,7 @@ impl QueueSubsysHost {
                 let flen = self.nzb_file_len(nzb_ptr);
                 for j in 0..flen {
                     let fp = self.nzb_file_at(nzb_ptr, j);
-                    let mut f_ints = [0i32; 28];
+                    let mut f_ints = [0i32; 29];
                     let mut f_i64s = [0i64; 8];
                     unsafe {
                         crate::qfile::host_snapshot(
@@ -2827,7 +2847,7 @@ impl QueueSubsysHost {
         if file_ptr.is_none() {
             return FileSnap::default();
         }
-        let mut ints = [0i32; 28];
+        let mut ints = [0i32; 29];
         let mut i64s = [0i64; 8];
         if self.use_active {
             let mut texts: [Vec<u8>; 7] = Default::default();
@@ -3772,7 +3792,7 @@ impl QueueSubsysHost {
 
 fn file_snap_from(
     file_ptr: FileRef,
-    ints: &[i32; 28],
+    ints: &[i32; 29],
     i64s: &[i64; 8],
     articles_len: usize,
     mut texts: [Vec<u8>; 7],
@@ -3789,6 +3809,7 @@ fn file_snap_from(
         first_content: ints[6],
         extra_priority: ints[7] != 0,
         force_direct_write: ints[8] != 0,
+        write_mode: ints[28],
         output_initialized: ints[9] != 0,
         is_hard_linked: ints[10] != 0,
         partial_state: ints[11],

@@ -872,6 +872,7 @@ mod tests {
 
     #[test]
     fn startup_buffering_init_options_file_flush_and_ring_trim() {
+        let _opt_s = crate::options::test_options_serial();
         let dir = std::env::temp_dir().join(format!(
             "rustyget_log_test_{}_{}",
             std::process::id(),
@@ -979,6 +980,7 @@ mod tests {
 
     #[test]
     fn a_full_log_continues_in_numbered_parts_and_log_buffer_zero_keeps_all() {
+        let _opt_s = crate::options::test_options_serial();
         let dir = std::env::temp_dir().join(format!(
             "rustyget_log_parts_{}_{}",
             std::process::id(),
@@ -1065,6 +1067,7 @@ mod tests {
 
     #[test]
     fn log_rotations_keeps_only_the_newest_rolled_over_files() {
+        let _opt_s = crate::options::test_options_serial();
         let dir = std::env::temp_dir().join(format!(
             "rustyget_log_keep_{}_{}",
             std::process::id(),
@@ -1187,6 +1190,7 @@ mod tests {
 
     #[test]
     fn the_log_file_warning_at_start_up_is_numbered_with_the_buffered_messages() {
+        let _opt_s = crate::options::test_options_serial();
         let dir = missing_log_dir("startup");
         let log_opt = CString::new(format!("LogFile={}", dir.join("rustyget.log").to_str().unwrap())).unwrap();
         let cmd_opts = [

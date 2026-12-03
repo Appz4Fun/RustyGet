@@ -9460,8 +9460,9 @@ fn discard_temp_files_host(
             let _ = crate::fsops::delete_file(cs);
         }
     };
-    host.file_discard_temp_articles(file.ptr, !opts.direct_write && !file.force_direct_write);
-    if opts.direct_write && !file.output_filename.is_empty() && !file.force_direct_write {
+    let effective_direct = file.effective_direct_write(opts.direct_write);
+    host.file_discard_temp_articles(file.ptr, !effective_direct);
+    if effective_direct && !file.output_filename.is_empty() && !file.force_direct_write {
         unlink_bytes(&file.output_filename);
         if file.is_hard_linked && !file.hard_link_path.is_empty() {
             unlink_bytes(&file.hard_link_path);
@@ -9496,7 +9497,7 @@ fn load_partial_state_host(
     if file.partial_state == crate::queuesubsys_host::PARTIAL_PARTIAL {
         host.disk_load_file_state(file.ptr, false);
         let f2 = host.file_snap(file.ptr);
-        if (opts.direct_write || f2.force_direct_write) && !f2.output_initialized {
+        if f2.effective_direct_write(opts.direct_write) && !f2.output_initialized {
             let out_tmp = join_path(&nzb.dest_dir, format!("{}.out.tmp", f2.id).as_bytes());
             if crate::fsops::file_exists(&out_tmp, &crate::fsops::posix_stat) {
                 host.file_set_str(

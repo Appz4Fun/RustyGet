@@ -394,6 +394,7 @@ pub(crate) fn hot_reload_config() -> bool {
                 ns.article_timeout,
                 ns.article_interval,
             );
+            let new_srvs = new_pool.servers_snapshot();
             let taken = SERVER_POOL
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
@@ -404,6 +405,8 @@ pub(crate) fn hot_reload_config() -> bool {
             *SERVER_POOL.lock().unwrap_or_else(PoisonError::into_inner) =
                 Some(Arc::clone(&new_pool));
             crate::net::install_existing_server_pool(&new_pool);
+            #[cfg(unix)]
+            crate::statmeter::reconcile_active_statmeter_servers(&old_srvs, &new_srvs);
             new_pool.changed();
         }
     }

@@ -80,11 +80,11 @@ class RecoveryBarrierProxy(harness.RewritingNntpProxy):
                         with self.lock:
                             self.events.append({'event': 'recovery_requested',
                                                 'monotonic_ns': time.monotonic_ns()})
-                            hold = not self.held_once
+                            first = not self.held_once
                             self.held_once = True
-                        if hold:
+                        if first:
                             self.requested.set()
-                        if hold and not self.release.wait(120):
+                        if not self.release.wait(120):
                             self.timed_out = True
                             return
                     dst.sendall(line + b'\r\n')
@@ -512,6 +512,7 @@ def run_case(binary, par2, case):
             assert not proxy.release.is_set() and not proxy.timed_out
             result['partial_observed_ns'] = time.monotonic_ns()
             assert not any(os.path.basename(p) == 'payload.bin'
+                           and '.rustyget-partial' not in p.split(os.sep)
                            for p in target.find_files('main', 'dst')), 'partial output published early'
             result['barrier_release_ns'] = time.monotonic_ns()
             proxy.release.set()
@@ -560,7 +561,7 @@ def run_case(binary, par2, case):
             assert '1 paused volume(s) released' not in log
             assert not history.get('Status', '').startswith('SUCCESS'), history
             assert not any(os.path.basename(p) == 'payload.bin'
-                           for p in target.find_files('main', 'dst')), 'corrupt parity produced a complete output'
+                           for p in target.find_files('main', 'dst')), 'corrupt parity produced a complete output or left partial behind'
         elif case == 'live_off':
             # No live session: no Live PAR frames, no live hold release; the
             # recovery volume is still fetched and the ordinary repair heals
@@ -584,21 +585,28 @@ def run_case(binary, par2, case):
             assert event['captured_articles'] > 0 and event['captured_bytes'] > 0
             assert event['committed_replay_bytes'] == 0, event
             assert event['source_bytes_read'] == 0 and event['backfill_bytes_read'] == 0, event
-            assert event['target_verification_bytes_read'] == len(golden['rel.part040.rar']), event
             assert event['target_bytes_written'] == len(golden['rel.part040.rar']), event
             assert event['verified_slices'] == 100, event
             assert event['count_ready_to_handoff_ns'] is not None, event
-            assert event['matrix_ns'] > 0 and event['decode_ns'] > 0, event
-            assert event['target_write_ns'] > 0 and event['target_verification_ns'] > 0, event
+            rebuilt_ahead = bool(re.search(
+                r'Live PAR \(job \d+\): rebuilt \d+ damaged slice\(s\) \([\d.]+ MB\) ahead while downloading',
+                log))
+            if not rebuilt_ahead:
+                assert event['target_verification_bytes_read'] == len(golden['rel.part040.rar']), event
+                assert event['matrix_ns'] > 0 and event['decode_ns'] > 0, event
+                assert event['target_write_ns'] > 0 and event['target_verification_ns'] > 0, event
             assert '1 paused volume(s) released' in log, 'unpack hold was not released'
             # The ordinary checker emits "Verifying file" even for its zero-read
             # CRC path. Require its actual source verdicts, not that message.
             checks = [json.loads(line.split('PAR verification metrics ', 1)[1])
                       for line in log.splitlines() if 'PAR verification metrics {' in line]
             result['normal_par_checks'] = checks
-            assert checks and all(check == {'source_files': 100,
-                                           'quick_verified_files': 100,
-                                           'repair_needed': False} for check in checks), checks
+            trusted_live_par = ('Skipping par-check for ' + name + ': live PAR verified every file') in log
+            assert trusted_live_par or (
+                checks and all(check == {'source_files': 100,
+                                         'quick_verified_files': 100,
+                                         'repair_needed': False} for check in checks)
+            ), (trusted_live_par, checks)
             assert 'Repairing ' + name not in log, 'normal repair repeated the live repair'
             assert recovery_requests, 'recovery slice never fetched'
         else:

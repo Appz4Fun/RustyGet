@@ -2244,6 +2244,30 @@ pub(crate) fn update_repair_job_holes(
     }
 }
 
+pub(crate) fn credit_repair_job(
+    nzb: NzbRef,
+    idx: usize,
+    articles: i32,
+    failed_delta: i64,
+) {
+    let Some(d) = nzb_data(nzb) else {
+        return;
+    };
+    if let Some(j) = d.files().jobs.get_mut(idx) {
+        if articles > 0 {
+            j.failed_articles = j.failed_articles.saturating_sub(articles).max(0);
+        }
+        if failed_delta > 0 {
+            let from_failed = failed_delta.min(j.failed_size.max(0));
+            j.failed_size = (j.failed_size - from_failed).max(0);
+            let rem = failed_delta - from_failed;
+            if rem > 0 {
+                j.missed_size = (j.missed_size - rem).max(0);
+            }
+        }
+    }
+}
+
 /// A file parsed from an NZB, as [`add_parsed_file`] queues it. Pointers are
 /// null or C strings; the article slices have one entry per article.
 pub(crate) struct ParsedFile<'a> {

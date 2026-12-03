@@ -25,10 +25,10 @@ use crate::nntp::BatchRequest;
 use crate::streamrepair::{
     build_donor_key, classify_remaining_hole_target, compute_positional_rank,
     format_rar_volume_debug_lines, format_whole_files_suffix,
-    is_incomplete_nzb_hole, is_par2_job_or_file, process_m1_donor, resolve_completion_par_action,
-    stream_repair_bytes_to_mb, total_size, watchdog_eval_tick, CrossPackDonorEnv,
-    CrossPackRepairSession, CrossPackTargetInput, FetchedDonorArticle, M1DonorEnv, M1RepairTarget,
-    NzbSizes, SizePair, TargetMessageKind,
+    is_incomplete_nzb_hole, is_par2_job_or_file, partial_hole_credit, process_m1_donor,
+    resolve_completion_par_action, stream_repair_bytes_to_mb, total_size, watchdog_eval_tick,
+    CrossPackDonorEnv, CrossPackRepairSession, CrossPackTargetInput, FetchedDonorArticle,
+    M1DonorEnv, M1RepairTarget, NzbSizes, SizePair, TargetMessageKind,
 };
 
 use crate::log::MessageKind;
@@ -148,6 +148,7 @@ struct RepairTarget {
     filename: Vec<u8>,
     decoded_file_size: i64,
     holes: Vec<NzbgetRsByteRange>,
+    initial_hole_bytes: i64,
     encoded_size: i64,
     article_count: i32,
     recreated: bool,
@@ -1598,11 +1599,13 @@ impl NzbgetRsStreamRepairCtrl {
             if is_par2_job_or_file(is_par_file, &filename) {
                 continue;
             }
+            let initial_hole_bytes = total_size(&holes);
             targets.push(RepairTarget {
                 file_id,
                 filename,
                 decoded_file_size,
                 holes,
+                initial_hole_bytes,
                 encoded_size: failed_size.saturating_add(missed_size),
                 article_count: failed_articles,
                 recreated: false,
@@ -3528,6 +3531,21 @@ impl NzbgetRsStreamRepairCtrl {
                 self.print_message(q, MessageKind::Info, &msg);
             } else {
                 let missing = total_size(&target.holes);
+                let (part_articles, part_size) = partial_hole_credit(
+                    target.initial_hole_bytes,
+                    missing,
+                    target.failed_articles,
+                    target.failed_size,
+                    target.missed_size,
+                );
+                counters.recovered_articles =
+                    counters.recovered_articles.saturating_add(part_articles);
+                counters.recovered_failed_size =
+                    counters.recovered_failed_size.saturating_add(part_size);
+                if target.is_par_file {
+                    counters.recovered_failed_par_size =
+                        counters.recovered_failed_par_size.saturating_add(part_size);
+                }
                 let miss_mb = stream_repair_bytes_to_mb(missing);
                 let mut msg = b"Stream repair of ".to_vec();
                 msg.extend_from_slice(&target.filename);
@@ -3746,7 +3764,12 @@ impl NzbgetRsStreamRepairCtrl {
         targets: &[RepairTarget],
         counters: &RunCounters,
     ) -> NzbRef {
-        use crate::queuesubsys_host::{NZB_I64_DUPE_RECOVERED_BYTES, NZB_INT_DUPE_RECOVERED_HOLES};
+        use crate::queuesubsys_host::{
+            NZB_I64_CUR_FAILED_SIZE, NZB_I64_CUR_SUCCESS_SIZE, NZB_I64_DUPE_RECOVERED_BYTES,
+            NZB_I64_FAILED_SIZE, NZB_I64_PAR_CUR_FAILED_SIZE, NZB_I64_PAR_CUR_SUCCESS_SIZE,
+            NZB_I64_PAR_FAILED_SIZE, NZB_I64_PAR_SUCCESS_SIZE, NZB_I64_SUCCESS_SIZE,
+            NZB_INT_DUPE_RECOVERED_ARTICLES, NZB_INT_DUPE_RECOVERED_HOLES,
+        };
         let host = q.host;
         let nzb_ptr = host.queue_find_by_id(dq_ptr, q.nzb_id());
         if nzb_ptr.is_none() {
@@ -3766,28 +3789,13 @@ impl NzbgetRsStreamRepairCtrl {
             return NzbRef::NONE;
         }
         let rec_holes = counters.recovered_holes;
-        if rec_bytes > 0 || rec_holes > 0 {
-            crate::repairsummary::note_payload(
-                ns.id,
-                0,
-                rec_bytes.max(0) as u64,
-                rec_holes.max(0) as u64,
-            );
-            host.nzb_set_i64(
-                nzb_ptr,
-                NZB_I64_DUPE_RECOVERED_BYTES,
-                ns.dupe_recovered_bytes + rec_bytes,
-            );
-            host.nzb_set_int(
-                nzb_ptr,
-                NZB_INT_DUPE_RECOVERED_HOLES,
-                ns.dupe_recovered_holes + rec_holes,
-            );
-        }
         let job_ids: Vec<i32> = (0..host.nzb_stream_repair_jobs_len(nzb_ptr))
             .map(|j_idx| Self::repair_job(q, nzb_ptr, j_idx).file_id)
             .collect();
 
+        let mut live_articles: i32 = 0;
+        let mut live_failed_size: i64 = 0;
+        let mut live_failed_par_size: i64 = 0;
         for target in targets.iter().filter(|t| t.patch_eligible) {
             if let Some(j_idx) = job_ids.iter().position(|&id| id == target.file_id) {
                 let new_dec = if target.recreated {
@@ -3797,7 +3805,82 @@ impl NzbgetRsStreamRepairCtrl {
                     -1
                 };
                 Self::update_job_holes(q, nzb_ptr, j_idx, new_dec, &target.holes);
+                let (art, sz) = if target.decoded_file_size > 0 && target.holes.is_empty() {
+                    (
+                        target.failed_articles,
+                        target.failed_size.saturating_add(target.missed_size),
+                    )
+                } else if target.decoded_file_size > 0 {
+                    partial_hole_credit(
+                        target.initial_hole_bytes,
+                        total_size(&target.holes),
+                        target.failed_articles,
+                        target.failed_size,
+                        target.missed_size,
+                    )
+                } else {
+                    (0, 0)
+                };
+                if art > 0 || sz > 0 {
+                    host.nzb_stream_repair_credit_job(nzb_ptr, j_idx, art, sz);
+                    live_articles = live_articles.saturating_add(art);
+                    live_failed_size = live_failed_size.saturating_add(sz);
+                    if target.is_par_file {
+                        live_failed_par_size = live_failed_par_size.saturating_add(sz);
+                    }
+                }
             }
+        }
+        if rec_bytes > 0 || rec_holes > 0 || live_articles > 0 {
+            crate::repairsummary::note_payload(
+                ns.id,
+                live_articles.max(0) as u64,
+                rec_bytes.max(0) as u64,
+                rec_holes.max(0) as u64,
+            );
+            if rec_bytes > 0 {
+                host.nzb_set_i64(
+                    nzb_ptr,
+                    NZB_I64_DUPE_RECOVERED_BYTES,
+                    ns.dupe_recovered_bytes + rec_bytes,
+                );
+            }
+            if rec_holes > 0 {
+                host.nzb_set_int(
+                    nzb_ptr,
+                    NZB_INT_DUPE_RECOVERED_HOLES,
+                    ns.dupe_recovered_holes + rec_holes,
+                );
+            }
+            if live_articles > 0 {
+                host.nzb_set_int(
+                    nzb_ptr,
+                    NZB_INT_DUPE_RECOVERED_ARTICLES,
+                    ns.dupe_recovered_articles + live_articles,
+                );
+            }
+        }
+        if live_failed_size > 0 {
+            let pair = |failed, success| SizePair { failed, success };
+            let mut sizes = NzbSizes {
+                total: pair(ns.failed_size, ns.success_size),
+                current: pair(ns.current_failed_size, ns.current_success_size),
+                par: pair(ns.par_failed_size, ns.par_success_size),
+                par_current: pair(ns.par_current_failed_size, ns.par_current_success_size),
+            };
+            sizes.credit_repaired(live_failed_size, live_failed_par_size);
+            host.nzb_set_i64(nzb_ptr, NZB_I64_FAILED_SIZE, sizes.total.failed);
+            host.nzb_set_i64(nzb_ptr, NZB_I64_SUCCESS_SIZE, sizes.total.success);
+            host.nzb_set_i64(nzb_ptr, NZB_I64_CUR_FAILED_SIZE, sizes.current.failed);
+            host.nzb_set_i64(nzb_ptr, NZB_I64_CUR_SUCCESS_SIZE, sizes.current.success);
+            host.nzb_set_i64(nzb_ptr, NZB_I64_PAR_FAILED_SIZE, sizes.par.failed);
+            host.nzb_set_i64(nzb_ptr, NZB_I64_PAR_SUCCESS_SIZE, sizes.par.success);
+            host.nzb_set_i64(nzb_ptr, NZB_I64_PAR_CUR_FAILED_SIZE, sizes.par_current.failed);
+            host.nzb_set_i64(
+                nzb_ptr,
+                NZB_I64_PAR_CUR_SUCCESS_SIZE,
+                sizes.par_current.success,
+            );
         }
         nzb_ptr
     }
@@ -4027,6 +4110,7 @@ impl NzbgetRsStreamRepairCtrl {
             filename: splice.name.clone(),
             decoded_file_size: size,
             holes,
+            initial_hole_bytes: missing,
             encoded_size: missing,
             article_count: 0,
             recreated: false,
@@ -4195,7 +4279,11 @@ impl NzbgetRsStreamRepairCtrl {
         // Rebuildable sets can still borrow and repair their volumes live while data files arrive;
         // once every data file has arrived (`pending_data_files == 0`), any held volumes that
         // live repair still could not fill are spliced here rather than left to post-processing.
-        if !cannot_rebuild && self.pending_data_files(q).0 != Some(0) {
+        if !cannot_rebuild
+            && (self.pending_data_files(q).0 != Some(0)
+                || (crate::parchecker::streaming_session_has_session(id)
+                    && !crate::postproc::live_par_work_idle(id)))
+        {
             return;
         }
         // Another copy must be there to splice from: without one the damage is left to
@@ -5414,11 +5502,13 @@ mod tests {
     }
 
     fn target(name: &str, decoded: i64, holes: Vec<NzbgetRsByteRange>) -> RepairTarget {
+        let initial_hole_bytes = total_size(&holes);
         RepairTarget {
             file_id: 1,
             filename: name.as_bytes().to_vec(),
             decoded_file_size: decoded,
             holes,
+            initial_hole_bytes,
             encoded_size: 277_872_640,
             article_count: 388,
             recreated: false,

@@ -2694,6 +2694,18 @@ impl QueueSubsysHost {
         }
     }
 
+    pub fn nzb_stream_repair_credit_job(
+        &self,
+        nzb_ptr: NzbRef,
+        idx: usize,
+        articles: i32,
+        failed_delta: i64,
+    ) {
+        if self.use_active {
+            crate::qnzb::credit_repair_job(nzb_ptr, idx, articles, failed_delta);
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn nzb_add_parsed_file(
         &self,

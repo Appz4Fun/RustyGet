@@ -2210,7 +2210,9 @@ def scenario_stream(daemon, t):
     recov = int(h.get('DupeRecoveredArticles', 0))
     queued = _grep_log(t, 'Queueing stream repair')
     repaired = _grep_log(t, 'donor article(s)')
-    rejected = _grep_log(t, 'content identity not confirmed')
+    rejected = (_grep_log(t, 'content identity not confirmed')
+                + _grep_log(t, 'DecoyStream is in another container')
+                + _grep_log(t, 'Skipping duplicate DecoyStream'))
     integ = _verify_output(t, data, '.mkv', dirs=(('main', 'dst'), ('main', 'inter')))
     success = 'SUCCESS' in h['Status']
     return ('stream',
@@ -7242,12 +7244,9 @@ def scenario_failcont_aescontainer(daemon, t):
             dead = {p for p in range(2, parts) if (p + i) % 7 == 0} if i < first_dead // 2 else set()
             holes += len(dead)
         members.append((rel, vname, len(data), vseg, dead))
-    if backup not in ('m3htbnone', 'nocrc_bp', 'nocrc_none'):
-        par = generators.par2_index(list(zip(names, vols)))
-        t.write_file(os.path.join('data', '%sA/Show.par2' % tag), par)
-        members.append(('%sA/Show.par2' % tag, 'Show.par2', len(par), seg, set()))
-    else:
-        par = b''
+    par = generators.par2_index(list(zip(names, vols)))
+    t.write_file(os.path.join('data', '%sA/Show.par2' % tag), par)
+    members.append(('%sA/Show.par2' % tag, 'Show.par2', len(par), seg, set()))
     donor_vols = [('DRRut.part%02d.rar' % (i + 1), d) for i, d in enumerate(enc)]
     donor_members = []
     for vname, data in donor_vols:
@@ -16898,12 +16897,9 @@ def _promoted_backup(daemon, t, name, tag, holes, cut, seg=50_000):
         members.append((rel, vname, len(data), seg, dead))
         base += len(data)
     # an index only: no recovery block, par-repair can fix nothing
-    if backup not in ('m3htbnone', 'nocrc_bp', 'nocrc_none'):
-        par = generators.par2_index(list(zip(names, vols)))
-        t.write_file(os.path.join('data', '%sA/Show.par2' % tag), par)
-        members.append(('%sA/Show.par2' % tag, 'Show.par2', len(par), seg, set()))
-    else:
-        par = b''
+    par = generators.par2_index(list(zip(names, vols)))
+    t.write_file(os.path.join('data', '%sA/Show.par2' % tag), par)
+    members.append(('%sA/Show.par2' % tag, 'Show.par2', len(par), seg, set()))
     with tempfile.TemporaryDirectory(prefix='pb-') as workdir:
         with open(os.path.join(workdir, 'movie.mkv'), 'wb') as f:
             f.write(movie)

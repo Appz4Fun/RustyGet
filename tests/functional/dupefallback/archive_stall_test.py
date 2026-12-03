@@ -95,7 +95,11 @@ def recovered_bytes(history):
 
 
 def run_scenario(daemon, target, name):
-    data = harness._payload(8 * PRIMARY_SEGMENT, 9122026)
+    if name == 'missing_middle':
+        raw = harness._payload(8 * PRIMARY_SEGMENT, 9122026)
+        data = b''.join(raw[i:i + 32] + (b'\xa5' * 16) for i in range(0, len(raw), 32))
+    else:
+        data = harness._payload(8 * PRIMARY_SEGMENT, 9122026)
     password_test = name == 'password_retry'
     with tempfile.TemporaryDirectory(prefix='archive-stall-fixture-') as work:
         archive = (generators.seven_zip_lzma_encrypted(

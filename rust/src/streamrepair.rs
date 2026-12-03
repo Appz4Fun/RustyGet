@@ -3418,11 +3418,19 @@ where
         } else {
             0
         };
-        if inner_size <= 0
-            || cipher_total < inner_size
-            || cipher_total - inner_size != pad
-            || cipher_total % 16 != 0
-        {
+        let live_prefix = unknown_volume < 0
+            && !enc_vols.is_empty()
+            && enc_vols.len() < vol_count
+            && enc_vols.iter().enumerate().all(|(i, &v)| v == i);
+        let invalid_geom = if live_prefix {
+            inner_size <= 0 || cipher_total > inner_size + pad || cipher_total % 16 != 0
+        } else {
+            inner_size <= 0
+                || cipher_total < inner_size
+                || cipher_total - inner_size != pad
+                || cipher_total % 16 != 0
+        };
+        if invalid_geom {
             return Err("encrypted volume geometry does not fit store mode");
         }
 
@@ -4087,6 +4095,35 @@ pub fn classify_remaining_hole_target(
         cur_recovered_failed_par_size
     };
     (0, new_articles, new_failed_size, new_failed_par_size)
+}
+
+/// Proportional `(articles_credit, failed_size_credit)` when a target shrinks its holes from
+/// `initial_hole_bytes` to `remaining_hole_bytes` (> 0). Never claims 100% while holes remain.
+pub fn partial_hole_credit(
+    initial_hole_bytes: i64,
+    remaining_hole_bytes: i64,
+    failed_articles: i32,
+    failed_size: i64,
+    missed_size: i64,
+) -> (i32, i64) {
+    if initial_hole_bytes <= 0 || remaining_hole_bytes >= initial_hole_bytes {
+        return (0, 0);
+    }
+    let repaired = initial_hole_bytes - remaining_hole_bytes;
+    let total_encoded = failed_size.saturating_add(missed_size);
+    let size_credit = if total_encoded > 1 {
+        ((repaired as i128 * total_encoded as i128) / initial_hole_bytes as i128)
+            .clamp(1, (total_encoded - 1) as i128) as i64
+    } else {
+        0
+    };
+    let articles_credit = if failed_articles > 1 {
+        (((repaired as i128 * failed_articles as i128) / initial_hole_bytes as i128) as i32)
+            .clamp(0, failed_articles - 1)
+    } else {
+        0
+    };
+    (articles_credit, size_credit)
 }
 
 /// Returns true when the missing byte count exceeds the target's encoded size by
@@ -6295,12 +6332,20 @@ impl RepairSetData {
                 have_prev = true;
             }
 
+            const MAX_CHUNK: i64 = 4 * 1024 * 1024;
+            let mut chunk_limit = MAX_CHUNK;
             while block_from < block_to && !target_files.is_stopped() {
                 let (chunk_end, block_count) =
-                    calc_encrypted_chunk_end(block_from, block_to, 4 * 1024 * 1024, BLOCK_SIZE);
+                    calc_encrypted_chunk_end(block_from, block_to, chunk_limit, BLOCK_SIZE);
                 let chunk_len = (chunk_end - block_from) as usize;
                 donor_data.resize(chunk_len, 0);
                 if plaintext.read(block_from, &mut donor_data).is_err() {
+                    let tried = chunk_end - block_from;
+                    if tried > BLOCK_SIZE {
+                        let halved = ((tried / 2) / BLOCK_SIZE).max(1) * BLOCK_SIZE;
+                        chunk_limit = halved.min(chunk_limit);
+                        continue;
+                    }
                     break;
                 }
                 cipher.resize(chunk_len, 0);
@@ -9295,12 +9340,15 @@ fn read_exact_at(file: &mut std::fs::File, offset: u64, buf: &mut [u8]) -> std::
 }
 
 fn write_error_message_bytes(err: &std::io::Error) -> Vec<u8> {
-    let errno = err.raw_os_error().unwrap_or_else(crate::fsops::last_errno);
-    if errno != 0 {
+    if let Some(errno) = err.raw_os_error().filter(|&e| e != 0) {
         let msg = crate::fsops::error_message(errno);
         if !msg.is_empty() {
             return msg;
         }
+    }
+    let text = err.to_string();
+    if !text.is_empty() {
+        return text.into_bytes();
     }
     b"incomplete write (disk full?)".to_vec()
 }
@@ -10273,9 +10321,16 @@ impl TargetFileSet for DiskTargetFileSetAdapter<'_, '_, '_> {
             msg.extend_from_slice(member_name);
             msg.extend_from_slice(b" during stream repair: ");
             msg.extend_from_slice(&err_msg);
-            self.env
-                .borrow_mut()
-                .emit_message_bytes(TargetMessageKind::Error, &msg);
+            let kind = if self.env.borrow_mut().is_stopped()
+                || matches!(
+                    err.kind(),
+                    std::io::ErrorKind::Interrupted | std::io::ErrorKind::NotFound
+                ) {
+                TargetMessageKind::Detail
+            } else {
+                TargetMessageKind::Error
+            };
+            self.env.borrow_mut().emit_message_bytes(kind, &msg);
         }
         io_res
     }
@@ -10490,7 +10545,7 @@ pub(crate) fn rar_set_cannot_be_rebuilt(dest_dir: &[u8], name: &[u8]) -> bool {
     if !ok && files.is_empty() {
         return false;
     }
-    files.iter().max_by_key(|f| f.size).is_some_and(|f| !f.stored || f.encrypted_data)
+    files.iter().max_by_key(|f| f.size).is_some_and(|f| !f.stored)
 }
 
 /// `name`'s exact length as a par2 file in `dest_dir` lists it, from the smallest par2 files
@@ -16235,6 +16290,12 @@ impl CrossPackRepairSession {
             return false;
         }
 
+        {
+            let mut label = b"Downloading duplicate ".to_vec();
+            label.extend_from_slice(donor_info_name);
+            env_cell.borrow_mut().set_progress(&label, 0);
+        }
+
         let pack_offset = layout.pack_offset;
         let members = &donor_set.members;
         let source = crate::sevenzraw::Lzma2RawSource::new(
@@ -17008,9 +17069,16 @@ fn patch_disk_file_from_donor(
                 msg.extend_from_slice(self.target_filename);
                 msg.extend_from_slice(b" during stream repair: ");
                 msg.extend_from_slice(&err_msg);
-                self.env
-                    .borrow_mut()
-                    .emit_message_bytes(TargetMessageKind::Error, &msg);
+                let kind = if self.env.borrow().is_stopped()
+                    || matches!(
+                        err.kind(),
+                        std::io::ErrorKind::Interrupted | std::io::ErrorKind::NotFound
+                    ) {
+                    TargetMessageKind::Detail
+                } else {
+                    TargetMessageKind::Error
+                };
+                self.env.borrow_mut().emit_message_bytes(kind, &msg);
             }
             io_res
         }
@@ -27033,6 +27101,95 @@ mod completion_tests {
         assert!(rs_ok.vidmatch_stats.ok + rs_ok.vidmatch_stats.unknown == 1);
         assert_eq!(rs_ok.vidmatch_stats.bad, 0);
         assert_eq!(tf_ok.files[0], cipher);
+    }
+
+    #[test]
+    fn encrypted_patch_recovers_contiguous_prefix_when_donor_misses_tail() {
+        let (file, _, payload) = crc_mkv();
+        let padded_len = (file.len() + 15) / 16 * 16;
+        let mut padded_plain = file.clone();
+        padded_plain.resize(padded_len, 0);
+        let key = vec![0x42u8; 32];
+        let iv = [0x5Au8; 16];
+        let crypto = std::sync::Arc::new(RarCryptoContext::from_key_iv(&key, iv).unwrap());
+        let mut cipher = vec![0u8; padded_len];
+        assert!(crypto.encrypt_range(None, &padded_plain, &mut cipher, (padded_len / 16) as i64));
+
+        // Single contiguous 1024-byte hole where donor has only the first 640 bytes.
+        let hole_off = ((payload as i64 + 128) / 16) * 16;
+        let hole = NzbgetRsByteRange {
+            offset: hole_off,
+            size: 1024,
+        };
+        let available_until = hole_off + 640;
+
+        struct TruncatedDonor(Vec<u8>, i64);
+        impl ContentSource for TruncatedDonor {
+            fn size(&self) -> i64 {
+                self.0.len() as i64
+            }
+            fn read(&self, offset: i64, buf: &mut [u8]) -> ReadResult {
+                let end = offset.saturating_add(buf.len() as i64);
+                if offset < 0 || end > self.1 {
+                    return Err(ReadError::Unavailable);
+                }
+                buf.copy_from_slice(&self.0[offset as usize..end as usize]);
+                Ok(())
+            }
+        }
+
+        let mut target_map = ContentMap::default();
+        target_map.set_inner_name("movie.mkv");
+        target_map.set_inner_size(file.len() as i64);
+        target_map.runs_mut().push(NzbgetRsContentRun {
+            inner_offset: 0,
+            member_index: 0,
+            member_offset: 0,
+            size: file.len() as i64,
+        });
+        target_map.run_cryptos_mut().push(RunCrypto {
+            crypto: Some(std::sync::Arc::clone(&crypto)),
+            cipher_data_offset: 0,
+            cipher_size: padded_len as i64,
+        });
+        let holes_vec = vec![vec![hole]];
+        let mut damaged = cipher.clone();
+        damaged[hole.offset as usize..(hole.offset + hole.size) as usize].fill(0);
+        let mut tf = MemTargetFileSet::new(vec![damaged]);
+        let members = vec![SetMember::new(b"enc.part01.rar", padded_len as i64)];
+        let mut rs = RepairSetData {
+            set: MemberSet {
+                format: MemberFormat::Rar,
+                members: vec![0],
+            },
+            map: Some(target_map),
+            inner_holes: vec![hole],
+            original_inner_holes: vec![hole],
+            skip_reason: String::new(),
+            want: None,
+            vidmatch_cache: None,
+            vidmatch_stats: VidmatchStats::default(),
+        };
+        let mut hv = holes_vec;
+        let donor = TruncatedDonor(padded_plain, available_until);
+
+        let written = rs.patch_encrypted_from_source(&donor, &mut tf, &mut hv, &[0], &members, "alt-part");
+        assert_eq!(written, 640);
+        assert_eq!(tf.files[0][hole_off as usize..available_until as usize], cipher[hole_off as usize..available_until as usize]);
+        assert_eq!(rs.inner_holes, vec![NzbgetRsByteRange { offset: available_until, size: 1024 - 640 }]);
+    }
+
+    #[test]
+    fn partial_hole_credit_scales_proportionally_without_claiming_full() {
+        assert_eq!(partial_hole_credit(400, 400, 4, 400, 0), (0, 0));
+        assert_eq!(partial_hole_credit(0, 0, 4, 400, 0), (0, 0));
+        let (art, sz) = partial_hole_credit(524_288, 131_072, 4, 524_288, 0);
+        assert_eq!(art, 3);
+        assert_eq!(sz, 393_216);
+        // Even 99.9% partial repair never credits all failed_articles or all bytes while a hole remains.
+        let (art2, sz2) = partial_hole_credit(1000, 1, 2, 1000, 0);
+        assert_eq!(art2, 1);
+        assert_eq!(sz2, 999);
     }
 
     #[test]

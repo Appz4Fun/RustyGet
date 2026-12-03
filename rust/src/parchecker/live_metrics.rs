@@ -47,6 +47,7 @@ pub(super) struct LiveMetricCounters {
     /// Damaged slices decode-ahead rebuilt while the download went on (par-rs
     /// `take_rebuilt_slices`), and those re-verified once their file completed.
     pub rebuilt_ahead_slices: AtomicU64,
+    pub rebuilt_ahead_bytes: AtomicU64,
     pub rebuilt_rechecked: AtomicU64,
     /// Holds of new downloads while hashing caught up, their total length, and the holds
     /// that timed out (`streaming_session_holds_downloads`).
@@ -110,6 +111,10 @@ impl ActiveStreamingSession {
         }
     }
     fn live_metrics(&self) -> LiveCallerMetrics {
+        let mut repair = self.session.repair_phase_stats();
+        repair.target_bytes_written = repair
+            .target_bytes_written
+            .saturating_add(self.metrics.rebuilt_ahead_bytes.load(Ordering::Relaxed));
         LiveCallerMetrics {
             generation: self.generation,
             captured_articles: self.metrics.captured_articles.load(Ordering::Relaxed),
@@ -118,7 +123,7 @@ impl ActiveStreamingSession {
             cache_misses: self.metrics.cache_misses.load(Ordering::Relaxed),
             committed_replay_bytes: self.catchup_source_bytes.load(Ordering::Relaxed),
             io: self.session.io_stats(),
-            repair: self.session.repair_phase_stats(),
+            repair,
             count_ready_at: *self
                 .metrics
                 .count_ready_at

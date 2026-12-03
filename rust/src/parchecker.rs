@@ -4300,6 +4300,9 @@ impl ActiveStreamingSession {
         self.metrics
             .rebuilt_ahead_slices
             .fetch_add(rebuilt.len() as u64, Ordering::Relaxed);
+        self.metrics
+            .rebuilt_ahead_bytes
+            .fetch_add(bytes, Ordering::Relaxed);
         // one recovery block per rebuilt slice
         crate::repairsummary::note_live(
             nzb_id,

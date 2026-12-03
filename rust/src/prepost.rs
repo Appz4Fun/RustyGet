@@ -2707,6 +2707,21 @@ impl NzbgetRsPrePostProcessor {
                         host.post_set_int(post_ptr, POST_INT_REQUEST_PAR_CHECK, 1);
                     }
                     return;
+                } else if nzb.delete_status == DeleteStatus::None
+                    && crate::repairsummary::live_counts(nzb.id).0 > 0
+                    && has_main_pars(&nzb.dest_dir)
+                {
+                    if trust_live_par(host, &nzb, &ps) {
+                        return;
+                    }
+                    if !allow_par {
+                        host.post_set_int(post_ptr, POST_INT_NEED_PAR_CHECK, 1);
+                        return;
+                    }
+                    self.enter_stage(host, post_ptr, PostStage::LoadingPars);
+                    host.post_set_int(post_ptr, POST_INT_NEED_PAR_CHECK, 0);
+                    host.post_controller_start_job(post_ptr, CTRL_REPAIR);
+                    return;
                 }
             }
         }

@@ -792,8 +792,9 @@ static BLOCKS: std::sync::Mutex<Vec<(i32, std::time::Instant, bool)>> = std::syn
 
 #[cfg(unix)]
 fn note_block(id: i32, for_: Duration, auth: bool) {
+    let now = std::time::Instant::now();
     if let Ok(mut b) = BLOCKS.lock() {
-        let until = std::time::Instant::now() + for_;
+        let until = now + for_;
         b.retain(|e| e.0 != id);
         b.push((id, until, auth));
     }
@@ -802,7 +803,7 @@ fn note_block(id: i32, for_: Duration, auth: bool) {
         // could not be reached at all) ends what the refusal said
         r.retain(|e| e.0 != id);
         if auth {
-            r.push((id, std::time::Instant::now()));
+            r.push((id, now + for_.max(AUTH_REFUSAL_MEMORY)));
         }
     }
 }
@@ -816,27 +817,34 @@ fn forget_auth_refusals() {
     }
 }
 
-/// How long a refused login keeps a server counted as refusing logins for
-/// [`missing_on_all_but_refusing`]. Its block lasts only RetryInterval (one
+/// Minimum duration a refused login keeps a server counted as refusing logins
+/// for [`missing_on_all_but_refusing`]. Its block lasts only RetryInterval (one
 /// second on the test instance), so the block alone would be over by the time
-/// the fetch's walk is judged.
+/// the fetch's walk is judged; longer nntp-rs auth backoffs keep this memory
+/// alive through the full block window (`for_.max(AUTH_REFUSAL_MEMORY)`).
 #[cfg(unix)]
 const AUTH_REFUSAL_MEMORY: Duration = Duration::from_secs(5 * 60);
 
 /// Servers nntp-rs blocked for a refused login, by RustyGet server id, with
-/// when the newest refusal came.
+/// the deadline until which the refusal stays remembered.
 #[cfg(unix)]
 static AUTH_REFUSALS: std::sync::Mutex<Vec<(i32, std::time::Instant)>> = std::sync::Mutex::new(Vec::new());
 
-/// Whether server `id` refused a login less than [`AUTH_REFUSAL_MEMORY`] ago,
-/// and was not blocked for any other reason since.
+/// Whether server `id` is still within its remembered login-refusal window at
+/// `now`, and has not been blocked as unreachable since.
+#[cfg(unix)]
+fn refused_login_at(id: i32, now: std::time::Instant) -> bool {
+    !blocked_unreachable_at(id, now)
+        && AUTH_REFUSALS
+            .lock()
+            .is_ok_and(|r| r.iter().any(|e| e.0 == id && now < e.1))
+}
+
+/// Whether server `id` refused a login within `for_.max(AUTH_REFUSAL_MEMORY)`
+/// of the refusal, and was not blocked for any other reason since.
 #[cfg(unix)]
 fn refused_login_lately(id: i32) -> bool {
-    let now = std::time::Instant::now();
-    !blocked_unreachable(id)
-        && AUTH_REFUSALS
-        .lock()
-        .is_ok_and(|r| r.iter().any(|e| e.0 == id && now.saturating_duration_since(e.1) < AUTH_REFUSAL_MEMORY))
+    refused_login_at(id, std::time::Instant::now())
 }
 
 /// Shared evaluation for [`missing_on_all_but_refusing_for`] and [`missing_on_all_but_refusing`].
@@ -902,12 +910,18 @@ pub fn missing_on_all_but_refusing(shared: &Shared, recs: &[Rec]) -> bool {
     missing_on_all_but_refusing_with_cache(shared, recs, &Default::default(), &view, false)
 }
 
+/// Whether nntp-rs holds the server `id` blocked at `now` because it could not
+/// be connected to (not for a refused login).
+#[cfg(unix)]
+fn blocked_unreachable_at(id: i32, now: std::time::Instant) -> bool {
+    BLOCKS.lock().is_ok_and(|b| b.iter().any(|e| e.0 == id && e.1 > now && !e.2))
+}
+
 /// Whether nntp-rs holds the server `id` blocked now because it could not
 /// be connected to (not for a refused login).
 #[cfg(unix)]
 fn blocked_unreachable(id: i32) -> bool {
-    let now = std::time::Instant::now();
-    BLOCKS.lock().is_ok_and(|b| b.iter().any(|e| e.0 == id && e.1 > now && !e.2))
+    blocked_unreachable_at(id, std::time::Instant::now())
 }
 
 /// Whether a failed fetch should wait for a news server instead of spending
@@ -1795,5 +1809,32 @@ mod tests {
         av_all.record_missing(k_young, 2, vw_all.slot_of[2], true);
         assert!(!missing_on_usable_for(&sh_all, id_young, young_now, &[rec(2, Seen::Missing)]));
         assert!(!missing_everywhere_for(&sh_all, id_young, young_now, &[rec(2, Seen::Missing)]));
+    }
+
+    #[test]
+    fn long_auth_block_keeps_refused_login_remembered_beyond_five_minutes() {
+        let before_long = std::time::Instant::now();
+        note_block(-9221, Duration::from_secs(1800), true);
+        let after_long = std::time::Instant::now();
+        assert!(refused_login_at(
+            -9221,
+            before_long + AUTH_REFUSAL_MEMORY + Duration::from_secs(60)
+        ));
+        assert!(!refused_login_at(-9221, after_long + Duration::from_secs(1801)));
+
+        let before_short = std::time::Instant::now();
+        note_block(-9222, Duration::from_secs(1), true);
+        let after_short = std::time::Instant::now();
+        assert!(refused_login_at(
+            -9222,
+            before_short + AUTH_REFUSAL_MEMORY - Duration::from_secs(1)
+        ));
+        assert!(!refused_login_at(
+            -9222,
+            after_short + AUTH_REFUSAL_MEMORY + Duration::from_secs(1)
+        ));
+        let before_clear = std::time::Instant::now();
+        note_block(-9222, Duration::from_secs(30), false);
+        assert!(!refused_login_at(-9222, before_clear + Duration::from_secs(1)));
     }
 }

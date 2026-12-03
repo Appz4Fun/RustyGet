@@ -190,6 +190,7 @@ fn run(dir: &Path, set: &LiveSet, feed: &mut DiskFeed) -> (Outcome, Vec<String>)
         dir: &dir.join("dl"),
         set,
         password: "",
+        on_progress: None,
     };
     let boundaries = std::cell::Cell::new(0u32);
     let outcome = extract(
@@ -400,6 +401,7 @@ fn a_hole_in_a_stored_member_is_read_past_and_filled_after_its_repair() {
         dir: &dl,
         set: &set,
         password: "",
+        on_progress: None,
     };
     let outcome = extract(
         &req,
@@ -487,6 +489,7 @@ fn a_piece_released_during_a_pass_is_joined_not_failed() {
         dir: &dl,
         set: &set,
         password: "",
+        on_progress: None,
     };
     let mut lines = Vec::new();
     let outcome = extract(
@@ -709,6 +712,7 @@ fn volumes_being_written_are_fed_article_by_article() {
         dir: &dl,
         set: &set,
         password: "",
+        on_progress: None,
     };
     let outcome = extract(
         &req,
@@ -874,6 +878,7 @@ fn a_set_is_mapped_from_its_first_and_last_volume_while_they_are_written() {
             dir: &dl,
             set: &set,
             password: "",
+        on_progress: None,
         };
         let outcome = extract(
             &req,
@@ -1018,5 +1023,356 @@ fn bytes_written_as_the_volume_finishes_are_read_as_written() {
     assert_eq!(live.read_live() - before, n as u64, "the volume's last bytes were read back");
     drop(vols);
     crate::livewrite::forget(nzb_id);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn put_7z_number(out: &mut Vec<u8>, value: u64) {
+    let mut first_byte: u8 = 0;
+    let mut mask: u8 = 0x80;
+    let mut extra_bytes = 0usize;
+    while extra_bytes < 8 && value >= (1u64 << (7 * (extra_bytes + 1))) {
+        first_byte |= mask;
+        mask >>= 1;
+        extra_bytes += 1;
+    }
+    if extra_bytes < 8 {
+        first_byte |= (value >> (8 * extra_bytes)) as u8;
+    }
+    out.push(first_byte);
+    for i in 0..extra_bytes {
+        out.push(((value >> (8 * i)) & 0xff) as u8);
+    }
+}
+
+/// Minimal uncompressed (`Copy`) 7z archive holding `name` -> `data`.
+fn stored_7z(name: &str, data: &[u8]) -> Vec<u8> {
+    let mut header = vec![0x01, 0x04, 0x06];
+    put_7z_number(&mut header, 0);
+    put_7z_number(&mut header, 1);
+    header.push(0x09);
+    put_7z_number(&mut header, data.len() as u64);
+    header.push(0x00);
+    header.push(0x07);
+    header.push(0x0b);
+    put_7z_number(&mut header, 1);
+    header.push(0x00);
+    put_7z_number(&mut header, 1);
+    header.push(0x01);
+    header.push(0x00); // Copy
+    header.push(0x0c);
+    put_7z_number(&mut header, data.len() as u64);
+    header.push(0x00);
+    header.push(0x00);
+    header.push(0x05);
+    put_7z_number(&mut header, 1);
+    let mut utf16 = vec![0x00];
+    for &ch in name.as_bytes() {
+        utf16.push(ch);
+        utf16.push(0x00);
+    }
+    utf16.push(0x00);
+    utf16.push(0x00);
+    header.push(0x11);
+    put_7z_number(&mut header, utf16.len() as u64);
+    header.extend_from_slice(&utf16);
+    header.push(0x00);
+    header.push(0x00);
+
+    let mut out = vec![b'7', b'z', 0xbc, 0xaf, 0x27, 0x1c, 0, 4];
+    let mut start = Vec::with_capacity(20);
+    start.extend_from_slice(&(data.len() as u64).to_le_bytes());
+    start.extend_from_slice(&(header.len() as u64).to_le_bytes());
+    start.extend_from_slice(&crc32fast::hash(&header).to_le_bytes());
+    out.extend_from_slice(&crc32fast::hash(&start).to_le_bytes());
+    out.extend_from_slice(&start);
+    out.extend_from_slice(data);
+    out.extend_from_slice(&header);
+    out
+}
+
+fn split_sizes(data: &[u8], sizes: &[usize]) -> Vec<Vec<u8>> {
+    let mut out = Vec::with_capacity(sizes.len() + 1);
+    let mut at = 0;
+    for &sz in sizes {
+        out.push(data[at..at + sz].to_vec());
+        at += sz;
+    }
+    out.push(data[at..].to_vec());
+    out
+}
+
+#[test]
+fn variable_size_7z_maps_before_middle_volumes_arrive() {
+    use std::os::unix::fs::FileExt;
+    let dir = scratch("var_size_7z");
+    let dl = dir.join("dl");
+    let data = payload(56_000, 37);
+    let archive = stored_7z("movie.mkv", &data);
+    // Mimics `7z -v150m -v500m`: small .001, larger .002..004, tail .005.
+    let pieces = split_sizes(&archive, &[4096, 16384, 16384, 16384]);
+    let vol_names: Vec<String> = (0..pieces.len())
+        .map(|i| format!("VarSize.7z.{:03}", i + 1))
+        .collect();
+    let raw_names: Vec<Vec<u8>> = vol_names.iter().map(|n| n.as_bytes().to_vec()).collect();
+    let set = live_set(b"VarSize.7z.001", &raw_names).unwrap();
+
+    // Only v1 (first) and v5 (last) are on disk initially.
+    std::fs::write(dl.join(&vol_names[0]), &pieces[0]).unwrap();
+    std::fs::write(dl.join(&vol_names[4]), &pieces[4]).unwrap();
+
+    let urged = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let finished = Arc::new(AtomicBool::new(false));
+    let mut feed = UrgedFeed {
+        nzb_id: -7_330_004,
+        disk: DiskFeed {
+            finished: finished.clone(),
+            damaged: Vec::new(),
+        },
+        urged: urged.clone(),
+        handed: Vec::new(),
+    };
+    {
+        let mut vols = Volumes::new(&dl, &set, &mut feed);
+        // Guessed sum = 4*4096 + tail < next_header_offset: waits and urges v2 at offset 0.
+        assert!(matches!(try_map(&mut vols, &set, ""), Err(NoMap::Later)));
+    }
+    assert!(
+        urged
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(p, off)| p == &dl.join(&vol_names[1]) && *off == 0),
+        "expected try_map to urge {} at offset 0, got {:?}",
+        vol_names[1],
+        *urged.lock().unwrap()
+    );
+
+    // Now v2 starts downloading (growing LiveVolume with only its first article written)
+    // while v3 and v4 have not arrived yet.
+    let nzb_id = -7_330_004;
+    let out2 = dl.join("v2.out.tmp");
+    let f2 = std::fs::File::create(&out2).unwrap();
+    f2.set_len(pieces[1].len() as u64).unwrap();
+    f2.write_all_at(&pieces[1][..512], 0).unwrap();
+    drop(f2);
+    crate::livewrite::register(
+        nzb_id,
+        1,
+        crate::fsops::path_to_bytes(&dl.join(&vol_names[1])),
+        crate::fsops::path_to_bytes(&out2),
+        pieces[1].len() as u64,
+        true,
+    );
+    crate::livewrite::written(nzb_id, 1, 0, 512);
+
+    {
+        let mut vols = Volumes::new(&dl, &set, &mut feed);
+        let (map, lens) = match try_map(&mut vols, &set, "") {
+            Ok(mapped) => mapped,
+            Err(NoMap::Later) => panic!("expected variable-size 7z to map once v2 started"),
+            Err(NoMap::Declined(why)) => panic!("unexpected decline: {why}"),
+        };
+        assert!(map.complete);
+        let expected_lens: Vec<Option<u64>> =
+            pieces.iter().map(|p| Some(p.len() as u64)).collect();
+        assert_eq!(lens, expected_lens);
+    }
+
+    crate::livewrite::forget(nzb_id);
+    // Finish writing remaining volumes to disk and verify full end-to-end extraction.
+    for i in 1..4 {
+        std::fs::write(dl.join(&vol_names[i]), &pieces[i]).unwrap();
+    }
+    finished.store(true, Ordering::Release);
+    let (outcome, _) = run(
+        &dir,
+        &set,
+        &mut DiskFeed {
+            finished: finished.clone(),
+            damaged: Vec::new(),
+        },
+    );
+    assert!(
+        matches!(outcome, Outcome::Done { files: 1, bytes, .. } if bytes == data.len() as u64),
+        "expected Done, got {outcome:?}"
+    );
+    assert_eq!(std::fs::read(dir.join("out/movie.mkv")).unwrap(), data);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn decreasing_variable_size_7z_waits_instead_of_declining() {
+    let dir = scratch("dec_var_size_7z");
+    let dl = dir.join("dl");
+    let data = payload(34_000, 41);
+    let archive = stored_7z("movie.mkv", &data);
+    // With v1=16384 and v2=4096 missing, carry-forward guesses v2=16384 so v3 lands inside
+    // v1+v2 (at offset ~1280 instead of waiting for v2), producing a header CRC error on v3.
+    let pieces = split_sizes(&archive, &[16384, 4096, 4096]);
+    let vol_names: Vec<String> = (0..pieces.len())
+        .map(|i| format!("DecSize.7z.{:03}", i + 1))
+        .collect();
+    let raw_names: Vec<Vec<u8>> = vol_names.iter().map(|n| n.as_bytes().to_vec()).collect();
+    let set = live_set(b"DecSize.7z.001", &raw_names).unwrap();
+
+    // v1, v3, v4 exist; only v2 is NotYet.
+    std::fs::write(dl.join(&vol_names[0]), &pieces[0]).unwrap();
+    std::fs::write(dl.join(&vol_names[2]), &pieces[2]).unwrap();
+    std::fs::write(dl.join(&vol_names[3]), &pieces[3]).unwrap();
+
+    let urged = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let finished = Arc::new(AtomicBool::new(false));
+    let mut feed = UrgedFeed {
+        nzb_id: -7_330_005,
+        disk: DiskFeed {
+            finished: finished.clone(),
+            damaged: Vec::new(),
+        },
+        urged: urged.clone(),
+        handed: Vec::new(),
+    };
+    {
+        let mut vols = Volumes::new(&dl, &set, &mut feed);
+        match try_map(&mut vols, &set, "") {
+            Err(NoMap::Later) => {}
+            Err(NoMap::Declined(why)) => {
+                panic!("decreasing split must wait rather than decline while v2 is unknown: {why}")
+            }
+            Ok(_) => panic!("unexpectedly mapped without v2"),
+        }
+    }
+    assert!(
+        urged
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(p, off)| p == &dl.join(&vol_names[1]) && *off == 0),
+        "expected urge on missing v2"
+    );
+
+    // Once v2 arrives, mapping succeeds.
+    std::fs::write(dl.join(&vol_names[1]), &pieces[1]).unwrap();
+    let mut vols = Volumes::new(&dl, &set, &mut feed);
+    let (map, lens) = match try_map(&mut vols, &set, "") {
+        Ok(mapped) => mapped,
+        Err(NoMap::Later) => panic!("expected DecSize set to map once v2 arrived"),
+        Err(NoMap::Declined(why)) => panic!("unexpected decline once v2 arrived: {why}"),
+    };
+    assert!(map.complete);
+    let expected_lens: Vec<Option<u64>> = pieces.iter().map(|p| Some(p.len() as u64)).collect();
+    assert_eq!(lens, expected_lens);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn step_aborts_promptly_when_cancelled_mid_burst() {
+    let dir = scratch("cancel_mid_burst");
+    let dl = dir.join("dl");
+    let data = payload(20 * 1024 * 1024, 53);
+    let archive = stored_7z("movie.mkv", &data);
+    let mid = archive.len() / 2;
+    std::fs::write(dl.join("Burst.7z.001"), &archive[..mid]).unwrap();
+    std::fs::write(dl.join("Burst.7z.002"), &archive[mid..]).unwrap();
+    let raw_names = names(&["Burst.7z.001", "Burst.7z.002"]);
+    let set = live_set(b"Burst.7z.001", &raw_names).unwrap();
+
+    let cancelled = AtomicBool::new(false);
+    let chunks = std::sync::atomic::AtomicUsize::new(0);
+    let written = std::sync::atomic::AtomicU64::new(0);
+    let on_progress = |n: u64| {
+        chunks.fetch_add(1, Ordering::Relaxed);
+        written.fetch_add(n, Ordering::Relaxed);
+        cancelled.store(true, Ordering::Release);
+    };
+    let req = Request {
+        dir: &dl,
+        set: &set,
+        password: "",
+        on_progress: Some(&on_progress),
+    };
+    let mut feed = DiskFeed {
+        finished: Arc::new(AtomicBool::new(true)),
+        damaged: Vec::new(),
+    };
+    let out_dir = dir.join("out");
+    let outcome = extract(
+        &req,
+        &mut feed,
+        &mut || Some((out_dir.clone(), None)),
+        &mut |_, _| {},
+        &mut || cancelled.load(Ordering::Acquire),
+        &|_| {},
+        &|| {},
+    );
+    assert_eq!(outcome, Outcome::Failed("Aborted".into()));
+    assert_eq!(chunks.load(Ordering::Relaxed), 1);
+    assert!(
+        written.load(Ordering::Relaxed) < data.len() as u64,
+        "expected abort after first chunk, wrote {}",
+        written.load(Ordering::Relaxed)
+    );
+    assert!(!out_dir.join("movie.mkv").exists());
+    assert!(!out_dir.join(LIVE_TEMP_DIR).exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn variable_size_zip_bytes_waits_instead_of_declining() {
+    let dir = scratch("var_size_zip_bytes");
+    let dl = dir.join("dl");
+    let data = payload(100_000, 59);
+    let archive = stored_zip(&[("movie.mkv", &data)]);
+    // Keep the tail > 64 KiB so EOCD search stays inside v4 while v3 is NotYet.
+    // Variable middle volume size causes ZipWalker::malformed (volume: 0) while v2 is guessed.
+    let pieces = split_sizes(&archive, &[4096, 12288, 12288]);
+    let vol_names: Vec<String> = (0..pieces.len())
+        .map(|i| format!("VarZip.zip.{:03}", i + 1))
+        .collect();
+    let raw_names: Vec<Vec<u8>> = vol_names.iter().map(|n| n.as_bytes().to_vec()).collect();
+    let set = live_set(b"VarZip.zip.001", &raw_names).unwrap();
+
+    std::fs::write(dl.join(&vol_names[0]), &pieces[0]).unwrap();
+    std::fs::write(dl.join(&vol_names[3]), &pieces[3]).unwrap();
+
+    let urged = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let finished = Arc::new(AtomicBool::new(false));
+    let mut feed = UrgedFeed {
+        nzb_id: -7_330_006,
+        disk: DiskFeed {
+            finished: finished.clone(),
+            damaged: Vec::new(),
+        },
+        urged: urged.clone(),
+        handed: Vec::new(),
+    };
+    {
+        let mut vols = Volumes::new(&dl, &set, &mut feed);
+        match try_map(&mut vols, &set, "") {
+            Err(NoMap::Later) => {}
+            Err(NoMap::Declined(why)) => {
+                panic!("ZipBytes must wait rather than decline while v2 is unknown: {why}")
+            }
+            Ok(_) => panic!("unexpectedly mapped without v2"),
+        }
+    }
+    assert!(
+        urged
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(p, off)| p == &dl.join(&vol_names[1]) && *off == 0),
+        "expected urge on missing v2"
+    );
+
+    std::fs::write(dl.join(&vol_names[1]), &pieces[1]).unwrap();
+    let mut vols = Volumes::new(&dl, &set, &mut feed);
+    let (map, lens) = match try_map(&mut vols, &set, "") {
+        Ok(mapped) => mapped,
+        Err(NoMap::Later) => panic!("expected VarZip to map once v2 arrived"),
+        Err(NoMap::Declined(why)) => panic!("unexpected decline once v2 arrived: {why}"),
+    };
+    assert!(map.complete);
+    let expected_lens: Vec<Option<u64>> = pieces.iter().map(|p| Some(p.len() as u64)).collect();
+    assert_eq!(lens, expected_lens);
     let _ = std::fs::remove_dir_all(&dir);
 }

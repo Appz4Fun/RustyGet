@@ -49,18 +49,21 @@ pub(super) fn switch_value(value: &str, default: bool) -> bool {
 /// member's state for the session (about 3 of its 128 state pages and 6 descriptors each).
 const MAX_FIRST_VOLUME_MEMBERS: usize = 30;
 
-/// Output bytes one durable group commit covers (zipfast's default is 64 MiB). Each commit syncs
-/// the output, writes the ledger and makes two anchor CASes (each a file and a directory sync in
-/// `DurableAnchors`), so on a slow destination disk the syncs, not the copy, set the speed.
-/// A crash loses at most one group, which the restarted session extracts again from the volumes
-/// (up to 1 GiB re-read and re-written; nothing is lost that the volumes do not still hold).
-/// Measured with the `persistent_throughput` bench on 0.5 and 2 GiB sets, with and without lost
-/// articles, 1 GiB took the fewest syncs and was fastest, ahead of 256 MiB and 64 MiB (a
-/// smaller group for small sets did not help either: a set under 1 GiB commits only at the end).
-const GROUP_COMMIT_BYTES: u64 = 1 << 30;
-/// A group also commits once it has been open this long (zipfast's default is 2 s), and before
-/// the session waits for a volume when it is older than this.
-const GROUP_COMMIT_INTERVAL: Duration = Duration::from_secs(30);
+/// Output bytes one durable group commit covers (zipfast's maximum is 16 GiB). Each commit
+/// syncs the output, writes the ledger and makes two anchor CASes (each a file and a directory
+/// sync in `DurableAnchors`), so on slower or writeback-cached storage repeated output
+/// `sync_all()` barriers stall extraction far below download speed.
+/// Keeping the commit threshold at zipfast's maximum (16 GiB / 1 h) avoids mid-stream `fsync()`
+/// stalls on large streaming sets while `PartialCore::drop` still commits cleanly on graceful
+/// shutdown and crash recovery re-extracts at most one group from volumes already on disk.
+const GROUP_COMMIT_BYTES: u64 = 16 << 30;
+/// A group also commits once it has been open this long (zipfast's maximum is 3600 s), and
+/// before the session waits for a volume when it is older than this.
+const GROUP_COMMIT_INTERVAL: Duration = Duration::from_secs(3600);
+/// Asynchronous Linux writeback hint cadence during persistent extraction so dirty page cache
+/// drains smoothly without blocking on storage flush barriers.
+#[cfg(target_os = "linux")]
+const WRITEBACK_HINT_BYTES: u64 = 64 << 20;
 /// Bytes of one extraction write and of one `refill_from_packed` step (zipfast's default is
 /// 1 MiB). Each refill step is its own durable transaction.
 const FILL_BYTES: u32 = 8 << 20;
@@ -284,7 +287,7 @@ impl Plan {
                 p = zipfast::volume::next_volume(&p).ok_or("volume naming")?;
             }
         }
-        let members = first_volume_qualifies(req.first_volume, req.password)?;
+        let members = first_volume_qualifies(req.first_volume, req.password, expected)?;
         // The session holds about one descriptor per volume and six per member; a set that would
         // crowd the process's descriptors (and its sockets and article files) stays on the copy
         // path.
@@ -335,10 +338,17 @@ pub(super) fn forget_state(req: &Request<'_>) {
     }
 }
 
+/// Zipfast's hard cap on `PartialResource::CrcLeaves` (64 KiB leaves across a member + per-part).
+const MAX_PERSISTENT_CRC_LEAVES: u64 = 1_048_576;
+
 /// Members that start in the first volume must all be stored files of known size (RAR5 plain
 /// or AES, RAR4 plain), with names both path rules agree on. Later volumes are checked by
 /// zipfast when reached; a refusal there falls back.
-fn first_volume_qualifies(first: &Path, password: &str) -> Result<usize, String> {
+pub(super) fn first_volume_qualifies(
+    first: &Path,
+    password: &str,
+    expected_volumes: u64,
+) -> Result<usize, String> {
     use zipfast::rar5::reader::{Block, Volume};
     let pw = (!password.is_empty()).then_some(password);
     // A first volume still being written is read as far as it is written: its headers past
@@ -349,6 +359,7 @@ fn first_volume_qualifies(first: &Path, password: &str) -> Result<usize, String>
     let live = source.as_path() != first;
     let mut vol = opened.map_err(|e| format!("headers: {e}"))?;
     let mut members = 0;
+    let mut total_leaves: u64 = 0;
     for _ in 0..100_000 {
         match vol.next_block() {
             Ok(Some(Block::File(h))) => {
@@ -367,6 +378,22 @@ fn first_volume_qualifies(first: &Path, password: &str) -> Result<usize, String>
                 }
                 if h.name.contains(['\\', '<', '>', ':', '"', '|', '?', '*']) {
                     return Err("member name differs between path rules".into());
+                }
+                let aligned = h.unpacked_size.div_ceil(65_536);
+                // zipfast::partial::PartialFile::write_original splits CRC leaves at both
+                // 64 KiB boundaries and unaligned live-read / volume / hole boundaries without
+                // coalescing sub-64 KiB leaves. Reserve +20% for live Usenet article splits
+                // (up to 1 extra leaf per 320 KiB article) plus 2x volumes and 4096 headroom
+                // so large sets route to non-persistent progressive extraction at byte 0
+                // instead of hitting zipfast's hard 1,048,576 CrcLeaves cap near completion.
+                total_leaves = total_leaves
+                    .saturating_add(aligned)
+                    .saturating_add(aligned.div_ceil(5))
+                    .saturating_add(expected_volumes.saturating_mul(2));
+                if total_leaves.saturating_add(4096) > MAX_PERSISTENT_CRC_LEAVES {
+                    return Err(format!(
+                        "member size exceeds persistent leaf budget ({total_leaves} estimated leaves)"
+                    ));
                 }
                 members += 1;
             }
@@ -780,6 +807,88 @@ fn missing_ranges(good: &[std::ops::Range<u64>], size: u64) -> Vec<(u64, u64)> {
         holes.push((at, size - at));
     }
     holes
+}
+
+/// Tracks sequential output progress of the active persistent member on Linux and issues
+/// non-blocking page-cache writeback hints without leaving descriptors open past member end.
+#[derive(Default)]
+struct WritebackTracker {
+    #[cfg(target_os = "linux")]
+    path: Option<PathBuf>,
+    #[cfg(target_os = "linux")]
+    file: Option<std::fs::File>,
+    #[cfg(target_os = "linux")]
+    written: u64,
+    #[cfg(target_os = "linux")]
+    hinted: u64,
+}
+
+impl WritebackTracker {
+    fn start(&mut self, stage: &Path, name: &[u8], windows_names: bool) {
+        self.clear();
+        #[cfg(target_os = "linux")]
+        {
+            self.path = zipfast::path::sanitize(&String::from_utf8_lossy(name), windows_names)
+                .ok()
+                .map(|rel| stage.join(rel));
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = (stage, name, windows_names);
+    }
+
+    fn adopt(&mut self, produced: u64) {
+        #[cfg(target_os = "linux")]
+        {
+            self.written = produced;
+            self.hinted = produced;
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = produced;
+    }
+
+    fn skip_to(&mut self, end: u64) {
+        #[cfg(target_os = "linux")]
+        {
+            self.written = self.written.max(end);
+            self.hinted = self.hinted.max(end);
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = end;
+    }
+
+    fn advance(&mut self, valid_bytes: u64) {
+        #[cfg(target_os = "linux")]
+        {
+            self.written = self.written.saturating_add(valid_bytes);
+            if self.written.saturating_sub(self.hinted) >= WRITEBACK_HINT_BYTES {
+                if self.file.is_none() {
+                    if let Some(path) = self.path.as_ref() {
+                        self.file = std::fs::File::open(path).ok();
+                    }
+                }
+                if let Some(file) = self.file.as_ref() {
+                    crate::fsops::hint_writeback(
+                        file,
+                        self.hinted,
+                        self.written - self.hinted,
+                    );
+                    self.hinted = self.written;
+                }
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = valid_bytes;
+    }
+
+    fn clear(&mut self) {
+        #[cfg(target_os = "linux")]
+        {
+            self.file = None;
+            self.path = None;
+            self.written = 0;
+            self.hinted = 0;
+        }
+    }
 }
 
 struct Run<'a> {
@@ -1437,6 +1546,9 @@ impl<'a> Run<'a> {
         // A persistent session keeps every volume it opened.
         opts.limits.volume_handles = opts.limits.volume_handles.max(volumes + 16).min(4096);
         opts.limits.protection_paths = opts.limits.protection_paths.max(volumes + 16);
+        // 64 KiB CRC leaves (~64 B each) across up to 64 GiB plus transaction snapshot copies
+        // and encoded page caches exceed zipfast's 128 MiB default at ~41 GiB.
+        opts.limits.metadata_bytes = opts.limits.metadata_bytes.max(512 << 20);
         // A RAR 1.5-4 dead volume handed over before its borrow finished carries part
         // checksum 0 (see `deadvolume::synthesize_frame`): skip that part's own check, the
         // member checksum still checks the file. Set on every session, a restart included.
@@ -1483,6 +1595,7 @@ impl<'a> Run<'a> {
             let mut current_member = Member::default();
             let mut current_volume = self.req.first_volume.to_path_buf();
             let mut meta_cache = MetaCache::default();
+            let mut writeback = WritebackTracker::default();
             // Set once a volume was opened or a member finished: the next turn, after that
             // event was handled and before the session works again, is a safe point
             // (`Request::on_boundary`).
@@ -1560,6 +1673,7 @@ impl<'a> Run<'a> {
                             ordinal: 0,
                             occurrence: 0,
                         };
+                        writeback.start(&self.plan.stage, &name, meta.windows_names);
                         current = Some(name.to_vec());
                     }
                     Ok(Some(ProgressiveEvent::PartialReady { member, .. })) => {
@@ -1591,6 +1705,10 @@ impl<'a> Run<'a> {
                             self.adopted_holed.push(member.clone());
                         }
                         self.adopted.push(member.clone());
+                        writeback.adopt(produced);
+                        if let Some(cb) = self.req.on_progress {
+                            cb(Progress::Adopted(produced));
+                        }
                         self.handles.push((member, file, current_member.clone()));
                     }
                     Ok(Some(ProgressiveEvent::Hole(report))) => {
@@ -1626,16 +1744,22 @@ impl<'a> Run<'a> {
                                 .iter()
                                 .map(|s| (report.member.clone(), s.volume, s.range.clone())),
                         );
+                        writeback.skip_to(report.out.end);
                         self.holes.push(report);
                     }
                     Ok(Some(ProgressiveEvent::BytesWritten { valid_bytes, .. })) => {
                         summary.bytes += valid_bytes;
                         self.written += valid_bytes;
+                        writeback.advance(valid_bytes);
+                        if let Some(cb) = self.req.on_progress {
+                            cb(Progress::Written(valid_bytes));
+                        }
                     }
                     Ok(Some(ProgressiveEvent::MemberFinished {
                         outcome: zipfast::progressive::MemberOutcome::Refused { reason },
                         ..
                     })) => {
+                        writeback.clear();
                         // zipfast wrote nothing for this member: an ordinary session extracts it.
                         return Err(Step::Fallback(format!(
                             "zipfast refused {}: {reason:?}",
@@ -1653,6 +1777,7 @@ impl<'a> Run<'a> {
                         outcome: zipfast::progressive::MemberOutcome::Directory { .. },
                         ..
                     })) => {
+                        writeback.clear();
                         summary.dirs += 1;
                         if current.is_some() {
                             self.dirs.push(current_member.clone());
@@ -1660,17 +1785,20 @@ impl<'a> Run<'a> {
                         current = None;
                     }
                     Ok(Some(ProgressiveEvent::MemberFinished { .. })) => {
+                        writeback.clear();
                         summary.files += 1;
                         current = None;
                     }
                     Ok(Some(ProgressiveEvent::SessionTerminated { failure, .. }))
                     | Err(failure) => {
+                        writeback.clear();
                         terminated = Some((failure, current.clone()));
                         break;
                     }
                     Ok(Some(_)) => {}
                 }
             }
+            writeback.clear();
         }
         drop(session);
         if let Some((failure, member)) = terminated {

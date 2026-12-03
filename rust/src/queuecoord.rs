@@ -64,6 +64,33 @@ static LIVE_REARM_RELEASES: std::sync::atomic::AtomicU64 = std::sync::atomic::At
 static LIVE_REARMED: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<i32, (u64, u32)>>> =
     std::sync::LazyLock::new(Default::default);
 
+/// Clears per-process live PAR coordinator state across an in-process daemon reload so
+/// running jobs re-arm and resume from their shutdown checkpoints instead of being blocked by
+/// stale `LIVE_REARMED` (`u32::MAX`) or refusal marks from the prior coordinator instance.
+fn reset_live_par_reload_state() {
+    NEXT_LIVE_REARM_CHECK_MS.store(0, std::sync::atomic::Ordering::Relaxed);
+    LIVE_REARMED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+    LIVE_REARM_TOLD
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+    LIVE_START_REFUSALS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+    LIVE_START_NAME_WAITS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+    crate::parchecker::clear_live_refusals_for_reload();
+    crate::liveparlog::clear_all();
+    #[cfg(unix)]
+    crate::postproc::clear_live_end_repairs();
+}
+
 /// A download's live extraction order (`liveorder`) and its lowest unfinished volume.
 struct LiveOrder {
     ranks: std::sync::Arc<crate::liveorder::Ranks>,
@@ -2824,7 +2851,7 @@ fn live_start_guard(nzb_id: i32) -> Result<(), crate::parchecker::RepairError> {
 }
 
 /// Whether no retry can start a live session of `nzb_id` under the configured ParBuffer.
-fn live_start_refused_for_good(nzb_id: i32) -> bool {
+pub(crate) fn live_start_refused_for_good(nzb_id: i32) -> bool {
     matches!(live_start_refusal(nzb_id), Some(LiveRefusal::Permanent { .. }))
 }
 
@@ -3324,6 +3351,7 @@ impl NzbgetRsQueueCoordinator {
         host.coord_dq_init();
         crate::dupeprobe::probe_reset();
         crate::twin::reset_all();
+        reset_live_par_reload_state();
     }
 
     pub(crate) fn destroy(&self, host: &crate::queuesubsys_host::QueueSubsysHost) {
@@ -3352,6 +3380,7 @@ impl NzbgetRsQueueCoordinator {
         // bounded moment to leave the files before the final cleanup.
         crate::postproc::live_par_helpers_wait(std::time::Duration::from_secs(10));
         crate::parchecker::streaming_sessions_forget_all();
+        reset_live_par_reload_state();
         host.coord_dq_final();
         host.log(
             crate::queuesubsys_host::MK_DEBUG,
@@ -3496,6 +3525,17 @@ impl NzbgetRsQueueCoordinator {
             }
 
             if queue_loaded {
+                if !opts.direct_unpack {
+                    let qlen = host.queue_len(dq_ptr);
+                    for i in 0..qlen {
+                        let ptr = host.queue_at(dq_ptr, i);
+                        let nzb = host.nzb_snap(ptr, false);
+                        if !nzb.has_unpack_thread {
+                            crate::postproc::direct_unpack_forget_holds_keep_borrows(nzb.id);
+                            let _ = crate::postproc::take_direct_unpack_spliced(nzb.id);
+                        }
+                    }
+                }
                 // partial copies a recategorize left when the daemon stopped
                 #[cfg(unix)]
                 crate::recatmove::clean_leftovers_at_start(host, dq_ptr);
@@ -4896,7 +4936,7 @@ impl NzbgetRsQueueCoordinator {
                     let file = host.file_snap(host.nzb_file_at(ptr, j));
                     !file.deleted && !file.paused
                 });
-                if !downloading {
+                if !downloading && !crate::parchecker::streaming_has_checkpoint(nzb.id) {
                     continue;
                 }
                 if let Some((volume, file)) = live_start_file(host, ptr) {
@@ -4933,7 +4973,9 @@ impl NzbgetRsQueueCoordinator {
             // it survives a job bouncing between a busy and another memory refusal.
             let waiting = kind == (LiveRefusal::Busy { releases: 0 }).kind();
             let attempts = rearmed.get(&nzb.id).map_or(0, |&(_, n)| n) + u32::from(!waiting);
-            rearmed.insert(nzb.id, (now, if volume { u32::MAX } else { attempts }));
+            let done_for_volume =
+                volume && !waiting && !crate::parchecker::streaming_has_checkpoint(nzb.id);
+            rearmed.insert(nzb.id, (now, if done_for_volume { u32::MAX } else { attempts }));
             if let Some(message) = queue_live_start(&nzb, &file) {
                 // Told on the first re-armed start and when the refusal it waits on changes
                 // kind, not on every retry of a long wait.
@@ -5013,6 +5055,9 @@ impl NzbgetRsQueueCoordinator {
                         &host.article_snap(ad.article_ptr).message_id,
                     ),
                 ) {
+                    continue;
+                }
+                if crate::liveorder::is_unpack_pacing(nzb.id) {
                     continue;
                 }
                 let Some(order) = cached_live_order(&mut orders, host, f.nzb_ptr, nzb.id) else {
@@ -5575,12 +5620,15 @@ impl NzbgetRsQueueCoordinator {
     }
 
     fn reconcile_live_par_startup(&self, host: &crate::queuesubsys_host::QueueSubsysHost, id: i32) {
-        let Some(par_name) = crate::parchecker::streaming_session_par_filename(id) else {
+        if crate::parchecker::streaming_session_par_filename(id).is_none() {
             return;
-        };
+        }
         let mut live = false;
         host.with_locked_queue(|dq| {
             let ptr = host.queue_find_by_id(dq, id);
+            let Some(par_name) = crate::parchecker::streaming_session_par_filename(id) else {
+                return;
+            };
             if ptr.is_none() || !live_par_for(&host.opts(), id) {
                 return;
             }
@@ -5724,6 +5772,8 @@ impl NzbgetRsQueueCoordinator {
                     done = true;
                     return;
                 }
+                let par_name =
+                    crate::parchecker::streaming_session_par_filename(id).unwrap_or_default();
                 let file = host.nzb_completed_file_at(ptr, index);
                 index += 1;
                 if file.par_file
@@ -5838,6 +5888,36 @@ impl NzbgetRsQueueCoordinator {
         }
     }
 
+    fn maybe_log_live_par_progress(
+        host: &crate::queuesubsys_host::QueueSubsysHost,
+        nzb_ptr: NzbRef,
+        nzb_id: i32,
+        nzb_name: &[u8],
+    ) {
+        let Some(st) = crate::parchecker::streaming_session_status(nzb_id) else {
+            return;
+        };
+        let generation = crate::parchecker::streaming_session_generation(nzb_id);
+        let snapshot = crate::liveparlog::Snapshot {
+            verified: st.verified,
+            damaged: st.damaged,
+            not_arrived: st.unarrived + st.partially_arrived,
+            total: st.total,
+            recovery_ready: st.ready_recovery,
+            recovery_in_flight: st.unpaused_in_flight,
+            recovery_needed: st.needed_recovery_blocks,
+            repair_possible: st.early_cutover_possible,
+        };
+        if let Some(tail) =
+            crate::liveparlog::line_if_due_for_generation(nzb_id, generation, snapshot)
+        {
+            let mut msg = b"Live par2 for ".to_vec();
+            msg.extend_from_slice(nzb_name);
+            msg.extend_from_slice(tail.as_bytes());
+            host.nzb_print_message(nzb_ptr, crate::queuesubsys_host::MK_DETAIL, &msg);
+        }
+    }
+
     /// Run hashing/folding outside the daemon's global queue lock, then refresh
     /// queue identity before applying the cheap scheduling decision.
     fn drain_live_par_articles(host: &crate::queuesubsys_host::QueueSubsysHost) {
@@ -5848,7 +5928,7 @@ impl NzbgetRsQueueCoordinator {
                 Some(Err(_))
             );
             crate::parchecker::streaming_session_kick_backfill(id);
-            let polled = crate::parchecker::streaming_session_poll(id, false);
+            let polled = crate::parchecker::streaming_session_poll(id, false).is_some();
             host.with_locked_queue(|dq| {
                 let ptr = host.queue_find_by_id(dq, id);
                 if ptr.is_none() || !live_par_for(&host.opts(), id) {
@@ -5859,23 +5939,8 @@ impl NzbgetRsQueueCoordinator {
                 if nzb.deleting {
                     return;
                 }
-                if let Some(st) = polled {
-                    let snapshot = crate::liveparlog::Snapshot {
-                        verified: st.verified,
-                        damaged: st.damaged,
-                        not_arrived: st.unarrived + st.partially_arrived,
-                        total: st.total,
-                        recovery_ready: st.ready_recovery,
-                        recovery_in_flight: st.unpaused_in_flight,
-                        recovery_needed: st.needed_recovery_blocks,
-                        repair_possible: st.early_cutover_possible,
-                    };
-                    if let Some(tail) = crate::liveparlog::line_if_due(id, snapshot) {
-                        let mut msg = b"Live par2 for ".to_vec();
-                        msg.extend_from_slice(&nzb.name);
-                        msg.extend_from_slice(tail.as_bytes());
-                        host.nzb_print_message(ptr, crate::queuesubsys_host::MK_DETAIL, &msg);
-                    }
+                if polled {
+                    Self::maybe_log_live_par_progress(host, ptr, id, &nzb.name);
                 }
                 if failed || crate::parchecker::streaming_session_last_error(id).is_some() {
                     Self::report_live_par_warning(host, ptr, id);
@@ -6856,24 +6921,7 @@ impl NzbgetRsQueueCoordinator {
             // Live par2 cutover for a paused direct unpack: repair the held volumes as soon as
             // the recovery blocks on disk cover all damaged and not yet downloaded slices.
             if completed && auto_par_repair && crate::postproc::direct_unpack_has_holds(nzb.id) {
-                if let Some(st) = crate::parchecker::streaming_session_status(nzb.id) {
-                    let snapshot = crate::liveparlog::Snapshot {
-                        verified: st.verified,
-                        damaged: st.damaged,
-                        not_arrived: st.unarrived + st.partially_arrived,
-                        total: st.total,
-                        recovery_ready: st.ready_recovery,
-                        recovery_in_flight: st.unpaused_in_flight,
-                        recovery_needed: st.needed_recovery_blocks,
-                        repair_possible: st.early_cutover_possible,
-                    };
-                    if let Some(tail) = crate::liveparlog::line_if_due(nzb.id, snapshot) {
-                        let mut msg = b"Live par2 for ".to_vec();
-                        msg.extend_from_slice(&nzb.name);
-                        msg.extend_from_slice(tail.as_bytes());
-                        host.nzb_print_message(nzb.ptr, crate::queuesubsys_host::MK_DETAIL, &msg);
-                    }
-                }
+                Self::maybe_log_live_par_progress(host, nzb.ptr, nzb.id, &nzb.name);
                 crate::postproc::direct_unpack_try_live_par_repair(
                     host,
                     &host.nzb_snap(nzb.ptr, false),
@@ -8990,6 +9038,7 @@ pub(crate) fn start_daemon_queue_coord() {
     }
     qc.stopped.store(false, std::sync::atomic::Ordering::SeqCst);
     crate::parchecker::streaming_checkpoints_rearm();
+    reset_live_par_reload_state();
     DAEMON_QC_RUNNING.store(true, std::sync::atomic::Ordering::SeqCst);
     if let Ok(h) = std::thread::Builder::new()
         .name("queue-coord".into())
@@ -9900,7 +9949,11 @@ impl PickEntry {
 type CopiesByKey = std::collections::HashMap<Vec<u8>, Vec<usize>>;
 
 #[cfg(test)]
+pub(crate) static RELOAD_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
 mod tests {
+    use super::RELOAD_TEST_LOCK;
 
     /// The scanner reads the id of the collection it added. Another thread
     /// may take the collection out of the queue and free it (sent straight to
@@ -10516,6 +10569,7 @@ mod tests {
 
     #[test]
     fn busy_refusal_survives_cancel_and_keeps_attempts_across_bounce() {
+        let _guard = RELOAD_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         use super::{live_rearm_policy, live_start_refusal, record_live_start_failure, LiveRefusal};
         use crate::parchecker::RepairError;
         let limit = |context| RepairError::StreamingMemoryLimit {
@@ -10551,6 +10605,7 @@ mod tests {
 
     #[test]
     fn repeated_live_start_refusal_is_told_once() {
+        let _guard = RELOAD_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         use super::LiveRefusal;
         let id = -40_001;
         let configured = crate::parchecker::configured_live_pool_bytes();
@@ -10570,6 +10625,7 @@ mod tests {
 
     #[test]
     fn permanent_refusal_is_stale_after_par_buffer_changes() {
+        let _guard = RELOAD_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         use super::LiveRefusal;
         let id = -40_002;
         let configured = crate::parchecker::configured_live_pool_bytes();
@@ -10584,6 +10640,7 @@ mod tests {
 
     #[test]
     fn honoured_permanent_refusal_does_not_start() {
+        let _guard = RELOAD_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         // live_start_guard, which start_checked_live_session calls first, returns Cancelled
         // for a job refused for good under the configured ParBuffer (a later par2 file of the
         // set). Only the guard is tested here, not a start through a queue host.
@@ -10601,6 +10658,7 @@ mod tests {
 
     #[test]
     fn pool_release_wakes_a_busy_start() {
+        let _guard = RELOAD_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         use super::LiveRefusal;
         let id = -40_004;
         // (other tests may hold busy refusals of their own: only the wake is asserted)
@@ -11143,6 +11201,30 @@ mod tests {
         assert!(super::sequential_blocks_entry(0, false, Some(0), 0, false, false, -50));
         assert!(!super::sequential_blocks_entry(0, false, Some(0), 0, true, true, 0));
         assert!(!super::sequential_blocks_entry(0, false, Some(0), 0, false, false, 50));
+    }
+
+    #[test]
+    fn reload_clears_live_rearm_done_mark_so_checkpointed_jobs_resume() {
+        let _guard = RELOAD_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let id = -40_099;
+        let configured = crate::parchecker::configured_live_pool_bytes();
+        // Before reload, an active live PAR job has LIVE_REARMED marked with u32::MAX.
+        super::LIVE_REARMED.lock().unwrap().insert(id, (1_000_000, u32::MAX));
+        super::LIVE_REARM_TOLD.lock().unwrap().insert(id, 0);
+        super::NEXT_LIVE_REARM_CHECK_MS.store(9_999_999, std::sync::atomic::Ordering::Relaxed);
+        super::note_live_start_refusal(id, super::LiveRefusal::Permanent { configured });
+
+        // Across reload, QueueCoordinator init/start clears the prior coordinator's re-arm state.
+        super::reset_live_par_reload_state();
+
+        assert!(!super::LIVE_REARMED.lock().unwrap().contains_key(&id));
+        assert!(!super::LIVE_REARM_TOLD.lock().unwrap().contains_key(&id));
+        assert_eq!(
+            super::NEXT_LIVE_REARM_CHECK_MS.load(std::sync::atomic::Ordering::Relaxed),
+            0
+        );
+        assert_eq!(super::live_start_refusal(id), None);
+        assert!(!crate::parchecker::live_refused_for_good(id));
     }
 }
 

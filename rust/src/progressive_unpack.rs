@@ -817,6 +817,14 @@ pub enum Overwrite {
     Rename,
 }
 
+/// Extraction progress reported to callers (such as download pacing).
+#[derive(Clone, Copy, Debug)]
+pub enum Progress {
+    Written(u64),
+    Adopted(u64),
+    Reset,
+}
+
 /// Parameters of one extraction.
 pub struct Request<'a> {
     pub first_volume: &'a Path,
@@ -832,6 +840,8 @@ pub struct Request<'a> {
     /// while it waits for a volume. A direct unpack gives its unpack slot up there for a
     /// download that goes first (`unpackslots::should_yield`).
     pub on_boundary: Option<&'a dyn Fn()>,
+    /// Output byte progress reported while extraction advances.
+    pub on_progress: Option<&'a dyn Fn(Progress)>,
 }
 
 /// Extracts the RAR set starting at `req.first_volume` into `req.dest`.
@@ -970,6 +980,9 @@ where
         match persistent::try_extract(req, feed, log_cb, is_cancelled) {
             persistent::Outcome::Done(r) => return r,
             persistent::Outcome::Fallback(feed, why) => {
+                if let Some(cb) = req.on_progress {
+                    cb(Progress::Reset);
+                }
                 log_cb(3, &format!("Unrar: progressive direct unpack ({why})"));
                 feed
             }
@@ -1296,6 +1309,9 @@ where
             }
             ProgressiveEvent::BytesWritten { valid_bytes, .. } => {
                 summary.bytes += valid_bytes;
+                if let Some(cb) = req.on_progress {
+                    cb(Progress::Written(valid_bytes));
+                }
             }
             ProgressiveEvent::MemberFinished { member, outcome } => {
                 let member = names.remove(&member).unwrap_or_default();
@@ -1570,9 +1586,14 @@ where
     // own publication pays that, and nothing waits behind it.
     if DECLARE_PROTECTION
         && deferred.len() == 1
-        // zipfast names a Windows-made member with Windows path rules (a backslash splits); the copy
-        // path, which placed the rest of the set, does not.
-        && !deferred[0].0.meta.windows_names
+        // zipfast names a Windows-made member with Windows path rules (a backslash splits or
+        // Windows-reserved chars map to `_`); skip upgrade only when the path actually differs.
+        && !(deferred[0].0.meta.windows_names
+            && deferred[0]
+                .0
+                .name
+                .iter()
+                .any(|b| b"\\<>:\"|?*".contains(b)))
         && first_failure.is_none()
         // zipfast publishes by rename only when it may replace; skip mode would need hard
         // links, which some destinations (exFAT, SMB) do not support.
@@ -2010,6 +2031,7 @@ fn patch_by_reextracting(
             overwrite: Overwrite::Rename,
             on_wait: None,
             on_boundary: None,
+            on_progress: None,
         };
         let mut outputs: Outputs = Vec::new();
         match extract_recording(
@@ -2929,7 +2951,9 @@ fn upgrade_protection(
 }
 
 /// Extra zipfast source-bookkeeping budget for the publication after the protection upgrade.
-const PROTECTED_READ_BUDGET: u64 = 32 * 1024 * 1024;
+/// Sized to cover multi-hundred-volume UHD sets (e.g. 165-250+ volumes) so final-volume
+/// `upgrade_protection` renames verified outputs into place instead of copying them.
+const PROTECTED_READ_BUDGET: u64 = 256 * 1024 * 1024;
 
 /// With the volumes declared protected, each zipfast validation rechecks every protected volume
 /// against every admitted one: roughly 2V^2 + V(2P + 4) bookkeeping units, V volumes with paths
@@ -3187,7 +3211,7 @@ impl FeedProvider {
         }
         if late.members.is_none() {
             match set_members(&late.first, &late.password) {
-                Some(m) if !m.windows_names && !m.duplicate_names => late.members = Some(m),
+                Some(m) if !m.names_differ && !m.duplicate_names => late.members = Some(m),
                 _ => {
                     late.refused = true;
                     return;

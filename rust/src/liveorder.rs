@@ -27,7 +27,7 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// Volumes past the lowest unfinished one that are taken in extraction order before the rest.
 pub const WINDOW: usize = 3;
@@ -93,12 +93,57 @@ impl Urgent {
     }
 }
 
+const UNPACK_LAG_SOFT: u64 = 768 << 20;
+const UNPACK_LAG_HARD: u64 = 1536 << 20;
+const UNPACK_STALE_PROGRESS: Duration = Duration::from_secs(2);
+const UNPACK_MIN_SAMPLE_BYTES: u64 = 32 << 20;
+const UNPACK_UPDATE_SAMPLE_BYTES: u64 = 8 << 20;
+const UNPACK_SAMPLE_WINDOW: Duration = Duration::from_millis(500);
+const UNPACK_MIN_PACE_BPS: f64 = 2.0 * 1024.0 * 1024.0;
+const UNPACK_MAX_PACE_WAIT: Duration = Duration::from_millis(500);
+
+struct UnpackPace {
+    downloaded: u64,
+    unpacked: u64,
+    waiting: bool,
+    last_progress: Option<Instant>,
+    unpack_bps: f64,
+    sample_bytes: u64,
+    sample_start: Instant,
+    bucket_until: Option<Instant>,
+}
+
+impl UnpackPace {
+    fn new(initial_downloaded: u64) -> Self {
+        Self {
+            downloaded: initial_downloaded,
+            unpacked: 0,
+            waiting: false,
+            last_progress: None,
+            unpack_bps: 0.0,
+            sample_bytes: 0,
+            sample_start: Instant::now(),
+            bucket_until: None,
+        }
+    }
+
+    fn is_active(&self) -> bool {
+        !self.waiting
+            && self.unpack_bps > 0.0
+            && self
+                .last_progress
+                .is_some_and(|t| t.elapsed() <= UNPACK_STALE_PROGRESS)
+            && self.downloaded.saturating_sub(self.unpacked) > UNPACK_LAG_SOFT
+    }
+}
+
 #[derive(Default)]
 struct Order {
     ranks: Arc<Ranks>,
     urgent: Vec<Urgent>,
     /// Restarts so far, by article.
     restarts: HashMap<usize, u32>,
+    pace: Option<UnpackPace>,
 }
 
 static ORDERS: LazyLock<Mutex<HashMap<i32, Order>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
@@ -124,6 +169,175 @@ pub fn clear(nzb_id: i32) {
     let mut map = lock(&ORDERS);
     map.remove(&nzb_id);
     ANY.store(!map.is_empty(), Ordering::Release);
+}
+
+/// Starts tracking direct-unpack throughput and download lead for `nzb_id`.
+pub fn begin_unpack_pacing(nzb_id: i32, initial_downloaded: u64) {
+    let mut map = lock(&ORDERS);
+    map.entry(nzb_id).or_default().pace = Some(UnpackPace::new(initial_downloaded));
+    ANY.store(true, Ordering::Release);
+}
+
+/// Stops direct-unpack download pacing for `nzb_id`.
+pub fn end_unpack_pacing(nzb_id: i32) {
+    let mut map = lock(&ORDERS);
+    if let Some(order) = map.get_mut(&nzb_id) {
+        order.pace = None;
+    }
+}
+
+/// Marks whether `nzb_id`'s direct unpack is waiting on an incoming volume or repair.
+/// While waiting, any download throttle clears immediately so the waited volume arrives fast.
+pub fn set_unpack_waiting(nzb_id: i32, waiting: bool) {
+    if !any() {
+        return;
+    }
+    let mut map = lock(&ORDERS);
+    let Some(pace) = map.get_mut(&nzb_id).and_then(|o| o.pace.as_mut()) else {
+        return;
+    };
+    if pace.waiting && !waiting && pace.sample_bytes == 0 {
+        pace.sample_start = Instant::now();
+    }
+    pace.waiting = waiting;
+    if waiting {
+        pace.bucket_until = None;
+    }
+}
+
+/// Records `bytes` written to unpacked output by direct unpack and updates its EWMA rate.
+pub fn note_unpacked(nzb_id: i32, bytes: u64) {
+    if !any() || bytes == 0 {
+        return;
+    }
+    let now = Instant::now();
+    let mut map = lock(&ORDERS);
+    let Some(pace) = map.get_mut(&nzb_id).and_then(|o| o.pace.as_mut()) else {
+        return;
+    };
+    pace.unpacked = pace.unpacked.saturating_add(bytes);
+    pace.last_progress = Some(now);
+    if pace.sample_bytes == 0 && pace.unpack_bps == 0.0 {
+        pace.sample_start = now;
+    }
+    pace.sample_bytes = pace.sample_bytes.saturating_add(bytes);
+    let threshold = if pace.unpack_bps == 0.0 {
+        UNPACK_MIN_SAMPLE_BYTES
+    } else {
+        UNPACK_UPDATE_SAMPLE_BYTES
+    };
+    let elapsed = now.saturating_duration_since(pace.sample_start);
+    if elapsed >= UNPACK_SAMPLE_WINDOW && pace.sample_bytes >= threshold {
+        let rate = pace.sample_bytes as f64 / elapsed.as_secs_f64();
+        pace.unpack_bps = if pace.unpack_bps == 0.0 {
+            rate
+        } else {
+            0.65 * pace.unpack_bps + 0.35 * rate
+        };
+        pace.sample_bytes = 0;
+        pace.sample_start = now;
+    }
+}
+
+/// Counts pre-existing resumed persistent output without skewing the unpack rate EWMA.
+pub fn note_adopted(nzb_id: i32, bytes: u64) {
+    if !any() || bytes == 0 {
+        return;
+    }
+    let mut map = lock(&ORDERS);
+    if let Some(pace) = map.get_mut(&nzb_id).and_then(|o| o.pace.as_mut()) {
+        pace.unpacked = pace.unpacked.saturating_add(bytes);
+    }
+}
+
+/// Resets unpack progress (e.g. on fallback from persistent partial extraction to copy path).
+pub fn reset_unpack_progress(nzb_id: i32) {
+    if !any() {
+        return;
+    }
+    let mut map = lock(&ORDERS);
+    if let Some(pace) = map.get_mut(&nzb_id).and_then(|o| o.pace.as_mut()) {
+        pace.unpacked = 0;
+        pace.last_progress = None;
+        pace.unpack_bps = 0.0;
+        pace.sample_bytes = 0;
+        pace.sample_start = Instant::now();
+        pace.bucket_until = None;
+    }
+}
+
+/// Records `bytes` written for archive file `filename` of `nzb_id`.
+pub fn note_downloaded(nzb_id: i32, filename: &[u8], bytes: u64) {
+    if !any() || bytes == 0 {
+        return;
+    }
+    let mut map = lock(&ORDERS);
+    let Some(order) = map.get_mut(&nzb_id) else {
+        return;
+    };
+    if order.ranks.of(filename).is_some() {
+        if let Some(pace) = order.pace.as_mut() {
+            pace.downloaded = pace.downloaded.saturating_add(bytes);
+        }
+    }
+}
+
+/// True while `nzb_id` is actively throttling archive downloads behind direct unpack.
+pub fn is_unpack_pacing(nzb_id: i32) -> bool {
+    if !any() {
+        return false;
+    }
+    lock(&ORDERS)
+        .get(&nzb_id)
+        .and_then(|o| o.pace.as_ref())
+        .is_some_and(UnpackPace::is_active)
+}
+
+/// Returns how long an archive article read for `filename` should yield so direct unpack can
+/// keep up in page cache without sharing disk bandwidth away from extraction.
+pub fn unpack_pace_delay(nzb_id: i32, filename: &[u8], wire_bytes: usize) -> Duration {
+    if !any() || wire_bytes == 0 {
+        return Duration::ZERO;
+    }
+    let base = basename(filename);
+    let mut map = lock(&ORDERS);
+    let Some(order) = map.get_mut(&nzb_id) else {
+        return Duration::ZERO;
+    };
+    if order.ranks.of(base).is_none()
+        || order
+            .urgent
+            .iter()
+            .any(|u| basename(u.name()).eq_ignore_ascii_case(base))
+    {
+        return Duration::ZERO;
+    }
+    let Some(pace) = order.pace.as_mut() else {
+        return Duration::ZERO;
+    };
+    if pace.waiting
+        || pace.unpack_bps <= 0.0
+        || pace
+            .last_progress
+            .is_none_or(|t| t.elapsed() > UNPACK_STALE_PROGRESS)
+    {
+        return Duration::ZERO;
+    }
+    let lag = pace.downloaded.saturating_sub(pace.unpacked);
+    if lag <= UNPACK_LAG_SOFT {
+        pace.bucket_until = None;
+        return Duration::ZERO;
+    }
+    let frac = ((lag - UNPACK_LAG_SOFT) as f64 / (UNPACK_LAG_HARD - UNPACK_LAG_SOFT) as f64)
+        .clamp(0.0, 1.0);
+    let scale = 1.10 - 0.50 * frac;
+    let target_bps = (pace.unpack_bps * scale).max(UNPACK_MIN_PACE_BPS);
+    let now = Instant::now();
+    let cost = Duration::from_secs_f64(wire_bytes as f64 / target_bps);
+    let start = pace.bucket_until.filter(|&t| t > now).unwrap_or(now);
+    let deadline = (start + cost).min(now + UNPACK_MAX_PACE_WAIT);
+    pace.bucket_until = Some(deadline);
+    deadline.saturating_duration_since(now + Duration::from_millis(5))
 }
 
 /// Whether any download is extracted live in order.
@@ -409,5 +623,106 @@ mod tests {
         tail[9] = Some((6_300_000, 200_000));
         assert_eq!(article_for(1_400_001, &tail, 10, 6_500_000), 2);
         assert_eq!(article_for(5, &[], 0, 0), 0);
+    }
+
+    #[test]
+    fn unpack_pacing_ramps_exempts_and_releases() {
+        let id = -7_320_101;
+        set_order(id, &[b"Movie.part01.rar".to_vec(), b"Movie.part02.rar".to_vec()]);
+        begin_unpack_pacing(id, 400 << 20);
+        // Prime sample_bytes != 0, then backdate sample_start so a single call triggers EWMA.
+        note_unpacked(id, 1);
+        {
+            let mut map = lock(&ORDERS);
+            let pace = map.get_mut(&id).unwrap().pace.as_mut().unwrap();
+            pace.sample_start = Instant::now() - Duration::from_secs(1);
+        }
+        // 48 MiB unpacked in 1s -> unpack_bps ~ 48 MiB/s.
+        note_unpacked(id, 48 << 20);
+        assert!(
+            !is_unpack_pacing(id),
+            "lag below soft threshold must not pace"
+        );
+        assert_eq!(
+            unpack_pace_delay(id, b"/dl/Movie.part01.rar", 512 * 1024),
+            Duration::ZERO
+        );
+
+        // Non-archive and urgent files never pace even under mid lag (1152 MiB).
+        note_downloaded(id, b"/dl/Movie.part01.rar", 800 << 20);
+        assert!(is_unpack_pacing(id));
+        assert_eq!(
+            unpack_pace_delay(id, b"/dl/Movie.vol01+02.par2", 8 << 20),
+            Duration::ZERO
+        );
+        urge(id, b"/dl/Movie.part02.rar", 0);
+        assert_eq!(
+            unpack_pace_delay(id, b"/dl/Movie.part02.rar", 8 << 20),
+            Duration::ZERO
+        );
+
+        // Normal archive file paces proportionally once lag exceeds soft threshold.
+        let mid_delay = unpack_pace_delay(id, b"/dl/Movie.part01.rar", 8 << 20);
+        assert!(mid_delay > Duration::from_millis(50), "got {mid_delay:?}");
+
+        // Higher lag past HARD tightens target rate further.
+        end_unpack_pacing(id);
+        begin_unpack_pacing(id, 400 << 20);
+        note_unpacked(id, 1);
+        {
+            let mut map = lock(&ORDERS);
+            let pace = map.get_mut(&id).unwrap().pace.as_mut().unwrap();
+            pace.sample_start = Instant::now() - Duration::from_secs(1);
+        }
+        note_unpacked(id, 48 << 20);
+        note_downloaded(id, b"/dl/Movie.part01.rar", 2000 << 20);
+        let hard_delay = unpack_pace_delay(id, b"/dl/Movie.part01.rar", 8 << 20);
+        assert!(hard_delay > mid_delay, "hard={hard_delay:?} mid={mid_delay:?}");
+
+        // Waiting releases throttle immediately.
+        set_unpack_waiting(id, true);
+        assert!(!is_unpack_pacing(id));
+        assert_eq!(
+            unpack_pace_delay(id, b"/dl/Movie.part01.rar", 8 << 20),
+            Duration::ZERO
+        );
+        set_unpack_waiting(id, false);
+        assert!(is_unpack_pacing(id));
+
+        // Adopted bytes reduce lag without altering unpack_bps.
+        note_adopted(id, 2000 << 20);
+        assert!(!is_unpack_pacing(id));
+        assert_eq!(
+            unpack_pace_delay(id, b"/dl/Movie.part01.rar", 8 << 20),
+            Duration::ZERO
+        );
+
+        // Reset clears unpack progress & rate while keeping downloaded counter.
+        note_downloaded(id, b"/dl/Movie.part01.rar", 2000 << 20);
+        reset_unpack_progress(id);
+        assert!(!is_unpack_pacing(id));
+        {
+            let map = lock(&ORDERS);
+            let pace = map.get(&id).unwrap().pace.as_ref().unwrap();
+            assert_eq!(pace.unpacked, 0);
+            assert_eq!(pace.unpack_bps, 0.0);
+            assert!(pace.downloaded >= 4000 << 20);
+        }
+
+        // Stale unpack progress releases throttle.
+        {
+            let mut map = lock(&ORDERS);
+            let pace = map.get_mut(&id).unwrap().pace.as_mut().unwrap();
+            pace.unpack_bps = 48.0 * 1024.0 * 1024.0;
+            pace.last_progress = Some(Instant::now() - Duration::from_secs(5));
+        }
+        assert!(!is_unpack_pacing(id));
+        assert_eq!(
+            unpack_pace_delay(id, b"/dl/Movie.part01.rar", 8 << 20),
+            Duration::ZERO
+        );
+
+        clear(id);
+        assert!(!is_unpack_pacing(id));
     }
 }

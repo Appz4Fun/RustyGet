@@ -114,7 +114,29 @@ fn decode_identities(data: &[u8]) -> Option<(Vec<(Vec<u8>, DiskIdentity)>, &[u8]
     Some((out, rest))
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static TEST_QUEUE_DIR: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn with_test_queue_dir<T>(dir: &Path, f: impl FnOnce() -> T) -> T {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_QUEUE_DIR.with(|slot| *slot.borrow_mut() = None);
+        }
+    }
+    TEST_QUEUE_DIR.with(|slot| *slot.borrow_mut() = Some(dir.to_path_buf()));
+    let _reset = Reset;
+    f()
+}
+
 fn checkpoint_path(nzb_id: i32) -> Option<PathBuf> {
+    #[cfg(test)]
+    if let Some(dir) = TEST_QUEUE_DIR.with(|slot| slot.borrow().clone()) {
+        return Some(dir.join(format!("livepar-{nzb_id}.ckpt")));
+    }
     let opts = crate::options::active_options()?;
     let dir = opts.str_bytes(crate::options::OptStr::QueueDir);
     if dir.is_empty() {
@@ -175,6 +197,11 @@ fn read_checkpoint(path: &Path, nzb_id: i32) -> std::io::Result<Vec<u8>> {
     Ok(data)
 }
 
+/// Whether job `nzb_id` has a shutdown checkpoint file on disk.
+pub(crate) fn streaming_has_checkpoint(nzb_id: i32) -> bool {
+    checkpoint_path(nzb_id).is_some_and(|path| path.is_file())
+}
+
 /// Whether any live session runs (the daemon's stop lets downloads end before the
 /// checkpoints only then).
 pub(crate) fn streaming_sessions_running() -> bool {
@@ -182,6 +209,60 @@ pub(crate) fn streaming_sessions_running() -> bool {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .is_empty()
+}
+
+fn checkpoint_one(nzb_id: i32, entry: &Arc<ActiveStreamingSession>) {
+    if entry.session.is_cancelled() {
+        return;
+    }
+    let Some(path) = checkpoint_path(nzb_id) else {
+        return;
+    };
+    let result = with_live_entry(nzb_id, entry, |held| {
+        drain_live_articles_locked(nzb_id, entry)?;
+        let next = held.session.complete_waiting_slices()?;
+        held.unpause(next.unpause.as_ref());
+        held.session.checkpoint()
+    })
+    .and_then(|blob| {
+        let identities = encode_identities(&target_identities(entry));
+        write_checkpoint(&path, nzb_id, &identities, &blob)
+            .map(|()| blob.len())
+            .map_err(|source| RepairError::Io {
+                context: format!("writing {}", path.display()),
+                source,
+            })
+    });
+    let message = match result {
+        Ok(bytes) => {
+            CHECKPOINTED
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(nzb_id);
+            let status = entry.session.status();
+            format!(
+                "Live PAR (job {nzb_id}): checkpoint written for the restart ({} of {} slice(s) verified, {:.1} MB)",
+                status.verified,
+                status.total,
+                bytes as f64 / (1024.0 * 1024.0)
+            )
+        }
+        Err(error) => {
+            let _ = std::fs::remove_file(&path);
+            format!(
+                "Live PAR (job {nzb_id}): no checkpoint for the restart ({error}): what it downloaded so far is read back once after it"
+            )
+        }
+    };
+    crate::log::log_active_bytes(crate::queuesubsys_host::MK_DETAIL, message.as_bytes());
+}
+
+#[cfg(test)]
+pub(crate) fn streaming_session_checkpoint_one_for_test(nzb_id: i32) {
+    CHECKPOINTS_WRITTEN.store(true, Ordering::SeqCst);
+    if let Some(entry) = active_streaming_session(nzb_id) {
+        checkpoint_one(nzb_id, &entry);
+    }
 }
 
 /// Writes the checkpoint of every running session (the daemon is stopping). Articles still
@@ -197,49 +278,7 @@ pub(crate) fn streaming_sessions_checkpoint_all() {
         .map(|(id, entry)| (*id, Arc::clone(entry)))
         .collect();
     for (nzb_id, entry) in entries {
-        if entry.session.is_cancelled() {
-            continue;
-        }
-        let Some(path) = checkpoint_path(nzb_id) else {
-            continue;
-        };
-        let result = with_live_entry(nzb_id, &entry, |held| {
-            drain_live_articles_locked(nzb_id, &entry)?;
-            let next = held.session.complete_waiting_slices()?;
-            held.unpause(next.unpause.as_ref());
-            held.session.checkpoint()
-        })
-        .and_then(|blob| {
-            let identities = encode_identities(&target_identities(&entry));
-            write_checkpoint(&path, nzb_id, &identities, &blob)
-                .map(|()| blob.len())
-                .map_err(|source| RepairError::Io {
-                    context: format!("writing {}", path.display()),
-                    source,
-                })
-        });
-        let message = match result {
-            Ok(bytes) => {
-                CHECKPOINTED
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .insert(nzb_id);
-                let status = entry.session.status();
-                format!(
-                    "Live PAR (job {nzb_id}): checkpoint written for the restart ({} of {} slice(s) verified, {:.1} MB)",
-                    status.verified,
-                    status.total,
-                    bytes as f64 / (1024.0 * 1024.0)
-                )
-            }
-            Err(error) => {
-                let _ = std::fs::remove_file(&path);
-                format!(
-                    "Live PAR (job {nzb_id}): no checkpoint for the restart ({error}): what it downloaded so far is read back once after it"
-                )
-            }
-        };
-        crate::log::log_active_bytes(crate::queuesubsys_host::MK_DETAIL, message.as_bytes());
+        checkpoint_one(nzb_id, &entry);
     }
 }
 

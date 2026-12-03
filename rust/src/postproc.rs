@@ -4042,6 +4042,19 @@ fn live_repair_may_start(nzb: &crate::queuesubsys_host::NzbSnap) -> bool {
 /// read the whole download again; only 10 s without any progress hands the job over.
 #[cfg(unix)]
 pub(crate) fn live_repair_should_defer_post(nzb_id: i32) -> bool {
+    let auto_par_repair = crate::options::active_options().is_some_and(|options| {
+        options.scalars().par_repair != 0
+            && options.scalars().par_check != crate::queuesubsys_host::PC_MANUAL
+    });
+    live_repair_should_defer_post_inner(nzb_id, auto_par_repair, crate::options::live_par_repair())
+}
+
+#[cfg(unix)]
+fn live_repair_should_defer_post_inner(
+    nzb_id: i32,
+    auto_par_repair: bool,
+    live_par_enabled: bool,
+) -> bool {
     type Since = std::collections::HashMap<i32, (std::time::Instant, Option<u64>)>;
     static SINCE: std::sync::LazyLock<Mutex<Since>> =
         std::sync::LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
@@ -4060,15 +4073,18 @@ pub(crate) fn live_repair_should_defer_post(nzb_id: i32) -> bool {
     // syndromes: wait (boundedly) for it to start rather than starting a batch repair. Not
     // when it failed or its targets cannot be resolved, nor when automatic repair is off.
     let end_repair_due = live_end_repair_defers_post(nzb_id).is_none()
-        && crate::options::active_options().is_some_and(|options| {
-            options.scalars().par_repair != 0
-                && options.scalars().par_check != crate::queuesubsys_host::PC_MANUAL
-        })
+        && auto_par_repair
         && crate::parchecker::streaming_session_download_end_targets(nzb_id).is_some();
+    let checkpoint_pending = auto_par_repair
+        && live_par_enabled
+        && crate::parchecker::streaming_has_checkpoint(nzb_id)
+        && !crate::queuecoord::live_start_refused_for_good(nzb_id)
+        && !crate::parchecker::live_refused_for_good(nzb_id);
     let pending = running
         || crate::parchecker::streaming_session_pending_completed_jobs().contains(&nzb_id)
         || crate::parchecker::streaming_session_completion_drain_active(nzb_id)
-        || end_repair_due;
+        || end_repair_due
+        || checkpoint_pending;
     let mut since = SINCE.lock().unwrap_or_else(|e| e.into_inner());
     if !pending {
         since.remove(&nzb_id);
@@ -4268,6 +4284,15 @@ enum EndRepair {
 #[cfg(unix)]
 static LIVE_END_REPAIRS: std::sync::LazyLock<Mutex<std::collections::HashMap<i32, EndRepair>>> =
     std::sync::LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
+
+/// Clears recorded download-end live repair states across an in-process daemon reload.
+#[cfg(unix)]
+pub(crate) fn clear_live_end_repairs() {
+    LIVE_END_REPAIRS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+}
 
 /// Post-processing waits for a running download-end repair while it makes progress: while
 /// par-rs's work counter rises, or the repair is idle (not in a repair call yet) or waiting
@@ -5204,6 +5229,102 @@ struct DirectUnpackNzb {
     has_post_info: bool,
 }
 
+fn direct_unpack_should_skip_rehold(nzb_id: i32, full_path: &[u8]) -> bool {
+    direct_unpack_holds().get(&nzb_id).is_some_and(|st| {
+        st.abandoned
+            || st.resumed_after_repair
+            || st.splice_wanted
+            || st.held.iter().any(|p| p.eq_ignore_ascii_case(full_path))
+            || st
+                .splice_unread
+                .iter()
+                .any(|p| p.eq_ignore_ascii_case(full_path))
+            || st
+                .repaired
+                .iter()
+                .any(|p| p.eq_ignore_ascii_case(full_path))
+            || case_blind(&st.virtuals, full_path).is_some()
+            || case_blind(&st.offered, full_path).is_some()
+    })
+}
+
+fn direct_unpack_reset_interrupted_splice(nzb_id: i32) {
+    let mut map = direct_unpack_holds();
+    let Some(st) = map.get_mut(&nzb_id) else {
+        return;
+    };
+    st.splice_wanted = false;
+    st.splice = None;
+    for path in std::mem::take(&mut st.splice_unread) {
+        if !st.held.iter().any(|p| p.eq_ignore_ascii_case(&path)) {
+            st.held.push(path.clone());
+            st.repaired.remove(&path);
+        }
+    }
+}
+
+/// Cross-checks `CompletedFiles` at Direct Unpack startup so any already-completed damaged
+/// RAR volume (`CF_PARTIAL`/`CF_FAILURE`) without an in-memory hole view is placed on hold
+/// (`direct_unpack_hold`) rather than fed raw to Unrar after a restart or reload.
+fn hold_damaged_completed_rars(
+    nzb_id: i32,
+    dest_dir: &[u8],
+    completed: &[crate::queuesubsys_host::CompletedFileSnap],
+) {
+    for cf in completed {
+        if (cf.status != crate::queuesubsys_host::CF_PARTIAL
+            && cf.status != crate::queuesubsys_host::CF_FAILURE)
+            || cf.par_file
+            || !crate::filetypes::is_rar_file(&cf.filename)
+        {
+            continue;
+        }
+        let full = [
+            dest_dir,
+            &[crate::paths::PATH_SEPARATOR],
+            cf.filename.as_slice(),
+        ]
+        .concat();
+        if direct_unpack_hole_view(&full).is_some()
+            || direct_unpack_should_skip_rehold(nzb_id, &full)
+        {
+            continue;
+        }
+        direct_unpack_hold(nzb_id, &full);
+    }
+}
+
+fn direct_unpack_finish_holds(
+    nzb_id: i32,
+    deleted: bool,
+    extracted: bool,
+    has_post_info: bool,
+    interrupted: bool,
+) {
+    if !extracted {
+        // Clear any partial splice mark when extraction did not finish (including on
+        // reload: the next run cleans `_unpack` and re-extracts from part001.rar).
+        let _ = take_direct_unpack_spliced(nzb_id);
+    }
+    if deleted || (extracted && has_post_info) {
+        // The download was deleted or already left downloading for post-processing: forget
+        // everything including any active frontier cut.
+        direct_unpack_forget_holds(nzb_id);
+    } else if extracted {
+        // Direct unpack succeeded while cut volumes may still be draining from DownloadQueue:
+        // keep the frontier cut active until `nzb_completed` or `nzb_deleted` forgets it.
+        direct_unpack_forget_holds_with_cut(nzb_id, false);
+    } else if interrupted {
+        // Reload interrupted direct unpack: keep held volumes, hole maps, and borrowed
+        // virtuals, but drop any in-flight/failed splice state so volumes retry cleanly.
+        direct_unpack_reset_interrupted_splice(nzb_id);
+    } else {
+        // Post-processing repairs and unpacks the download: its borrowed dead volumes
+        // are written as real volumes then, never fetched again.
+        direct_unpack_forget_holds_keep_borrows(nzb_id);
+    }
+}
+
 pub struct NzbgetRsDirectUnpack {
     nzb_id: i32,
     thread_ptr: usize,
@@ -5237,6 +5358,15 @@ struct SlotBack<'a>(&'a NzbgetRsDirectUnpack);
 impl Drop for SlotBack<'_> {
     fn drop(&mut self) {
         self.0.yield_slot();
+    }
+}
+
+/// Clears live direct-unpack pacing when the extraction step returns.
+struct EndUnpackPacing(i32);
+
+impl Drop for EndUnpackPacing {
+    fn drop(&mut self) {
+        crate::liveorder::end_unpack_pacing(self.0);
     }
 }
 
@@ -5356,6 +5486,7 @@ impl NzbgetRsDirectUnpack {
     /// extraction's own thread: waiting, it gives its unpack slot back; going on, it takes one
     /// again first (waiting for it while none is free), and only then counts as unpacking.
     fn session_wait(&self, host: &QueueSubsysHost, wait: bool) {
+        crate::liveorder::set_unpack_waiting(self.nzb_id, wait);
         if wait {
             self.set_waiting(true);
             self.yield_slot();
@@ -5364,6 +5495,41 @@ impl NzbgetRsDirectUnpack {
             let _ = self.take_slot(host);
             self.set_waiting(false);
         }
+    }
+
+    fn archive_downloaded_bytes(
+        &self,
+        host: &QueueSubsysHost,
+        dest_dir: &std::path::Path,
+        ranks: &crate::liveorder::Ranks,
+    ) -> u64 {
+        let (mut total, completed_names) = host.with_locked_queue(|dq_ptr| {
+            let Some(nzb) = self.find_nzb(host, dq_ptr) else {
+                return (0u64, Vec::new());
+            };
+            let mut sum = 0u64;
+            for i in 0..host.nzb_file_len(nzb.ptr) {
+                let f = host.file_snap(host.nzb_file_at(nzb.ptr, i));
+                if !f.deleted && ranks.of(cstr::until_nul(&f.filename)).is_some() {
+                    sum = sum.saturating_add(f.size.saturating_sub(f.remaining_size).max(0) as u64);
+                }
+            }
+            let mut done = Vec::new();
+            for i in 0..host.nzb_completed_files_len(nzb.ptr) {
+                let cf = host.nzb_completed_file_at(nzb.ptr, i);
+                let name = cstr::until_nul(&cf.filename);
+                if ranks.of(name).is_some() {
+                    done.push(name.to_vec());
+                }
+            }
+            (sum, done)
+        });
+        for name in completed_names {
+            if let Ok(meta) = std::fs::metadata(dest_dir.join(crate::fsops::path(&name))) {
+                total = total.saturating_add(meta.len());
+            }
+        }
+        total
     }
 
     /// Where this download's extraction stands in the queue for a slot.
@@ -5603,6 +5769,7 @@ impl NzbgetRsDirectUnpack {
             };
             if name.is_empty()
                 || !crate::unpack::direct_unpack_is_main_archive(name)
+                || direct_unpack_hole_view(&full).is_some_and(|h| h.is_empty())
                 || started.iter().any(|a| a.eq_ignore_ascii_case(name))
                 || v.archives.iter().any(|a| a.eq_ignore_ascii_case(name))
             {
@@ -6027,15 +6194,22 @@ impl NzbgetRsDirectUnpack {
         self.set_unpacking(true);
 
         let dir = crate::fsops::path(&local.dest_dir).to_path_buf();
+        let initial_downloaded = crate::liveorder::ranks(self.nzb_id)
+            .map_or(0, |ranks| self.archive_downloaded_bytes(host, &dir, &ranks));
+        let nzb_id = self.nzb_id;
+        crate::liveorder::begin_unpack_pacing(nzb_id, initial_downloaded);
+        let _end_pace = EndUnpackPacing(nzb_id);
         let password = String::from_utf8_lossy(&local.password).into_owned();
         let mut feed = DirectUnpackFeed {
             nzb_id: self.nzb_id,
             expected_volumes: set.volumes.len() as u64,
         };
+        let on_progress = |n: u64| crate::liveorder::note_unpacked(nzb_id, n);
         let req = crate::livefeed::Request {
             dir: &dir,
             set: &set,
             password: &password,
+            on_progress: Some(&on_progress),
         };
         let cell = std::cell::RefCell::new(&mut *local);
         let reads = crate::livewrite::read_counts();
@@ -6197,6 +6371,23 @@ impl NzbgetRsDirectUnpack {
                 &rar_volume_names(archive_name, local.expected_volumes),
             );
         }
+        let nzb_id = self.nzb_id;
+        let initial_downloaded = crate::liveorder::ranks(nzb_id).map_or(0, |ranks| {
+            self.archive_downloaded_bytes(host, crate::fsops::path(&local.dest_dir), &ranks)
+        });
+        crate::liveorder::begin_unpack_pacing(nzb_id, initial_downloaded);
+        let _end_pace = EndUnpackPacing(nzb_id);
+        let on_progress = |p: crate::progressive_unpack::Progress| match p {
+            crate::progressive_unpack::Progress::Written(n) => {
+                crate::liveorder::note_unpacked(nzb_id, n);
+            }
+            crate::progressive_unpack::Progress::Adopted(n) => {
+                crate::liveorder::note_adopted(nzb_id, n);
+            }
+            crate::progressive_unpack::Progress::Reset => {
+                crate::liveorder::reset_unpack_progress(nzb_id);
+            }
+        };
         let reads = crate::livewrite::read_counts();
         let res = crate::unpack::extract_archive_with_feed(
             crate::fsops::path(&full_archive_path),
@@ -6244,6 +6435,7 @@ impl NzbgetRsDirectUnpack {
                     self.session_wait(host, waiting);
                 }),
                 on_boundary: Some(&|| self.yield_if_wanted(host)),
+                on_progress: Some(&on_progress),
                 guard: Some(&guard),
             },
         );
@@ -6298,6 +6490,7 @@ impl NzbgetRsDirectUnpack {
             unpack_guard: None,
         };
 
+        let mut completed_files = Vec::new();
         let found = host.with_locked_queue(|dq_ptr| {
             let Some(nzb) = self.find_nzb(host, dq_ptr) else {
                 return false;
@@ -6319,8 +6512,11 @@ impl NzbgetRsDirectUnpack {
                     .map(|i| host.file_snap(host.nzb_file_at(nzb_ptr, i)))
                     .filter(|f| !f.deleted && crate::filetypes::is_rar_file(&f.filename))
                     .count();
-                let completed = (0..host.nzb_completed_files_len(nzb_ptr))
+                completed_files = (0..host.nzb_completed_files_len(nzb_ptr))
                     .map(|i| host.nzb_completed_file_at(nzb_ptr, i))
+                    .collect();
+                let completed = completed_files
+                    .iter()
                     .filter(|f| crate::filetypes::is_rar_file(&f.filename))
                     .count();
                 local.expected_volumes = (queued + completed) as u64;
@@ -6336,6 +6532,8 @@ impl NzbgetRsDirectUnpack {
             self.set_unpacking(false);
             return;
         }
+
+        hold_damaged_completed_rars(self.nzb_id, &local.dest_dir, &completed_files);
 
         local.info_name = [b"direct unpack for ", local.name.as_slice()].concat();
         local.info_name_up = [b"Direct unpack for ", local.name.as_slice()].concat();
@@ -6498,25 +6696,14 @@ impl NzbgetRsDirectUnpack {
             return;
         }
 
-        if !extracted {
-            // Direct unpack did not finish (failed, stopped, or deleted): drop any placed
-            // splice mark so health/failover checks and prepost do not treat it as spliced.
-            let _ = take_direct_unpack_spliced(self.nzb_id);
-        }
         let deleted = self.deleted.load(Ordering::Acquire);
-        if deleted || (extracted && has_post_info) {
-            // The download was deleted or already left downloading for post-processing: forget
-            // everything including any active frontier cut.
-            direct_unpack_forget_holds(self.nzb_id);
-        } else if extracted {
-            // Direct unpack succeeded while cut volumes may still be draining from DownloadQueue:
-            // keep the frontier cut active until `nzb_completed` or `nzb_deleted` forgets it.
-            direct_unpack_forget_holds_with_cut(self.nzb_id, false);
-        } else {
-            // Post-processing repairs and unpacks the download: its borrowed dead volumes
-            // are written as real volumes then, never fetched again.
-            direct_unpack_forget_holds_keep_borrows(self.nzb_id);
-        }
+        direct_unpack_finish_holds(
+            self.nzb_id,
+            deleted,
+            extracted,
+            has_post_info,
+            interrupted,
+        );
         Self::global_log(
             MK_DEBUG,
             format!("Exiting DirectUnpack-loop for {}", self.nzb_id).as_bytes(),
@@ -8227,6 +8414,9 @@ mod live_end_repair_tests {
 
     #[test]
     fn a_genuinely_failed_end_repair_stays_failed_after_a_stop() {
+        let _guard = crate::queuecoord::RELOAD_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let id = -1_975_004;
         LIVE_END_REPAIRS.lock().unwrap().insert(id, EndRepair::Failed);
         keep_live_helper(&LIVE_END_HELPERS, id, std::thread::spawn(|| {}));
@@ -8238,6 +8428,9 @@ mod live_end_repair_tests {
 
     #[test]
     fn a_cancelled_end_repair_can_run_again_once_its_helper_ended() {
+        let _guard = crate::queuecoord::RELOAD_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let id = -1_975_003;
         // Running when the stop comes; the helper's exit marks it Failed.
         LIVE_END_REPAIRS
@@ -8292,6 +8485,9 @@ mod live_end_repair_tests {
 
     #[test]
     fn post_processing_waits_only_for_a_progressing_or_startable_end_repair() {
+        let _guard = crate::queuecoord::RELOAD_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let id = -1_975_001;
         let set = |state: Option<EndRepair>| {
             let mut map = LIVE_END_REPAIRS.lock().unwrap();
@@ -8320,5 +8516,142 @@ mod live_end_repair_tests {
         assert!(begin_live_hold_run(id, crate::parlive::SessionGeneration(1)).is_none());
         direct_unpack_holds().remove(&id);
         set(None);
+    }
+
+    #[test]
+    fn interrupted_direct_unpack_preserves_holds_and_holes() {
+        let id = -1_975_002;
+        direct_unpack_forget_holds(id);
+        let full = b"/dl/Set.part001.rar";
+        direct_unpack_hold_with_holes(id, full, vec![(1024, 512), (4096, 512)]);
+        spliced().insert(id);
+        {
+            let mut map = direct_unpack_holds();
+            let st = map.get_mut(&id).unwrap();
+            st.splice_wanted = true;
+            st.splice_unread.push(b"/dl/Set.part002.rar".to_vec());
+        }
+        direct_unpack_finish_holds(id, false, false, false, true);
+        assert!(direct_unpack_has_holds(id));
+        assert!(!take_direct_unpack_spliced(id));
+        {
+            let map = direct_unpack_holds();
+            let st = map.get(&id).unwrap();
+            assert!(!st.splice_wanted);
+            assert!(st.splice.is_none());
+            assert!(st.splice_unread.is_empty());
+            assert!(st.held.iter().any(|p| p == b"/dl/Set.part002.rar"));
+        }
+        assert_eq!(
+            direct_unpack_hole_view(full),
+            Some(vec![(1024, 512), (4096, 512)])
+        );
+        // Non-interrupted failure hands borrows over and clears holds.
+        direct_unpack_finish_holds(id, false, false, false, false);
+        assert!(!direct_unpack_has_holds(id));
+        assert_eq!(direct_unpack_hole_view(full), None);
+        direct_unpack_forget_holds(id);
+    }
+
+    #[test]
+    fn damaged_completed_rars_are_held_on_restart_unless_already_tracked_or_repaired() {
+        use crate::queuesubsys_host::{CompletedFileSnap, CF_FAILURE, CF_PARTIAL};
+        let id = -1_975_003;
+        direct_unpack_forget_holds(id);
+        let dest = b"/dl/job";
+        let part1 = b"/dl/job/set.part001.rar";
+        let part2 = b"/dl/job/set.part002.rar";
+        let part3 = b"/dl/job/set.part003.rar";
+        let part4 = b"/dl/job/set.part004.rar";
+        let part5 = b"/dl/job/set.part005.rar";
+        let par = b"/dl/job/set.par2";
+        // part3 already has a skippable hole map; part4 was already repaired in-process;
+        // part5 was already replaced with a virtual stand-in.
+        direct_unpack_hold_with_holes(id, part3, vec![(500, 100)]);
+        direct_unpack_hold(id, part4);
+        assert!(direct_unpack_release_path(part4));
+        direct_unpack_hold(id, part5);
+        let tmp_virt = std::env::temp_dir().join(format!("rg-virt-skip-{}", std::process::id()));
+        std::fs::write(&tmp_virt, b"stub").unwrap();
+        direct_unpack_set_virtual(
+            id,
+            part5,
+            crate::deadvolume::VirtualVolume {
+                head: Vec::new(),
+                data: tmp_virt.clone(),
+                data_len: 4,
+                tail: Vec::new(),
+                holes: Vec::new(),
+            },
+        );
+
+        let completed = vec![
+            CompletedFileSnap {
+                status: CF_PARTIAL,
+                filename: b"set.part001.rar".to_vec(),
+                ..Default::default()
+            },
+            CompletedFileSnap {
+                status: CF_FAILURE,
+                filename: b"set.part002.rar".to_vec(),
+                ..Default::default()
+            },
+            CompletedFileSnap {
+                status: CF_PARTIAL,
+                filename: b"set.part003.rar".to_vec(),
+                ..Default::default()
+            },
+            CompletedFileSnap {
+                status: CF_PARTIAL,
+                filename: b"set.part004.rar".to_vec(),
+                ..Default::default()
+            },
+            CompletedFileSnap {
+                status: CF_FAILURE,
+                filename: b"Set.Part005.RAR".to_vec(),
+                ..Default::default()
+            },
+            CompletedFileSnap {
+                status: CF_PARTIAL,
+                par_file: true,
+                filename: b"set.par2".to_vec(),
+                ..Default::default()
+            },
+        ];
+        hold_damaged_completed_rars(id, dest, &completed);
+
+        // part001 and part002 lacked hole views and are held (not fed raw to Unrar).
+        assert_eq!(direct_unpack_hole_view(part1), Some(Vec::new()));
+        assert_eq!(direct_unpack_hole_view(part2), Some(Vec::new()));
+        // part003 keeps its skippable hole view.
+        assert_eq!(direct_unpack_hole_view(part3), Some(vec![(500, 100)]));
+        // part004 (already repaired), part005 (virtual stand-in, case-blind), and par2 are not held.
+        assert_eq!(direct_unpack_hole_view(part4), None);
+        assert_eq!(direct_unpack_hole_view(part5), None);
+        assert_eq!(direct_unpack_hole_view(par), None);
+        direct_unpack_forget_holds(id);
+        let _ = std::fs::remove_file(&tmp_virt);
+    }
+
+    #[test]
+    fn live_repair_defers_post_while_shutdown_checkpoint_is_waiting_rearm() {
+        let _guard = crate::queuecoord::RELOAD_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let id = -1_975_006;
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("rg-defer-ckpt-{}-{nonce}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        crate::parchecker::with_test_queue_dir(&dir, || {
+            assert!(!super::live_repair_should_defer_post_inner(id, true, true));
+            std::fs::write(dir.join(format!("livepar-{id}.ckpt")), b"stub").unwrap();
+            assert!(super::live_repair_should_defer_post_inner(id, true, true));
+            assert!(!super::live_repair_should_defer_post_inner(id, false, true));
+            assert!(!super::live_repair_should_defer_post_inner(id, true, false));
+        });
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

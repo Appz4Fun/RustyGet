@@ -29,8 +29,10 @@ mod live_lifecycle_tests;
 mod live_trust_tests;
 pub(crate) use live_checkpoint::{
     streaming_checkpoint_consumed, streaming_checkpoint_discard, streaming_checkpoints_rearm,
-    streaming_sessions_checkpoint_all, streaming_sessions_running,
+    streaming_has_checkpoint, streaming_sessions_checkpoint_all, streaming_sessions_running,
 };
+#[cfg(test)]
+pub(crate) use live_checkpoint::{streaming_session_checkpoint_one_for_test, with_test_queue_dir};
 mod live_metrics;
 pub(crate) mod live_namespace;
 #[cfg(test)]
@@ -179,6 +181,9 @@ struct ActiveStreamingSession {
     /// After a back-fill that left slices out (verified from RAM, not on
     /// disk yet), no new one starts before this time.
     backfill_retry_at: Mutex<Option<std::time::Instant>>,
+    /// When syndrome slot capacity was last raised, so multi-GB background
+    /// back-fills wait briefly for bursts of damage or recovery arrivals.
+    last_slot_growth: Mutex<Option<std::time::Instant>>,
     /// Recovery blocks of registered volumes that have not arrived yet: the
     /// most recovery a damaged block can still get, so growth never charges
     /// ParBuffer for slots no block could fill.
@@ -298,6 +303,8 @@ struct ActiveStreamingSession {
     /// progress for [`LIVE_HOLD_MAX`].
     hold_low: AtomicU64,
     hold_progress_ms: AtomicU64,
+    /// Only one non-forced status poll runs at a time per session.
+    poll_running: AtomicBool,
     // Drop last, after the session, queue and all owned metadata. Grows with
     // the syndrome slots as damage appears (see `grow_for_damage`).
     budget: Mutex<SessionBudgetLease>,
@@ -940,6 +947,7 @@ fn build_streaming_session_with(
         pending_unpause_ids: Mutex::new(Vec::new()),
         backfill_running: AtomicBool::new(false),
         backfill_retry_at: Mutex::new(None),
+        last_slot_growth: Mutex::new(None),
         queued_blocks: Mutex::new(HashMap::new()),
         beyond_plan,
         held_volumes: Mutex::new(HashMap::new()),
@@ -992,6 +1000,7 @@ fn build_streaming_session_with(
         drain_kicked: AtomicBool::new(false),
         hold_low: AtomicU64::new(u64::MAX),
         hold_progress_ms: AtomicU64::new(0),
+        poll_running: AtomicBool::new(false),
         resume_note: Mutex::new(None),
     }))
 }
@@ -1843,12 +1852,13 @@ impl ActiveStreamingSession {
             .sum()
     }
 
-    /// A back-fill is pending, none runs, and no retry delay is in force.    /// A back-fill is pending, none runs, and no retry delay is in force.
+    /// A back-fill is pending, none runs, and no retry delay is in force.
     fn backfill_due(&self) -> bool {
         if !self.session.needs_backfill() || self.backfill_running.load(Ordering::Acquire) {
             return false;
         }
-        if self.nothing_to_repair() {
+        let status = self.session.status();
+        if Self::is_nothing_to_repair(&status) {
             // No back-fill will run: give back the bytes a flush held for one.
             let mut held = self.held_backfill.lock().unwrap_or_else(|e| e.into_inner());
             if held.1 > 0 {
@@ -1856,11 +1866,23 @@ impl ActiveStreamingSession {
             }
             return false;
         }
-        self
-                .backfill_retry_at
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .is_none_or(|at| std::time::Instant::now() >= at)
+        let now = std::time::Instant::now();
+        let verified_bytes = (status.verified as u64).saturating_mul(self.session.slice_size());
+        let settled = self.download_settled(&status);
+        let last_growth = *self.last_slot_growth.lock().unwrap_or_else(|e| e.into_inner());
+        if backfill_deferred_mid_download(
+            verified_bytes,
+            settled,
+            status.unpaused_in_flight,
+            last_growth,
+            now,
+        ) {
+            return false;
+        }
+        self.backfill_retry_at
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_none_or(|at| now >= at)
     }
 
     fn record<T>(&self, result: Result<T, RepairError>) -> Result<T, RepairError> {
@@ -2185,11 +2207,15 @@ impl ActiveStreamingSession {
 
     /// Nothing is left to repair: the download has ended, no slice is damaged and no repaired
     /// target diverged. A back-fill then fills slots no repair will use.
-    fn nothing_to_repair(&self) -> bool {
-        let status = self.session.status();
+    fn is_nothing_to_repair(status: &LiveStatus) -> bool {
         status.damaged == 0
             && status.unarrived + status.partially_arrived == 0
             && status.early_cutover_possible
+    }
+
+    #[cfg(test)]
+    fn nothing_to_repair(&self) -> bool {
+        Self::is_nothing_to_repair(&self.session.status())
     }
 
     /// Registers a queued recovery volume with the selector. A paused one past the plan
@@ -2308,19 +2334,26 @@ impl ActiveStreamingSession {
             .values()
             .sum();
         let turned_away = self.session.turned_away_recovery_slices();
-        // Never more slots than recovery blocks that are here, turned away by
-        // the cap (absorbed again on a raise) or still coming.
-        let usable = status
-            .ready_recovery
-            .saturating_add(turned_away)
-            .saturating_add(usize::try_from(coming).unwrap_or(usize::MAX));
-        let mut want = status.damaged.min(usable);
-        // Every slot is taken but blocks are still short: a preallocated slot
-        // held an exponent that did not come. Grow into what was turned away.
         let cap = self.session.max_syndrome_slots();
-        if status.ready_recovery < status.damaged && status.syndrome_slots >= cap {
-            want = want.max(cap + (status.damaged - status.ready_recovery).min(turned_away));
-        }
+        let pool_bytes = {
+            let lease = self.budget.lock().unwrap_or_else(|e| e.into_inner());
+            lease_pool_bytes(&lease)
+        };
+        let slice_size = self.session.slice_size();
+        let want = growth_slot_target(SlotGrowthInput {
+            cap,
+            syndrome_slots: status.syndrome_slots,
+            ready_recovery: status.ready_recovery,
+            damaged: status.damaged,
+            turned_away,
+            coming: usize::try_from(coming).unwrap_or(usize::MAX),
+            unpaused_in_flight: usize::try_from(status.unpaused_in_flight.max(0))
+                .unwrap_or(usize::MAX),
+            settled: self.download_settled(&status),
+            verified_bytes: (status.verified as u64).saturating_mul(slice_size),
+            slice_size,
+            pool_bytes,
+        });
         self.grow_slots_to(want, &status);
     }
 
@@ -2344,6 +2377,10 @@ impl ActiveStreamingSession {
         let effective = self.session.max_syndrome_slots().max(cap);
         if effective < asked {
             lease.shrink_by(unit * (asked - effective) as u64);
+        }
+        if effective > cap {
+            *self.last_slot_growth.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some(std::time::Instant::now());
         }
         let logged = self.logged_slots.load(Ordering::Relaxed);
         // Log the first growth, then each further quarter (at least 4 blocks).
@@ -3507,6 +3544,77 @@ pub(crate) fn streaming_session_follow_rename(
     Some(result)
 }
 
+/// Outcome of letting an active live PAR session follow an in-place `.par2` direct rename.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum FollowParRename {
+    /// No active session, or rename ran under the operation lock with `par_name` updated.
+    Done((bool, i32)),
+    /// Session is busy (`operation` lock held or repair pending): retry once idle.
+    Busy,
+    /// Session cannot follow (already cancelled, or turned-away recovery slices reference
+    /// paths on disk): caller must cancel live PAR before renaming.
+    CannotFollow,
+}
+
+/// Lets job `nzb_id`'s live PAR session follow an in-place rename of a `.par2` file from
+/// `old_name` to `new_name` at `new_path` without cancelling verification. Runs `rename` under
+/// the session's operation lock (recording the new path in `renamed` and updating `par_name`
+/// if it matched `old_name`) once no repair or session operation is active, unless turned-away
+/// recovery slices reference paths on disk.
+pub(crate) fn streaming_session_follow_par_rename(
+    nzb_id: i32,
+    queue_id: i32,
+    old_name: &[u8],
+    new_name: &[u8],
+    new_path: &Path,
+    wait: std::time::Duration,
+    rename: impl FnOnce() -> (bool, i32),
+) -> FollowParRename {
+    let Some(entry) = active_streaming_session(nzb_id) else {
+        return FollowParRename::Done(rename());
+    };
+    if entry.session.is_cancelled() {
+        return FollowParRename::CannotFollow;
+    }
+    if entry.writers.repair_pending() {
+        return FollowParRename::Busy;
+    }
+    let deadline = std::time::Instant::now() + wait;
+    let _operation = loop {
+        match entry.operation.try_lock() {
+            Ok(guard) => break guard,
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => break poisoned.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            Err(std::sync::TryLockError::WouldBlock) => return FollowParRename::Busy,
+        }
+    };
+    if entry.session.is_cancelled() {
+        return FollowParRename::CannotFollow;
+    }
+    if entry.writers.repair_pending() {
+        return FollowParRename::Busy;
+    }
+    if entry.session.turned_away_recovery_slices() > 0 {
+        return FollowParRename::CannotFollow;
+    }
+    let result = rename();
+    if result.0 {
+        {
+            let mut renamed = entry.renamed.lock().unwrap_or_else(|e| e.into_inner());
+            if renamed.len() < 65536 || renamed.contains_key(&queue_id) {
+                renamed.insert(queue_id, (new_name.to_vec(), new_path.to_path_buf()));
+            }
+        }
+        let mut par_name = entry.par_name.lock().unwrap_or_else(|e| e.into_inner());
+        if par_name.as_slice() == old_name {
+            *par_name = new_name.to_vec();
+        }
+    }
+    FollowParRename::Done(result)
+}
+
 /// Waits, at most `timeout` and without any queue lock, until the download's live PAR
 /// session could follow a rename: no session, or no session operation running and no
 /// repair admitted. Returns early with `false` when `stopped` is set.
@@ -3749,6 +3857,14 @@ pub(crate) fn set_live_refused_for_good(nzb_id: i32, configured: Option<u64>) {
             map.remove(&nzb_id);
         }
     }
+}
+
+/// Clears recorded permanent live start refusals across an in-process daemon reload.
+pub(crate) fn clear_live_refusals_for_reload() {
+    REFUSED_FOR_GOOD
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
 }
 
 /// Whether a live start of `nzb_id` was refused for good under the ParBuffer configured now.
@@ -4844,18 +4960,9 @@ pub(crate) fn streaming_session_process_completed_file_with_start(
                 start(file, Arc::clone(&item.writers))?;
                 return Ok(true);
             }
-            // A volume that failed outright may never have been written: fetch
-            // a replacement for the blocks it was expected to bring.
-            if !file.successful && !file.path.exists() {
-                if let Some(id) = file.queued_id {
-                    streaming_session_on_recovery_volume_lost(nzb_id, id);
-                }
-                return Ok(false);
-            }
-            // A recovery volume that lost articles still carries good blocks:
-            // every packet is checked by MD5 and the reader resyncs past holes,
-            // so only the damaged blocks are lost. Dropping the whole volume made
-            // the selector fetch the next, larger one for blocks already here.
+            // A failed or partial recovery volume is handled inside
+            // `streaming_session_on_recovery_volume_completed` under `entry.operation`, so it
+            // resolves any concurrent in-place `.par2` direct rename atomically.
             streaming_session_on_recovery_volume_completed(
                 nzb_id,
                 &file.path,
@@ -5967,6 +6074,7 @@ pub fn streaming_session_on_article_failed_permanently(
 
 /// A recovery volume that was in flight failed outright and left nothing on
 /// disk: stop counting its blocks as coming and fetch a replacement.
+#[cfg(test)]
 pub(crate) fn streaming_session_on_recovery_volume_lost(nzb_id: i32, queued_id: u64) {
     // Its kept bytes (if any) are of no use now: give their charge back.
     if let Ok(file_id) = i32::try_from(queued_id) {
@@ -5995,31 +6103,57 @@ pub(crate) fn streaming_session_on_recovery_volume_completed(
     queued_id: Option<u64>,
     successful: bool,
 ) -> Option<Result<usize, RepairError>> {
-    let entry = active_streaming_session(nzb_id)?;
-    let file_id = queued_id.and_then(|id| i32::try_from(id).ok());
-    let len = std::fs::metadata(path).ok().filter(|m| m.is_file()).map(|m| m.len());
-    let tee = match (file_id, len) {
-        (Some(id), Some(len)) if successful => entry.take_recovery_bytes(id, len).or_else(|| {
-            presession_volume(nzb_id, id, len).map(|bytes| RecoveryTee {
-                size: len,
-                charged: 0,
-                bytes,
-                written: std::collections::BTreeMap::new(),
-                covered: len,
-                void: false,
-            })
-        }),
-        (Some(id), _) => {
-            streaming_session_recovery_void(nzb_id, id);
-            let _ = presession_take_file(nzb_id, id);
-            entry.take_recovery_bytes(id, 0)
-        }
-        _ => None,
-    };
-    let Some(tee) = tee else {
-        return streaming_session_on_recovery_volume_arrived(nzb_id, path, queued_id);
-    };
+    let mut trigger_backfill = false;
     let result = with_live_session(nzb_id, |entry| {
+        let file_id = queued_id.and_then(|id| i32::try_from(id).ok());
+        let renamed_path = file_id.and_then(|id| {
+            entry
+                .renamed
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&id)
+                .map(|(_, p)| p.clone())
+        });
+        let path = renamed_path.as_deref().unwrap_or(path);
+        // A volume that failed outright may never have been written: fetch
+        // a replacement for the blocks it was expected to bring.
+        if !successful && !path.exists() {
+            if let Some(id) = file_id {
+                let _ = presession_take_file(nzb_id, id);
+                if let Some(old) = entry.take_recovery_bytes(id, 0) {
+                    entry.release_recovery_tee(old);
+                }
+            }
+            if let Some(id) = queued_id {
+                entry
+                    .queued_blocks
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&id);
+                entry.forget_held_volume(id);
+                entry.unpause(entry.session.on_recovery_volume_lost(id).as_ref());
+            }
+            return Ok(0);
+        }
+        let len = std::fs::metadata(path).ok().filter(|m| m.is_file()).map(|m| m.len());
+        let tee = match (file_id, len) {
+            (Some(id), Some(len)) if successful => entry.take_recovery_bytes(id, len).or_else(|| {
+                presession_volume(nzb_id, id, len).map(|bytes| RecoveryTee {
+                    size: len,
+                    charged: 0,
+                    bytes,
+                    written: std::collections::BTreeMap::new(),
+                    covered: len,
+                    void: false,
+                })
+            }),
+            (Some(id), _) => {
+                streaming_session_recovery_void(nzb_id, id);
+                let _ = presession_take_file(nzb_id, id);
+                entry.take_recovery_bytes(id, 0)
+            }
+            _ => None,
+        };
         entry.grow_for_damage();
         if let Some(id) = queued_id {
             entry
@@ -6029,15 +6163,24 @@ pub(crate) fn streaming_session_on_recovery_volume_completed(
                 .remove(&id);
             entry.forget_held_volume(id);
         }
-        let count = entry
-            .session
-            .on_recovery_volume_bytes(path, &tee.bytes, queued_id)?;
-        entry.metrics.recovery_volumes_from_ram.fetch_add(1, Ordering::Relaxed);
-        entry
-            .metrics
-            .recovery_bytes_from_ram
-            .fetch_add(tee.bytes.len() as u64, Ordering::Relaxed);
+        let count_res = if let Some(tee) = tee {
+            let res = entry.session.on_recovery_volume_bytes(path, &tee.bytes, queued_id);
+            if res.is_ok() {
+                entry.metrics.recovery_volumes_from_ram.fetch_add(1, Ordering::Relaxed);
+                entry
+                    .metrics
+                    .recovery_bytes_from_ram
+                    .fetch_add(tee.bytes.len() as u64, Ordering::Relaxed);
+            }
+            entry.release_recovery_tee(tee);
+            res
+        } else {
+            entry.session.on_recovery_volume_arrived(path, queued_id)
+        };
+        let count = count_res?;
         entry.grow_for_damage();
+        // The volume may have brought fewer usable blocks than it promised
+        // while in flight; fetch the rest now, not at the next damage.
         entry.unpause(entry.session.request_unpause().as_ref());
         if let Some(id) = queued_id {
             entry
@@ -6046,10 +6189,13 @@ pub(crate) fn streaming_session_on_recovery_volume_completed(
                 .unwrap_or_else(|e| e.into_inner())
                 .retain(|&x| x != id);
         }
+        trigger_backfill = true;
         Ok(count)
     });
-    entry.release_recovery_tee(tee);
-    result.inspect(|_| streaming_session_kick_backfill(nzb_id))
+    if trigger_backfill {
+        streaming_session_kick_backfill(nzb_id);
+    }
+    result
 }
 
 /// Registers a newly downloaded `.vol*.par2` recovery volume with the active [`StreamingParSession`].
@@ -6090,6 +6236,97 @@ pub fn streaming_session_on_recovery_volume_arrived(
 /// reach the disk when the cache flushes them) is retried after this delay,
 /// not on every coordinator tick.
 const BACKFILL_RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Below this many verified bytes (small sets and tiny tests), slots grow
+/// strictly on demand and back-fill runs immediately without coalescing.
+const BACKFILL_BATCH_MIN_VERIFIED_BYTES: u64 = 64 << 20;
+
+/// Speculative syndrome headroom above exact damage stays within the smaller
+/// of half the pool and this limit so batching cannot starve staging.
+const SPECULATIVE_SYNDROME_MAX_BYTES: u64 = 1024 << 20;
+
+/// Quiet window after raising the slot cap before starting a multi-GB
+/// background back-fill while the download is still active.
+const BACKFILL_COALESCE_DELAY: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// Inputs for [`growth_slot_target`].
+#[derive(Clone, Copy)]
+struct SlotGrowthInput {
+    cap: usize,
+    syndrome_slots: usize,
+    ready_recovery: usize,
+    damaged: usize,
+    turned_away: usize,
+    coming: usize,
+    unpaused_in_flight: usize,
+    settled: bool,
+    verified_bytes: u64,
+    slice_size: u64,
+    pool_bytes: u64,
+}
+
+/// Target syndrome slot cap when damage outgrows `input.cap`: exact demand
+/// for tiny or settled sets, or geometric/committed headroom mid-download so
+/// growing damage does not trigger O(D) full-dataset disk back-fills.
+fn growth_slot_target(input: SlotGrowthInput) -> usize {
+    let usable = input
+        .ready_recovery
+        .saturating_add(input.turned_away)
+        .saturating_add(input.coming);
+    let mut exact_need = input.damaged.min(usable);
+    if input.ready_recovery < input.damaged && input.syndrome_slots >= input.cap {
+        exact_need = exact_need.max(
+            input
+                .cap
+                .saturating_add((input.damaged - input.ready_recovery).min(input.turned_away)),
+        );
+    }
+    if exact_need <= input.cap {
+        return input.cap;
+    }
+    if input.settled || input.verified_bytes < BACKFILL_BATCH_MIN_VERIFIED_BYTES {
+        return exact_need;
+    }
+    let base_slots = input.syndrome_slots.max(input.ready_recovery);
+    let max_usable = base_slots
+        .saturating_add(input.turned_away)
+        .saturating_add(input.coming);
+    let doubled = input
+        .cap
+        .saturating_mul(2)
+        .saturating_add(1)
+        .max(input.cap.saturating_add(16));
+    let headroom = doubled.max(exact_need.saturating_add(exact_need / 2));
+    let committed = base_slots
+        .saturating_add(input.turned_away)
+        .saturating_add(input.unpaused_in_flight);
+    let commit_limit = headroom.max(exact_need.saturating_add(100));
+    let desired = if committed >= exact_need && committed <= commit_limit {
+        committed
+    } else {
+        headroom
+    };
+    let spec_budget = (input.pool_bytes / 2).min(SPECULATIVE_SYNDROME_MAX_BYTES);
+    let spec_cap = usize::try_from(spec_budget / input.slice_size.max(1)).unwrap_or(usize::MAX);
+    exact_need.max(desired.min(spec_cap).min(max_usable))
+}
+
+/// Whether a multi-GB background back-fill should wait mid-download so in-flight
+/// recovery volumes or a recent burst of slot growth finish in one pass.
+fn backfill_deferred_mid_download(
+    verified_bytes: u64,
+    settled: bool,
+    unpaused_in_flight: i64,
+    last_slot_growth: Option<std::time::Instant>,
+    now: std::time::Instant,
+) -> bool {
+    if settled || verified_bytes < BACKFILL_BATCH_MIN_VERIFIED_BYTES {
+        return false;
+    }
+    unpaused_in_flight > 0
+        || last_slot_growth
+            .is_some_and(|at| now.saturating_duration_since(at) < BACKFILL_COALESCE_DELAY)
+}
 
 /// Starts re-reading verified slices for syndrome slots allocated since the
 /// last back-fill, on a thread of its own: it can take seconds per GB, and
@@ -6203,19 +6440,49 @@ fn live_poll_due(nzb_id: i32) -> bool {
 /// `early_cutover_possible`, the caller repairs now
 /// (`postproc::direct_unpack_try_live_par_repair`). Returns the status when polled.
 pub(crate) fn streaming_session_poll(nzb_id: i32, force: bool) -> Option<LiveStatus> {
+    struct PollGuard<'a>(&'a AtomicBool);
+    impl Drop for PollGuard<'_> {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::Release);
+        }
+    }
     let entry = active_streaming_session(nzb_id)?;
     if entry.session.is_cancelled() || (!force && !live_poll_due(nzb_id)) {
         return None;
     }
-    let mut status = entry.session.status();
-    if status.needed_recovery_blocks > 0 {
-        entry.release_held_volumes(&status);
-        let action = entry.session.request_unpause();
-        entry.unpause(action.as_ref());
-        status = entry.session.status();
+    let _poll_guard = if !force {
+        if entry
+            .poll_running
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return None;
+        }
+        Some(PollGuard(&entry.poll_running))
     } else {
-        *entry.shortfall_since.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        None
+    };
+    if !force && !live_poll_due(nzb_id) {
+        return None;
     }
+    // Hold `entry.operation` across `unpause` / `set_max_syndrome_slots` so re-absorbing
+    // turned-away recovery slices cannot race with `streaming_session_follow_par_rename`.
+    let status = {
+        let _operation = entry.operation.lock().unwrap_or_else(|e| e.into_inner());
+        let mut status = entry.session.status();
+        if status.needed_recovery_blocks > 0 {
+            entry.release_held_volumes(&status);
+            if entry.session.turned_away_recovery_slices() > 0 {
+                entry.grow_for_damage();
+            }
+            let action = entry.session.request_unpause();
+            entry.unpause(action.as_ref());
+            status = entry.session.status();
+        } else {
+            *entry.shortfall_since.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
+        status
+    };
     LIVE_POLLS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -6359,6 +6626,11 @@ pub(crate) fn live_repair_step_name(step: LiveRepairStep) -> &'static str {
 /// Polls the live status of the [`StreamingParSession`] for `nzb_id`.
 pub fn streaming_session_status(nzb_id: i32) -> Option<LiveStatus> {
     Some(active_streaming_session(nzb_id)?.session.status())
+}
+
+/// Active live session generation for `nzb_id`, if any.
+pub(crate) fn streaming_session_generation(nzb_id: i32) -> Option<u64> {
+    Some(active_streaming_session(nzb_id)?.generation.0)
 }
 
 /// A target CRC is reusable only while its original publication remains fenced.
@@ -7334,9 +7606,8 @@ fn batch_repair_timing_line(
     ok: bool,
 ) -> String {
     let secs = |d: std::time::Duration| format!("{:.2}", d.as_secs_f64());
-    let blocks: u64 = in_place.iter().map(|f| u64::from(f.blocks_written)).sum();
-    format!(
-        "PAR repair {} for {name}: verify {} s, backups {} s, plan {} s, reconstruct {} s, sync {} s, total {} s; {} file(s) repaired in place ({blocks} block(s) written)",
+    let mut line = format!(
+        "PAR repair {} for {name}: verify {} s, backups {} s, plan {} s, reconstruct {} s, sync {} s, total {} s",
         if ok { "timings" } else { "timings (failed)" },
         secs(timings.verify),
         secs(timings.backups),
@@ -7344,8 +7615,30 @@ fn batch_repair_timing_line(
         secs(timings.reconstruct),
         secs(timings.sync),
         secs(timings.total),
-        in_place.len(),
-    )
+    );
+    if ok {
+        let blocks: u64 = in_place.iter().map(|f| u64::from(f.blocks_written)).sum();
+        line.push_str(&format!(
+            "; {} file(s) repaired in place ({blocks} block(s) written)",
+            in_place.len()
+        ));
+    }
+    line
+}
+
+fn in_place_rewrite_lines(in_place: &[par_rs::repairer::InPlaceRepair], ok: bool) -> Vec<String> {
+    if !ok {
+        return Vec::new();
+    }
+    in_place
+        .iter()
+        .map(|file| {
+            format!(
+                "Rewrote {} of {} blocks of {} in place",
+                file.blocks_written, file.block_count, file.target_filename
+            )
+        })
+        .collect()
 }
 
 fn log_batch_repair(repairer: &Par2Repairer, base_dir: &Path, ok: bool) {
@@ -7355,11 +7648,7 @@ fn log_batch_repair(repairer: &Par2Repairer, base_dir: &Path, ok: bool) {
     let in_place = repairer.in_place_repairs();
     let line = batch_repair_timing_line(&repairer.repair_timings(), in_place, &name, ok);
     crate::log::log_active_bytes(crate::queuesubsys_host::MK_INFO, line.as_bytes());
-    for file in in_place {
-        let msg = format!(
-            "Rewrote {} of {} blocks of {} in place",
-            file.blocks_written, file.block_count, file.target_filename
-        );
+    for msg in in_place_rewrite_lines(in_place, ok) {
         crate::log::log_active_bytes(crate::queuesubsys_host::MK_DETAIL, msg.as_bytes());
     }
 }
@@ -8211,6 +8500,111 @@ mod tests {
         }
         assert!(line.contains("0 file(s) repaired in place"));
         assert!(batch_repair_timing_line(&timings, &[], "job", false).contains("(failed)"));
+    }
+
+    #[test]
+    fn batch_repair_timing_line_omits_unwritten_in_place_when_failed() {
+        use par_rs::create::{build_set, SetOptions, VolumeScheme};
+        use par_rs::repairer::{Level, RepairObserver};
+
+        struct CancelOnInPlace {
+            token: Arc<AtomicBool>,
+        }
+        impl RepairObserver for CancelOnInPlace {
+            fn message(&mut self, _level: Level, msg: &str) {
+                if msg.contains("in place (no backup)") {
+                    self.token.store(true, Ordering::Release);
+                }
+            }
+        }
+
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "rg-batch-log-{}-{nonce}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let slice = 4096usize;
+        let data: Vec<u8> = (0..slice * 4).map(|i| ((i * 29 + 3) & 0xff) as u8).collect();
+        let built = build_set(
+            "job",
+            &[("part01.rar", &data)],
+            &SetOptions {
+                slice_size: slice,
+                recovery_blocks: 2,
+                first_exponent: 0,
+                volumes: VolumeScheme::Single,
+                creator: "rustyget-test".to_string(),
+                unicode_names: false,
+                kernel: Kernel::detect(),
+            },
+        )
+        .unwrap();
+        let index_path = dir.join("job.par2");
+        let vol_path = dir.join(&built.volumes[0].0);
+        std::fs::write(&index_path, &built.index).unwrap();
+        std::fs::write(&vol_path, &built.volumes[0].1).unwrap();
+        let mut damaged = data.clone();
+        damaged[slice..slice * 2].fill(0);
+        std::fs::write(dir.join("part01.rar"), &damaged).unwrap();
+
+        // Cancel right as par-rs begins planning in-place repair (before any blocks are written).
+        let mut repairer = Par2Repairer::new(&dir, par_rs::RepairOptions::default());
+        configure_batch_repairer(&mut repairer);
+        let cancel = repairer.cancel_token();
+        repairer.load_par2_set(&index_path).unwrap();
+        repairer.finalize().unwrap();
+        let mut obs = CancelOnInPlace { token: cancel };
+        let res = repairer.repair(&mut obs);
+        assert!(res.is_err(), "{res:?}");
+        let written = repairer.in_place_repairs();
+        assert!(
+            written.is_empty(),
+            "par-rs omits unwritten in-place entries when cancelled before reconstruct"
+        );
+
+        let failed = batch_repair_timing_line(&repairer.repair_timings(), written, "job", false);
+        assert!(failed.contains("(failed)"), "{failed}");
+        assert!(!failed.contains("repaired in place"), "{failed}");
+        assert!(!failed.contains("block(s) written"), "{failed}");
+        assert!(in_place_rewrite_lines(written, false).is_empty());
+
+        // When repair succeeds (`ok == true`), the in-place summary and rewrite lines are emitted.
+        let mut ok_repairer = Par2Repairer::new(&dir, par_rs::RepairOptions::default());
+        configure_batch_repairer(&mut ok_repairer);
+        ok_repairer.load_par2_set(&index_path).unwrap();
+        ok_repairer.finalize().unwrap();
+        ok_repairer.repair(&mut NullObserver).unwrap();
+        let ok_written = ok_repairer.in_place_repairs();
+        assert!(!ok_written.is_empty());
+        // Even when in-place entries exist, `ok == false` still omits in-place rewrite summaries.
+        let failed_with_entries =
+            batch_repair_timing_line(&ok_repairer.repair_timings(), ok_written, "job", false);
+        assert!(failed_with_entries.contains("(failed)"), "{failed_with_entries}");
+        assert!(!failed_with_entries.contains("repaired in place"), "{failed_with_entries}");
+        assert!(!failed_with_entries.contains("block(s) written"), "{failed_with_entries}");
+        assert!(in_place_rewrite_lines(ok_written, false).is_empty());
+
+        let succeeded = batch_repair_timing_line(
+            &ok_repairer.repair_timings(),
+            ok_written,
+            "job",
+            true,
+        );
+        assert!(
+            succeeded.contains("1 file(s) repaired in place (1 block(s) written)"),
+            "{succeeded}"
+        );
+        assert_eq!(
+            in_place_rewrite_lines(ok_written, true),
+            vec!["Rewrote 1 of 4 blocks of part01.rar in place"]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -10512,5 +10906,324 @@ mod tests {
         assert!(extras[1].ends_with(b"zzz.txt"));
 
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn growth_slot_target_batches_large_sets_without_overgrowing() {
+        let big_verified = 128 << 20;
+        let base = SlotGrowthInput {
+            cap: 15,
+            syndrome_slots: 15,
+            ready_recovery: 15,
+            damaged: 16,
+            turned_away: 0,
+            coming: 547,
+            unpaused_in_flight: 16,
+            settled: false,
+            verified_bytes: big_verified,
+            slice_size: 5 << 20,
+            pool_bytes: 4096 << 20,
+        };
+        // Tiny verified sets and settled downloads always grow strictly on demand.
+        assert_eq!(
+            growth_slot_target(SlotGrowthInput {
+                verified_bytes: 32 << 10,
+                ..base
+            }),
+            16
+        );
+        assert_eq!(
+            growth_slot_target(SlotGrowthInput {
+                settled: true,
+                ..base
+            }),
+            16
+        );
+
+        // Typical binary PAR2 chain (e.g. 15 -> 31 -> 63 -> 98 with vol+035 arriving).
+        assert_eq!(growth_slot_target(base), 31);
+        assert_eq!(
+            growth_slot_target(SlotGrowthInput {
+                cap: 31,
+                syndrome_slots: 31,
+                ready_recovery: 31,
+                damaged: 32,
+                turned_away: 0,
+                coming: 531,
+                unpaused_in_flight: 32,
+                ..base
+            }),
+            63
+        );
+        assert_eq!(
+            growth_slot_target(SlotGrowthInput {
+                cap: 63,
+                syndrome_slots: 63,
+                ready_recovery: 63,
+                damaged: 64,
+                turned_away: 0,
+                coming: 467,
+                unpaused_in_flight: 35,
+                ..base
+            }),
+            98
+        );
+
+        // Large single volume: capped at min(pool / 2, 1024 MiB) = 204 slots (1020 MiB at 5 MiB slice).
+        assert_eq!(
+            growth_slot_target(SlotGrowthInput {
+                cap: 100,
+                syndrome_slots: 100,
+                ready_recovery: 100,
+                damaged: 101,
+                turned_away: 0,
+                coming: 500,
+                unpaused_in_flight: 500,
+                ..base
+            }),
+            201
+        );
+
+        // Unused preallocated slots (syndrome_slots > ready_recovery) must not clamp below exact_need.
+        assert_eq!(
+            growth_slot_target(SlotGrowthInput {
+                cap: 15,
+                syndrome_slots: 15,
+                ready_recovery: 10,
+                damaged: 16,
+                turned_away: 6,
+                coming: 0,
+                unpaused_in_flight: 0,
+                ..base
+            }),
+            21
+        );
+    }
+
+    #[test]
+    fn backfill_deferred_mid_download_waits_for_inflight_or_coalesce_window() {
+        let now = std::time::Instant::now();
+        let big = 128 << 20;
+        let tiny = 32 << 20;
+
+        // Settled or tiny verified datasets never defer.
+        assert!(!backfill_deferred_mid_download(tiny, false, 16, Some(now), now));
+        assert!(!backfill_deferred_mid_download(big, true, 16, Some(now), now));
+
+        // Large active downloads wait when recovery volumes are in flight or slots just grew.
+        assert!(backfill_deferred_mid_download(big, false, 16, None, now));
+        assert!(backfill_deferred_mid_download(big, false, 0, Some(now), now));
+
+        // Once in-flight volumes settle and the quiet window expires, backfill runs.
+        let past = now - BACKFILL_COALESCE_DELAY - std::time::Duration::from_secs(1);
+        assert!(!backfill_deferred_mid_download(big, false, 0, Some(past), now));
+        assert!(!backfill_deferred_mid_download(big, false, 0, None, now));
+    }
+
+    #[test]
+    fn mid_download_reload_checkpoints_resumes_and_repairs_at_download_end() {
+        use par_rs::create::{build_set, SetOptions, VolumeScheme};
+
+        let nzb_id = -42_901;
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "rg-live-reload-{}-{nonce}",
+            std::process::id()
+        ));
+        let qdir = dir.join("queue");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&qdir).unwrap();
+
+        let slice = 4096usize;
+        let mut f0 = vec![0u8; slice * 4];
+        for (i, b) in f0.iter_mut().enumerate() {
+            *b = ((i * 31 + 7) & 0xff) as u8;
+        }
+        let mut f1 = vec![0u8; slice * 4];
+        for (i, b) in f1.iter_mut().enumerate() {
+            *b = ((i * 17 + 3) & 0xff) as u8;
+        }
+        let built = build_set(
+            "reloadset",
+            &[("part01.rar", &f0), ("part02.rar", &f1)],
+            &SetOptions {
+                slice_size: slice,
+                recovery_blocks: 2,
+                first_exponent: 0,
+                volumes: VolumeScheme::Single,
+                creator: "rustyget-test".to_string(),
+                unicode_names: false,
+                kernel: Kernel::detect(),
+            },
+        )
+        .unwrap();
+        let index_path = dir.join("reloadset.par2");
+        let vol_path = dir.join(&built.volumes[0].0);
+        std::fs::write(&index_path, &built.index).unwrap();
+        std::fs::write(&vol_path, &built.volumes[0].1).unwrap();
+
+        // part01.rar has 1 damaged slice (slice 1); part02.rar arrives after reload.
+        let mut f0_damaged = f0.clone();
+        f0_damaged[slice..slice * 2].fill(0);
+        std::fs::write(dir.join("part01.rar"), &f0_damaged).unwrap();
+        std::fs::write(dir.join("part02.rar"), &f1).unwrap();
+
+        with_test_queue_dir(&qdir, || {
+            let writers = download_writes(nzb_id, &dir).unwrap();
+            let set = load_par2_set(&index_path).unwrap();
+            let make_rows = |completed: bool| -> Vec<live_namespace::NamespaceRow> {
+                set.main
+                    .as_ref()
+                    .unwrap()
+                    .recoverable_file_ids
+                    .iter()
+                    .enumerate()
+                    .map(|(i, id)| {
+                        let desc = &set.file_descs[id];
+                        live_namespace::NamespaceRow {
+                            queue_id: i as i32 + 1,
+                            name: desc.name.clone(),
+                            original: desc.name.clone(),
+                            hash16k: Vec::new(),
+                            output: Vec::new(),
+                            par_file: false,
+                            deleted: false,
+                            completed,
+                        }
+                    })
+                    .collect()
+            };
+            let make_facts = |rows: Vec<live_namespace::NamespaceRow>| live_namespace::NamespaceFacts {
+                root: dir.clone(),
+                rows,
+                reservation: reserve_control(nzb_id, 16384, 500 << 20).unwrap(),
+            };
+            let recheck_rows = |proof: &mut live_namespace::NamespaceProof, rows: &[live_namespace::NamespaceRow]| {
+                for row in rows {
+                    let flags = u32::from(row.completed) * 4;
+                    proof.recheck_row(
+                        row.queue_id,
+                        flags,
+                        [&row.name, &row.original, &row.hash16k, &row.output],
+                    )?;
+                }
+                Ok(())
+            };
+
+            let rows1 = make_rows(false);
+            let mut meta = prepare_live_start(&index_path, &dir, 500 << 20, Arc::clone(&writers)).unwrap();
+            meta.set_plan_hint(LivePlanHint::default());
+            let mut prep = meta.finish(&index_path, make_facts(make_rows(false))).unwrap();
+            let installed = prep.check_and_install(nzb_id, |proof| recheck_rows(proof, &rows1)).unwrap();
+            installed.finish(nzb_id);
+
+            let entry = active_streaming_session(nzb_id).unwrap();
+            let id0 = entry.session.file_id_by_name(b"part01.rar").unwrap();
+            let id1 = entry.session.file_id_by_name(b"part02.rar").unwrap();
+            for s in [0usize, 2, 3] {
+                let chunk = &f0[s * slice..(s + 1) * slice];
+                entry
+                    .session
+                    .on_article_finished_memory_only(&id0, (s * slice) as u64, chunk, par_rs::crc::crc32(chunk))
+                    .unwrap();
+            }
+            entry
+                .session
+                .on_article_failed_permanently(&id0, slice as u64, slice as u64)
+                .unwrap();
+            // Half of part02.rar verified before reload.
+            for s in 0..2usize {
+                let chunk = &f1[s * slice..(s + 1) * slice];
+                entry
+                    .session
+                    .on_article_finished_memory_only(&id1, (s * slice) as u64, chunk, par_rs::crc::crc32(chunk))
+                    .unwrap();
+            }
+            drop(entry);
+
+            // Simulate reload stop for this job without cancelling unrelated concurrent test sessions.
+            let _ckpt_guard = crate::queuecoord::RELOAD_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            streaming_session_checkpoint_one_for_test(nzb_id);
+            streaming_session_cancel(nzb_id);
+            streaming_session_forget(nzb_id);
+            crate::parlive::forget_download_writes(nzb_id);
+            assert!(!streaming_session_has_session(nzb_id));
+            assert!(streaming_has_checkpoint(nzb_id));
+
+            // Reload startup: rearm checkpoints and restore from checkpoint.
+            streaming_checkpoints_rearm();
+            drop(_ckpt_guard);
+            let writers2 = download_writes(nzb_id, &dir).unwrap();
+            let rows2 = make_rows(true);
+            let mut meta2 = prepare_live_start(&index_path, &dir, 500 << 20, writers2).unwrap();
+            meta2.set_plan_hint(LivePlanHint::default());
+            let mut prep2 = meta2.finish(&index_path, make_facts(make_rows(true))).unwrap();
+            assert!(prep2.resume_from_checkpoint(nzb_id));
+            let installed2 = prep2.check_and_install(nzb_id, |proof| recheck_rows(proof, &rows2)).unwrap();
+            installed2.finish(nzb_id);
+            streaming_checkpoint_consumed(nzb_id);
+            assert!(!streaming_has_checkpoint(nzb_id));
+
+            let entry2 = active_streaming_session(nzb_id).unwrap();
+            let st_resumed = entry2.session.status();
+            assert_eq!(st_resumed.verified, 5);
+            assert_eq!(st_resumed.damaged, 1);
+
+            // Recovery volume and remaining slices arrive after reload.
+            streaming_session_on_recovery_volume_arrived(nzb_id, &vol_path, Some(10))
+                .unwrap()
+                .unwrap();
+            for s in 2..4usize {
+                let chunk = &f1[s * slice..(s + 1) * slice];
+                entry2
+                    .session
+                    .on_article_finished_memory_only(&id1, (s * slice) as u64, chunk, par_rs::crc::crc32(chunk))
+                    .unwrap();
+            }
+            entry2.note_written(id0, &dir.join("part01.rar"));
+            entry2.note_written(id1, &dir.join("part02.rar"));
+            entry2.apply_target_paths().unwrap();
+
+            let targets = streaming_session_download_end_targets(nzb_id).unwrap();
+            assert_eq!(targets, vec![b"part01.rar".to_vec()]);
+            let report = streaming_session_repair_available_targets_now(nzb_id, &[id0])
+                .unwrap()
+                .unwrap();
+            assert_eq!(report.repaired_slices.len() + rebuilt_ahead(&entry2), 1);
+            assert_eq!(entry2.session.io_stats().source_bytes_read, 0);
+            assert_eq!(std::fs::read(dir.join("part01.rar")).unwrap(), f0);
+
+            drop(entry2);
+            streaming_session_forget(nzb_id);
+            crate::parlive::forget_download_writes(nzb_id);
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn non_forced_poll_skips_when_another_poll_is_in_flight() {
+        let (dir, entry, _f0, _volumes) = five_volume_session(-42_902);
+        let nzb_id = -42_902;
+        LIVE_POLLS.lock().unwrap().remove(&nzb_id);
+
+        // Another thread currently holds `poll_running`: non-forced poll must return None
+        // instead of queuing on `operation.lock()` and emitting an out-of-order snapshot.
+        entry.poll_running.store(true, Ordering::Release);
+        assert!(streaming_session_poll(nzb_id, false).is_none());
+        entry.poll_running.store(false, Ordering::Release);
+
+        // Once clear and due, non-forced poll succeeds once and suppresses an immediate repeat.
+        assert!(streaming_session_poll(nzb_id, false).is_some());
+        assert!(streaming_session_poll(nzb_id, false).is_none());
+
+        drop(entry);
+        streaming_session_forget(nzb_id);
+        crate::parlive::forget_download_writes(nzb_id);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

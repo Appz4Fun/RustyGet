@@ -11,6 +11,13 @@ lede = "RustyGet is a Usenet downloader written in Rust, built around duplicate 
 facts = ["Works with Sonarr, Radarr and Kodi", "Live par2 repair and unpacking", "Borrowed articles checked", "GPL v2 or later"]
 +++
 
+> [!CAUTION] Not ready for production use
+> RustyGet is not ready for production use. NZBGet is being completely rebuilt from the ground up across all areas of downloading and processing, and this project is in active development.
+>
+> To get duplicate article recovery and failover features today, use the [NZBGet fork release bundle (`dupe-article-fallback-b4618ca`)](https://github.com/Appz4Fun/RustyGet/releases/tag/dupe-article-fallback-b4618ca) or rebuild NZBGet with the original [`nzbgetcom/nzbget#850`](https://github.com/nzbgetcom/nzbget/pull/850) pull request.
+>
+> Anyone who downloads RustyGet must compile it from source themselves and fully understand the codebase to get it working.
+
 ## Start here
 
 <div class="cards">
@@ -37,4 +44,4 @@ See [Feature highlights](features.md) for the full list.
 
 ## Status
 
-RustyGet is in active development and runs in daily use. It is written entirely in Rust. There are no release packages yet, and the API may change as development goes on. Follow progress in the [Rust port status](rust-port.md) and the [repository](https://github.com/Appz4Fun/RustyGet).
+RustyGet is not ready for production use. NZBGet is being completely rebuilt from the ground up across all areas of downloading and processing, and the API and internals remain in active development. There are no RustyGet release packages yet; anyone running RustyGet must compile it from source and fully understand the codebase. For production use today, use the [NZBGet fork release bundle](https://github.com/Appz4Fun/RustyGet/releases/tag/dupe-article-fallback-b4618ca) or rebuild NZBGet with [`nzbgetcom/nzbget#850`](https://github.com/nzbgetcom/nzbget/pull/850). Follow progress in the [Rust port status](rust-port.md) and the [repository](https://github.com/Appz4Fun/RustyGet).

@@ -156,7 +156,7 @@ var DetailsPanel = (new function($)
 		}
 		else
 		{
-			var left = Util.formatSizeMB(item.RemainingSizeMB - item.PausedSizeMB, item.RemainingSizeLo - item.PausedSizeLo);
+			var left = DownloadsUI.formatRemaining(item);
 			sub = I18n.translate('details_left', left);
 			if (item.PausedSizeMB > 0 || item.PausedSizeLo > 0)
 			{

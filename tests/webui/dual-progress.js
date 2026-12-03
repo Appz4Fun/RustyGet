@@ -476,6 +476,48 @@ async function checkProgressContrast(page, selector) {
           assert.equal(res.pausedPart.percent, 42);
         });
 
+        await check('64-bit >4GiB boundary with paused par2 never shows negative remaining, and 0% QS stays idle', async () => {
+          const res = await page.evaluate(() => {
+            const GiB = 1073741824;
+            const split = (prefix, gib) => {
+              const bytes = Math.round(gib * GiB);
+              return {
+                [prefix + 'Hi']: Math.floor(bytes / 4294967296),
+                [prefix + 'Lo']: bytes % 4294967296,
+                [prefix + 'MB']: Math.floor(bytes / 1048576)
+              };
+            };
+            const remux = Object.assign({
+              NZBID: 901, Kind: 'NZB', Status: 'DOWNLOADING', ActiveDownloads: 16,
+              FileCount: 80, RemainingFileCount: 9, RemainingParCount: 8,
+              TotalArticles: 100000, SuccessArticles: 90000, FailedArticles: 0,
+              Health: 1000, CriticalHealth: 950, ServerStats: [],
+              UnpackStatus: 'NONE', DirectUnpackStatus: 'RUNNING', UnpackState: 'RUNNING', UnpackProgress: 960,
+              PostStageProgress: 0, Parameters: [{ Name: '*Unpack:', Value: 'yes' }]
+            }, split('FileSize', 74), split('RemainingSize', 8.1), split('PausedSize', 7.4));
+            const leftStr = DownloadsUI.formatRemaining(remux);
+            const dl = DownloadsUI.downloadProgress(remux, '74.0 GB', leftStr);
+            const tableHtml = DownloadsUI.buildProgress(remux, '74.0 GB', leftStr, '18s');
+            const summaryHtml = DetailsPanel.summary(remux, 'DownloadsEdit');
+            const qs = Object.assign({
+              Kind: 'NZB', Status: 'QS_EXECUTING', ActiveDownloads: 0,
+              UnpackStatus: 'NONE', DirectUnpackStatus: 'NONE', UnpackState: 'QUEUED', UnpackProgress: 0,
+              PostStageProgress: 0, Parameters: [{ Name: '*Unpack:', Value: 'yes' }]
+            }, split('FileSize', 2), split('RemainingSize', 2), split('PausedSize', 0));
+            const qsDl = DownloadsUI.downloadProgress(qs);
+            return { leftStr, metaText: dl.metaText, percent: dl.percent, tableHtml, summaryHtml, qsCls: qsDl.cls, qsPct: qsDl.percent };
+          });
+          assert.equal(res.leftStr, '716 MB');
+          assert.equal(res.percent, 99);
+          assert.equal(res.metaText, '74.0 GB · 716 MB');
+          assert.match(res.tableHtml, /74\.0 GB · 716 MB/);
+          assert.doesNotMatch(res.tableHtml, /-\d/);
+          assert.match(res.summaryHtml, /716 MB left/);
+          assert.doesNotMatch(res.summaryHtml, /-\d/);
+          assert.equal(res.qsPct, 0);
+          assert.equal(res.qsCls, 'is-idle');
+        });
+
         await check('no console or page errors', async () => assert.deepEqual(errors, []));
         console.log(`${tag}: ok`);
         await context.close();

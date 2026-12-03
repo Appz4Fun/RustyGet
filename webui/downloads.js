@@ -247,8 +247,8 @@ var Downloads = (new function($)
 			group.size = Util.formatSizeMB(group.FileSizeMB, group.FileSizeLo);
 			group.sizemb = group.FileSizeMB;
 			group.sizegb = group.FileSizeMB / 1024;
-			group.left = Util.formatSizeMB(group.RemainingSizeMB-group.PausedSizeMB, group.RemainingSizeLo-group.PausedSizeLo);
-			group.leftmb = group.RemainingSizeMB-group.PausedSizeMB;
+			group.left = DownloadsUI.formatRemaining(group);
+			group.leftmb = Math.max(0, group.RemainingSizeMB-group.PausedSizeMB);
 			group.leftgb = group.leftmb / 1024;
 			group.dupe = DownloadsUI.buildDupeText(group.DupeKey, group.DupeScore, group.DupeMode);
 			var age_sec = new Date().getTime() / 1000 - (group.MinPostTime + UISettings.timeZoneCorrection*60*60);
@@ -879,10 +879,17 @@ var DownloadsUI = (new function($)
 	{
 		if (!bytes || bytes <= 0)
 		{
-			return '0 ' + I18n.translate('unit_mb');
+			return Util.formatSizeMB(0, 0);
 		}
 		var sizeMB = bytes / 1048576.0;
 		return Util.formatSizeMB(sizeMB, sizeMB < 1024 ? bytes : undefined);
+	}
+
+	this.formatRemaining = function(group)
+	{
+		var remBytes = sizeBytes(group, 'RemainingSize');
+		var pausedBytes = sizeBytes(group, 'PausedSize');
+		return formatSizeBytes(Math.max(0, remBytes - pausedBytes));
 	}
 
 	function isPostProcess(group)
@@ -942,7 +949,8 @@ var DownloadsUI = (new function($)
 				leftBytes = 0;
 				percent = 100;
 			}
-			cls = 'is-dl-done';
+			cls = percent >= 100 ? 'is-dl-done' : ((group.ActiveDownloads || 0) > 0 ? 'is-dl-active' : 'is-idle');
+			active = cls === 'is-dl-active';
 		}
 		else if (group.Status === 'PAUSED')
 		{
@@ -998,8 +1006,7 @@ var DownloadsUI = (new function($)
 		var leftText = '';
 		if (!isUrl && leftBytes > 0 && percent > 0 && percent < 100)
 		{
-			leftText = group.Status === 'PAUSED' ? formatSizeBytes(leftBytes) :
-				(remaining !== undefined && remaining !== '' ? remaining : formatSizeBytes(leftBytes));
+			leftText = formatSizeBytes(leftBytes);
 		}
 
 		var metaText = totalText;

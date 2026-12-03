@@ -12,6 +12,15 @@ use std::time::Duration;
 
 /// `ServerN.*` as an nntp-rs server. `light_cap` is `LightConnections`.
 pub fn server_config(srv: &RsNewsServer, light_cap: usize) -> nntp_rs::ServerConfig {
+    server_config_with_options(srv, light_cap, true, None)
+}
+
+fn server_config_with_options(
+    srv: &RsNewsServer,
+    light_cap: usize,
+    cert_check: bool,
+    ca_pem: Option<&[u8]>,
+) -> nntp_rs::ServerConfig {
     let text = |c: &std::ffi::CString| String::from_utf8_lossy(c.to_bytes()).into_owned();
     let mut cfg = nntp_rs::ServerConfig::new(text(&srv.host))
         .with_name(text(&srv.name))
@@ -35,21 +44,43 @@ pub fn server_config(srv: &RsNewsServer, light_cap: usize) -> nntp_rs::ServerCon
             text(&srv.password),
         );
     }
-    cfg = cfg
-        .with_cert_verification(match srv.cert_verif_level {
+    let cert_verif = if !cert_check {
+        nntp_rs::CertVerification::None
+    } else {
+        match srv.cert_verif_level {
             0 => nntp_rs::CertVerification::None,
             1 => nntp_rs::CertVerification::Minimal,
             _ => nntp_rs::CertVerification::Strict,
-        })
+        }
+    };
+    cfg = cfg
+        .with_cert_verification(cert_verif)
         .with_cipher(text(&srv.cipher))
         .with_ip_version(match srv.ip_version {
             4 => nntp_rs::IpVersion::V4,
             6 => nntp_rs::IpVersion::V6,
             _ => nntp_rs::IpVersion::Auto,
         });
+    if cert_check {
+        if let Some(pem) = ca_pem {
+            if !pem.is_empty() {
+                cfg = cfg.with_ca_pem(pem.to_vec());
+            }
+        }
+    }
     #[cfg(unix)]
     if crate::addrpick::wants_plan(&cfg.host) {
-        cfg = cfg.with_address_plan(std::sync::Arc::new(AddrPlan::new(srv)));
+        let pin = crate::addrpick::pinned_ip(srv.id);
+        let strict_tls = cfg.tls != nntp_rs::TlsMode::None
+            && cfg.cert_verification == nntp_rs::CertVerification::Strict;
+        let plan = std::sync::Arc::new(nntp_rs::RankedAddressPlan::new(
+            &cfg.host,
+            cfg.port,
+            cfg.ip_version,
+            pin,
+            strict_tls,
+        ));
+        cfg = cfg.with_address_plan(plan);
     }
     cfg.optional = srv.optional;
     // what the user typed, never a backbone identification made earlier
@@ -58,108 +89,6 @@ pub fn server_config(srv: &RsNewsServer, light_cap: usize) -> nntp_rs::ServerCon
     );
     cfg.io_timeout = Duration::from_secs(60);
     cfg
-}
-
-/// `ServerN.Address` for nntp-rs (`crate::addrpick`): the addresses of the
-/// host fastest first, or the pinned one first; network-level failures move
-/// an address back. nntp-rs asks on its I/O threads, which must not block, so
-/// the order is worked out (looked up and timed) on a thread of its own and
-/// kept; until the first one is ready nntp-rs resolves the host itself.
-#[cfg(unix)]
-struct AddrPlan {
-    id: i32,
-    name: String,
-    host: String,
-    port: i32,
-    ip_version: i32,
-    tls: bool,
-    cert_verif_level: u32,
-    cached: std::sync::Arc<std::sync::Mutex<(Vec<std::net::SocketAddr>, Option<std::time::Instant>, bool)>>,
-}
-
-#[cfg(unix)]
-impl AddrPlan {
-    /// How long a worked-out order is used before it is worked out again.
-    const KEEP: Duration = Duration::from_secs(60);
-
-    fn new(srv: &RsNewsServer) -> Self {
-        let text = |c: &std::ffi::CString| String::from_utf8_lossy(c.to_bytes()).into_owned();
-        Self {
-            id: srv.id,
-            name: text(&srv.name),
-            host: text(&srv.host),
-            port: srv.port,
-            ip_version: srv.ip_version,
-            tls: srv.tls,
-            cert_verif_level: srv.cert_verif_level,
-            cached: Default::default(),
-        }
-    }
-
-    fn refresh(&self, port: u16) {
-        let (id, name, host, p, ipv, tls, cv) = (
-            self.id,
-            self.name.clone(),
-            self.host.clone(),
-            self.port,
-            self.ip_version,
-            self.tls,
-            self.cert_verif_level,
-        );
-        let cached = std::sync::Arc::clone(&self.cached);
-        let retry = std::sync::Arc::clone(&self.cached);
-        let spawned = std::thread::Builder::new().name("addrplan".into()).spawn(move || {
-            let order = crate::addrpick::plan(&crate::addrpick::ServerFacts {
-                id,
-                name: &name,
-                host: &host,
-                port: p,
-                ip_version: ipv,
-                tls,
-                cert_verif_level: cv,
-            });
-            let addrs: Vec<std::net::SocketAddr> = order
-                .iter()
-                .filter_map(|a| a.trim_matches(|c| c == '[' || c == ']').parse::<std::net::IpAddr>().ok())
-                .map(|ip| std::net::SocketAddr::new(ip, port))
-                .collect();
-            if let Ok(mut g) = cached.lock() {
-                *g = (addrs, Some(std::time::Instant::now()), false);
-            }
-        });
-        if spawned.is_err() {
-            if let Ok(mut g) = retry.lock() {
-                g.2 = false;
-            }
-        }
-    }
-}
-
-#[cfg(unix)]
-impl nntp_rs::AddressPlan for AddrPlan {
-    fn addresses(&self, _host: &str, port: u16) -> Vec<std::net::SocketAddr> {
-        let Ok(mut g) = self.cached.lock() else {
-            return Vec::new();
-        };
-        let stale = g.1.is_none_or(|t| t.elapsed() >= Self::KEEP);
-        if stale && !g.2 {
-            g.2 = true;
-            drop(g);
-            self.refresh(port);
-            return self.cached.lock().map(|g| g.0.clone()).unwrap_or_default();
-        }
-        g.0.clone()
-    }
-
-    fn report(&self, addr: std::net::SocketAddr, ok: bool) {
-        crate::addrpick::report(self.id, &addr.ip().to_string(), ok);
-        if !ok {
-            // the next connect works the order out again
-            if let Ok(mut g) = self.cached.lock() {
-                g.1 = None;
-            }
-        }
-    }
 }
 
 /// What identification learned about one server's article numbers.
@@ -516,6 +445,12 @@ impl nntp_rs::Observer for LogObserver {
         }
         if let Some(f) = &self.on_start {
             f();
+        }
+    }
+
+    fn joined_in_flight(&self, _id: &str) {
+        if let Some(w) = &self.wait {
+            w.set_waiting(false);
         }
     }
 }
@@ -950,6 +885,45 @@ pub fn usable_count(shared: &Shared) -> usize {
         .count()
 }
 
+#[cfg(unix)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct PoolConfigSig {
+    light_connections: i32,
+    article_timeout: i32,
+    retry_interval: i32,
+    cert_check: bool,
+    cert_store: Vec<u8>,
+    server_pins: Vec<(i32, Option<std::net::IpAddr>)>,
+}
+
+#[cfg(unix)]
+fn current_config_sig(servers: &[std::sync::Arc<RsNewsServer>], retry_interval: i32) -> PoolConfigSig {
+    let opts = crate::options::active_options();
+    let (light_connections, article_timeout, cert_check, cert_store) = opts
+        .as_deref()
+        .map_or((crate::light_pool::LIGHT_MAX, 60, true, Vec::new()), |o| {
+            let s = o.scalars();
+            (
+                s.light_connections,
+                s.article_timeout,
+                s.cert_check != 0,
+                o.str_bytes(crate::options::OptStr::CertStore).to_vec(),
+            )
+        });
+    let server_pins = servers
+        .iter()
+        .map(|s| (s.id, crate::addrpick::pinned_ip(s.id)))
+        .collect();
+    PoolConfigSig {
+        light_connections,
+        article_timeout,
+        retry_interval,
+        cert_check,
+        cert_store,
+        server_pins,
+    }
+}
+
 /// The process-wide nntp-rs pool: every news server connection of the
 /// daemon (downloads, repair and donor fetches, checks, probes) goes
 /// through it. Built from the server pool's servers for one server
@@ -964,6 +938,7 @@ pub struct Shared {
     servers: Vec<std::sync::Arc<RsNewsServer>>,
     /// A rebuild replaced this pool (see [`rebuild`]).
     retired: std::sync::atomic::AtomicBool,
+    config_sig: PoolConfigSig,
 }
 
 #[cfg(unix)]
@@ -993,6 +968,7 @@ impl Shared {
             generation: std::sync::atomic::AtomicI32::new(0),
             servers,
             retired: std::sync::atomic::AtomicBool::new(false),
+            config_sig: PoolConfigSig::default(),
         })
     }
 
@@ -1019,6 +995,47 @@ impl Shared {
                 s.host.to_bytes(),
             )
         })
+    }
+
+    /// Closes connections idle longer than `older_than`.
+    pub fn close_idle(&self, older_than: Duration) {
+        self.pool.close_idle(older_than);
+    }
+
+    /// Active nntp-rs connections checked out right now (download + light).
+    pub fn connections_in_use(&self) -> usize {
+        self.pool
+            .stats()
+            .iter()
+            .map(|s| s.in_use_download + s.in_use_light)
+            .sum()
+    }
+
+    /// `(server id, light reserve, light connections busy)` per server from nntp-rs.
+    pub fn light_status(&self) -> Vec<(i32, i32, i32)> {
+        self.servers
+            .iter()
+            .zip(self.pool.stats())
+            .map(|(srv, st)| {
+                (
+                    srv.id,
+                    i32::try_from(st.light_size).unwrap_or(i32::MAX),
+                    i32::try_from(st.in_use_light).unwrap_or(i32::MAX),
+                )
+            })
+            .collect()
+    }
+
+    pub fn stats(&self) -> Vec<nntp_rs::ServerStats> {
+        self.pool.stats()
+    }
+
+    pub fn total_bytes_per_sec(&self) -> u64 {
+        self.pool.total_bytes_per_sec()
+    }
+
+    pub fn backend_bytes_per_sec(&self) -> Vec<(String, u64)> {
+        self.pool.backend_bytes_per_sec()
     }
 }
 
@@ -1127,26 +1144,71 @@ impl nntp_rs::PoolEvents for EventLog {
     }
 }
 
+#[cfg(unix)]
+fn active_speed_limit_bps() -> u64 {
+    crate::ffi::active_workstate().map_or(0, |w| u64::try_from(w.speed_limit()).unwrap_or(0))
+}
+
+/// Syncs `WorkState::speed_limit()` (bytes/s) to the active nntp-rs pool.
+#[cfg(unix)]
+pub fn sync_speed_limit() {
+    if let Some(sh) = shared() {
+        sh.pool.set_speed_limit(active_speed_limit_bps());
+    }
+}
+
 /// The nntp-rs pool configuration for `servers` and the current options.
 #[cfg(unix)]
 pub fn pool_config(
     servers: &[std::sync::Arc<RsNewsServer>],
     retry_interval: i32,
 ) -> nntp_rs::PoolConfig {
+    use std::os::unix::ffi::OsStrExt;
     let opts = crate::options::active_options();
-    let (light_cap, article_timeout) = opts
+    let (light_cap, article_timeout, cert_check, cert_store_path) = opts
         .as_deref()
-        .map_or((crate::light_pool::LIGHT_MAX as i32, 60), |o| {
+        .map_or((crate::light_pool::LIGHT_MAX, 60, true, Vec::new()), |o| {
             let s = o.scalars();
-            (s.light_connections, s.article_timeout)
+            (
+                s.light_connections,
+                s.article_timeout,
+                s.cert_check != 0,
+                o.str_bytes(crate::options::OptStr::CertStore).to_vec(),
+            )
         });
+    let ca_pem = if cert_check && !cert_store_path.is_empty() {
+        let path = std::path::Path::new(std::ffi::OsStr::from_bytes(&cert_store_path));
+        if path.is_dir() {
+            crate::log::log_active_bytes(
+                crate::log::MK_WARNING,
+                format!("CertStore {} is a directory; nntp-rs requires a PEM file", path.display())
+                    .as_bytes(),
+            );
+            None
+        } else {
+            match std::fs::read(path) {
+                Ok(bytes) if !bytes.is_empty() => Some(bytes),
+                Ok(_) => None,
+                Err(e) => {
+                    crate::log::log_active_bytes(
+                        crate::log::MK_WARNING,
+                        format!("Could not read CertStore {}: {e}", path.display()).as_bytes(),
+                    );
+                    None
+                }
+            }
+        }
+    } else {
+        None
+    };
     let light_cap = usize::try_from(light_cap).unwrap_or(0);
     let io_timeout = Duration::from_secs(u64::try_from(article_timeout.max(1)).unwrap_or(60));
     let configs = servers
         .iter()
         .map(|s| {
-            let mut c = server_config(s, light_cap);
+            let mut c = server_config_with_options(s, light_cap, cert_check, ca_pem.as_deref());
             c.io_timeout = io_timeout;
+            c.connect_timeout = io_timeout;
             c
         })
         .collect();
@@ -1175,15 +1237,17 @@ pub fn pool_config(
 pub fn rebuild(pool: &crate::net::NzbgetRsServerPool) {
     let servers = pool.servers_snapshot();
     let generation = pool.generation();
+    let next_sig = current_config_sig(&servers, pool.retry_interval());
     if let Some(cur) = shared() {
         let same = cur.servers.len() == servers.len()
             && cur.servers.iter().zip(&servers).all(|(a, b)| std::sync::Arc::ptr_eq(a, b));
-        if same {
+        if same && cur.config_sig == next_sig {
             // only Active flags can have changed: switch them in place
             for (i, s) in servers.iter().enumerate() {
                 cur.pool
                     .set_server_active(i, s.active.load(Ordering::SeqCst) && s.max_connections > 0);
             }
+            cur.pool.set_speed_limit(active_speed_limit_bps());
             cur.generation.fetch_max(generation, Ordering::SeqCst);
             spawn_identification(generation);
             return;
@@ -1195,12 +1259,16 @@ pub fn rebuild(pool: &crate::net::NzbgetRsServerPool) {
     } else {
         let threads = std::thread::available_parallelism().map_or(4, |n| n.get().clamp(2, 8));
         match nntp_rs::BlockingPool::new(pool_config(&servers, pool.retry_interval()), threads) {
-            Ok(p) => Some(std::sync::Arc::new(Shared {
-                pool: p,
-                generation: std::sync::atomic::AtomicI32::new(generation),
-                servers,
-                retired: std::sync::atomic::AtomicBool::new(false),
-            })),
+            Ok(p) => {
+                p.set_speed_limit(active_speed_limit_bps());
+                Some(std::sync::Arc::new(Shared {
+                    pool: p,
+                    generation: std::sync::atomic::AtomicI32::new(generation),
+                    servers,
+                    retired: std::sync::atomic::AtomicBool::new(false),
+                    config_sig: next_sig,
+                }))
+            }
             Err(e) => {
                 crate::log::log_active_bytes(
                     crate::log::MK_ERROR,
@@ -1402,9 +1470,21 @@ mod tests {
         assert_eq!(c.load(Ordering::SeqCst), 1, "waiting for the next server's connection");
         obs.started(1, "<a@b>", false);
         assert_eq!(c.load(Ordering::SeqCst), 0);
+        obs.attempt(&nntp_rs::Attempt {
+            id: "<a@b>",
+            server: 1,
+            outcome: nntp_rs::Outcome::Missing { removed: false },
+            wire_bytes: 0,
+            elapsed: Duration::ZERO,
+            reply: Some("430 no such article"),
+            fresh: false,
+        });
+        assert_eq!(c.load(Ordering::SeqCst), 1, "waiting after attempt miss");
+        obs.joined_in_flight("<a@b>");
+        assert_eq!(c.load(Ordering::SeqCst), 0, "joining an in-flight leader ends connection wait");
         w.finish();
         assert_eq!(c.load(Ordering::SeqCst), 0);
-        assert_eq!(log.take().len(), 1);
+        assert_eq!(log.take().len(), 2);
     }
 
     fn server(group: i32, user: &[u8]) -> RsNewsServer {
@@ -1607,6 +1687,7 @@ mod tests {
             generation: std::sync::atomic::AtomicI32::new(1),
             servers,
             retired: std::sync::atomic::AtomicBool::new(false),
+            config_sig: PoolConfigSig::default(),
         }
     }
 

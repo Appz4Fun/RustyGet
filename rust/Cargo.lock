@@ -39,12 +39,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "940b3a0ca603d1eade50a4846a2afffd5ef57a9feac2c0e2ec2e14f9ead76000"
 
 [[package]]
-name = "arraydeque"
-version = "0.5.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7d902e3d592a523def97af8f317b08ce16b7ab854c1985a0c671e6f15cebc236"
-
-[[package]]
 name = "autocfg"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -333,12 +327,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "foldhash"
-version = "0.1.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d9c4f5dac5e15c24eb999c26181a6ca40b39fe946cbe4c263c7209467bc83af2"
-
-[[package]]
 name = "foreign-types"
 version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -383,24 +371,6 @@ dependencies = [
  "cfg-if",
  "crunchy",
  "zerocopy",
-]
-
-[[package]]
-name = "hashbrown"
-version = "0.15.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9229cfe53dfd69f0609a49f65461bd93001ea1ef889cd5529dd176593f5338a1"
-dependencies = [
- "foldhash",
-]
-
-[[package]]
-name = "hashlink"
-version = "0.10.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7382cf6263419f2d8df38c55d7da83da5c18aef87fc7a7fc1fb1e344edfe14c1"
-dependencies = [
- "hashbrown",
 ]
 
 [[package]]
@@ -540,7 +510,7 @@ dependencies = [
 [[package]]
 name = "nntp-rs"
 version = "0.4.4"
-source = "git+https://github.com/Appz4Fun/nntp-rs?rev=28aa6b054710668b50b0673767d94fb523df7028#28aa6b054710668b50b0673767d94fb523df7028"
+source = "git+https://github.com/Appz4Fun/nntp-rs?rev=dd7fba03c5869a2a826ef865c305378f4aeb396c#dd7fba03c5869a2a826ef865c305378f4aeb396c"
 dependencies = [
  "crc32fast",
  "memchr",
@@ -576,7 +546,6 @@ dependencies = [
  "par-rs",
  "quick-xml",
  "vidmatch",
- "yaml-rust2",
  "zipfast",
  "zipview 0.1.0 (git+https://github.com/xbmc4lyfe/zipview?rev=2c3d73a06b29987cea1510e903e437a482076745)",
  "zstd",
@@ -1003,7 +972,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 [[package]]
 name = "vidmatch"
 version = "0.1.0"
-source = "git+https://github.com/Appz4Fun/vidmatch?rev=636facc1223d2a87e5ca7a43bc1d2e169c39deb6#636facc1223d2a87e5ca7a43bc1d2e169c39deb6"
+source = "git+https://github.com/Appz4Fun/vidmatch?rev=819206601b780f314081225d8156843787ea082d#819206601b780f314081225d8156843787ea082d"
 
 [[package]]
 name = "walkdir"
@@ -1065,16 +1034,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ae137229bcbd6cdf0f7b80a31df61766145077ddf49416a728b02cb3921ff3fc"
 dependencies = [
  "windows-link",
-]
-
-[[package]]
-name = "yaml-rust2"
-version = "0.10.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2462ea039c445496d8793d052e13787f2b90e750b833afee748e601c17621ed9"
-dependencies = [
- "arraydeque",
- "hashlink",
 ]
 
 [[package]]

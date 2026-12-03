@@ -1890,6 +1890,7 @@ fn pooled_donor_exchange(
     let opts = nntp_rs::FetchOptions {
         timeout: Some(timeout),
         priority,
+        unthrottled: true,
         ..Default::default()
     };
     let mut co = match shared.pool.checkout(idx, work, &opts) {
@@ -1975,9 +1976,10 @@ fn pooled_donor_exchange(
             .into_owned();
             // this server's copy was bad before (a stream repair's or another
             // check's fetch): it still is
-            if shared
-                .server(idx)
-                .is_some_and(|s| crate::articlefetcher::bad_body_servers(id.as_bytes()).contains(&s.id))
+            if shared.pool.is_known_bad_body(&id, idx)
+                || shared
+                    .server(idx)
+                    .is_some_and(|s| crate::articlefetcher::bad_body_servers(id.as_bytes()).contains(&s.id))
             {
                 return Ok(DonorAnswer::BodyBad);
             }
@@ -2000,6 +2002,7 @@ fn pooled_donor_exchange(
             let bad_epoch = crate::articlefetcher::bad_body_epoch();
             let attempts = crate::nntprs_pool::AttemptLog::default();
             let fopts = nntp_rs::FetchOptions {
+                priority,
                 observer: Some(attempts.observer(shared)),
                 pacer: Some(crate::articlefetcher::repair_pace()),
                 ..Default::default()
@@ -3208,12 +3211,14 @@ fn fleet_intake_later(host_ctx: *mut c_void, host_cb: DupeHostFn, job: IntakeLat
             crate::dupeintake::inner_param_value(&fleet, job.samples, job.seed),
         ));
     }
-    for ((id, _, _), p) in job.pending.iter().zip(&prints) {
+    for (((id, _, _), p), verdict) in job.pending.iter().zip(&prints).zip(&verdicts) {
         if let Some(p) = p {
-            digests.push((
-                *id,
-                crate::dupeintake::inner_param_value(p, job.samples, job.seed),
-            ));
+            if !(*verdict == Verdict::Same && p.size != fleet.size) {
+                digests.push((
+                    *id,
+                    crate::dupeintake::inner_param_value(p, job.samples, job.seed),
+                ));
+            }
         }
     }
     #[cfg(unix)]
@@ -9229,6 +9234,10 @@ pub unsafe fn fleet_append(
             // the video inside, for TwinCheck to tell an alt from a different video
             let inner = intake_prints[idx]
                 .as_ref()
+                .filter(|p| {
+                    !(cand.video == Some(true)
+                        && intake_print.as_ref().is_some_and(|f| p.size != f.size))
+                })
                 .map(|p| crate::dupeintake::inner_param_value(p, intake_samples, intake_seed));
             if let Some(d) = inner.as_deref() {
                 params.push((crate::dupeintake::INNER_PARAM, d.as_bytes()));

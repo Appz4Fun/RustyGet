@@ -3082,10 +3082,6 @@ impl NzbgetRsServerPool {
             0
         };
         let bandwidth_bound = crate::light_pool::bandwidth_bound(limit, speed);
-        #[cfg(unix)]
-        if let Some(shared) = crate::nntprs_pool::shared() {
-            shared.pool.pool().set_bandwidth_bound(bandwidth_bound);
-        }
         Some(LightInputs {
             cap,
             bandwidth_bound,
@@ -3282,12 +3278,24 @@ impl NzbgetRsServerPool {
 
     /// `(server id, light reserve, light connections busy)` per server, for RPC status.
     pub fn light_status(&self) -> Vec<(i32, i32, i32)> {
+        #[cfg(unix)]
+        let nntp_light = if active_server_pool().is_some_and(|p| std::ptr::eq(&*p, self)) {
+            crate::nntprs_pool::shared().map(|shared| shared.light_status())
+        } else {
+            None
+        };
         let Ok(g) = self.inner.lock() else {
             return Vec::new();
         };
         g.sorted_servers
             .iter()
             .map(|s| {
+                #[cfg(unix)]
+                if let Some(ref nl) = nntp_light {
+                    if let Some(&row) = nl.iter().find(|l| l.0 == s.id) {
+                        return row;
+                    }
+                }
                 let (_, busy) = server_busy(&g.connections, s);
                 (s.id, g.light.size_of(s.id), busy)
             })
@@ -3752,61 +3760,69 @@ impl NzbgetRsServerPool {
 
     pub fn close_unused_connections(&self) {
         let cur_time = now_unix_sec();
-        let Ok(mut g) = self.inner.lock() else {
-            return;
-        };
-        g.connections.retain(|c| {
-            let in_use = c.in_use.load(Ordering::SeqCst);
-            let nl = c.server.norm_level.load(Ordering::SeqCst);
-            let active = c.server.active.load(Ordering::SeqCst);
-            if !in_use && (nl == -1 || !active) {
-                let msg = format!(
-                    "Closing (and deleting) unused connection to server{}",
-                    c.server.id
-                );
-                crate::log::log_active_bytes(3, msg.as_bytes());
-                if c.is_connected() {
-                    unsafe {
-                        c.disconnect();
-                    }
-                }
-                false
-            } else {
-                true
-            }
-        });
-
-        let max_norm = self.max_norm_level.load(Ordering::SeqCst);
-        for lvl in 0..=max_norm {
-            let mut in_use = Vec::new();
-            let mut connected = Vec::new();
-            let mut free_times = Vec::new();
-            for c in &g.connections {
-                if c.server.norm_level.load(Ordering::SeqCst) == lvl {
-                    in_use.push(u8::from(c.in_use.load(Ordering::SeqCst)));
-                    connected.push(u8::from(c.is_connected()));
-                    free_times.push(c.free_time.load(Ordering::SeqCst));
-                }
-            }
-            if crate::dupefallback::server_pool_level_should_close(
-                &in_use,
-                &connected,
-                &free_times,
-                cur_time,
-                POOL_HOLD_SECONDS,
-            ) {
-                for c in &g.connections {
-                    if c.server.norm_level.load(Ordering::SeqCst) == lvl && c.is_connected() {
-                        let msg = format!(
-                            "Closing (and keeping) unused connection to server{}",
-                            c.server.id
-                        );
-                        crate::log::log_active_bytes(3, msg.as_bytes());
+        {
+            let Ok(mut g) = self.inner.lock() else {
+                return;
+            };
+            g.connections.retain(|c| {
+                let in_use = c.in_use.load(Ordering::SeqCst);
+                let nl = c.server.norm_level.load(Ordering::SeqCst);
+                let active = c.server.active.load(Ordering::SeqCst);
+                if !in_use && (nl == -1 || !active) {
+                    let msg = format!(
+                        "Closing (and deleting) unused connection to server{}",
+                        c.server.id
+                    );
+                    crate::log::log_active_bytes(3, msg.as_bytes());
+                    if c.is_connected() {
                         unsafe {
                             c.disconnect();
                         }
                     }
+                    false
+                } else {
+                    true
                 }
+            });
+
+            let max_norm = self.max_norm_level.load(Ordering::SeqCst);
+            for lvl in 0..=max_norm {
+                let mut in_use = Vec::new();
+                let mut connected = Vec::new();
+                let mut free_times = Vec::new();
+                for c in &g.connections {
+                    if c.server.norm_level.load(Ordering::SeqCst) == lvl {
+                        in_use.push(u8::from(c.in_use.load(Ordering::SeqCst)));
+                        connected.push(u8::from(c.is_connected()));
+                        free_times.push(c.free_time.load(Ordering::SeqCst));
+                    }
+                }
+                if crate::dupefallback::server_pool_level_should_close(
+                    &in_use,
+                    &connected,
+                    &free_times,
+                    cur_time,
+                    POOL_HOLD_SECONDS,
+                ) {
+                    for c in &g.connections {
+                        if c.server.norm_level.load(Ordering::SeqCst) == lvl && c.is_connected() {
+                            let msg = format!(
+                                "Closing (and keeping) unused connection to server{}",
+                                c.server.id
+                            );
+                            crate::log::log_active_bytes(3, msg.as_bytes());
+                            unsafe {
+                                c.disconnect();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        #[cfg(unix)]
+        if active_server_pool().is_some_and(|p| std::ptr::eq(&*p, self)) {
+            if let Some(shared) = crate::nntprs_pool::shared() {
+                shared.close_idle(std::time::Duration::from_secs(POOL_HOLD_SECONDS as u64));
             }
         }
     }
@@ -3827,12 +3843,19 @@ impl NzbgetRsServerPool {
 
     /// News server connections checked out right now (downloads and checks).
     pub fn connections_in_use(&self) -> usize {
-        self.inner.lock().map_or(0, |g| {
+        let legacy = self.inner.lock().map_or(0, |g| {
             g.connections
                 .iter()
                 .filter(|c| c.in_use.load(Ordering::SeqCst))
                 .count()
-        })
+        });
+        #[cfg(unix)]
+        if active_server_pool().is_some_and(|p| std::ptr::eq(&*p, self)) {
+            if let Some(shared) = crate::nntprs_pool::shared() {
+                return legacy.max(shared.connections_in_use());
+            }
+        }
+        legacy
     }
 
     /// Connections the pool has, checked out or not (tests).

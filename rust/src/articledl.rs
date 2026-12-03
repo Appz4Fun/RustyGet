@@ -3511,15 +3511,12 @@ impl nntp_rs::Pacer for DownloadPacer {
         if let Some(sm) = crate::statmeter::active_statmeter() {
             sm.add_speed_reading_locked(i32::try_from(bytes).unwrap_or(i32::MAX));
         }
-        // the speed limit as one bucket for all connections; while repair
-        // fetches wait, the download takes a quarter of the line
-        let wait = crate::articlefetcher::paced_delay(bytes, crate::articlefetcher::PaceClass::Download);
-        // running, and fresh until the wait ends (the hanging-download check
-        // must not take a paced download for a stalled one)
-        let until = now_sec() + i64::try_from(wait.as_secs()).unwrap_or(i64::MAX / 2) + 1;
-        self.dl.last_update_time.store(until, Ordering::SeqCst);
+        // nntp-rs's BandwidthLimiter paces both global and per-server rates
+        // (up to MAX_DEBT = 1 s); keep the deadline fresh past that so the
+        // hanging-download check never mistakes a paced read for a stall.
+        self.dl.last_update_time.store(now_sec() + 2, Ordering::SeqCst);
         self.dl.status.store(AD_RUNNING, Ordering::SeqCst);
-        wait
+        std::time::Duration::ZERO
     }
 }
 
@@ -4657,7 +4654,7 @@ impl NzbgetRsArticleDownloader {
                     }
                     continue;
                 }
-                Err(e) if e.is_retryable() && !matches!(e, nntp_rs::Error::Decode(_)) => {
+                Err(e) if e.is_retryable() => {
                     let (max_retries, base_interval) =
                         effective_transient_limits(is_side_file, job.retries, job.interval_sec);
                     transient_errors += 1;

@@ -3379,9 +3379,13 @@ impl NzbgetRsStreamRepairCtrl {
             // stops keeping the download for it once it fails the check in a few runs. Live
             // repair decompresses only once every file arrived, so before that a donor holding
             // its video compressed cannot lend live and counts as one that failed it.
-            let identity = session
-                .donor_identity()
-                .or_else(|| (self.live_mode && session.donor_compressed()).then_some(false));
+            let identity = if session.donor_differed() {
+                Some(false)
+            } else {
+                session
+                    .donor_identity()
+                    .or_else(|| (self.live_mode && session.donor_compressed()).then_some(false))
+            };
             if let (Some(id), Some(confirmed)) = (dead_nzb_id, identity) {
                 if session.has_pending_dead_fills() || confirmed {
                     crate::postproc::note_dead_volume_donor_identity(

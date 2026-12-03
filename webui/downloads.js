@@ -853,66 +853,433 @@ var DownloadsUI = (new function($)
 		return badge;
 	}
 
+	// Combine 32-bit Hi/Lo byte words safely (Util.joinInt64 uses `hi << 32`,
+	// which is a 32-bit no-op in JS and drops the high word at >= 4 GiB).
+	function joinBytes(hi, lo)
+	{
+		var h = Number(hi) || 0;
+		var l = Number(lo) || 0;
+		if (h < 0)
+		{
+			h = 0;
+		}
+		return h * 4294967296 + (l >>> 0);
+	}
+
+	function sizeBytes(group, prefix)
+	{
+		if (group[prefix + 'Hi'] !== undefined || group[prefix + 'Lo'] !== undefined)
+		{
+			return joinBytes(group[prefix + 'Hi'], group[prefix + 'Lo']);
+		}
+		return Math.max(0, (Number(group[prefix + 'MB']) || 0) * 1048576);
+	}
+
+	function formatSizeBytes(bytes)
+	{
+		if (!bytes || bytes <= 0)
+		{
+			return '0 ' + I18n.translate('unit_mb');
+		}
+		var sizeMB = bytes / 1048576.0;
+		return Util.formatSizeMB(sizeMB, sizeMB < 1024 ? bytes : undefined);
+	}
+
+	function isPostProcess(group)
+	{
+		if (group.postprocess !== undefined)
+		{
+			return !!group.postprocess;
+		}
+		return !!(Downloads.statusData[group.Status] && Downloads.statusData[group.Status].PostProcess);
+	}
+
+	function isPostPaused(group)
+	{
+		return !!(typeof Status !== 'undefined' && Status.status && Status.status.PostPaused && (group.MinPriority || 0) < 900);
+	}
+
+	this.downloadProgress = function(group, totalsize, remaining)
+	{
+		var pp = isPostProcess(group);
+		var isUrl = group.Kind === 'URL';
+		var fileBytes = sizeBytes(group, 'FileSize');
+		var remBytes = sizeBytes(group, 'RemainingSize');
+		var pausedBytes = sizeBytes(group, 'PausedSize');
+		var activeTotal = Math.max(0, fileBytes - pausedBytes);
+		var activeRem = Math.max(0, remBytes - pausedBytes);
+		var totalText = isUrl ? '' : (totalsize !== undefined && totalsize !== '' ? totalsize : (fileBytes > 0 ? formatSizeBytes(fileBytes) : ''));
+		var percent = 0;
+		var doneBytes = 0;
+		var leftBytes = 0;
+		var cls = 'is-idle';
+		var active = false;
+
+		if (isUrl)
+		{
+			percent = 0;
+			if (group.Status === 'FETCHING')
+			{
+				cls = 'is-dl-active';
+				active = true;
+			}
+			else if (group.Status === 'PAUSED')
+			{
+				cls = 'is-paused';
+			}
+		}
+		else if (pp || group.Status === 'PP_FINISHED')
+		{
+			if (activeTotal > 0 && activeRem > 0)
+			{
+				doneBytes = Math.max(0, activeTotal - activeRem);
+				leftBytes = activeRem;
+				percent = Math.max(0, Math.min(99, Math.round(doneBytes * 100 / activeTotal)));
+			}
+			else
+			{
+				doneBytes = fileBytes;
+				leftBytes = 0;
+				percent = 100;
+			}
+			cls = 'is-dl-done';
+		}
+		else if (group.Status === 'PAUSED')
+		{
+			// All remaining files are paused (remBytes === pausedBytes), so measure
+			// against full fileBytes rather than (fileBytes - pausedBytes), avoiding
+			// NaN% on 0%-paused rows and a false 100% jump on partial paused rows.
+			doneBytes = Math.max(0, fileBytes - remBytes);
+			leftBytes = Math.max(0, remBytes);
+			if (fileBytes > 0)
+			{
+				percent = Math.max(0, Math.min(100, Math.round(doneBytes * 100 / fileBytes)));
+				if (leftBytes > 0 && percent === 100)
+				{
+					percent = 99;
+				}
+			}
+			cls = 'is-paused';
+		}
+		else
+		{
+			if (activeTotal > 0)
+			{
+				doneBytes = Math.max(0, activeTotal - activeRem);
+				leftBytes = activeRem;
+				percent = Math.max(0, Math.min(100, Math.round(doneBytes * 100 / activeTotal)));
+				if (activeRem > 0 && percent === 100)
+				{
+					percent = 99;
+				}
+			}
+			else if (fileBytes > 0)
+			{
+				doneBytes = Math.max(0, fileBytes - remBytes);
+				leftBytes = Math.max(0, remBytes);
+				percent = Math.max(0, Math.min(100, Math.round(doneBytes * 100 / fileBytes)));
+				if (leftBytes > 0 && percent === 100)
+				{
+					percent = 99;
+				}
+			}
+
+			if (group.Status === 'DOWNLOADING' || group.Status === 'FETCHING')
+			{
+				cls = 'is-dl-active';
+				active = true;
+			}
+			else if (percent >= 100)
+			{
+				cls = 'is-dl-done';
+			}
+		}
+
+		var leftText = '';
+		if (!isUrl && leftBytes > 0 && percent > 0 && percent < 100)
+		{
+			leftText = group.Status === 'PAUSED' ? formatSizeBytes(leftBytes) :
+				(remaining !== undefined && remaining !== '' ? remaining : formatSizeBytes(leftBytes));
+		}
+
+		var metaText = totalText;
+		if (totalText && leftText)
+		{
+			metaText = totalText + ' · ' + leftText;
+		}
+
+		var tooltip;
+		if (isUrl)
+		{
+			tooltip = I18n.translate('progress_download') + ': ' + DownloadsUI.buildStatusText(group);
+		}
+		else if (percent >= 100)
+		{
+			tooltip = I18n.translate('progress_download_done_tooltip', totalText || formatSizeBytes(fileBytes));
+		}
+		else if (leftBytes > 0 && doneBytes > 0)
+		{
+			tooltip = I18n.translate('progress_download_tooltip', String(percent),
+				formatSizeBytes(doneBytes), totalText || formatSizeBytes(fileBytes), formatSizeBytes(leftBytes));
+		}
+		else
+		{
+			tooltip = I18n.translate('progress_download_queued_tooltip', String(percent), totalText || formatSizeBytes(fileBytes));
+		}
+
+		return {
+			label: I18n.translate('progress_download'),
+			percent: percent,
+			na: false,
+			cls: cls,
+			active: active,
+			metaText: metaText,
+			tooltip: tooltip
+		};
+	}
+
+	this.extractProgress = function(group)
+	{
+		var pp = isPostProcess(group);
+		var postPaused = isPostPaused(group);
+		var hasContract = typeof group.UnpackState === 'string' && group.UnpackState !== '';
+		var directStatus = typeof group.DirectUnpackStatus === 'string' ? group.DirectUnpackStatus : 'NONE';
+		var state;
+		var permille;
+		var doneBytes = 0;
+		var totalBytes = 0;
+
+		if (hasContract)
+		{
+			state = group.UnpackState;
+			permille = typeof group.UnpackProgress === 'number' && !isNaN(group.UnpackProgress) ? group.UnpackProgress : -1;
+			doneBytes = joinBytes(group.UnpackDoneHi, group.UnpackDoneLo);
+			totalBytes = joinBytes(group.UnpackTotalHi, group.UnpackTotalLo);
+		}
+		else
+		{
+			// Backwards-compatible fallback for older daemons and legacy fixtures
+			var unpackParam = DownloadsUI.parameterValue(group.Parameters, '*Unpack:').toLowerCase();
+			var globalUnpack = (typeof Options !== 'undefined' && Options.option) ?
+				String(Options.option('Unpack') || 'yes').toLowerCase() : 'yes';
+			var disabled = unpackParam === 'no' || (unpackParam === '' && globalUnpack === 'no');
+
+			if (group.Kind === 'URL')
+			{
+				state = 'NONE';
+				permille = -1;
+			}
+			else if (disabled)
+			{
+				state = 'DISABLED';
+				permille = -1;
+			}
+			else if (group.UnpackStatus === 'SUCCESS' || directStatus === 'SUCCESS')
+			{
+				state = 'DONE';
+				permille = 1000;
+			}
+			else if (group.UnpackStatus === 'FAILURE' || group.UnpackStatus === 'SPACE' || group.UnpackStatus === 'PASSWORD')
+			{
+				state = 'FAILED';
+				permille = 0;
+			}
+			else if (group.Status === 'UNPACKING')
+			{
+				state = 'RUNNING';
+				permille = Math.max(0, Math.min(999, Number(group.PostStageProgress) || 0));
+			}
+			else
+			{
+				state = 'QUEUED';
+				permille = 0;
+			}
+		}
+
+		var label = I18n.translate('progress_extract');
+		var percent = 0;
+		var na = false;
+		var cls = 'is-idle';
+		var active = false;
+		var statusText = '';
+		var metaText = '';
+		var tooltip = '';
+
+		if (state === 'NONE' || state === 'DISABLED')
+		{
+			na = true;
+			cls = 'is-na';
+			if (state === 'DISABLED')
+			{
+				statusText = I18n.translate('progress_extract_disabled');
+				tooltip = I18n.translate('progress_extract_disabled_tooltip');
+			}
+			else
+			{
+				statusText = group.Kind === 'URL' ? I18n.translate('progress_extract_na') : I18n.translate('progress_extract_none');
+				tooltip = I18n.translate('progress_extract_none_tooltip');
+			}
+			metaText = statusText;
+		}
+		else if (state === 'DONE')
+		{
+			percent = 100;
+			cls = 'is-extract-done';
+			statusText = I18n.translate('progress_extract_done');
+			metaText = doneBytes > 0 ? formatSizeBytes(doneBytes) + ' · ' + statusText : statusText;
+		}
+		else if (state === 'FAILED')
+		{
+			percent = permille > 0 ? Math.max(0, Math.min(99, Math.round(permille / 10))) : 0;
+			cls = 'is-failed';
+			statusText = I18n.translate('progress_extract_failed');
+			metaText = statusText;
+		}
+		else if (state === 'RUNNING')
+		{
+			// Backend clamps running permille to <= 999; cap display at 99% until verified DONE.
+			percent = Math.max(0, Math.min(99, Math.round(Math.max(0, permille) / 10)));
+			if ((pp && postPaused) || group.Status === 'PAUSED')
+			{
+				cls = 'is-paused';
+				statusText = I18n.translate('progress_extract_paused');
+				metaText = statusText;
+			}
+			else
+			{
+				cls = 'is-extract-active';
+				active = true;
+				var isDirect = directStatus === 'RUNNING' && !pp;
+				statusText = I18n.translate(isDirect ? 'progress_extract_direct' : 'progress_extract_unpacking');
+				if (isDirect)
+				{
+					metaText = doneBytes > 0 ? statusText + ' · ' + formatSizeBytes(doneBytes) : statusText;
+				}
+				else if (doneBytes > 0 && totalBytes > 0)
+				{
+					metaText = formatSizeBytes(doneBytes) + ' / ' + formatSizeBytes(totalBytes);
+				}
+				else if (doneBytes > 0)
+				{
+					metaText = statusText + ' · ' + formatSizeBytes(doneBytes);
+				}
+				else
+				{
+					metaText = statusText;
+				}
+			}
+		}
+		else if (state === 'WAITING')
+		{
+			percent = Math.max(0, Math.min(99, Math.round(Math.max(0, permille) / 10)));
+			if ((pp && postPaused) || group.Status === 'PAUSED')
+			{
+				cls = 'is-paused';
+				statusText = I18n.translate('progress_extract_paused');
+			}
+			else
+			{
+				cls = 'is-extract-waiting';
+				statusText = I18n.translate('progress_extract_waiting');
+			}
+			metaText = statusText;
+		}
+		else
+		{
+			// QUEUED (or unknown future state)
+			percent = Math.max(0, Math.min(99, Math.round(Math.max(0, permille) / 10)));
+			if (directStatus === 'FAILURE')
+			{
+				cls = 'is-paused';
+				statusText = I18n.translate('progress_extract_after_repair');
+			}
+			else if ((pp && postPaused) || group.Status === 'PAUSED')
+			{
+				cls = 'is-paused';
+				statusText = I18n.translate('progress_extract_paused');
+			}
+			else
+			{
+				cls = percent > 0 ? 'is-extract-waiting' : 'is-idle';
+				statusText = I18n.translate(group.Status === 'QUEUED' ? 'progress_extract_queued' : 'progress_extract_waiting');
+			}
+			metaText = statusText;
+		}
+
+		if (!na)
+		{
+			if (totalBytes > 0 && (doneBytes > 0 || state === 'DONE'))
+			{
+				var shownDone = state === 'DONE' && doneBytes === 0 ? totalBytes : doneBytes;
+				tooltip = I18n.translate('progress_extract_bytes_tooltip', String(percent),
+					formatSizeBytes(shownDone), formatSizeBytes(totalBytes), statusText);
+			}
+			else
+			{
+				tooltip = I18n.translate('progress_extract_tooltip', String(percent), statusText);
+			}
+			if (group.Status === 'UNPACKING' && group.PostInfoText && group.PostInfoText !== 'NONE')
+			{
+				tooltip += ' — ' + DownloadsUI.formatProgressLabel(group.PostInfoText);
+			}
+		}
+
+		return {
+			label: label,
+			state: state,
+			percent: percent,
+			na: na,
+			cls: cls,
+			active: active,
+			statusText: statusText,
+			metaText: metaText,
+			tooltip: tooltip,
+			ariaValText: na ? tooltip : (percent + '% (' + statusText + ')')
+		};
+	}
+
+	function renderProgressLane(lane, kind, eta)
+	{
+		var hasEta = !!eta;
+		var labelHtml = '<span class="progress-label">' +
+			'<span class="progress-dot" aria-hidden="true"></span>' +
+			'<span class="progress-name">' + Util.textToHtml(lane.label) + '</span>' +
+			(lane.na ? '' : ' <span class="progress-pct">' + lane.percent + '%</span>') +
+			'</span>';
+		var etaHtml = hasEta ? '<span class="progress-eta">' + Util.textToHtml(eta) + '</span>' : '';
+		var metaHtml = '<span class="progress-meta">' + Util.textToHtml(lane.metaText) + '</span>';
+		var ariaAttrs = 'role="progressbar" aria-label="' + Util.textToAttr(lane.label) + '"';
+		if (lane.na)
+		{
+			ariaAttrs += ' aria-valuetext="' + Util.textToAttr(lane.ariaValText) + '"';
+		}
+		else
+		{
+			ariaAttrs += ' aria-valuemin="0" aria-valuemax="100" aria-valuenow="' + lane.percent + '"';
+			if (lane.ariaValText)
+			{
+				ariaAttrs += ' aria-valuetext="' + Util.textToAttr(lane.ariaValText) + '"';
+			}
+		}
+		var fillHtml = lane.na ? '' : '<span class="progress-fill" style="width:' + lane.percent + '%;"></span>';
+
+		return '<div class="progress-lane progress-lane-' + kind + ' ' + lane.cls + (hasEta ? ' has-eta' : '') +
+			'" title="' + Util.textToAttr(lane.tooltip) + '">' +
+			labelHtml + etaHtml + metaHtml +
+			'<div class="progress-track" ' + ariaAttrs + '>' + fillHtml + '</div>' +
+			'</div>';
+	}
+
 	this.buildProgress = function(group, totalsize, remaining, estimated)
 	{
-		if (group.Status === 'DOWNLOADING' ||
-			(group.postprocess && !(Status.status.PostPaused && group.MinPriority < 900)))
-		{
-			var kind = 'progress-success';
-		}
-		else if (group.Status === 'PAUSED' ||
-			(group.postprocess && !(Status.status.PostPaused && group.MinPriority < 900)))
-		{
-			var kind = 'progress-warning';
-		}
-		else
-		{
-			var kind = 'progress-none';
-		}
+		var dl = DownloadsUI.downloadProgress(group, totalsize, remaining);
+		var ex = DownloadsUI.extractProgress(group);
+		var eta = UISettings.miniTheme && estimated ? estimated : '';
 
-		var totalMB = group.FileSizeMB-group.PausedSizeMB;
-		var remainingMB = group.RemainingSizeMB-group.PausedSizeMB;
-		var percent = Math.round((totalMB - remainingMB) / totalMB * 100);
-		var progress = '';
-
-		if (group.postprocess)
-		{
-			totalsize = '';
-			remaining = '';
-			percent = Math.round(group.PostStageProgress / 10);
-		}
-
-		if (group.Kind === 'URL')
-		{
-			totalsize = '';
-			remaining = '';
-		}
-
-		if (!UISettings.miniTheme)
-		{
-			progress =
-				'<div class="progress-block">'+
-				'<div class="progress progress-striped ' + kind + '">'+
-				'<div class="bar" style="width:' + percent + '%;"></div>'+
-				'</div>'+
-				'<div class="bar-text-left">' + totalsize + '</div>'+
-				'<div class="bar-text-right">' + remaining + '</div>'+
-				'</div>';
-		}
-		else
-		{
-			progress =
-				'<div class="progress-block">'+
-				'<div class="progress progress-striped ' + kind + '">'+
-				'<div class="bar" style="width:' + percent + '%;"></div>'+
-				'</div>'+
-				'<div class="bar-text-left">' + (totalsize !== '' ? 'total ' : '') + totalsize + '</div>'+
-				'<div class="bar-text-center">' + (estimated !== '' ? '[' + estimated + ']': '') + '</div>'+
-				'<div class="bar-text-right">' + remaining + (remaining !== '' ? ' left' : '') + '</div>'+
-				'</div>';
-		}
-
-		return progress;
+		return '<div class="progress-block progress-dual">' +
+			renderProgressLane(dl, 'download', eta) +
+			renderProgressLane(ex, 'extract', '') +
+			'</div>';
 	}
 
 	this.buildEstimated = function(group)
@@ -945,20 +1312,39 @@ var DownloadsUI = (new function($)
 	this.buildProgressLabel = function(group, maxWidth)
 	{
 		var text = '';
-		if (group.postprocess && !(Status.status.PostPaused && group.MinPriority < 900))
+		var pp = isPostProcess(group);
+		if (pp && !isPostPaused(group))
 		{
+			var raw = (group.PostInfoText && group.PostInfoText !== 'NONE') ?
+				DownloadsUI.formatProgressLabel(group.PostInfoText) : '';
 			switch (group.Status)
 			{
 				case "LOADING_PARS":
 				case "VERIFYING_SOURCES":
+				case "REPAIRING":
 				case "VERIFYING_REPAIRED":
 				case "STREAM_REPAIRING":
-				case "UNPACKING":
 				case "RENAMING":
 				case "POST_UNPACK_RENAMING":
 				case "POST_DOWNLOAD_RENAMING":
+				case "MOVING":
 				case "EXECUTING_SCRIPT":
-					text = DownloadsUI.formatProgressLabel(group.PostInfoText);
+					text = raw;
+					if (group.PostStageProgress > 0)
+					{
+						var stagePct = Math.max(0, Math.min(100, Math.round(group.PostStageProgress / 10)));
+						if (text === '')
+						{
+							text = DownloadsUI.buildStatusText(group);
+						}
+						if (text.indexOf('%') === -1)
+						{
+							text += ' · ' + stagePct + '%';
+						}
+					}
+					break;
+				case "UNPACKING":
+					text = raw;
 					break;
 			}
 		}

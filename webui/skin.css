@@ -1433,6 +1433,235 @@ tr.checked:nth-child(odd) .progress-block .progress {
 	}
 }
 
+/* ---------- Dual progress bars (Download + Extraction) ---------- */
+/* Dedicated classes avoid legacy Bootstrap .progress/.bar and style.css
+   .phone .progress .bar { height: 24px } overrides while keeping both
+   stages vertically aligned inside the existing Size/Left column. */
+
+.progress-block.progress-dual {
+	display: flex;
+	flex-direction: column;
+	align-items: stretch;
+	gap: 6px;
+	min-width: 196px;
+	width: 100%;
+	text-align: left;
+}
+
+.phone .progress-block.progress-dual {
+	min-width: 0;
+	width: 100%;
+	margin-top: 2px;
+	gap: 7px;
+	font-size: inherit;
+}
+
+.progress-lane {
+	display: grid;
+	width: 100%;
+	grid-template-columns: auto minmax(0, 1fr);
+	grid-template-areas:
+		"label meta"
+		"track track";
+	align-items: baseline;
+	column-gap: 8px;
+	row-gap: 3px;
+}
+
+.progress-lane.has-eta {
+	grid-template-columns: auto minmax(0, 1fr) auto;
+	grid-template-areas:
+		"label eta meta"
+		"track track track";
+}
+
+.progress-label {
+	grid-area: label;
+	display: inline-flex;
+	align-items: center;
+	gap: 5px;
+	color: var(--label-primary);
+	font-family: var(--font-mono);
+	font-size: 10.5px;
+	line-height: 14px;
+	letter-spacing: 0.01em;
+	font-variant-numeric: tabular-nums;
+	white-space: nowrap;
+}
+
+.progress-lane.is-na .progress-label {
+	color: var(--label-secondary);
+}
+
+.progress-dot {
+	width: 6px;
+	height: 6px;
+	flex: 0 0 auto;
+	border-radius: var(--radius-full);
+	background-color: var(--label-secondary);
+}
+
+.progress-lane.is-dl-active .progress-dot,
+.progress-lane.is-dl-done .progress-dot,
+.details-progress-lane.is-dl-active .progress-dot,
+.details-progress-lane.is-dl-done .progress-dot {
+	background-color: var(--green);
+}
+
+.progress-lane.is-extract-active .progress-dot,
+.progress-lane.is-extract-done .progress-dot,
+.progress-lane.is-extract-waiting .progress-dot,
+.details-progress-lane.is-extract-active .progress-dot,
+.details-progress-lane.is-extract-done .progress-dot,
+.details-progress-lane.is-extract-waiting .progress-dot {
+	background-color: var(--cyan);
+}
+
+.progress-lane.is-paused .progress-dot,
+.details-progress-lane.is-paused .progress-dot {
+	background-color: var(--yellow);
+}
+
+.progress-lane.is-failed .progress-dot,
+.details-progress-lane.is-failed .progress-dot {
+	background-color: var(--red);
+}
+
+.progress-lane.is-na .progress-dot,
+.details-progress-lane.is-na .progress-dot {
+	background-color: transparent;
+	box-shadow: inset 0 0 0 1px var(--label-secondary);
+}
+
+.progress-name {
+	font-weight: 500;
+}
+
+.progress-pct {
+	font-weight: 600;
+	color: var(--label-primary);
+}
+
+.progress-eta {
+	grid-area: eta;
+	color: var(--label-secondary);
+	font-family: var(--font-mono);
+	font-size: 10.5px;
+	line-height: 14px;
+	letter-spacing: 0.01em;
+	font-variant-numeric: tabular-nums;
+	text-align: center;
+	white-space: nowrap;
+}
+
+.progress-meta {
+	grid-area: meta;
+	overflow: hidden;
+	color: var(--label-secondary);
+	font-family: var(--font-mono);
+	font-size: 10.5px;
+	line-height: 14px;
+	letter-spacing: 0.01em;
+	text-align: right;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+	font-variant-numeric: tabular-nums;
+}
+
+.progress-lane.is-extract-active .progress-meta,
+.progress-lane.is-extract-done .progress-meta {
+	color: var(--cyan-text);
+}
+
+.progress-lane.is-paused .progress-meta {
+	color: var(--yellow-text);
+}
+
+.progress-lane.is-failed .progress-meta {
+	color: var(--red-text);
+	font-weight: 500;
+}
+
+.progress-track {
+	grid-area: track;
+	position: relative;
+	width: 100%;
+	height: 6px;
+	overflow: hidden;
+	border-radius: var(--radius-full);
+	background: var(--fill-tertiary);
+}
+
+.progress-lane.is-na .progress-track {
+	background: transparent;
+	box-shadow: inset 0 0 0 1px var(--separator);
+}
+
+.progress-lane.is-failed .progress-track {
+	background: var(--red-soft);
+	box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--red) 35%, transparent);
+}
+
+.progress-fill {
+	display: block;
+	height: 100%;
+	border-radius: inherit;
+	background-color: var(--label-secondary);
+	transition: width 320ms cubic-bezier(0.32, 0.72, 0, 1);
+}
+
+.progress-lane.is-dl-active .progress-fill,
+.progress-lane.is-dl-done .progress-fill {
+	background-color: var(--green);
+}
+
+.progress-lane.is-extract-active .progress-fill,
+.progress-lane.is-extract-done .progress-fill,
+.progress-lane.is-extract-waiting .progress-fill {
+	background-color: var(--cyan);
+}
+
+.progress-lane.is-paused .progress-fill {
+	background-color: var(--yellow);
+}
+
+.progress-lane.is-failed .progress-fill {
+	background-color: var(--red);
+}
+
+.progress-lane.is-dl-active .progress-fill,
+.progress-lane.is-extract-active .progress-fill {
+	background-image: linear-gradient(90deg, rgba(255, 255, 255, 0) 0%, rgba(255, 255, 255, 0.35) 50%, rgba(255, 255, 255, 0) 100%);
+	background-repeat: no-repeat;
+	background-size: 120px 100%;
+	-webkit-animation: nzb-sheen 1.6s linear infinite;
+	animation: nzb-sheen 1.6s linear infinite;
+}
+
+.phone .progress-label,
+.phone .progress-eta,
+.phone .progress-meta {
+	font-size: 11px;
+	line-height: 15px;
+}
+
+.phone .progress-track {
+	height: 6px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+	.progress-lane.is-dl-active .progress-fill,
+	.progress-lane.is-extract-active .progress-fill {
+		background-image: none;
+		-webkit-animation: none;
+		animation: none;
+	}
+
+	.progress-fill {
+		transition: none;
+	}
+}
+
 /* review fixes: legacy rules that outrank the controls above */
 .config-header .btn:not(.btn-primary) {
 	background-color: var(--fill-tertiary);
@@ -3820,6 +4049,64 @@ a.details-tile-link:hover {
 .details-tile-value.is-bad,
 .fleet-member-health.is-bad { color: var(--red-text); }
 
+.details-progress-dual {
+	display: grid;
+	grid-template-columns: repeat(2, minmax(0, 1fr));
+	gap: var(--space-3);
+	margin-top: var(--space-2);
+}
+
+.details-progress-lane {
+	min-width: 0;
+}
+
+.details-progress-head {
+	display: flex;
+	align-items: baseline;
+	justify-content: space-between;
+	gap: 6px;
+	margin-bottom: 3px;
+	font-family: var(--font-mono);
+	font-size: 10.5px;
+	line-height: 14px;
+	font-variant-numeric: tabular-nums;
+}
+
+.details-progress-label {
+	display: inline-flex;
+	align-items: center;
+	gap: 5px;
+	color: var(--label-primary);
+	font-weight: 500;
+	white-space: nowrap;
+}
+
+.details-progress-lane.is-na .details-progress-label {
+	color: var(--label-secondary);
+}
+
+.details-progress-val {
+	overflow: hidden;
+	color: var(--label-secondary);
+	text-align: right;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+
+.details-progress-lane.is-extract-active .details-progress-val,
+.details-progress-lane.is-extract-done .details-progress-val {
+	color: var(--cyan-text);
+}
+
+.details-progress-lane.is-paused .details-progress-val {
+	color: var(--yellow-text);
+}
+
+.details-progress-lane.is-failed .details-progress-val {
+	color: var(--red-text);
+	font-weight: 500;
+}
+
 .details-progress {
 	height: 4px;
 	margin-top: var(--space-2);
@@ -3828,11 +4115,44 @@ a.details-tile-link:hover {
 	overflow: hidden;
 }
 
+.details-progress-dual .details-progress {
+	margin-top: 0;
+	background: var(--fill-tertiary);
+}
+
+.details-progress-lane.is-na .details-progress {
+	background: transparent;
+	box-shadow: inset 0 0 0 1px var(--separator);
+}
+
+.details-progress-lane.is-failed .details-progress {
+	background: var(--red-soft);
+	box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--red) 35%, transparent);
+}
+
 .details-progress > span {
 	display: block;
 	height: 100%;
 	border-radius: inherit;
 	background: var(--green);
+}
+
+.details-progress-lane.is-extract-active .details-progress > span,
+.details-progress-lane.is-extract-done .details-progress > span,
+.details-progress-lane.is-extract-waiting .details-progress > span {
+	background: var(--cyan);
+}
+
+.details-progress-lane.is-paused .details-progress > span {
+	background: var(--yellow);
+}
+
+.details-progress-lane.is-failed .details-progress > span {
+	background: var(--red);
+}
+
+.details-progress-lane.is-idle .details-progress > span {
+	background: var(--label-secondary);
 }
 
 /* the dupe fleet: every copy of the release, in donor priority */

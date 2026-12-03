@@ -175,11 +175,42 @@ var DetailsPanel = (new function($)
 				title: I18n.translate(history ? 'tooltip_history_server_stats' : 'tooltip_per_server_stats') } : null);
 
 		var bar = '';
-		if (!history && item.FileSizeMB > 0)
+		if (!history && (item.FileSizeMB > 0 || item.FileSizeHi > 0 || item.FileSizeLo > 0))
 		{
-			var percent = Math.max(0, Math.min(100, Math.round((item.FileSizeMB - item.RemainingSizeMB) * 100 / item.FileSizeMB)));
-			bar = '<div class="details-progress" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="' + percent +
-				'"><span style="width:' + percent + '%"></span></div>';
+			var dl = DownloadsUI.downloadProgress(item);
+			var ex = DownloadsUI.extractProgress(item);
+			var detailsLane = function(lane, kind)
+			{
+				var meta = lane.na ? lane.statusText :
+					(lane.percent + '%' + (kind === 'extract' && lane.statusText ? ' · ' + lane.statusText : ''));
+				var aria = 'role="progressbar" aria-label="' + Util.textToAttr(lane.label) + '"';
+				if (lane.na)
+				{
+					aria += ' aria-valuetext="' + Util.textToAttr(lane.ariaValText) + '"';
+				}
+				else
+				{
+					aria += ' aria-valuemin="0" aria-valuemax="100" aria-valuenow="' + lane.percent + '"';
+					if (lane.ariaValText)
+					{
+						aria += ' aria-valuetext="' + Util.textToAttr(lane.ariaValText) + '"';
+					}
+				}
+				return '<div class="details-progress-lane details-progress-lane-' + kind + ' ' + lane.cls +
+					'" title="' + Util.textToAttr(lane.tooltip) + '">' +
+					'<div class="details-progress-head">' +
+					'<span class="details-progress-label"><span class="progress-dot" aria-hidden="true"></span>' +
+					Util.textToHtml(lane.label) + '</span>' +
+					'<span class="details-progress-val">' + Util.textToHtml(meta) + '</span>' +
+					'</div>' +
+					'<div class="details-progress" ' + aria + '>' +
+					(lane.na ? '' : '<span class="details-progress-fill" style="width:' + lane.percent + '%"></span>') +
+					'</div></div>';
+			};
+			bar = '<div class="details-progress-dual">' +
+				detailsLane(dl, 'download') +
+				detailsLane(ex, 'extract') +
+				'</div>';
 		}
 		return '<div class="details-tiles">' + html + '</div>' + bar;
 	}

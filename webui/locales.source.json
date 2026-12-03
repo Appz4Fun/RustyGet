@@ -6258,5 +6258,85 @@
   "config_renaming_docs": {
     "message": "When to restore the original file names from par2 and RAR files.\n\nSets DirectRename, ParRename, and RarRename together in Simple and Advanced modes. Switch to Expert mode to configure each option individually.",
     "description": "Help text for the synthetic Renaming control"
+  },
+  "progress_download": {
+    "message": "Download",
+    "description": "Short label for the download progress bar in the Downloads table and details panel"
+  },
+  "progress_extract": {
+    "message": "Extract",
+    "description": "Short label for the extraction progress bar in the Downloads table and details panel"
+  },
+  "progress_extract_direct": {
+    "message": "direct",
+    "description": "Short state label when DirectUnpack is extracting alongside downloading"
+  },
+  "progress_extract_unpacking": {
+    "message": "unpacking",
+    "description": "Short state label when post-download extraction is actively running"
+  },
+  "progress_extract_waiting": {
+    "message": "waiting",
+    "description": "Short state label when extraction is waiting for data, a volume, or an unpack slot"
+  },
+  "progress_extract_queued": {
+    "message": "queued",
+    "description": "Short state label when extraction is queued and has not started yet"
+  },
+  "progress_extract_after_repair": {
+    "message": "after repair",
+    "description": "Short state label when DirectUnpack stopped and extraction will run after repair"
+  },
+  "progress_extract_paused": {
+    "message": "paused",
+    "description": "Short state label when extraction is paused"
+  },
+  "progress_extract_done": {
+    "message": "done",
+    "description": "Short state label when extraction finished successfully"
+  },
+  "progress_extract_failed": {
+    "message": "failed",
+    "description": "Short state label when extraction failed"
+  },
+  "progress_extract_none": {
+    "message": "no archive",
+    "description": "Short state label when a download contains no archive to extract"
+  },
+  "progress_extract_na": {
+    "message": "n/a",
+    "description": "Short state label when extraction does not apply (for example, a URL fetch)"
+  },
+  "progress_extract_disabled": {
+    "message": "off",
+    "description": "Short state label when unpacking is disabled for a download"
+  },
+  "progress_download_tooltip": {
+    "message": "Download: $1% ($2 of $3, $4 left)",
+    "description": "Tooltip for an in-progress download bar"
+  },
+  "progress_download_done_tooltip": {
+    "message": "Download: 100% ($1)",
+    "description": "Tooltip for a completed download bar"
+  },
+  "progress_download_queued_tooltip": {
+    "message": "Download: $1% ($2)",
+    "description": "Tooltip for a queued or paused download bar"
+  },
+  "progress_extract_tooltip": {
+    "message": "Extraction: $1% ($2)",
+    "description": "Tooltip for an extraction progress bar without byte totals"
+  },
+  "progress_extract_bytes_tooltip": {
+    "message": "Extraction: $1% ($2 of $3, $4)",
+    "description": "Tooltip for an extraction progress bar with byte totals"
+  },
+  "progress_extract_none_tooltip": {
+    "message": "No archive to extract",
+    "description": "Tooltip when a download has no extractable archive"
+  },
+  "progress_extract_disabled_tooltip": {
+    "message": "Unpack disabled for this download",
+    "description": "Tooltip when unpacking is disabled for a download"
   }
 }

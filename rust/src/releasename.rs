@@ -932,6 +932,13 @@ pub fn strip_copy_suffix(name: &[u8]) -> Vec<u8> {
                 }
             }
         }
+        // "[<optional label> copy <digits>]" (e.g. "[NZBDAV copy 01]", "[NZBgeek copy 01]")
+        if let Some(open) = trailing_bracket_copy_start(&s) {
+            s.truncate(open);
+            while s.last().is_some_and(|&b| c_space(b)) {
+                s.pop();
+            }
+        }
         // "_N", ".N", "-N" after a scene group tag, in a name with release markers
         let digits = trailing_digits(&s);
         if digits > 0 && s.len() > digits + 1 {
@@ -1026,6 +1033,39 @@ pub fn rebuilt_group_key(name: &[u8], key: &[u8]) -> Option<Vec<u8>> {
 
 fn trailing_digits(text: &[u8]) -> usize {
     text.iter().rev().take_while(|&&b| ascii_digit(b)).count()
+}
+
+/// If `s` ends in a strict copy tag `[<optional label> copy <digits>]` (such as
+/// `[NZBDAV copy 01]`, `[NZBgeek copy 01]`, `[NZB Planet copy 12]`, `[copy 01]`),
+/// returns the index of its opening `[`. Non-copy bracket tags (`[1080p]`,
+/// `[720p]`, `[2024]`, `[photocopy 01]`) return `None`.
+fn trailing_bracket_copy_start(s: &[u8]) -> Option<usize> {
+    if s.last() != Some(&b']') {
+        return None;
+    }
+    let open = s[..s.len() - 1].iter().rposition(|&b| b == b'[')?;
+    let body = &s[open + 1..s.len() - 1];
+    if body.contains(&b']') {
+        return None;
+    }
+    let inner = trim(body, b" \t\r\n");
+    let digits = trailing_digits(inner);
+    if digits == 0 || inner.len() <= digits {
+        return None;
+    }
+    let mut before_digits = &inner[..inner.len() - digits];
+    let len_with_space = before_digits.len();
+    while before_digits.last().is_some_and(|&b| c_space(b)) {
+        before_digits = &before_digits[..before_digits.len() - 1];
+    }
+    if before_digits.len() == len_with_space || !ends_icase(before_digits, b"copy") {
+        return None;
+    }
+    let before_copy = &before_digits[..before_digits.len() - 4];
+    if !before_copy.is_empty() && !before_copy.last().is_some_and(|&b| c_space(b)) {
+        return None;
+    }
+    Some(open)
 }
 
 fn ends_icase(text: &[u8], suffix: &[u8]) -> bool {
@@ -1154,9 +1194,30 @@ mod tests {
             ("Movie.2024.1080p-GRP.1234", "Movie.2024.1080p-GRP"),
             ("Movie.2024.1080p-GRP-2", "Movie.2024.1080p-GRP"),
             ("[Erai-raws] Show - 01 [1080p] (1)", "[Erai-raws] Show - 01 [1080p]"),
+            // Bracketed copy tags strip cleanly while non-copy brackets stay intact
+            ("Movie.2022.2160p-FraMeSToR [NZBDAV copy 01]", "Movie.2022.2160p-FraMeSToR"),
+            ("Movie.2022.2160p-FraMeSToR [NZBgeek copy 01]", "Movie.2022.2160p-FraMeSToR"),
+            ("Movie.2022.2160p-FraMeSToR [DrunkenSlug copy 02]", "Movie.2022.2160p-FraMeSToR"),
+            ("Movie.2022.2160p-FraMeSToR [NZB Planet copy 12]", "Movie.2022.2160p-FraMeSToR"),
+            ("Movie.2022.2160p-FraMeSToR [copy 01]", "Movie.2022.2160p-FraMeSToR"),
+            ("Movie.2022.2160p-FraMeSToR [NZBgeek copy 01] (2).nzb.queued", "Movie.2022.2160p-FraMeSToR"),
+            ("[Erai-raws] Show - 01 [1080p]", "[Erai-raws] Show - 01 [1080p]"),
+            ("[Erai-raws] Show - 01 [720p]", "[Erai-raws] Show - 01 [720p]"),
+            ("Movie.2024 [2024]", "Movie.2024 [2024]"),
+            ("Movie.2024 [photocopy 01]", "Movie.2024 [photocopy 01]"),
+            ("Movie.2024 [NZBgeek copy]", "Movie.2024 [NZBgeek copy]"),
+            ("Movie.2024 [NZBgeek copy01]", "Movie.2024 [NZBgeek copy01]"),
         ] {
             assert_eq!(strip_copy_suffix(name.as_bytes()), kept.as_bytes().to_vec(), "{name}");
         }
+        assert_eq!(
+            group_key(b"Top.Gun.Maverick.2022.2160p-FraMeSToR [NZBgeek copy 01].nzb"),
+            group_key(b"Top.Gun.Maverick.2022.2160p-FraMeSToR [DrunkenSlug copy 02].nzb")
+        );
+        assert_eq!(
+            group_key(b"Top.Gun.Maverick.2022.2160p-FraMeSToR [NZBDAV copy 01].nzb"),
+            group_key(b"Top.Gun.Maverick.2022.2160p-FraMeSToR [NZB Planet copy 12].nzb")
+        );
         // different releases never share a group
         for (a, b) in [
             ("Dune.2021.BluRay.1080p.TrueHD.Atmos.7.1.AVC.REMUX-FraMeSToR.nzb",

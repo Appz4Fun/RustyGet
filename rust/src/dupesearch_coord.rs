@@ -205,6 +205,60 @@ fn fleet_mark_encrypted(host_ctx: *mut c_void, host_cb: DupeHostFn, nzb_id: i32)
     });
 }
 
+/// Combines two authoritative encryption observations: `Some(true)` is sticky
+/// over `Some(false)` / `None`, while `Some(false)` fills `None`.
+fn merge_archive_encrypted(slot: &mut Option<bool>, next: Option<bool>) {
+    match (*slot, next) {
+        (_, Some(true)) => *slot = Some(true),
+        (None, Some(false)) => *slot = Some(false),
+        _ => {}
+    }
+}
+
+/// Persists [`crate::donorkind::ARCHIVE_ENCRYPTED_PARAM`] on an existing queued
+/// or history copy (`"yes"` is sticky; `"no"` only writes when not already `"yes"`).
+fn fleet_mark_archive_encrypted(
+    host_ctx: *mut c_void,
+    host_cb: DupeHostFn,
+    nzb_id: i32,
+    encrypted: bool,
+) {
+    use crate::donorkind::ARCHIVE_ENCRYPTED_PARAM;
+    if nzb_id <= 0 {
+        return;
+    }
+    with_guarded_queue(host_ctx, host_cb, |dq_ptr| {
+        let Some(qh) = crate::ffi::queue_host() else {
+            return;
+        };
+        let Some((nzb_ptr, in_history)) = dq_find_nzb(host_ctx, host_cb, dq_ptr, nzb_id) else {
+            return;
+        };
+        if in_history
+            && inspect_nzb(host_ctx, host_cb, nzb_ptr, false).delete_status != DeleteStatus::Dupe
+        {
+            return;
+        }
+        let cur = qh.nzb_get_param(nzb_ptr, ARCHIVE_ENCRYPTED_PARAM);
+        let cur_trimmed = cur.as_deref().map(|v| v.trim_ascii());
+        let want: &[u8] = if encrypted { b"yes" } else { b"no" };
+        if cur_trimmed.is_some_and(|v| v.eq_ignore_ascii_case(b"yes")) {
+            return;
+        }
+        if !encrypted && cur_trimmed.is_some_and(|v| v.eq_ignore_ascii_case(b"no")) {
+            return;
+        }
+        qh.nzb_set_param(nzb_ptr, ARCHIVE_ENCRYPTED_PARAM, Some(want));
+        qh.nzb_set_int(nzb_ptr, crate::queuesubsys_host::NZB_INT_CHANGED, 1);
+        if in_history {
+            qh.dq_history_changed(dq_ptr);
+            qh.dq_save(dq_ptr);
+        } else {
+            qh.dq_save_changed(dq_ptr);
+        }
+    });
+}
+
 /// For each copy already queued or in history (`id` 0 or not found: `None`):
 /// whether its headers are stored as encrypted, and whether it has a password
 /// now (`*Unpack:Password`, which the user may have set since).
@@ -5007,26 +5061,33 @@ impl NzbgetRsDupeSearch {
             } else {
                 None
             };
-        // (twin, kind, archive headers encrypted)
-        let copy_kind = |info: &NzbSummaryData| -> (bool, crate::donorkind::DonorKind, bool) {
-            use crate::donorkind::{DonorKind, Packing};
-            let Some(pick_listed) = pick_listed.as_ref() else {
-                return (false, DonorKind::Unknown, false);
+        // (twin, kind, archive headers encrypted, confirmed encrypted, encrypted 7z)
+        let copy_kind =
+            |info: &NzbSummaryData| -> (bool, crate::donorkind::DonorKind, bool, Option<bool>, bool) {
+                use crate::donorkind::{DonorKind, Packing};
+                let Some(pick_listed) = pick_listed.as_ref() else {
+                    return (false, DonorKind::Unknown, false, None, false);
+                };
+                let (start, deadline) = kind_deadline();
+                let (listed, packing) =
+                    probe_copies(kind_ctx as *mut c_void, host_cb, &[info], deadline)
+                        .pop()
+                        .unwrap_or((crate::twin::Listed::default(), Packing::Unknown));
+                kind_spent(start);
+                let twin = crate::donorkind::twins(
+                    pick_listed,
+                    &listed,
+                    &pick.data_layout,
+                    &info.data_layout,
+                );
+                (
+                    twin,
+                    DonorKind::of(twin, packing),
+                    packing.headers_encrypted(),
+                    packing.confirmed_encrypted(),
+                    packing == Packing::Encrypted7z,
+                )
             };
-            let (start, deadline) = kind_deadline();
-            let (listed, packing) =
-                probe_copies(kind_ctx as *mut c_void, host_cb, &[info], deadline)
-                    .pop()
-                    .unwrap_or((crate::twin::Listed::default(), Packing::Unknown));
-            kind_spent(start);
-            let twin =
-                crate::donorkind::twins(pick_listed, &listed, &pick.data_layout, &info.data_layout);
-            (
-                twin,
-                DonorKind::of(twin, packing),
-                packing.headers_encrypted(),
-            )
-        };
         let alive_of = |h: &DonorHealthResult, s: &NzbSummaryData| -> f64 {
             effective_alive(
                 h.present,
@@ -5057,6 +5118,7 @@ impl NzbgetRsDupeSearch {
             // a member whose probe found its archive headers encrypted: the
             // rescore records it (DupeLocked) for failover and the rescue
             encrypted: bool,
+            archive_encrypted: Option<bool>,
             title: Vec<u8>,
             member: bool,
             valid: bool,
@@ -5236,7 +5298,8 @@ impl NzbgetRsDupeSearch {
 
             let place_one = |st: &mut PlaceMutable, i: usize, alive: f64, how: &[u8]| {
                 let ctx = ctx_addr as *mut c_void;
-                let (twin, kind, encrypted) = copy_kind(&verified[i].info);
+                let (twin, kind, encrypted, archive_encrypted, encrypted_7z) =
+                    copy_kind(&verified[i].info);
                 let locked =
                     crate::donorkind::locked(encrypted, summary_password_known(&verified[i].info));
                 let score = take_rank_set(&mut st.ranks_used, alive, twin);
@@ -5249,6 +5312,9 @@ impl NzbgetRsDupeSearch {
                     base + score,
                     alive,
                     kind,
+                    encrypted,
+                    archive_encrypted,
+                    encrypted_7z,
                 );
                 if id == 0 {
                     st.ranks_used.remove(&score);
@@ -5260,6 +5326,7 @@ impl NzbgetRsDupeSearch {
                     PlacedItem {
                         id,
                         encrypted: false,
+                        archive_encrypted: None,
                         entry: crate::donorscore::Entry {
                             score,
                             alive,
@@ -5605,7 +5672,13 @@ impl NzbgetRsDupeSearch {
                     }
                     let member_title = base_file_name(&job.members[m_idx].1);
                     let old_sc = job.member_scores.get(m_idx).copied().unwrap_or(0);
-                    let (member_twin, member_kind, member_encrypted) = copy_kind(summary);
+                    let (
+                        member_twin,
+                        member_kind,
+                        member_encrypted,
+                        member_archive_encrypted,
+                        _,
+                    ) = copy_kind(summary);
                     let member_password = summary_password_known(summary)
                         || job.member_password.get(m_idx).copied().unwrap_or(false);
                     let member_locked = crate::donorkind::locked(member_encrypted, member_password)
@@ -5613,6 +5686,7 @@ impl NzbgetRsDupeSearch {
                     let item = PlacedItem {
                         id: job.members[m_idx].0,
                         encrypted: member_encrypted,
+                        archive_encrypted: member_archive_encrypted,
                         entry: crate::donorscore::Entry {
                             score: if is_dead {
                                 crate::donorscore::DEAD
@@ -5683,6 +5757,7 @@ impl NzbgetRsDupeSearch {
                         donor_title,
                         donor_kind,
                         donor_encrypted,
+                        donor_archive_encrypted,
                     ) = {
                         let d = &st.placed[&slot_key];
                         (
@@ -5694,6 +5769,7 @@ impl NzbgetRsDupeSearch {
                             d.title.clone(),
                             d.entry.kind,
                             d.encrypted,
+                            d.archive_encrypted,
                         )
                     };
                     if wanted[n] == donor_entry_score && !donor_member {
@@ -5727,6 +5803,11 @@ impl NzbgetRsDupeSearch {
                             let mut lp = crate::donorkind::LOCKED_PARAM.to_vec();
                             lp.extend_from_slice(b"=yes");
                             params.push(lp);
+                        }
+                        if let Some(enc) = donor_archive_encrypted {
+                            let mut ep = crate::donorkind::ARCHIVE_ENCRYPTED_PARAM.to_vec();
+                            ep.extend_from_slice(if enc { b"=yes" } else { b"=no" });
+                            params.push(ep);
                         }
                     }
                     if self.set_score(host_ctx, host_cb, donor_id, score, &params) {
@@ -6304,6 +6385,9 @@ impl NzbgetRsDupeSearch {
         score: i32,
         alive: f64,
         kind: crate::donorkind::DonorKind,
+        headers_encrypted: bool,
+        archive_encrypted: Option<bool>,
+        encrypted_7z: bool,
     ) -> i32 {
         let opts = read_host_opts(host_ctx, host_cb);
         if opts.stopped {
@@ -6373,6 +6457,22 @@ impl NzbgetRsDupeSearch {
         }
         if let Some(av) = alive_str.as_deref() {
             params.push((ALIVE_PARAM, av));
+        }
+        if headers_encrypted {
+            params.push((crate::donorkind::LOCKED_PARAM, b"yes"));
+        }
+        if encrypted_7z {
+            params.push((crate::donorkind::ENCRYPTED_7Z_PARAM, b"yes"));
+        }
+        if let Some(enc) = archive_encrypted {
+            params.push((
+                crate::donorkind::ARCHIVE_ENCRYPTED_PARAM,
+                if enc { b"yes" } else { b"no" },
+            ));
+        }
+        let indexer = crate::nzbfile::sanitize_indexer(&posting.listing.indexer);
+        if !indexer.is_empty() {
+            params.push((crate::nzbfile::INDEXER_PARAM, &indexer));
         }
 
         let name = fleet_ensure_nzb_ext(&posting.listing.title);
@@ -7701,6 +7801,8 @@ pub unsafe fn fleet_append(
         // password it is locked: never extractable, ranked after every copy
         // that is
         encrypted: bool,
+        // authoritative encryption verdict from header inspection (stored as ArchiveEncrypted)
+        archive_encrypted: Option<bool>,
         // the copy already queued has a password now (*Unpack:Password)
         stored_password: bool,
         // F16: added to the queue held (DupeProbing) before the probe
@@ -7757,6 +7859,7 @@ pub unsafe fn fleet_append(
             video: None,
             video_different: false,
             encrypted: false,
+            archive_encrypted: None,
             stored_password: false,
             pre_added: 0,
             cut: false,
@@ -8070,6 +8173,10 @@ pub unsafe fn fleet_append(
                 .collect();
             for (&i, (listed, packing, salv)) in usable.iter().zip(got) {
                 candidates[i].encrypted |= packing.headers_encrypted();
+                merge_archive_encrypted(
+                    &mut candidates[i].archive_encrypted,
+                    packing.confirmed_encrypted(),
+                );
                 probed[i] = Some((listed, packing));
                 salvaged[i] = salv;
             }
@@ -8177,6 +8284,7 @@ pub unsafe fn fleet_append(
                         // locks the copy is told when it is ranked
                         if why == crate::streamrepair::ContentMapper::SKIP_ENCRYPTED_HEADERS {
                             candidates[i].encrypted = true;
+                            candidates[i].archive_encrypted = Some(true);
                         }
                     }
                 }
@@ -8746,6 +8854,12 @@ pub unsafe fn fleet_append(
                             if packing == crate::donorkind::Packing::Encrypted7z {
                                 params.push((crate::donorkind::ENCRYPTED_7Z_PARAM, b"yes"));
                             }
+                            if let Some(enc) = packing.confirmed_encrypted() {
+                                params.push((
+                                    crate::donorkind::ARCHIVE_ENCRYPTED_PARAM,
+                                    if enc { b"yes" } else { b"no" },
+                                ));
+                            }
                             let old_id = leader.map_or(0, |(_, _, id)| id);
                             // the leader's own probe now measures it weak, or unrepairable
                             let old_view = leader.and_then(|(li, _, _)| views.iter().find(|v| v.idx == li));
@@ -8799,6 +8913,10 @@ pub unsafe fn fleet_append(
             });
             if let Some(&i) = usable.get(k) {
                 candidates[i].encrypted |= packing.headers_encrypted();
+                merge_archive_encrypted(
+                    &mut candidates[i].archive_encrypted,
+                    packing.confirmed_encrypted(),
+                );
                 probed[i] = Some((listed, packing));
                 salvaged[i] = salv;
                 if key.is_some() {
@@ -8945,6 +9063,7 @@ pub unsafe fn fleet_append(
             candidates[i].dead = candidates[orig].dead;
             candidates[i].kind = candidates[orig].kind;
             candidates[i].encrypted = candidates[orig].encrypted;
+            candidates[i].archive_encrypted = candidates[orig].archive_encrypted;
         }
         cand_kind[i] = candidates[i].kind as u8;
         cand_locked[i] = u8::from(fleet_candidate_locked(
@@ -9204,6 +9323,9 @@ pub unsafe fn fleet_append(
             if cand.existing_id != 0 && cand.encrypted {
                 fleet_mark_encrypted(host_ctx, host_cb, cand.existing_id);
             }
+            if let (true, Some(enc)) = (cand.existing_id != 0, cand.archive_encrypted) {
+                fleet_mark_archive_encrypted(host_ctx, host_cb, cand.existing_id, enc);
+            }
             entry.same_as = if cand.existing_id != 0 {
                 cand.existing_id
             } else {
@@ -9267,6 +9389,12 @@ pub unsafe fn fleet_append(
             }
             if cand.encrypted {
                 params.push((crate::donorkind::LOCKED_PARAM, b"yes"));
+            }
+            if let Some(enc) = cand.archive_encrypted {
+                params.push((
+                    crate::donorkind::ARCHIVE_ENCRYPTED_PARAM,
+                    if enc { b"yes" } else { b"no" },
+                ));
             }
             // the video inside, for TwinCheck to tell an alt from a different video
             let inner = intake_prints[idx].as_ref().and_then(|p| {
@@ -9342,6 +9470,9 @@ pub unsafe fn fleet_append(
         fleet_upgrade_kind(host_ctx, host_cb, w.nzb_id, kind);
         if w.packing.headers_encrypted() {
             fleet_mark_encrypted(host_ctx, host_cb, w.nzb_id);
+        }
+        if let Some(enc) = w.packing.confirmed_encrypted() {
+            fleet_mark_archive_encrypted(host_ctx, host_cb, w.nzb_id, enc);
         }
     }
 

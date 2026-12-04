@@ -27,9 +27,41 @@ pub const LOCKED_PARAM: &[u8] = b"DupeLocked";
 /// posted under obfuscated names (`fleethold::MemberFacts::encrypted_7z`).
 pub const ENCRYPTED_7Z_PARAM: &[u8] = b"DupeEncrypted7z";
 
+/// Persisted authoritative encryption verdict (`"yes"` or `"no"`) learned from
+/// actual archive header inspection (fleet head probe, DirectUnpack, or
+/// post-download unpack). Separate from [`LOCKED_PARAM`] so failover ranking
+/// semantics for encrypted headers stay unchanged.
+pub const ARCHIVE_ENCRYPTED_PARAM: &[u8] = b"ArchiveEncrypted";
+
 /// The nzb parameter holding the archive password (from the nzb's meta, a
 /// `{{password}}` in its name, or set later by the user).
 pub const PASSWORD_PARAM: &[u8] = b"*Unpack:Password";
+
+/// Resolves whether an NZB is actually encrypted for RPC (`listgroups` and
+/// `history`). `*Unpack:Password` alone NEVER sets this to `true`.
+pub fn resolve_encrypted(
+    archive_encrypted_param: Option<&[u8]>,
+    unpack_status: crate::status::UnpackStatus,
+    password_locked: bool,
+    dupe_copy_kind: Option<&[u8]>,
+    dupe_locked: Option<&[u8]>,
+    dupe_encrypted_7z: Option<&[u8]>,
+) -> bool {
+    if let Some(val) = archive_encrypted_param.map(|v| v.trim_ascii()) {
+        if val.eq_ignore_ascii_case(b"no") {
+            return false;
+        }
+        if val.eq_ignore_ascii_case(b"yes") {
+            return true;
+        }
+    }
+    unpack_status == crate::status::UnpackStatus::Password
+        || password_locked
+        || dupe_copy_kind
+            .is_some_and(|v| v.trim_ascii().eq_ignore_ascii_case(b"borrowable-encrypted"))
+        || encrypted_param(dupe_locked)
+        || encrypted_param(dupe_encrypted_7z)
+}
 
 /// Whether a [`LOCKED_PARAM`] value says the headers are encrypted.
 pub fn encrypted_param(value: Option<&[u8]>) -> bool {
@@ -78,8 +110,11 @@ pub enum Packing {
     /// unrecognised start, or the first article could not be read (except a
     /// 7-Zip whose nzb carries a password: [`Packing::Encrypted7z`]).
     Unknown,
-    /// Compressed, or encrypted without a known password.
+    /// Compressed (plain, unencrypted).
     Unborrowable,
+    /// Encrypted and unborrowable by range: compressed data-encrypted RAR,
+    /// stored data-encrypted RAR without a matching password, or encrypted ZIP.
+    EncryptedUnborrowable,
     /// A 7-Zip whose nzb carries a password, known by its signature in the
     /// first article read or by its name (`x.7z`, `x.7z.001`): encrypted, so
     /// borrowing means decrypting it whole, and its kind is unborrowable; its
@@ -108,6 +143,21 @@ impl Packing {
                 }
         )
     }
+
+    /// Authoritative encryption verdict read directly from the first article's
+    /// headers: `Some(true)` for confirmed encrypted RAR/ZIP, `Some(false)` for
+    /// confirmed plain media/RAR/ZIP, and `None` when headers were not readable
+    /// or encryption is only inferred (`Unknown`, `Encrypted7z`, whose tail
+    /// headers are read later during unpack).
+    pub fn confirmed_encrypted(self) -> Option<bool> {
+        match self {
+            Packing::HeadersEncrypted
+            | Packing::EncryptedBorrowable { .. }
+            | Packing::EncryptedUnborrowable => Some(true),
+            Packing::Borrowable | Packing::Unborrowable => Some(false),
+            Packing::Encrypted7z | Packing::Unknown => None,
+        }
+    }
 }
 
 /// Priority of a copy, lower first.
@@ -134,7 +184,10 @@ impl DonorKind {
             Packing::Borrowable => DonorKind::Borrowable,
             Packing::EncryptedBorrowable { .. } => DonorKind::EncryptedBorrowable,
             Packing::Unknown => DonorKind::Unknown,
-            Packing::Unborrowable | Packing::Encrypted7z | Packing::HeadersEncrypted => DonorKind::Unborrowable,
+            Packing::Unborrowable
+            | Packing::EncryptedUnborrowable
+            | Packing::Encrypted7z
+            | Packing::HeadersEncrypted => DonorKind::Unborrowable,
         }
     }
 
@@ -288,19 +341,21 @@ fn rar_packing(data: &[u8], password: Option<&[u8]>) -> Packing {
         // compressed: live repair never decompresses
         if headers_encrypted {
             Packing::HeadersEncrypted
+        } else if file.encrypted_data {
+            Packing::EncryptedUnborrowable
         } else {
             Packing::Unborrowable
         }
     } else if headers_encrypted || file.encrypted_data {
         let Some(pw) = password else {
-            return Packing::Unborrowable;
+            return Packing::EncryptedUnborrowable;
         };
         // Headers that opened prove the password. With only the data
         // encrypted, a RAR5 file header keeps a check value to test it
         // against (zipfast); a RAR4 one keeps none, and stream repair's
         // identity check refuses a wrong password when it borrows.
         if !headers_encrypted && !rar5_password_fits(file, pw) {
-            return Packing::Unborrowable;
+            return Packing::EncryptedUnborrowable;
         }
         // stored but encrypted, password known: the repair decrypts it on
         // the way, at a cost, so it comes after the plain borrowable copies
@@ -347,7 +402,9 @@ fn zip_packing(data: &[u8]) -> Packing {
     if !is_media_name(name) {
         return Packing::Unknown;
     }
-    if method != 0 || flags & 1 != 0 {
+    if flags & 1 != 0 {
+        Packing::EncryptedUnborrowable
+    } else if method != 0 {
         Packing::Unborrowable
     } else {
         Packing::Borrowable
@@ -420,7 +477,10 @@ pub fn packing_of_head(data: &[u8], name: &[u8], password: Option<&[u8]>) -> Pac
 /// `packing`.
 pub fn primary_ease(packing: Packing, head_name: &[u8]) -> u8 {
     match packing {
-        Packing::HeadersEncrypted | Packing::EncryptedBorrowable { .. } | Packing::Encrypted7z => 3,
+        Packing::HeadersEncrypted
+        | Packing::EncryptedBorrowable { .. }
+        | Packing::EncryptedUnborrowable
+        | Packing::Encrypted7z => 3,
         Packing::Unborrowable | Packing::Unknown => 2,
         Packing::Borrowable => {
             // borrowable and not an archive: bare media, a raw split, or a
@@ -562,7 +622,11 @@ mod tests {
         // then after the plain borrowable copies
         assert_eq!(
             packing_of_head(&rar4_with_file(0x30, 0x04, 0), b"a.rar", None),
-            Packing::Unborrowable
+            Packing::EncryptedUnborrowable
+        );
+        assert_eq!(
+            DonorKind::of(false, Packing::EncryptedUnborrowable),
+            DonorKind::Unborrowable
         );
         assert_eq!(
             packing_of_head(&rar4_with_file(0x30, 0x04, 0), b"a.rar", Some(b"pw")),
@@ -659,8 +723,14 @@ mod tests {
                 headers_encrypted: false
             }
         );
-        assert_eq!(packing_of_head(&data, b"a.rar", Some(b"wrong")), Packing::Unborrowable);
-        assert_eq!(packing_of_head(&data, b"a.rar", None), Packing::Unborrowable);
+        assert_eq!(
+            packing_of_head(&data, b"a.rar", Some(b"wrong")),
+            Packing::EncryptedUnborrowable
+        );
+        assert_eq!(
+            packing_of_head(&data, b"a.rar", None),
+            Packing::EncryptedUnborrowable
+        );
         // the media inside is compressed: still unborrowable, password or not
         let comp = fixture("donorkind", "enchp5comp.rar");
         assert_eq!(packing_of_head(&comp, b"a.rar", Some(b"pw")), Packing::HeadersEncrypted);
@@ -704,8 +774,14 @@ mod tests {
         assert_eq!(packing_of_head(&z, b"a.zip", None), Packing::Unborrowable);
         // encrypted entries are never mapped, password or not
         let z = zip_entry(b"movie.mkv", 1, 0);
-        assert_eq!(packing_of_head(&z, b"a.zip", None), Packing::Unborrowable);
-        assert_eq!(packing_of_head(&z, b"a.zip", Some(b"pw")), Packing::Unborrowable);
+        assert_eq!(
+            packing_of_head(&z, b"a.zip", None),
+            Packing::EncryptedUnborrowable
+        );
+        assert_eq!(
+            packing_of_head(&z, b"a.zip", Some(b"pw")),
+            Packing::EncryptedUnborrowable
+        );
         // a stored nfo first says nothing about the movie behind it
         let z = zip_entry(b"info.nfo", 0, 0);
         assert_eq!(packing_of_head(&z, b"a.zip", None), Packing::Unknown);
@@ -832,5 +908,86 @@ mod tests {
         let none = listed(&[], false);
         assert!(!twins(&none, &c, &l, &l));
         assert!(!twins(&none, &none, &l, &l));
+    }
+
+    #[test]
+    fn encrypted_packing_and_resolve_encrypted_matrix() {
+        use crate::status::UnpackStatus;
+
+        // Compressed + data-encrypted RAR: EncryptedUnborrowable (not headers_encrypted)
+        let comp_enc_rar = rar4_with_file(0x33, 0x04, 0);
+        let p = packing_of_head(&comp_enc_rar, b"a.rar", Some(b"pw"));
+        assert_eq!(p, Packing::EncryptedUnborrowable);
+        assert!(!p.headers_encrypted());
+        assert_eq!(p.confirmed_encrypted(), Some(true));
+        assert_eq!(DonorKind::of(false, p), DonorKind::Unborrowable);
+        assert_eq!(primary_ease(p, b"a.rar"), 3);
+
+        // Plain compressed RAR: confirmed not encrypted
+        let comp_plain_rar = rar4_with_file(0x33, 0, 0);
+        let p_plain = packing_of_head(&comp_plain_rar, b"a.rar", Some(b"pw"));
+        assert_eq!(p_plain, Packing::Unborrowable);
+        assert_eq!(p_plain.confirmed_encrypted(), Some(false));
+
+        // Bare MKV carrying a bogus password: Borrowable & confirmed NOT encrypted
+        let p_mkv = packing_of_head(b"anything", b"Ih8n.mkv", Some(b"32char-bogus-pw"));
+        assert_eq!(p_mkv, Packing::Borrowable);
+        assert_eq!(p_mkv.confirmed_encrypted(), Some(false));
+
+        // 7z with password: speculative Encrypted7z leaves confirmed_encrypted None until headers are read
+        let p_7z = packing_of_head(&[b'7', b'z', 0xbc, 0xaf, 0x27, 0x1c, 0, 4], b"a.7z", Some(b"pw"));
+        assert_eq!(p_7z, Packing::Encrypted7z);
+        assert_eq!(p_7z.confirmed_encrypted(), None);
+
+        // resolve_encrypted: unencrypted MKV with DupeCopyKind=borrowable is NEVER encrypted
+        assert!(!resolve_encrypted(
+            None,
+            UnpackStatus::None,
+            false,
+            Some(b"borrowable"),
+            None,
+            None,
+        ));
+        assert!(!resolve_encrypted(
+            Some(b"no"),
+            UnpackStatus::None,
+            false,
+            Some(b"borrowable"),
+            None,
+            None,
+        ));
+        // Explicit ArchiveEncrypted=no overrides speculative DupeEncrypted7z=yes once 7z opens plain
+        assert!(!resolve_encrypted(
+            Some(b"no"),
+            UnpackStatus::None,
+            false,
+            Some(b"unborrowable"),
+            None,
+            Some(b"yes"),
+        ));
+        // Explicit ArchiveEncrypted=yes always resolves true
+        assert!(resolve_encrypted(
+            Some(b"yes"),
+            UnpackStatus::None,
+            false,
+            None,
+            None,
+            None,
+        ));
+        // Fallbacks when ArchiveEncrypted is unset
+        assert!(resolve_encrypted(None, UnpackStatus::Password, false, None, None, None));
+        assert!(resolve_encrypted(None, UnpackStatus::None, true, None, None, None));
+        assert!(resolve_encrypted(
+            None,
+            UnpackStatus::None,
+            false,
+            Some(b"borrowable-encrypted"),
+            None,
+            None,
+        ));
+        assert!(resolve_encrypted(None, UnpackStatus::None, false, None, Some(b"yes"), None));
+        assert!(resolve_encrypted(None, UnpackStatus::None, false, None, None, Some(b"yes")));
+        // Nothing set -> false
+        assert!(!resolve_encrypted(None, UnpackStatus::None, false, None, None, None));
     }
 }

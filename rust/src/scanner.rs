@@ -2484,6 +2484,13 @@ fn native_commit_nzb(scanner: &NzbgetRsScanner, nzb: &CommitNzb<'_>) -> c_int {
     if !parsed.password.is_empty() {
         host.nzb_set_param(nzb_ptr, b"*Unpack:Password", Some(&parsed.password));
     }
+    if !parsed.indexer.is_empty() {
+        host.nzb_set_param(
+            nzb_ptr,
+            crate::nzbfile::INDEXER_PARAM,
+            Some(&parsed.indexer),
+        );
+    }
     let wp = scanner
         .work_params
         .lock()
@@ -2623,6 +2630,13 @@ pub(crate) unsafe fn add_cli_nzb_file_active(
         let nzb_ptr = parsed.nzb_ptr;
         if !parsed.password.is_empty() {
             host.nzb_set_param(nzb_ptr, b"*Unpack:Password", Some(&parsed.password));
+        }
+        if !parsed.indexer.is_empty() {
+            host.nzb_set_param(
+                nzb_ptr,
+                crate::nzbfile::INDEXER_PARAM,
+                Some(&parsed.indexer),
+            );
         }
         if host.nzb_get_param(nzb_ptr, b"*Unpack:").is_none() {
             let v: &[u8] = if category_unpack_enabled(cat_bytes) {

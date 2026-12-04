@@ -838,6 +838,8 @@ pub enum Progress {
     Adopted(u64),
     /// Known uncompressed size of a member that just started extracting.
     MemberSize(u64),
+    /// Confirmed archive encryption verdict read from volume headers or password failure.
+    Encrypted(bool),
     Reset,
 }
 
@@ -955,6 +957,31 @@ pub(crate) fn rar5_max_kdf_count(first: &Path) -> Option<u8> {
     max
 }
 
+fn rar5_has_encrypted_headers(first: &Path) -> bool {
+    use std::io::Read;
+    let mut head = [0u8; 64];
+    let mut n = 0;
+    let Ok(mut f) = std::fs::File::open(first) else {
+        return false;
+    };
+    while n < head.len() {
+        match f.read(&mut head[n..]) {
+            Ok(0) | Err(_) => break,
+            Ok(k) => n += k,
+        }
+    }
+    let head = &head[..n];
+    let sig = zipfast::rar5::SIGNATURE;
+    if !head.starts_with(sig) {
+        return false;
+    }
+    let mut at = sig.len() + 4;
+    let Some(_size) = read_vint(head, &mut at) else {
+        return false;
+    };
+    read_vint(head, &mut at) == Some(4)
+}
+
 /// Refuses a RAR5 volume whose key derivation costs more than a password attempt may
 /// ([`MAX_RAR5_KDF_COUNT`]); only when a password is given, as nothing is derived without one.
 fn kdf_refusal(req: &Request<'_>) -> Option<String> {
@@ -996,9 +1023,18 @@ where
     // declared session still run out of one of zipfast's limits, the set is extracted again
     // undeclared (copied into place), as before declarations: never a failed unpack.
     // A set still downloading goes to persistent partial files when it qualifies.
-    let feed = if persistent::enabled() && outputs.is_none() && !feed.set_is_final() {
+    let result = if persistent::enabled() && outputs.is_none() && !feed.set_is_final() {
         match persistent::try_extract(req, feed, log_cb, is_cancelled) {
-            persistent::Outcome::Done(r) => return r,
+            persistent::Outcome::Done(r) => {
+                if let Err(Error::Failed(ref f)) = r {
+                    if f.is_password() || matches!(f, Failure::EncryptedChecksum(_)) {
+                        if let Some(cb) = req.on_progress {
+                            cb(Progress::Encrypted(true));
+                        }
+                    }
+                }
+                return r;
+            }
             persistent::Outcome::Fallback(feed, why) => {
                 if let Some(cb) = req.on_progress {
                     cb(Progress::Reset);
@@ -1011,6 +1047,7 @@ where
         persistent::forget_state(req);
         feed
     };
+    let feed = result;
     let mut declared = false;
     let first = extract_once(
         req,
@@ -1021,7 +1058,7 @@ where
         true,
         &mut declared,
     );
-    match first {
+    let final_res = match first {
         Err(Error::Failed(Failure::Other(ref what)))
             if declared && req.overwrite == Overwrite::Always && is_declaration_limit(what) =>
         {
@@ -1043,7 +1080,15 @@ where
             )
         }
         other => other,
+    };
+    if let Err(Error::Failed(ref f)) = final_res {
+        if f.is_password() || matches!(f, Failure::EncryptedChecksum(_)) {
+            if let Some(cb) = req.on_progress {
+                cb(Progress::Encrypted(true));
+            }
+        }
     }
+    final_res
 }
 
 /// A zipfast limit that a protection declaration inflates (and an undeclared run may not hit).
@@ -1299,6 +1344,9 @@ where
                 // itself; a checksum-less member of a final set is still copied). Each volume's
                 // headers are read once.
                 let meta = meta_cache.lookup(&current_volume, req.password, &name);
+                if let Some(cb) = req.on_progress {
+                    cb(Progress::Encrypted(meta.encrypted));
+                }
                 if let Some(sz) = size.filter(|&s| s > 0) {
                     if let Some(cb) = req.on_progress {
                         cb(Progress::MemberSize(sz));
@@ -1887,6 +1935,8 @@ struct MemberMeta {
     separator_mapped: bool,
     /// A folder entry.
     is_dir: bool,
+    /// Whether the volume's headers or this member's payload are encrypted.
+    encrypted: bool,
 }
 
 /// Member metadata by volume, each volume's headers read once. Members with the same name get
@@ -1973,9 +2023,21 @@ fn volume_metadata(
     // written: the walk ends at the first header not there yet.
     let (source, opened) = open_header_source(volume, |p| Volume::open_with_password(p, pw));
     let volume = &source;
+    let mut header_encrypted = rar5_has_encrypted_headers(volume);
     if let Ok(mut vol) = opened {
         for _ in 0..1_000_000 {
             match vol.next_block() {
+                Ok(Some(Block::Crypt)) => {
+                    header_encrypted = true;
+                }
+                Ok(Some(Block::Main(mh))) => {
+                    if mh
+                        .rar4_flags
+                        .is_some_and(|f| f & zipfast::rar5::MHD_PASSWORD != 0)
+                    {
+                        header_encrypted = true;
+                    }
+                }
                 Ok(Some(Block::File(h))) if !h.split_before() => {
                     out.entry(h.name.as_bytes().to_vec())
                         .or_default()
@@ -1985,6 +2047,7 @@ fn volume_metadata(
                             windows_names: !h.is_unix(),
                             separator_mapped: h.rar4.is_some(),
                             is_dir: h.is_dir(),
+                            encrypted: header_encrypted || h.encrypted,
                         });
                 }
                 Ok(Some(Block::End { .. })) | Ok(None) | Err(_) => break,
@@ -1996,7 +2059,7 @@ fn volume_metadata(
         }
     }
     // RAR 1.5-4.x headers: DOS time, and a Unix mode when the attributes are one.
-    let (_, _, files) =
+    let (_, rvol, files) =
         crate::rarreader::read_volume_file(&path_bytes(volume), password.as_bytes(), true);
     for f in files.into_iter().filter(|f| !f.split_before) {
         out.entry(f.filename.clone())
@@ -2011,6 +2074,7 @@ fn volume_metadata(
                 } else {
                     f.attr & 0x10 != 0
                 },
+                encrypted: rvol.encrypted || f.encrypted_data,
             });
     }
     out

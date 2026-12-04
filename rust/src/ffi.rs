@@ -2479,6 +2479,22 @@ unsafe fn emit_rpc_nzb(
     );
     let clamp = |value: u64| c_int::try_from(value).unwrap_or(c_int::MAX);
 
+    let raw_params = qh.nzb_params(nzb_ptr);
+    let find_param = |key: &[u8]| -> Option<&[u8]> {
+        raw_params
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(key))
+            .map(|(_, v)| v.as_slice())
+    };
+    let encrypted = crate::donorkind::resolve_encrypted(
+        find_param(crate::donorkind::ARCHIVE_ENCRYPTED_PARAM),
+        n.unpack_status,
+        crate::unpack_progress::is_password_locked(n.id),
+        find_param(crate::donorkind::KIND_PARAM),
+        find_param(crate::donorkind::LOCKED_PARAM),
+        find_param(crate::donorkind::ENCRYPTED_7Z_PARAM),
+    );
+
     let f = crate::xmlrpc_format::NzbgetRsRpcNzbInfoInput {
         id: n.id,
         kind: n.kind,
@@ -2527,10 +2543,10 @@ unsafe fn emit_rpc_nzb(
         message_count: n.message_count,
         cached_message_count: n.cached_message_count,
         extra_par_blocks: n.extra_par_blocks,
+        encrypted,
     };
 
-    let prm_cvecs: Vec<_> = qh
-        .nzb_params(nzb_ptr)
+    let prm_cvecs: Vec<_> = raw_params
         .iter()
         .map(|(k, v)| (cstr::to_cstring(k), cstr::to_cstring(v)))
         .collect();

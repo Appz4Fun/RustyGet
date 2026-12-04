@@ -1043,6 +1043,10 @@ where
                     crate::unpack_progress::note_member_size(nzb_id, sz);
                     crate::unpack_progress::current_permille(nzb_id)
                 }
+                pu::Progress::Encrypted(enc) => {
+                    crate::postproc::record_archive_encrypted_active(nzb_id, enc);
+                    None
+                }
                 pu::Progress::Reset => {
                     crate::unpack_progress::reset_current_archive(nzb_id);
                     crate::unpack_progress::current_permille(nzb_id)
@@ -1123,6 +1127,10 @@ where
                 }
                 crate::archive_native::ExtractProgress::Absolute(b) => {
                     crate::unpack_progress::set_current_written(nzb_id, b)
+                }
+                crate::archive_native::ExtractProgress::Encrypted(enc) => {
+                    crate::postproc::record_archive_encrypted_active(nzb_id, enc);
+                    None
                 }
             };
             if let (Some(stage_cb), Some(pm)) = (on_stage_permille, permille) {
@@ -1243,6 +1251,11 @@ where
                         log_cb(1, "ERROR: Dangerous link path was ignored");
                         log_cb(0, "Stream repair: archive contains link");
                         return Err("archive contains link".to_string());
+                    }
+                    if let Some(cb) = native_progress_cb {
+                        cb(crate::archive_native::ExtractProgress::Encrypted(
+                            inspection.has_encrypted_entries,
+                        ));
                     }
                     if inspection.has_encrypted_entries {
                         if password.is_empty() {

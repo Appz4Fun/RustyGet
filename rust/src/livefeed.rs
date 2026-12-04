@@ -685,6 +685,7 @@ fn try_map(
     vols: &mut Volumes<'_>,
     set: &LiveSet,
     password: &str,
+    on_encrypted: Option<&dyn Fn(bool)>,
 ) -> Result<(MemberMap, Vec<Option<u64>>), NoMap> {
     let n = set.volumes.len();
     let mut lens: Vec<Option<u64>> = vec![None; n];
@@ -801,6 +802,12 @@ fn try_map(
         | Poll::Ready(Ok(_))
         | Poll::Ready(Err(MapError::HeaderHole { .. } | MapError::MissingDirectory { .. })) => {}
         Poll::Ready(Err(MapError::Malformed { .. })) if guessed_malformed => {}
+        Poll::Ready(Err(e @ (MapError::PasswordRequired | MapError::WrongPassword))) => {
+            if let Some(cb) = on_encrypted {
+                cb(true);
+            }
+            return Err(NoMap::Declined(e.to_string()));
+        }
         Poll::Ready(Err(e)) => return Err(NoMap::Declined(e.to_string())),
     }
     // Not yet: the download hands out what the walk waited for first.
@@ -909,6 +916,8 @@ pub struct Request<'a> {
     pub on_progress: Option<&'a dyn Fn(u64)>,
     /// Exact total uncompressed bytes reported once the archive map is accepted.
     pub on_total: Option<&'a dyn Fn(u64)>,
+    /// Confirmed encryption verdict read from the archive map or encrypted-header error.
+    pub on_encrypted: Option<&'a dyn Fn(bool)>,
 }
 
 /// Where output goes, created once the set is known to be extracted live: the unpack folder
@@ -958,7 +967,7 @@ pub fn extract(
             last_ready = ready;
             last_writes = writes;
             last_try = Instant::now();
-            match try_map(&mut vols, req.set, req.password) {
+            match try_map(&mut vols, req.set, req.password, req.on_encrypted) {
                 Ok(found) => break found,
                 Err(NoMap::Declined(why)) => return Outcome::Declined(why),
                 Err(NoMap::Later) if was_final => {
@@ -979,6 +988,10 @@ pub fn extract(
         waiting.idle(&*vols.feed);
     };
     waiting.busy();
+    if let Some(cb) = req.on_encrypted {
+        let encrypted = map.header_encrypted || map.members.iter().any(|m| m.encrypted);
+        cb(encrypted);
+    }
     vols.expect = lens;
     feed_members(req, &map, &mut vols, prepare, log, is_cancelled, &mut waiting)
 }

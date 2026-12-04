@@ -1684,6 +1684,9 @@ impl<'a> Run<'a> {
                     }
                     Ok(Some(ProgressiveEvent::MemberStarted { name, size, .. })) => {
                         let meta = meta_cache.lookup(&current_volume, self.req.password, &name);
+                        if let Some(cb) = self.req.on_progress {
+                            cb(Progress::Encrypted(meta.encrypted));
+                        }
                         let display = String::from_utf8_lossy(&name).into_owned();
                         if name.iter().any(|b| b"\\<>:\"|?*".contains(b)) {
                             return Err(Step::Fallback(

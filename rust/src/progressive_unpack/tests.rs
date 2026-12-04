@@ -892,6 +892,90 @@ fn rar5_encrypted_headers_missing_password_is_typed() {
     }
 }
 
+#[test]
+fn progress_reports_encrypted_vs_plain_rar() {
+    let t = TestDir::new("rar5encprog");
+    let data = pattern(120_000);
+
+    // 1. Encrypted RAR5 (-hp) with valid password reports Progress::Encrypted(true)
+    let (enc_vols, _) = rar5_hp_volumes("movie.mkv", &data, 64_000, "pw");
+    let enc_first = write_set(&t.dl(), &enc_vols);
+    let seen_enc = Mutex::new(Vec::new());
+    let cb_enc = |p: Progress| {
+        if let Progress::Encrypted(b) = p {
+            seen_enc.lock().unwrap().push(b);
+        }
+    };
+    let req_enc = Request {
+        first_volume: &enc_first,
+        dest: &t.out(),
+        password: "pw",
+        overwrite: Overwrite::Always,
+        on_wait: None,
+        on_boundary: None,
+        on_progress: Some(&cb_enc),
+        meta_parent: None,
+    };
+    let r = extract(&req_enc, Box::new(CompleteSet), &mut |_, _| {}, &mut || false);
+    expect_ok(r, &[]);
+    assert!(
+        seen_enc.into_inner().unwrap().contains(&true),
+        "encrypted RAR5 -hp must report Progress::Encrypted(true)"
+    );
+
+    // 2. Encrypted RAR5 (-hp) with missing password still reports Progress::Encrypted(true)
+    let seen_nopw = Mutex::new(Vec::new());
+    let cb_nopw = |p: Progress| {
+        if let Progress::Encrypted(b) = p {
+            seen_nopw.lock().unwrap().push(b);
+        }
+    };
+    let req_nopw = Request {
+        first_volume: &enc_first,
+        dest: &t.out(),
+        password: "",
+        overwrite: Overwrite::Always,
+        on_wait: None,
+        on_boundary: None,
+        on_progress: Some(&cb_nopw),
+        meta_parent: None,
+    };
+    let r2 = extract(&req_nopw, Box::new(CompleteSet), &mut |_, _| {}, &mut || false);
+    assert!(matches!(r2, Err(Error::Failed(Failure::PasswordRequired))));
+    assert!(
+        seen_nopw.into_inner().unwrap().contains(&true),
+        "missing-password RAR5 -hp must report Progress::Encrypted(true)"
+    );
+
+    // 3. Plain RAR5 (even with an unused password passed) reports Progress::Encrypted(false)
+    let t_plain = TestDir::new("rar5plainprog");
+    let plain_vols = rar5_volumes("movie.mkv", &data, 64_000);
+    let plain_first = write_set(&t_plain.dl(), &plain_vols);
+    let seen_plain = Mutex::new(Vec::new());
+    let cb_plain = |p: Progress| {
+        if let Progress::Encrypted(b) = p {
+            seen_plain.lock().unwrap().push(b);
+        }
+    };
+    let req_plain = Request {
+        first_volume: &plain_first,
+        dest: &t_plain.out(),
+        password: "unused-bogus-password",
+        overwrite: Overwrite::Always,
+        on_wait: None,
+        on_boundary: None,
+        on_progress: Some(&cb_plain),
+        meta_parent: None,
+    };
+    let r3 = extract(&req_plain, Box::new(CompleteSet), &mut |_, _| {}, &mut || false);
+    expect_ok(r3, &[]);
+    let flags = seen_plain.into_inner().unwrap();
+    assert!(
+        !flags.is_empty() && flags.iter().all(|&b| !b),
+        "plain RAR5 must only report Progress::Encrypted(false), got {flags:?}"
+    );
+}
+
 /// A RAR5 volume with only an encryption header asking for `kdf_count`.
 fn rar5_crypt_header_only(kdf_count: u8) -> Vec<u8> {
     let mut v = SIG.to_vec();

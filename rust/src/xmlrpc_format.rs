@@ -123,6 +123,7 @@ pub struct NzbgetRsRpcNzbInfoInput<'a> {
     pub message_count: c_int,
     pub cached_message_count: c_int,
     pub extra_par_blocks: c_int,
+    pub encrypted: bool,
 }
 
 pub struct NzbgetRsRpcParamItem<'a> {
@@ -1122,6 +1123,7 @@ fn write_nzb_info_fields(out: &mut Vec<u8>, json: bool, nzb: &RpcNzbInfo<'_>) {
     let live_repair_str = bool_str(json, n.live_repairing != 0);
     let live_repair_step_enc = encode_str(json, n.live_repair_step.to_bytes());
     let deleted_str = bool_str(json, n.delete_status != 0);
+    let encrypted_str = bool_str(json, n.encrypted);
 
     out.reserve(2048);
     if json {
@@ -1168,6 +1170,7 @@ fn write_nzb_info_fields(out: &mut Vec<u8>, json: bool, nzb: &RpcNzbInfo<'_>) {
             \"DupeScore\" : {},\n\
             \"DupeMode\" : \"{}\",\n\
             \"Deleted\" : {},\n\
+            \"Encrypted\" : {},\n\
             \"DownloadedSizeLo\" : {},\n\
             \"DownloadedSizeHi\" : {},\n\
             \"DownloadedSizeMB\" : {},\n\
@@ -1220,6 +1223,7 @@ fn write_nzb_info_fields(out: &mut Vec<u8>, json: bool, nzb: &RpcNzbInfo<'_>) {
             n.dupe_score,
             dupe_mode_str,
             deleted_str,
+            encrypted_str,
             dl_lo,
             dl_hi,
             dl_mb,
@@ -1275,6 +1279,7 @@ fn write_nzb_info_fields(out: &mut Vec<u8>, json: bool, nzb: &RpcNzbInfo<'_>) {
             <member><name>DupeScore</name><value><i4>{}</i4></value></member>\n\
             <member><name>DupeMode</name><value><string>{}</string></value></member>\n\
             <member><name>Deleted</name><value><boolean>{}</boolean></value></member>\n\
+            <member><name>Encrypted</name><value><boolean>{}</boolean></value></member>\n\
             <member><name>DownloadedSizeLo</name><value><i4>{}</i4></value></member>\n\
             <member><name>DownloadedSizeHi</name><value><i4>{}</i4></value></member>\n\
             <member><name>DownloadedSizeMB</name><value><i4>{}</i4></value></member>\n\
@@ -1327,6 +1332,7 @@ fn write_nzb_info_fields(out: &mut Vec<u8>, json: bool, nzb: &RpcNzbInfo<'_>) {
             n.dupe_score,
             dupe_mode_str,
             deleted_str,
+            encrypted_str,
             dl_lo,
             dl_hi,
             dl_mb,
@@ -8182,5 +8188,137 @@ mod remote_xmlrpc_tests {
             assert!(!jh.contains(forbidden), "history JSON leaked {forbidden}: {jh}");
             assert!(!xh.contains(forbidden), "history XML leaked {forbidden}: {xh}");
         }
+    }
+
+    #[test]
+    fn nzb_info_emits_encrypted_bool_and_indexer_password_params_in_json_and_xml() {
+        let base_info = |encrypted: bool| NzbgetRsRpcNzbInfoInput {
+            id: 145,
+            kind: 0,
+            name: c"Top.Gun.Maverick.2022.UHD [NZBDAV copy 01]",
+            url: c"",
+            filename: c"Top.Gun.Maverick.2022.UHD [NZBDAV copy 01].nzb",
+            dest_dir: c"/inter/maverick",
+            final_dir: c"",
+            category: c"Movies",
+            par_status: 0,
+            unpack_status: 0,
+            move_status: 0,
+            script_status: 0,
+            delete_status: 0,
+            mark_status: 0,
+            url_status: 0,
+            size: 70_000_000_000,
+            file_count: 2,
+            min_time: 1_700_000_000,
+            max_time: 1_700_000_001,
+            total_articles: 100,
+            current_success_articles: 10,
+            current_failed_articles: 0,
+            dupe_recovered_articles: 0,
+            dupe_recovered_bytes: 0,
+            dupe_recovered_holes: 0,
+            live_repairing: 0,
+            live_repair_progress: -1,
+            live_repair_step: c"",
+            live_repair_done: 0,
+            live_repair_total: 0,
+            health: 1000,
+            critical_health: 1000,
+            dupe_key: c"imdb=1745960",
+            dupe_score: 100,
+            dupe_mode: 0,
+            downloaded_size: 1_000_000,
+            download_sec: 1,
+            post_total_sec: 0,
+            has_post_start_time: 0,
+            cur_time: 0,
+            post_start_time: 0,
+            par_sec: 0,
+            repair_sec: 0,
+            unpack_sec: 0,
+            message_count: 0,
+            cached_message_count: 0,
+            extra_par_blocks: 0,
+            encrypted,
+        };
+
+        // Case 1: unencrypted MKV carrying *Unpack:Password + Indexer=NZBgeek + DupeCopyKind=borrowable
+        let enc_mkv = crate::donorkind::resolve_encrypted(
+            None,
+            crate::status::UnpackStatus::None,
+            false,
+            Some(b"borrowable"),
+            None,
+            None,
+        );
+        assert!(!enc_mkv);
+        let mkv_info = base_info(enc_mkv);
+        let mkv_params = [
+            NzbgetRsRpcParamItem {
+                name: c"*Unpack:Password",
+                value: c"32char-unused-password-value-000",
+            },
+            NzbgetRsRpcParamItem {
+                name: c"Indexer",
+                value: c"NZBgeek",
+            },
+            NzbgetRsRpcParamItem {
+                name: c"DupeCopyKind",
+                value: c"borrowable",
+            },
+        ];
+        let mkv_rpc = RpcNzbInfo {
+            info: &mkv_info,
+            params: &mkv_params,
+            scripts: &[],
+            stats: &[],
+        };
+
+        let mut json_mkv = Vec::new();
+        write_nzb_info_fields(&mut json_mkv, true, &mkv_rpc);
+        let jm = std::str::from_utf8(&json_mkv).unwrap();
+        assert!(jm.contains("\"Encrypted\" : false,"), "{jm}");
+        assert!(jm.contains("\"Name\" : \"*Unpack:Password\",\n\"Value\" : \"32char-unused-password-value-000\""), "{jm}");
+        assert!(jm.contains("\"Name\" : \"Indexer\",\n\"Value\" : \"NZBgeek\""), "{jm}");
+
+        let mut xml_mkv = Vec::new();
+        write_nzb_info_fields(&mut xml_mkv, false, &mkv_rpc);
+        let xm = std::str::from_utf8(&xml_mkv).unwrap();
+        assert!(
+            xm.contains("<member><name>Encrypted</name><value><boolean>0</boolean></value></member>"),
+            "{xm}"
+        );
+        assert!(xm.contains("<value><string>NZBgeek</string></value>"), "{xm}");
+
+        // Case 2: actually encrypted archive
+        let enc_rar = crate::donorkind::resolve_encrypted(
+            Some(b"yes"),
+            crate::status::UnpackStatus::None,
+            false,
+            Some(b"borrowable-encrypted"),
+            None,
+            None,
+        );
+        assert!(enc_rar);
+        let rar_info = base_info(enc_rar);
+        let rar_rpc = RpcNzbInfo {
+            info: &rar_info,
+            params: &[],
+            scripts: &[],
+            stats: &[],
+        };
+        let mut json_rar = Vec::new();
+        write_nzb_info_fields(&mut json_rar, true, &rar_rpc);
+        let jr = std::str::from_utf8(&json_rar).unwrap();
+        assert!(jr.contains("\"Encrypted\" : true,"), "{jr}");
+
+        let mut xml_rar = Vec::new();
+        write_nzb_info_fields(&mut xml_rar, false, &rar_rpc);
+        let xr = std::str::from_utf8(&xml_rar).unwrap();
+        assert!(
+            xr.contains("<member><name>Encrypted</name><value><boolean>1</boolean></value></member>"),
+            "{xr}"
+        );
     }
 }

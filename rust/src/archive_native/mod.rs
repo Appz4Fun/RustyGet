@@ -15,6 +15,8 @@ pub(crate) enum ExtractProgress {
     ExactTotal(u64),
     /// Cumulative bytes processed so far for the current archive (monotonic).
     Absolute(u64),
+    /// Confirmed archive encryption verdict read from archive headers or password error.
+    Encrypted(bool),
 }
 
 pub(crate) type ProgressCb<'a> = Option<&'a dyn Fn(ExtractProgress)>;
@@ -502,7 +504,7 @@ impl zipfast::progressive::VolumeSource for SzFileVolumes {
 /// applies zipfast's default limits, so it fails on a folder over 16 GiB (one 4K remux) and
 /// the pre-pass would be lost on exactly those archives. None when the headers cannot be read
 /// (encrypted headers without the right password, damage); the run then reports why.
-fn sz_list(first: &Path, password: Option<&str>) -> Option<Vec<SzEntry>> {
+fn sz_list(first: &Path, password: Option<&str>) -> Option<(Vec<SzEntry>, bool)> {
     let limits = sz_limits();
     let mut options = zipfast::map::MapOptions::new(first.as_os_str()).password(password);
     options.limits.entries = limits.entries;
@@ -520,7 +522,8 @@ fn sz_list(first: &Path, password: Option<&str>) -> Option<Vec<SzEntry>> {
     if map.format != zipfast::map::MapFormat::SevenZip {
         return None;
     }
-    Some(
+    let encrypted = map.header_encrypted || map.members.iter().any(|m| m.encrypted);
+    Some((
         map.members
             .iter()
             .map(|m| SzEntry {
@@ -539,7 +542,8 @@ fn sz_list(first: &Path, password: Option<&str>) -> Option<Vec<SzEntry>> {
                 attributes: m.attributes,
             })
             .collect(),
-    )
+        encrypted,
+    ))
 }
 
 /// The line RustyGet's unpack parser keys a 7z password retry on.
@@ -634,7 +638,13 @@ where
     // The member list, read first: a link refuses the whole archive before anything is
     // written, as RustyGet always did. Encrypted headers without the right password cannot be
     // listed; the run below reports that.
-    let entries = sz_list(archive_path, pw);
+    let (entries, sz_encrypted) = match sz_list(archive_path, pw) {
+        Some((list, enc)) => (Some(list), Some(enc)),
+        None => (None, None),
+    };
+    if let (Some(cb), Some(enc)) = (on_progress, sz_encrypted) {
+        cb(ExtractProgress::Encrypted(enc));
+    }
     // The old decoder's rule: a Unix symlink mode or a Windows reparse point.
     let is_link = |e: &SzEntry| {
         e.mode.is_some_and(|m| m & 0o170000 == 0o120000) || e.attributes & 0x0400 != 0
@@ -982,7 +992,12 @@ where
             let msg = match (&err, SevenZipError::of(&err)) {
                 (zipfast::Error::Encrypted, _)
                 | (_, Some(SevenZipError::PasswordRequired))
-                | (_, Some(SevenZipError::WrongPassword { .. })) => SZ_WRONG_PASSWORD.to_string(),
+                | (_, Some(SevenZipError::WrongPassword { .. })) => {
+                    if let Some(cb) = on_progress {
+                        cb(ExtractProgress::Encrypted(true));
+                    }
+                    SZ_WRONG_PASSWORD.to_string()
+                }
                 (_, Some(SevenZipError::Canceled)) => return Err("7-Zip: Aborted".to_string()),
                 (_, Some(SevenZipError::Map(zipfast::map::MapError::NotArchive)))
                 | (zipfast::Error::NotAnArchive, _) => {
@@ -1612,6 +1627,7 @@ where
     let mut spool = ZipSpoolDir::new(output_dir);
     let mut summary = zipfast::extract::Summary::default();
     summary.volumes = 1;
+    let mut saw_encrypted = false;
 
     for ordinal in 0..metadata.len() {
         if is_cancelled() {
@@ -1641,11 +1657,19 @@ where
         }
         // Refusals that need no decoding happen before the destination is opened, so an
         // existing file is never emptied for a member that cannot be extracted.
-        if entry.encrypted() && pw.is_none() {
-            log_cb(1, ZIP_BAD_PASSWORD);
-            let msg = format!("{name}: wrong password");
-            log_cb(1, &msg);
-            return Err(msg);
+        if entry.encrypted() {
+            if !saw_encrypted {
+                saw_encrypted = true;
+                if let Some(cb) = on_progress {
+                    cb(ExtractProgress::Encrypted(true));
+                }
+            }
+            if pw.is_none() {
+                log_cb(1, ZIP_BAD_PASSWORD);
+                let msg = format!("{name}: wrong password");
+                log_cb(1, &msg);
+                return Err(msg);
+            }
         }
         if !zip_method_supported(entry.effective_method()) {
             let msg = format!(
@@ -1800,6 +1824,12 @@ where
         summary.bytes += written;
         if let Some(cb) = on_progress {
             cb(ExtractProgress::Absolute(summary.bytes));
+        }
+    }
+
+    if !saw_encrypted {
+        if let Some(cb) = on_progress {
+            cb(ExtractProgress::Encrypted(false));
         }
     }
 
@@ -3997,7 +4027,8 @@ mod tests {
         let dir = TempTestDir::new("7z_big_prepass");
         let path = dir.path().join("big.7z");
         std::fs::write(&path, &archive).unwrap();
-        let entries = sz_list(&path, None).expect("RustyGet's listing reads it");
+        let (entries, encrypted) = sz_list(&path, None).expect("RustyGet's listing reads it");
+        assert!(!encrypted);
         assert_eq!(entries.len(), 2);
         let out = dir.path().join("out");
         let mut logs = Vec::new();
@@ -4277,11 +4308,15 @@ mod tests {
             zev.contains(&ExtractProgress::ExactTotal(zip_payload.len() as u64)),
             "expected exact total for zip: {zev:?}"
         );
+        assert!(
+            zev.contains(&ExtractProgress::Encrypted(false)),
+            "expected plain zip to report Encrypted(false): {zev:?}"
+        );
         let zip_abs: Vec<u64> = zev
             .iter()
             .filter_map(|e| match *e {
                 ExtractProgress::Absolute(n) => Some(n),
-                ExtractProgress::ExactTotal(_) => None,
+                ExtractProgress::ExactTotal(_) | ExtractProgress::Encrypted(_) => None,
             })
             .collect();
         assert!(zip_abs.len() >= 2, "expected multiple live zip progress steps: {zip_abs:?}");
@@ -4310,6 +4345,10 @@ mod tests {
         assert!(
             sev.contains(&ExtractProgress::ExactTotal(sz_payload.len() as u64)),
             "expected exact total for 7z: {sev:?}"
+        );
+        assert!(
+            sev.contains(&ExtractProgress::Encrypted(false)),
+            "expected plain 7z to report Encrypted(false): {sev:?}"
         );
         assert!(
             sev.contains(&ExtractProgress::Absolute(sz_payload.len() as u64)),
@@ -4355,7 +4394,7 @@ mod tests {
             .iter()
             .filter_map(|e| match *e {
                 ExtractProgress::Absolute(n) => Some(n),
-                ExtractProgress::ExactTotal(_) => None,
+                ExtractProgress::ExactTotal(_) | ExtractProgress::Encrypted(_) => None,
             })
             .collect();
         assert!(!tar_abs.is_empty(), "expected tar.gz progress updates");

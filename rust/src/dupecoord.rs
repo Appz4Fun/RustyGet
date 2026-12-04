@@ -1165,6 +1165,74 @@ fn scrub_password_keys_host(host: &crate::queuesubsys_host::QueueSubsysHost, dq_
     }
 }
 
+/// Reads at most the first 8 KiB of an NZB file to extract its indexer metadata
+/// (`<meta type="indexer">` or header generator comment).
+pub(crate) fn read_indexer_from_nzb_file(path: &[u8]) -> Option<Vec<u8>> {
+    use std::io::Read;
+    const HEAD_LIMIT: usize = 8192;
+    let mut file = std::fs::File::open(crate::fsops::path(path)).ok()?;
+    let mut buf = [0u8; HEAD_LIMIT];
+    let mut total = 0usize;
+    while total < HEAD_LIMIT {
+        match file.read(&mut buf[total..]) {
+            Ok(0) => break,
+            Ok(n) => total += n,
+            Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    if total == 0 {
+        return None;
+    }
+    crate::nzbfile::extract_indexer_from_nzb_head(&buf[..total])
+}
+
+/// Startup backfill for queued and history NZBs loaded from an earlier build
+/// that did not persist [`crate::nzbfile::INDEXER_PARAM`]: reads at most the
+/// first 8 KiB of each item's `queued_filename` (if present) and records
+/// `Indexer` when found.
+#[cfg(unix)]
+fn backfill_indexer_host(host: &crate::queuesubsys_host::QueueSubsysHost, dq_ptr: usize) {
+    let mut items = Vec::new();
+    for i in 0..host.queue_len(dq_ptr) {
+        let qp = host.queue_at(dq_ptr, i);
+        if qp.is_some() {
+            items.push(host.nzb_snap(qp, false));
+        }
+    }
+    for i in 0..host.history_len(dq_ptr) {
+        let hi = host.history_at(dq_ptr, i);
+        if hi.kind == crate::queuesubsys_host::HK_NZB && hi.nzb().is_some() {
+            items.push(host.nzb_snap(hi.nzb(), false));
+        }
+    }
+    let mut changed = false;
+    for item in items {
+        if item.queued_filename.is_empty() {
+            continue;
+        }
+        if host
+            .nzb_get_param(item.ptr, crate::nzbfile::INDEXER_PARAM)
+            .is_some_and(|v| !v.trim_ascii().is_empty())
+        {
+            continue;
+        }
+        let found = item
+            .queued_filename
+            .split(|&b| b == b'|')
+            .filter(|part| !part.is_empty())
+            .find_map(read_indexer_from_nzb_file);
+        if let Some(indexer) = found {
+            host.nzb_set_param(item.ptr, crate::nzbfile::INDEXER_PARAM, Some(&indexer));
+            changed = true;
+        }
+    }
+    if changed {
+        host.dq_history_changed(dq_ptr);
+        host.dq_save(dq_ptr);
+    }
+}
+
 /// Groups the queued downloads without a DupeKey with the copies of their
 /// release ([`join_copy_group_host`]): a queue loaded from an earlier run, or
 /// filled while the grouping did not exist, gets the keys a download added
@@ -1179,10 +1247,16 @@ pub(crate) fn join_queued_copy_groups_host(
     dq_ptr: usize,
     checked: &mut std::collections::BTreeSet<i32>,
 ) {
-    if dq_ptr == 0 || !host.opts().dupe_check {
+    if dq_ptr == 0 {
         return;
     }
     // once, the first time the loaded queue is looked at (empty or not)
+    if checked.insert(-1) {
+        backfill_indexer_host(host, dq_ptr);
+    }
+    if !host.opts().dupe_check {
+        return;
+    }
     if checked.insert(0) {
         scrub_password_keys_host(host, dq_ptr);
     }
@@ -1197,7 +1271,7 @@ pub(crate) fn join_queued_copy_groups_host(
         .collect();
     // forget the ids no longer queued, so the set stays the queue's size
     let queued_set: std::collections::BTreeSet<i32> = queued.iter().copied().collect();
-    checked.retain(|id| *id == 0 || queued_set.contains(id));
+    checked.retain(|id| *id <= 0 || queued_set.contains(id));
     let ids: Vec<i32> = queued.into_iter().filter(|id| !checked.contains(id)).collect();
     checked.extend(ids.iter().copied());
     for id in ids {
@@ -2503,5 +2577,52 @@ mod tests {
             Some(DupeMode::Force)
         );
         assert_eq!(crate::queueeditor::parse_dupe_mode(b"bad"), None);
+    }
+
+    #[test]
+    fn read_indexer_from_nzb_file_reads_first_8k_only() {
+        let dir = std::env::temp_dir().join(format!(
+            "rustyget_indexer_backfill_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let padding = "x".repeat(16 * 1024);
+
+        let geek_path = dir.join("geek.nzb.queued");
+        let geek_xml = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+             <nzb xmlns=\"http://www.newzbin.com/DTD/2003/nzb\">\n\
+             <head>\n\
+               <meta type=\"password\">not-a-real-secret</meta>\n\
+               <meta type=\"indexer\">NZBgeek</meta>\n\
+             </head>\n\
+             <file subject=\"&quot;Ih8n.mkv&quot; yEnc (1/1)\"><segments><segment bytes=\"1\" number=\"1\">{padding}</segment></segments></file></nzb>"
+        );
+        std::fs::write(&geek_path, geek_xml).unwrap();
+        assert_eq!(
+            read_indexer_from_nzb_file(geek_path.to_string_lossy().as_bytes()),
+            Some(b"NZBgeek".to_vec())
+        );
+
+        let finder_path = dir.join("finder.nzb.queued");
+        let finder_xml = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+             <!--NZB Generated by: NZB Finder November 17, 2026, 11:14 am +0100-->\n\
+             <nzb><head><meta type=\"name\">Show</meta></head>\
+             <file subject=\"&quot;a.rar&quot;\">{padding}</file></nzb>"
+        );
+        std::fs::write(&finder_path, finder_xml).unwrap();
+        assert_eq!(
+            read_indexer_from_nzb_file(finder_path.to_string_lossy().as_bytes()),
+            Some(b"NZB Finder".to_vec())
+        );
+
+        let missing_path = dir.join("does_not_exist.nzb.queued");
+        assert_eq!(
+            read_indexer_from_nzb_file(missing_path.to_string_lossy().as_bytes()),
+            None
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

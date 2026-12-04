@@ -2656,6 +2656,9 @@ impl NzbgetRsUnpackController {
             } else {
                 let m = [st.info_name_up.as_slice(), b" failed"].concat();
                 self.print_message(q, st, MK_ERROR, &m);
+                if unpack_status == UnpackStatus::Password {
+                    record_archive_encrypted(q.host, st.nzb_id, true);
+                }
                 crate::unpack_progress::end_post_unpack(st.nzb_id, unpack_status);
                 q.set_unpack_status(unpack_status);
             }
@@ -3801,6 +3804,66 @@ pub(crate) fn note_dead_volume_borrow(nzb_id: i32, underway: bool) {
     } else {
         dead_volume_borrows().remove(&nzb_id);
     }
+}
+
+/// Persists [`crate::donorkind::ARCHIVE_ENCRYPTED_PARAM`] on `nzb_id`:
+/// `"yes"` is sticky; `"no"` only writes when not already `"yes"` (allowing
+/// runtime header inspection to refute a speculative `DupeEncrypted7z` without
+/// clearing a confirmed encrypted archive in a multi-archive NZB).
+pub(crate) fn record_archive_encrypted(host: &QueueSubsysHost, nzb_id: i32, encrypted: bool) {
+    use crate::donorkind::ARCHIVE_ENCRYPTED_PARAM;
+    if nzb_id <= 0 {
+        return;
+    }
+    host.with_locked_queue(|dq_ptr| {
+        let q_ptr = host.queue_find_by_id(dq_ptr, nzb_id);
+        let (nzb_ptr, in_history) = if q_ptr.is_some() {
+            (q_ptr, false)
+        } else {
+            let hi_ptr = host.history_find_by_id(dq_ptr, nzb_id);
+            if hi_ptr == 0 {
+                return;
+            }
+            let hi = host.hist_item_snap(hi_ptr);
+            if hi.kind != crate::queuesubsys_host::HK_NZB
+                && hi.kind != crate::queuesubsys_host::HK_URL
+            {
+                return;
+            }
+            let p = NzbRef::from_addr(hi.inner_ptr);
+            if p.is_none() {
+                return;
+            }
+            (p, true)
+        };
+        let cur = host.nzb_get_param(nzb_ptr, ARCHIVE_ENCRYPTED_PARAM);
+        let cur_trimmed = cur.as_deref().map(|v| v.trim_ascii());
+        if cur_trimmed.is_some_and(|v| v.eq_ignore_ascii_case(b"yes")) {
+            return;
+        }
+        if !encrypted && cur_trimmed.is_some_and(|v| v.eq_ignore_ascii_case(b"no")) {
+            return;
+        }
+        let want: &[u8] = if encrypted { b"yes" } else { b"no" };
+        host.nzb_set_param(nzb_ptr, ARCHIVE_ENCRYPTED_PARAM, Some(want));
+        host.nzb_set_int(nzb_ptr, crate::queuesubsys_host::NZB_INT_CHANGED, 1);
+        if in_history {
+            host.dq_history_changed(dq_ptr);
+            host.dq_save(dq_ptr);
+        } else {
+            host.dq_save_changed(dq_ptr);
+        }
+    });
+}
+
+/// Calls [`record_archive_encrypted`] against the active daemon queue, if any.
+pub(crate) fn record_archive_encrypted_active(nzb_id: i32, encrypted: bool) {
+    #[cfg(unix)]
+    if let Some(host) = crate::ffi::queue_host() {
+        record_archive_encrypted(&host, nzb_id, encrypted);
+    }
+    #[cfg(not(unix))]
+    let _ = (nzb_id, encrypted);
 }
 
 fn locked_archives() -> std::sync::MutexGuard<'static, std::collections::HashSet<i32>> {
@@ -6545,12 +6608,16 @@ impl NzbgetRsDirectUnpack {
         let on_total = |total: u64| {
             crate::unpack_progress::set_archive_exact_total(nzb_id, total);
         };
+        let on_encrypted = |enc: bool| {
+            record_archive_encrypted(host, nzb_id, enc);
+        };
         let req = crate::livefeed::Request {
             dir: &dir,
             set: &set,
             password: &password,
             on_progress: Some(&on_progress),
             on_total: Some(&on_total),
+            on_encrypted: Some(&on_encrypted),
         };
         let cell = std::cell::RefCell::new(&mut *local);
         let reads = crate::livewrite::read_counts();
@@ -6735,6 +6802,7 @@ impl NzbgetRsDirectUnpack {
                 crate::liveorder::note_adopted(nzb_id, n);
             }
             crate::progressive_unpack::Progress::MemberSize(_) => {}
+            crate::progressive_unpack::Progress::Encrypted(_) => {}
             crate::progressive_unpack::Progress::Reset => {
                 crate::liveorder::reset_unpack_progress(nzb_id);
             }
@@ -6802,6 +6870,11 @@ impl NzbgetRsDirectUnpack {
         );
         let mut locked = false;
         if let Some(f) = &failure {
+            if f.is_password()
+                || matches!(f, crate::progressive_unpack::Failure::EncryptedChecksum(_))
+            {
+                record_archive_encrypted(host, self.nzb_id, true);
+            }
             if failure_locks_archive(f, &local.password, crate::options::unpack_pass_file_set()) {
                 locked = true;
                 locked_archives().insert(self.nzb_id);

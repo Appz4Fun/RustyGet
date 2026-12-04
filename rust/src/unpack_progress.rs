@@ -436,6 +436,15 @@ pub fn mark_password_locked(nzb_id: i32) {
     ANY.store(true, Ordering::Release);
 }
 
+/// Whether DirectUnpack marked `nzb_id` as password-locked (no password / passfile).
+pub fn is_password_locked(nzb_id: i32) -> bool {
+    if !ANY.load(Ordering::Acquire) {
+        return false;
+    }
+    let map = lock_jobs();
+    map.get(&nzb_id).is_some_and(|j| j.password_locked)
+}
+
 /// Marks DirectUnpack finished for `nzb_id`.
 pub fn end_direct_unpack(nzb_id: i32, status: DirectUnpackStatus) {
     if !ANY.load(Ordering::Acquire) {

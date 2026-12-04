@@ -192,6 +192,7 @@ fn run(dir: &Path, set: &LiveSet, feed: &mut DiskFeed) -> (Outcome, Vec<String>)
         password: "",
         on_progress: None,
         on_total: None,
+        on_encrypted: None,
     };
     let boundaries = std::cell::Cell::new(0u32);
     let outcome = extract(
@@ -404,6 +405,7 @@ fn a_hole_in_a_stored_member_is_read_past_and_filled_after_its_repair() {
         password: "",
         on_progress: None,
         on_total: None,
+        on_encrypted: None,
     };
     let outcome = extract(
         &req,
@@ -493,6 +495,7 @@ fn a_piece_released_during_a_pass_is_joined_not_failed() {
         password: "",
         on_progress: None,
         on_total: None,
+        on_encrypted: None,
     };
     let mut lines = Vec::new();
     let outcome = extract(
@@ -717,6 +720,7 @@ fn volumes_being_written_are_fed_article_by_article() {
         password: "",
         on_progress: None,
         on_total: None,
+        on_encrypted: None,
     };
     let outcome = extract(
         &req,
@@ -884,6 +888,7 @@ fn a_set_is_mapped_from_its_first_and_last_volume_while_they_are_written() {
             password: "",
         on_progress: None,
         on_total: None,
+        on_encrypted: None,
         };
         let outcome = extract(
             &req,
@@ -1139,7 +1144,7 @@ fn variable_size_7z_maps_before_middle_volumes_arrive() {
     {
         let mut vols = Volumes::new(&dl, &set, &mut feed);
         // Guessed sum = 4*4096 + tail < next_header_offset: waits and urges v2 at offset 0.
-        assert!(matches!(try_map(&mut vols, &set, ""), Err(NoMap::Later)));
+        assert!(matches!(try_map(&mut vols, &set, "", None), Err(NoMap::Later)));
     }
     assert!(
         urged
@@ -1172,7 +1177,7 @@ fn variable_size_7z_maps_before_middle_volumes_arrive() {
 
     {
         let mut vols = Volumes::new(&dl, &set, &mut feed);
-        let (map, lens) = match try_map(&mut vols, &set, "") {
+        let (map, lens) = match try_map(&mut vols, &set, "", None) {
             Ok(mapped) => mapped,
             Err(NoMap::Later) => panic!("expected variable-size 7z to map once v2 started"),
             Err(NoMap::Declined(why)) => panic!("unexpected decline: {why}"),
@@ -1238,7 +1243,7 @@ fn decreasing_variable_size_7z_waits_instead_of_declining() {
     };
     {
         let mut vols = Volumes::new(&dl, &set, &mut feed);
-        match try_map(&mut vols, &set, "") {
+        match try_map(&mut vols, &set, "", None) {
             Err(NoMap::Later) => {}
             Err(NoMap::Declined(why)) => {
                 panic!("decreasing split must wait rather than decline while v2 is unknown: {why}")
@@ -1258,7 +1263,7 @@ fn decreasing_variable_size_7z_waits_instead_of_declining() {
     // Once v2 arrives, mapping succeeds.
     std::fs::write(dl.join(&vol_names[1]), &pieces[1]).unwrap();
     let mut vols = Volumes::new(&dl, &set, &mut feed);
-    let (map, lens) = match try_map(&mut vols, &set, "") {
+    let (map, lens) = match try_map(&mut vols, &set, "", None) {
         Ok(mapped) => mapped,
         Err(NoMap::Later) => panic!("expected DecSize set to map once v2 arrived"),
         Err(NoMap::Declined(why)) => panic!("unexpected decline once v2 arrived: {why}"),
@@ -1295,6 +1300,7 @@ fn step_aborts_promptly_when_cancelled_mid_burst() {
         password: "",
         on_progress: Some(&on_progress),
         on_total: None,
+        on_encrypted: None,
     };
     let mut feed = DiskFeed {
         finished: Arc::new(AtomicBool::new(true)),
@@ -1353,7 +1359,7 @@ fn variable_size_zip_bytes_waits_instead_of_declining() {
     };
     {
         let mut vols = Volumes::new(&dl, &set, &mut feed);
-        match try_map(&mut vols, &set, "") {
+        match try_map(&mut vols, &set, "", None) {
             Err(NoMap::Later) => {}
             Err(NoMap::Declined(why)) => {
                 panic!("ZipBytes must wait rather than decline while v2 is unknown: {why}")
@@ -1372,7 +1378,7 @@ fn variable_size_zip_bytes_waits_instead_of_declining() {
 
     std::fs::write(dl.join(&vol_names[1]), &pieces[1]).unwrap();
     let mut vols = Volumes::new(&dl, &set, &mut feed);
-    let (map, lens) = match try_map(&mut vols, &set, "") {
+    let (map, lens) = match try_map(&mut vols, &set, "", None) {
         Ok(mapped) => mapped,
         Err(NoMap::Later) => panic!("expected VarZip to map once v2 arrived"),
         Err(NoMap::Declined(why)) => panic!("unexpected decline once v2 arrived: {why}"),
@@ -1423,6 +1429,7 @@ fn byte_split_zip_reports_exact_total_and_written_progress() {
         password: "",
         on_progress: Some(&on_progress),
         on_total: Some(&on_total),
+        on_encrypted: None,
     };
     let mut feed = DiskFeed {
         finished: Arc::new(AtomicBool::new(true)),

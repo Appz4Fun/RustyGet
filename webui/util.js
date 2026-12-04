@@ -410,13 +410,9 @@ var Util = (new function($)
 			(item ? (item.NZBName || item.Name || item.NZBNicename || '') : ''));
 		raw = String(raw || '');
 		var indexer = this.indexerOf(item);
-		if (!indexer)
+		return raw.replace(/\[\s*(?:NZBDAV\s+)?(copy\s+\d+)\s*\]/i, function(_match, tail)
 		{
-			return raw;
-		}
-		return raw.replace(/\[\s*NZBDAV(\s+copy\s+\d+)\s*\]/i, function(_match, tail)
-		{
-			return '[' + indexer + tail + ']';
+			return indexer ? '[' + indexer + ' ' + tail + ']' : '[' + tail + ']';
 		});
 	}
 

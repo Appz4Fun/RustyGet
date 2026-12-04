@@ -505,6 +505,32 @@ const { installDetailsFixture } = require('./details-fixture');
           } finally { idxParam.Value = orig; }
         });
         assert.deepEqual(sameIdxNames, ['\u2026[NZBgeek copy 01]', '\u2026[NZBgeek copy 02]', '\u2026[NZBgeek copy 03]', '\u2026[NZBgeek copy 01]']);
+        // Fleet member without Indexer renders "...[copy 02]" (no NZBDAV, no "...02]")
+        const noIdxCheck = await page.evaluate(() => {
+          const g41 = Downloads.groups.find(x => x.NZBID === 41);
+          const g42 = Downloads.groups.find(x => x.NZBID === 42);
+          const g43 = Downloads.groups.find(x => x.NZBID === 43);
+          const h31 = History.items.find(x => x.NZBID === 31);
+          const saved = [g41, g42, g43, h31].map(x => x.Parameters);
+          const stripIdx = ps => ps.filter(p => p.Name.toLowerCase() !== 'indexer');
+          try {
+            g42.Parameters = stripIdx(g42.Parameters);
+            const div1 = document.createElement('div');
+            div1.innerHTML = DetailsPanel.fleet(g41, 'queue');
+            const mixed = [...div1.querySelectorAll('.fleet-member-name')].map(e => e.textContent);
+            g41.Parameters = stripIdx(g41.Parameters);
+            g43.Parameters = stripIdx(g43.Parameters);
+            h31.Parameters = stripIdx(h31.Parameters);
+            const div2 = document.createElement('div');
+            div2.innerHTML = DetailsPanel.fleet(g41, 'queue');
+            const allBare = [...div2.querySelectorAll('.fleet-member-name')].map(e => e.textContent);
+            return { mixed, allBare };
+          } finally {
+            [g41, g42, g43, h31].forEach((x, i) => { x.Parameters = saved[i]; });
+          }
+        });
+        assert.deepEqual(noIdxCheck.mixed, ['\u2026[NZBgeek copy 01]', '\u2026[copy 02]', '\u2026[NZB Finder copy 03]', '\u2026[NZBgeek copy 01]']);
+        assert.deepEqual(noIdxCheck.allBare, ['\u2026[copy 01]', '\u2026[copy 02]', '\u2026[copy 03]', '\u2026[copy 01]']);
 
         // Password strip visible even though #41 is not encrypted (UnpackState: NONE)
         const pwStrip = page.locator('#DownloadsEdit_Summary .details-password');

@@ -96,8 +96,12 @@ const PARSE_CASES = [
         const tags = await first.locator('.release-tag').allTextContents();
         for (const want of ['2160p', 'WEBRip', 'HDR10+', 'DV', 'x265', 'PSA']) assert(tags.includes(want), `tag ${want}: ${tags}`);
         assert.equal(await first.locator('.release-original').textContent(), `${RELEASE} [NZBgeek copy 01]`);
-        // copy 02 without Indexer keeps [NZBDAV copy 02]
-        assert.equal(await page.locator('#DownloadsTable tbody tr').nth(1).locator('.release-original').textContent(), `${RELEASE} [NZBDAV copy 02]`);
+        // copy 02 without Indexer strips NZBDAV to bare [copy 02]
+        assert.equal(await page.locator('#DownloadsTable tbody tr').nth(1).locator('.release-original').textContent(), `${RELEASE} [copy 02]`);
+        // bare [copy NN] is enriched when Indexer metadata is present; existing [<Indexer> copy NN] stays intact
+        assert.equal(await page.evaluate(() => Util.displayNZBName({ Parameters: [{ Name: 'Indexer', Value: 'NZBgeek' }] }, 'Show [copy 01]')), 'Show [NZBgeek copy 01]');
+        assert.equal(await page.evaluate(() => Util.displayNZBName({ Parameters: [] }, 'Show [copy 01]')), 'Show [copy 01]');
+        assert.equal(await page.evaluate(() => Util.displayNZBName({ Parameters: [] }, 'Show [NZBgeek copy 01]')), 'Show [NZBgeek copy 01]');
         // search matches the displayed indexer name too
         await page.evaluate(() => { $('#DownloadsTable_filter').val('NZBgeek').trigger('keyup'); });
         await page.waitForFunction(() => $('#DownloadsTable tbody tr').length === 1, null, { timeout: 5000 });

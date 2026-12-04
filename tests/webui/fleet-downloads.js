@@ -171,7 +171,7 @@ function fleetHistory(history) {
         const list = await page.locator('#DownloadsTable .fleet-sublist').innerText();
         assert.doesNotMatch(list, /s3cret/);
         assert.doesNotMatch(await page.locator('#DownloadsTable .fleet-sublist').innerHTML(), /s3cret/);
-        // expanded sublist rewrites [NZBDAV copy NN] -> [<Indexer> copy NN] when Indexer is known
+        // expanded sublist rewrites [NZBDAV copy NN] -> [<Indexer> copy NN] or [copy NN] without Indexer, and enriches bare [copy NN]
         const subNames = await page.evaluate(() => {
           const mk = (id, name, idx) => ({
             NZBID: id, NZBName: name, NZBNicename: name, Kind: 'NZB', Status: 'PAUSED',
@@ -183,12 +183,17 @@ function fleetHistory(history) {
             const div = document.createElement('div');
             div.innerHTML = DownloadsUI.buildFleetRow({ key, leader: null, members: [
               mk(0, 'Test.2024.1080p-GRP [NZBDAV copy 01]', 'NZBgeek'),
-              mk(1, 'Test.2024.1080p-GRP [NZBDAV copy 02]', '')
+              mk(1, 'Test.2024.1080p-GRP [NZBDAV copy 02]', ''),
+              mk(2, 'Test.2024.1080p-GRP [copy 03]', 'NZB Finder')
             ] });
             return [...div.querySelectorAll('.fleet-sub-name')].map(e => e.textContent);
           } finally { DownloadsUI.toggleFleet(key); }
         });
-        assert.deepEqual(subNames, ['Test.2024.1080p-GRP [NZBgeek copy 01]', 'Test.2024.1080p-GRP [NZBDAV copy 02]']);
+        assert.deepEqual(subNames, [
+          'Test.2024.1080p-GRP [NZBgeek copy 01]',
+          'Test.2024.1080p-GRP [copy 02]',
+          'Test.2024.1080p-GRP [NZB Finder copy 03]'
+        ]);
         await shot('expanded');
       });
 

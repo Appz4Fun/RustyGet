@@ -35,10 +35,17 @@ check('normalize matches the daemon (releasename.rs vectors)', () => {
 check('copy suffixes are stripped', () => {
   assert.equal(DupeGroup.groupName(BASE), WANT);
   for (const suffix of ['.nzb', ' (1).nzb', '(12).nzb', '_1.nzb', '_14.nzb', '_3434.nzb', '-3.nzb', '.2.nzb',
-    '.nzb.queued', '.nzb.2.queued', '_5.nzb.2.queued', '_1 (1).nzb', '.nzb.nzb', ' (12)', '_1.nzb.2.queued']) {
+    '.nzb.queued', '.nzb.2.queued', '_5.nzb.2.queued', '_1 (1).nzb', '.nzb.nzb', ' (12)', '_1.nzb.2.queued',
+    ' [NZBDAV copy 01].nzb', ' [NZBDAV copy 01].nzb.queued', ' [NZBgeek copy 01].nzb',
+    ' [DrunkenSlug copy 02]', ' [NZB Finder copy 12].nzb.queued', ' [copy 03] (1).nzb']) {
     assert.equal(DupeGroup.groupName(BASE + suffix), WANT, suffix);
   }
   assert.equal(DupeGroup.groupKey('X.2024.1080p-GRP_2.nzb'), 'dupes:x.2024.1080p.grp');
+  assert.equal(DupeGroup.groupKey('X.2024.1080p-GRP [NZBgeek copy 01].nzb'), 'dupes:x.2024.1080p.grp');
+  assert.equal(DupeGroup.groupKey('X.2024.1080p-GRP [DrunkenSlug copy 02].nzb'), 'dupes:x.2024.1080p.grp');
+  assert.equal(DupeGroup.stripCopySuffix('Movie.2024 [hardcopy 01]'), 'Movie.2024 [hardcopy 01]');
+  assert.equal(DupeGroup.stripCopySuffix('Movie.2024 [NZBgeek copy01]'), 'Movie.2024 [NZBgeek copy01]');
+  assert.equal(DupeGroup.groupKey('[NZBgeek copy 01].nzb'), '');
 });
 
 check('numbers that are part of a title stay (the same cases as releasename.rs)', () => {

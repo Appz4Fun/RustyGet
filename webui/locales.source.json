@@ -3506,6 +3506,14 @@
     "message": "encrypted",
     "description": "Status label indicating that a download contains encrypted files. Used in UI labels."
   },
+  "desc_encrypted": {
+    "message": "Encrypted archive",
+    "description": "Tooltip of the encrypted badge when the download contains an encrypted archive."
+  },
+  "desc_encrypted_with_password": {
+    "message": "Encrypted archive (password provided)",
+    "description": "Tooltip of the encrypted badge when the download contains an encrypted archive and has an unpack password set."
+  },
   "status_twin": {
     "message": "twin",
     "description": "History status of a duplicate whose files are byte-identical to the primary download's (by their par2 checksums)."
@@ -4880,6 +4888,30 @@
   "details_total_time": {
     "message": "$1 total time",
     "description": "Details panel tile caption for a history item: $1 is download plus post-processing time."
+  },
+  "details_password": {
+    "message": "Password",
+    "description": "Details panel password strip label."
+  },
+  "details_password_no_archive": {
+    "message": "no archive",
+    "description": "Details panel password strip note when a password parameter is set on a download with no archive to extract."
+  },
+  "details_password_not_encrypted": {
+    "message": "not encrypted",
+    "description": "Details panel password strip note when a password parameter is set on a download that is not encrypted."
+  },
+  "details_password_copy_title": {
+    "message": "Copy password",
+    "description": "Tooltip and accessible label of the copy button on the details panel password strip."
+  },
+  "btn_copy": {
+    "message": "Copy",
+    "description": "Short button label to copy a value to the clipboard."
+  },
+  "btn_copied": {
+    "message": "Copied",
+    "description": "Short button label shown briefly after a value is copied to the clipboard."
   },
   "fleet_title": {
     "message": "Dupe fleet",

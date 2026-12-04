@@ -204,7 +204,8 @@ var History = (new function($)
 
 			var kind = hist.Kind;
 			hist.status = HistoryUI.buildStatusText(hist);
-			hist.name = hist.Name;
+			var shownName = Util.displayNZBName(hist, hist.Name);
+			hist.name = shownName + (shownName !== hist.Name ? ' ' + hist.Name : '');
 			hist.size = kind === 'URL' && hist.FileSizeLo == 0 && hist.FileSizeHi == 0 ? '' : Util.formatSizeMB(hist.FileSizeMB, hist.FileSizeLo);
 			hist.sizemb = hist.FileSizeMB;
 			hist.sizegb = hist.FileSizeMB / 1024;
@@ -243,8 +244,8 @@ var History = (new function($)
 		var status = HistoryUI.buildStatus(hist);
 		var repair = hist.Kind === 'NZB' ? HistoryUI.buildRepairBadge(hist) : '';
 
-		var name = '<a href="#" data-nzbid="' + hist.ID + '">' + Util.textToHtml(Util.formatNZBName(hist.Name)) + '</a>';
-		name += DownloadsUI.buildEncryptedLabel(hist.Kind === 'NZB' ? hist.Parameters : []);
+		var name = '<a href="#" data-nzbid="' + hist.ID + '">' + Util.textToHtml(Util.formatNZBName(Util.displayNZBName(hist, hist.Name))) + '</a>';
+		name += DownloadsUI.buildEncryptedLabel(hist);
 
 		var dupe = DownloadsUI.buildDupe(hist.DupeKey, hist.DupeScore, hist.DupeMode);
 		var category = hist.Kind !== 'DUP' ?

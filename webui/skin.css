@@ -3923,7 +3923,7 @@ body:has(.modal-drawer.in) .modal-backdrop {
 	min-height: 0;
 	max-height: none !important;
 	height: auto !important;
-	padding: 16px 20px;
+	padding: 12px 20px;
 	overflow-y: auto;
 	overscroll-behavior: contain;
 }
@@ -3963,7 +3963,7 @@ body:has(.modal-drawer.in) .modal-backdrop {
 	display: flex;
 	flex-wrap: wrap;
 	gap: var(--space-1) var(--space-2);
-	margin-bottom: var(--space-3);
+	margin-bottom: var(--space-2);
 }
 
 .details-status .label {
@@ -3972,7 +3972,7 @@ body:has(.modal-drawer.in) .modal-backdrop {
 
 /* headline numbers */
 .details-summary {
-	margin-bottom: var(--space-4);
+	margin-bottom: var(--space-3);
 }
 
 .details-tiles {
@@ -3986,7 +3986,7 @@ body:has(.modal-drawer.in) .modal-backdrop {
 	flex-direction: column;
 	gap: 2px;
 	min-width: 0;
-	padding: 10px 12px;
+	padding: 8px 10px;
 	border: 1px solid var(--separator);
 	border-radius: var(--radius-md);
 	background: var(--bg-elevated);
@@ -4155,10 +4155,138 @@ a.details-tile-link:hover {
 	background: var(--label-secondary);
 }
 
+/* compact password strip shown whenever *Unpack:Password is set */
+.details-password {
+	display: flex;
+	align-items: center;
+	gap: var(--space-2);
+	min-width: 0;
+	margin-top: 6px;
+	padding: 5px 10px;
+	border: 1px solid var(--separator);
+	border-radius: var(--radius-md);
+	background: var(--bg-elevated);
+}
+
+.details-password-label {
+	display: inline-flex;
+	align-items: center;
+	gap: 4px;
+	flex: 0 0 auto;
+	font-family: var(--font-mono);
+	font-size: 0.68rem;
+	font-weight: 600;
+	letter-spacing: 0.06em;
+	line-height: 1.4;
+	text-transform: uppercase;
+	color: var(--label-secondary);
+	white-space: nowrap;
+}
+
+.details-password-label .material-icon {
+	font-size: 14px;
+	line-height: 1;
+	height: 1em;
+	color: var(--label-secondary);
+}
+
+.details-password.is-encrypted .details-password-label .material-icon {
+	color: var(--cyan-text);
+}
+
+.details-password-value {
+	box-sizing: border-box;
+	flex: 1 1 auto;
+	min-width: 0;
+	padding: 2px 6px;
+	border: 0;
+	border-radius: var(--radius-xs);
+	background: var(--fill-tertiary);
+	color: var(--label-primary);
+	font-family: var(--font-mono);
+	font-size: 11.5px;
+	line-height: 1.4;
+	white-space: nowrap;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	user-select: all;
+}
+
+.details-password-note {
+	flex: 0 0 auto;
+	font-family: var(--font-mono);
+	font-size: 10.5px;
+	line-height: 1.4;
+	color: var(--label-secondary);
+	white-space: nowrap;
+}
+
+.details-password .details-password-copy {
+	display: inline-flex;
+	align-items: center;
+	gap: 3px;
+	flex: 0 0 auto;
+	height: 22px;
+	padding: 0 8px;
+	border: 1px solid var(--separator);
+	border-radius: var(--radius-xs);
+	background: var(--fill-tertiary);
+	color: var(--label-secondary);
+	font-family: var(--font-mono);
+	font-size: 10.5px;
+	font-weight: 500;
+	letter-spacing: 0.05em;
+	line-height: 1;
+	text-transform: uppercase;
+	white-space: nowrap;
+	cursor: pointer;
+}
+
+.details-password .details-password-copy:hover,
+.details-password .details-password-copy:focus-visible {
+	border-color: var(--rule);
+	background: var(--fill-secondary);
+	color: var(--label-primary);
+}
+
+.details-password .details-password-copy:focus-visible {
+	outline: 2px solid var(--focus-ring);
+	outline-offset: 1px;
+}
+
+.details-password .details-password-copy .material-icon {
+	font-size: 13px;
+	line-height: 1;
+}
+
+.details-password .details-password-copy.is-copied {
+	border-color: transparent;
+	background: var(--green-soft);
+	color: var(--green-text);
+}
+
+@media (max-width: 520px) {
+	.details-password {
+		flex-wrap: wrap;
+		row-gap: 4px;
+	}
+	.details-password-label {
+		margin-right: auto;
+	}
+	.details-password-value {
+		order: 3;
+		flex: 1 0 100%;
+		white-space: normal;
+		overflow: visible;
+		text-overflow: clip;
+		overflow-wrap: anywhere;
+	}
+}
+
 /* the dupe fleet: every copy of the release, in donor priority */
 .details-fleet {
-	margin-bottom: var(--space-4);
-	padding: 12px;
+	margin-bottom: var(--space-3);
+	padding: 10px 12px;
 	border: 1px solid var(--separator);
 	border-radius: var(--radius-md);
 	background: var(--fill-quaternary);
@@ -4262,7 +4390,7 @@ a.details-tile-link:hover {
 	grid-template-areas: "role name health" "role status status";
 	align-items: center;
 	column-gap: var(--space-3);
-	padding: 7px 8px;
+	padding: 5px 8px;
 	border-bottom: 1px solid var(--separator);
 	color: var(--label-primary);
 	font-size: 13px;
@@ -4315,6 +4443,14 @@ a.fleet-member:hover {
 }
 
 /* fields take the panel's width */
+.modal-drawer .form-horizontal fieldset {
+	gap: var(--space-2) var(--space-3);
+}
+
+.modal-drawer .form-horizontal .control-label {
+	margin-bottom: var(--space-1);
+}
+
 .modal-drawer .form-horizontal input[type="text"],
 .modal-drawer .form-horizontal select {
 	width: 100%;

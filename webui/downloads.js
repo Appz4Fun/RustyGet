@@ -239,7 +239,8 @@ var Downloads = (new function($)
 				group.fleet = fleets.copiesById[group.NZBID];
 			}
 
-			group.name = group.NZBName + ' ' + ReleaseName.forGroup(group).headline;
+			var shownName = Util.displayNZBName(group);
+			group.name = shownName + (shownName !== group.NZBName ? ' ' + group.NZBName : '') + ' ' + ReleaseName.forGroup(group).headline;
 			group.status = DownloadsUI.buildStatusText(group);
 			group.priority = DownloadsUI.buildPriorityText(group.MaxPriority);
 			group.category = group.Category;
@@ -285,7 +286,7 @@ var Downloads = (new function($)
 		var propagation = '';
 
 		var name = ReleaseName.nameHtml(group, '<a href="#" data-nzbid="' + group.NZBID + '">');
-		name += DownloadsUI.buildEncryptedLabel(group.Parameters);
+		name += DownloadsUI.buildEncryptedLabel(group);
 
 		var url = '';
 		if (group.Kind === 'URL')
@@ -1395,20 +1396,82 @@ var DownloadsUI = (new function($)
 		return text;
 	}
 
-	this.buildEncryptedLabel = function(parameters)
+	// Whether a download is actually encrypted (verified archive encryption,
+	// never inferred solely from *Unpack:Password being set).
+	this.isEncrypted = function(item)
 	{
-		var encryptedPassword = '';
-
-		for (var i = 0; i < parameters.length; i++)
+		if (!item || typeof item !== 'object')
 		{
-			if (parameters[i]['Name'].toLowerCase() === '*unpack:password')
-			{
-				encryptedPassword = parameters[i]['Value'];
-				break;
-			}
+			return false;
 		}
-		return encryptedPassword != '' ?
-			' <span class="label label-info" title="'+ Util.textToAttr(encryptedPassword) +'">' + I18n.translate('label_encrypted') + '</span>' : '';
+		// Backwards compatibility if a caller passes a Parameters array directly
+		if (Array.isArray(item))
+		{
+			var arrArch = DownloadsUI.parameterValue(item, 'ArchiveEncrypted').toLowerCase();
+			if (arrArch === 'no')
+			{
+				return false;
+			}
+			if (arrArch === 'yes')
+			{
+				return true;
+			}
+			var arrKind = DownloadsUI.parameterValue(item, 'DupeCopyKind').toLowerCase();
+			if (arrKind === 'borrowable')
+			{
+				return false;
+			}
+			return arrKind === 'borrowable-encrypted' ||
+				DownloadsUI.parameterValue(item, 'DupeLocked').toLowerCase() === 'yes' ||
+				DownloadsUI.parameterValue(item, 'DupeEncrypted7z').toLowerCase() === 'yes';
+		}
+		if (item.Kind === 'URL' || item.Kind === 'DUP')
+		{
+			return false;
+		}
+		if (item.UnpackStatus === 'PASSWORD' || item.Status === 'WARNING/PASSWORD')
+		{
+			return true;
+		}
+		if (typeof item.Encrypted === 'boolean')
+		{
+			return item.Encrypted;
+		}
+		var params = item.Parameters || [];
+		var archEnc = DownloadsUI.parameterValue(params, 'ArchiveEncrypted').toLowerCase();
+		if (archEnc === 'no')
+		{
+			return false;
+		}
+		if (archEnc === 'yes')
+		{
+			return true;
+		}
+		if (item.UnpackState === 'NONE')
+		{
+			return false;
+		}
+		var copyKind = DownloadsUI.parameterValue(params, 'DupeCopyKind').toLowerCase();
+		if (copyKind === 'borrowable')
+		{
+			return false;
+		}
+		return copyKind === 'borrowable-encrypted' ||
+			DownloadsUI.parameterValue(params, 'DupeLocked').toLowerCase() === 'yes' ||
+			DownloadsUI.parameterValue(params, 'DupeEncrypted7z').toLowerCase() === 'yes';
+	}
+
+	this.buildEncryptedLabel = function(item)
+	{
+		if (!DownloadsUI.isEncrypted(item))
+		{
+			return '';
+		}
+		var params = Array.isArray(item) ? item : (item && item.Parameters ? item.Parameters : []);
+		var hasPassword = DownloadsUI.parameterValue(params, '*Unpack:Password') !== '';
+		var tip = I18n.translate(hasPassword ? 'desc_encrypted_with_password' : 'desc_encrypted');
+		return ' <span class="label label-info" title="' + Util.textToAttr(tip) + '">' +
+			I18n.translate('label_encrypted') + '</span>';
 	}
 
 	// F16: the fleets in the queue, by key: copies grouped by name the daemon
@@ -1838,7 +1901,7 @@ var DownloadsUI = (new function($)
 		{
 			var label = DownloadsUI.fleetMemberLabel(m);
 			// never a {{password}} on screen (releasename.rs without_password)
-			var name = DupeGroup.withoutPassword(m.NZBNicename || m.NZBName);
+			var name = DupeGroup.withoutPassword(Util.displayNZBName(m, m.NZBNicename || m.NZBName || m.Name));
 			var source = m.inHistory ? 'history' : 'queue';
 			return '<li class="fleet-sub' + (m.inHistory ? ' is-history' : '') + '" data-nzbid="' + m.NZBID + '" data-fleet-source="' + source +
 				'" data-fleet-order="' + Util.textToAttr(DownloadsUI.parameterValue(m.Parameters, 'DupeFleetOrder')) + '">' +

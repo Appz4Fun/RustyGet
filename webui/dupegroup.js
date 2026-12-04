@@ -280,6 +280,30 @@ var DupeGroup = (new function()
 					while (s.length && isSpace(s[s.length - 1])) s = s.substr(0, s.length - 1);
 				}
 			}
+			// "[<optional label> copy <digits>]" (e.g. "[NZBDAV copy 01]", "[NZBgeek copy 01]");
+			// non-copy bracket tags like "[1080p]" or "[720p]" stay intact.
+			if (s[s.length - 1] === ']')
+			{
+				var open = s.lastIndexOf('[');
+				if (open > -1)
+				{
+					var bracketInner = trim(s.substr(open + 1, s.length - open - 2), ' \t\r\n');
+					var dCopy = trailingDigits(bracketInner);
+					if (dCopy > 0)
+					{
+						var beforeDigitsRaw = bracketInner.substr(0, bracketInner.length - dCopy);
+						var beforeDigits = trim(beforeDigitsRaw, ' \t\r\n');
+						if (beforeDigits.length < beforeDigitsRaw.length && endsIcase(beforeDigits, 'copy'))
+						{
+							var prefixLen = beforeDigits.length - 4;
+							if (prefixLen === 0 || isSpace(beforeDigits[prefixLen - 1]))
+							{
+								s = trim(s.substr(0, open), ' \t\r\n');
+							}
+						}
+					}
+				}
+			}
 			d = trailingDigits(s);
 			if (d > 0 && s.length > d + 1)
 			{

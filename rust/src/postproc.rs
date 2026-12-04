@@ -7000,6 +7000,7 @@ impl NzbgetRsDirectUnpack {
                 MK_DEBUG,
                 format!("Could not find NzbInfo for {}", self.nzb_id).as_bytes(),
             );
+            crate::livewrite::forget_nzb_writes(self.nzb_id);
             self.set_unpacking(false);
             return;
         }
@@ -7092,6 +7093,7 @@ impl NzbgetRsDirectUnpack {
         self.account_busy(&self.waiting_volume, false);
         // Nothing is extracted live any more: the download goes on in its own order.
         crate::liveorder::clear(self.nzb_id);
+        crate::livewrite::forget_nzb_writes(self.nzb_id);
 
         let cancelled = self.cancelled.load(Ordering::Acquire);
         let interrupted = !cancelled && self.is_stopped_or_terminated(host);

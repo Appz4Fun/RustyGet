@@ -91,10 +91,14 @@ fn reset_live_par_reload_state() {
     crate::postproc::clear_live_end_repairs();
 }
 
-/// A download's live extraction order (`liveorder`) and its lowest unfinished volume.
+/// A download's live extraction order (`liveorder`), lowest unfinished volume, and pacing snapshot.
 struct LiveOrder {
     ranks: std::sync::Arc<crate::liveorder::Ranks>,
     lowest: Option<usize>,
+    unpack_pace_cap: Option<i32>,
+    unpack_rank: Option<usize>,
+    has_urgent: bool,
+    is_unpack_pacing: bool,
 }
 
 impl LiveOrder {
@@ -191,18 +195,18 @@ fn cached_live_order<'c>(
     let at = match cache.iter().position(|(id, _)| *id == nzb_id) {
         Some(at) => at,
         None => {
-            let order = crate::liveorder::ranks(nzb_id).map(|ranks| {
+            let order = crate::liveorder::queue_snapshot(nzb_id).map(|snap| {
                 let flen = host.nzb_file_len(nzb_ptr);
-                let need_sizes = !crate::liveorder::has_volume_sizes(nzb_id);
+                let need_sizes = !snap.has_volume_sizes;
                 let mut sizes = if need_sizes {
-                    vec![0u64; ranks.len()]
+                    vec![0u64; snap.ranks.len()]
                 } else {
                     Vec::new()
                 };
                 let mut lowest: Option<usize> = None;
                 for j in 0..flen {
                     let f = host.file_snap(host.nzb_file_at(nzb_ptr, j));
-                    if let Some(rank) = (!f.deleted).then(|| ranks.of(&f.filename)).flatten() {
+                    if let Some(rank) = (!f.deleted).then(|| snap.ranks.of(&f.filename)).flatten() {
                         if need_sizes && rank < sizes.len() {
                             let sz = if f.decoded_file_size > 0 {
                                 f.decoded_file_size as u64
@@ -219,6 +223,7 @@ fn cached_live_order<'c>(
                         }
                     }
                 }
+                let mut unpack_rank = snap.unpack_rank;
                 if need_sizes {
                     if let Some(&fallback) = sizes.iter().find(|&&s| s > 0) {
                         for slot in &mut sizes {
@@ -227,9 +232,17 @@ fn cached_live_order<'c>(
                             }
                         }
                         crate::liveorder::set_volume_sizes(nzb_id, &sizes);
+                        unpack_rank = crate::liveorder::unpack_rank(nzb_id);
                     }
                 }
-                LiveOrder { ranks, lowest }
+                LiveOrder {
+                    ranks: snap.ranks,
+                    lowest,
+                    unpack_pace_cap: snap.unpack_pace_cap,
+                    unpack_rank,
+                    has_urgent: snap.has_urgent,
+                    is_unpack_pacing: snap.is_unpack_pacing,
+                }
             });
             cache.push((nzb_id, order));
             cache.len() - 1
@@ -4309,6 +4322,8 @@ impl NzbgetRsQueueCoordinator {
         host.disk_discard_files(src_ptr);
         crate::dupefallback::par_damage_forget_all(src.id);
         crate::postproc::live_par_time_discard(src.id);
+        crate::livewrite::forget(src.id);
+        crate::livewrite::forget_nzb_writes(src.id);
         host.queue_remove(dq_ptr, src_ptr);
         true
     }
@@ -4609,11 +4624,10 @@ impl NzbgetRsQueueCoordinator {
                     }
                     let propagation_delay = opts.propagation_delay;
                     let order = cached_live_order(&mut orders, host, nzb_ptr, nzb.id);
-                    let unpack_pace_cap = crate::liveorder::unpack_pace_max_active(nzb.id);
-                    let unpack_rank = unpack_pace_cap
-                        .and_then(|_| crate::liveorder::unpack_rank(nzb.id));
-                    let has_urgent = unpack_pace_cap
-                        .is_some_and(|_| !crate::liveorder::urgent(nzb.id).is_empty());
+                    let (unpack_pace_cap, unpack_rank, has_urgent) = match order {
+                        Some(o) => (o.unpack_pace_cap, o.unpack_rank, o.has_urgent),
+                        None => (None, None, false),
+                    };
                     // A par2 file with articles to fetch seen earlier in the list: the window
                     // does not go ahead of it (live PAR reads it early).
                     let mut par_before = false;
@@ -4726,10 +4740,16 @@ impl NzbgetRsQueueCoordinator {
 
             // Headers a live extraction waits for come before anything else, including
             // speculative DirectRename first-article probes.
-            if let Some((f1, a1)) = self.get_next_urgent_article(host, opts, &nzb) {
-                self.propagation_wait_logged_id
-                    .store(0, std::sync::atomic::Ordering::Relaxed);
-                return Some((f1, a1));
+            let skip_urgent = orders
+                .iter()
+                .find(|(id, _)| *id == nzb.id)
+                .is_some_and(|(_, o)| o.as_ref().is_some_and(|lo| !lo.has_urgent));
+            if !skip_urgent {
+                if let Some((f1, a1)) = self.get_next_urgent_article(host, opts, &nzb) {
+                    self.propagation_wait_logged_id
+                        .store(0, std::sync::atomic::Ordering::Relaxed);
+                    return Some((f1, a1));
+                }
             }
 
             if opts.direct_rename
@@ -5205,11 +5225,35 @@ impl NzbgetRsQueueCoordinator {
     ) {
         #[cfg(test)]
         straggler_test_pause();
+        let min_waiting_after = min_after.max(crate::liveorder::WAITING_HEDGE_MIN_MS);
+        // Pure-atomic pre-check avoids taking the DownloadQueue lock every 250 ms when no
+        // active download has crossed the earliest straggler threshold.
+        let any_candidate = self
+            .active_downloads
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|ad| {
+                if ad.stopped.load(std::sync::atomic::Ordering::SeqCst) {
+                    return false;
+                }
+                match ad.status() {
+                    crate::queuesubsys_host::AD_RUNNING => ad
+                        .running_since_ms()
+                        .is_some_and(|since| now.saturating_sub(since) >= min_after),
+                    crate::queuesubsys_host::AD_WAITING => ad
+                        .waiting_since_ms()
+                        .is_some_and(|since| now.saturating_sub(since) >= min_waiting_after),
+                    _ => false,
+                }
+            });
+        if !any_candidate {
+            return;
+        }
         // The running downloads are read under the queue lock: a download that ended is taken
         // off the list and its file freed (`delete_downloader`) in one locked section, so every
         // download read here has its file still.
         host.with_locked_queue(|_| {
-            let min_waiting_after = min_after.max(crate::liveorder::WAITING_HEDGE_MIN_MS);
             let slow: Vec<_> = self
                 .active_downloads
                 .lock()
@@ -5323,13 +5367,14 @@ impl NzbgetRsQueueCoordinator {
                     continue;
                 }
 
-                let (live_window_rank, live_unpack_rank) =
+                let (live_window_rank, live_unpack_rank, live_unpack_pacing) =
                     match cached_live_order(&mut orders, host, f.nzb_ptr, nzb.id) {
                         Some(order) => (
                             order.window_rank(&f.filename),
-                            crate::liveorder::unpack_rank(nzb.id),
+                            order.unpack_rank,
+                            order.is_unpack_pacing,
                         ),
-                        None => (None, None),
+                        None => (None, None, crate::liveorder::is_unpack_pacing(nzb.id)),
                     };
                 let (eff_live, eff_tail, eff_extreme) = if is_waiting {
                     (
@@ -5348,7 +5393,7 @@ impl NzbgetRsQueueCoordinator {
                     has_unstarted_non_par_non_side,
                     live_window_rank,
                     live_unpack_rank,
-                    crate::liveorder::is_unpack_pacing(nzb.id),
+                    live_unpack_pacing,
                     eff_live,
                     eff_tail,
                     eff_extreme,

@@ -544,11 +544,13 @@ pub(crate) fn memory_monitor_init_options(reset_state: bool) {
 
 static DAEMON_MEM_RUNNING: AtomicBool = AtomicBool::new(false);
 static DAEMON_MEM_STOPPED: AtomicBool = AtomicBool::new(false);
+static DAEMON_MEM_WAIT: (Mutex<bool>, Condvar) = (Mutex::new(false), Condvar::new());
 static DAEMON_MEM_HANDLE: Mutex<Option<std::thread::JoinHandle<()>>> = Mutex::new(None);
 
 pub(crate) fn create_daemon_memory_monitor() {
     DAEMON_MEM_RUNNING.store(false, Ordering::SeqCst);
     DAEMON_MEM_STOPPED.store(false, Ordering::SeqCst);
+    *DAEMON_MEM_WAIT.0.lock().unwrap_or_else(|e| e.into_inner()) = false;
     memory_monitor_init_options(true);
 }
 
@@ -558,6 +560,7 @@ pub(crate) fn start_daemon_memory_monitor() {
         return;
     }
     DAEMON_MEM_STOPPED.store(false, Ordering::SeqCst);
+    *DAEMON_MEM_WAIT.0.lock().unwrap_or_else(|e| e.into_inner()) = false;
     DAEMON_MEM_RUNNING.store(true, Ordering::SeqCst);
     if let Ok(h) = std::thread::Builder::new()
         .name("memory-monitor".into())
@@ -572,11 +575,23 @@ pub(crate) fn start_daemon_memory_monitor() {
             let _tg = crate::ffi::RustThreadGuard::enter(&DAEMON_MEM_STOPPED);
             crate::log::log_active_bytes(MK_DEBUG, b"MemoryMonitor thread started");
             while !DAEMON_MEM_STOPPED.load(Ordering::SeqCst) {
-                let interval = memory_monitor_update_state();
-                let mut slept = 0;
-                while !DAEMON_MEM_STOPPED.load(Ordering::SeqCst) && slept < interval {
-                    sleep_ms(50);
-                    slept += 50;
+                let interval = memory_monitor_update_state().max(1) as u64;
+                let deadline =
+                    std::time::Instant::now() + std::time::Duration::from_millis(interval);
+                let mut stopped = DAEMON_MEM_WAIT.0.lock().unwrap_or_else(|e| e.into_inner());
+                while !*stopped && !DAEMON_MEM_STOPPED.load(Ordering::SeqCst) {
+                    let now = std::time::Instant::now();
+                    if now >= deadline {
+                        break;
+                    }
+                    let (guard, timeout_res) = DAEMON_MEM_WAIT
+                        .1
+                        .wait_timeout(stopped, deadline.saturating_duration_since(now))
+                        .unwrap_or_else(|e| e.into_inner());
+                    stopped = guard;
+                    if timeout_res.timed_out() {
+                        break;
+                    }
                 }
             }
             crate::log::log_active_bytes(MK_DEBUG, b"MemoryMonitor thread stopped");
@@ -590,6 +605,9 @@ pub(crate) fn start_daemon_memory_monitor() {
 
 pub(crate) fn stop_daemon_memory_monitor() {
     DAEMON_MEM_STOPPED.store(true, Ordering::SeqCst);
+    let mut stopped = DAEMON_MEM_WAIT.0.lock().unwrap_or_else(|e| e.into_inner());
+    *stopped = true;
+    DAEMON_MEM_WAIT.1.notify_all();
 }
 
 pub(crate) fn is_daemon_memory_monitor_running() -> bool {
@@ -597,7 +615,7 @@ pub(crate) fn is_daemon_memory_monitor_running() -> bool {
 }
 
 pub(crate) fn shutdown_daemon_memory_monitor() {
-    DAEMON_MEM_STOPPED.store(true, Ordering::SeqCst);
+    stop_daemon_memory_monitor();
     let handle = DAEMON_MEM_HANDLE
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -4829,7 +4847,14 @@ impl NzbgetRsArticleDownloader {
             let missing_epoch = crate::articlefetcher::missing_epoch();
             let bad_body_epoch = crate::articlefetcher::bad_body_epoch();
             let attempts = crate::nntprs_pool::AttemptLog::default();
-            let hedged = crate::liveorder::hedged_skip_servers(nzb_id, host.article_ptr);
+            let (tier, hedged) = if job.extra_priority || job.force {
+                (
+                    crate::liveorder::FetchTier::Urgent,
+                    crate::liveorder::hedged_skip_servers(nzb_id, host.article_ptr),
+                )
+            } else {
+                crate::liveorder::fetch_hint(nzb_id, &file_name, host.article_ptr)
+            };
             let skip_servers =
                 crate::nntprs_pool::filter_hedged_skip_servers(shared, &rejected, &hedged);
             let fetch_opts = nntp_rs::FetchOptions {
@@ -4837,14 +4862,10 @@ impl NzbgetRsArticleDownloader {
                 posted,
                 only_server,
                 skip_servers,
-                priority: if job.extra_priority || job.force {
-                    nntp_rs::Priority::Next
-                } else {
-                    match crate::liveorder::fetch_tier(nzb_id, &file_name, host.article_ptr) {
-                        crate::liveorder::FetchTier::Urgent => nntp_rs::Priority::Next,
-                        crate::liveorder::FetchTier::Ahead => nntp_rs::Priority::Ahead,
-                        crate::liveorder::FetchTier::Bulk => nntp_rs::Priority::Bulk,
-                    }
+                priority: match tier {
+                    crate::liveorder::FetchTier::Urgent => nntp_rs::Priority::Next,
+                    crate::liveorder::FetchTier::Ahead => nntp_rs::Priority::Ahead,
+                    crate::liveorder::FetchTier::Bulk => nntp_rs::Priority::Bulk,
                 },
                 skip_crc_check: !crc_check,
                 // RawArticle=yes wrote the ARTICLE reply exactly as it arrived

@@ -1331,6 +1331,8 @@ pub unsafe extern "C" fn nzbget_rs_nzb_scalars_free(p: *mut NzbScalars) {
         let id = unsafe { (*p).id };
         if id > 0 {
             crate::unpack_progress::clear(id);
+            crate::livewrite::forget(id);
+            crate::livewrite::forget_nzb_writes(id);
         }
         drop(unsafe { Box::from_raw(p.cast::<NzbData>()) });
     }

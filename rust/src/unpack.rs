@@ -2340,20 +2340,18 @@ fn join_file_with_progress(
                             break;
                         }
                         written += cnt as i64;
-                        if let Some(nzb_id) = progress_nzb_id {
-                            if written - last_tracked >= 256 * 1024 || written == total_size {
-                                last_tracked = written;
+                        if written - last_tracked >= 256 * 1024 || written >= total_size {
+                            last_tracked = written;
+                            let stage_pm = if let Some(nzb_id) = progress_nzb_id {
                                 crate::unpack_progress::set_current_written(nzb_id, written as u64);
-                            }
+                                crate::unpack_progress::current_permille(nzb_id)
+                                    .unwrap_or(((written * 1000) / total_size) as i32)
+                            } else {
+                                ((written * 1000) / total_size) as i32
+                            };
+                            progress_cb(None, stage_pm);
                         }
                     }
-                    let stage_pm = if let Some(nzb_id) = progress_nzb_id {
-                        crate::unpack_progress::current_permille(nzb_id)
-                            .unwrap_or(((written * 1000) / total_size) as i32)
-                    } else {
-                        ((written * 1000) / total_size) as i32
-                    };
-                    progress_cb(None, stage_pm);
                 }
                 if !ok {
                     break;

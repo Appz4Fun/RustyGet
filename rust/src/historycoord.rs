@@ -1835,6 +1835,8 @@ mod native {
         fn finish_add_to_history(&self, job: NzbRef, parked_count: c_int) {
             let nzb = self.nzb_snap(job, false);
             crate::unpack_progress::clear(nzb.id);
+            crate::livewrite::forget(nzb.id);
+            crate::livewrite::forget_nzb_writes(nzb.id);
             self.nzb_set_int(job, NZB_INT_PARKED_FILE_COUNT, parked_count);
             self.nzb_action(job, NZB_ACT_CLEAR_FILE_LIST);
             self.nzb_set_int(job, NZB_INT_REMAINING_PAR_COUNT, 0);

@@ -3565,6 +3565,12 @@ struct SearchInner {
 }
 
 impl SearchInner {
+    fn record_upkeep(&mut self, nzb_id: i32, now: i64) {
+        self.last_upkeep
+            .retain(|_, ts| now.saturating_sub(*ts) < UPKEEP_COOLDOWN_SEC);
+        self.last_upkeep.insert(nzb_id, now);
+    }
+
     fn find_search_mut(&mut self, lower_key: &[u8], title: &[u8]) -> Option<&mut SearchedStamp> {
         let pair = (lower_key.to_vec(), title.to_vec());
         if self.title_searched.contains_key(&pair) {
@@ -7106,7 +7112,7 @@ impl NzbgetRsDupeSearch {
                     if job.rank_only {
                         let finish_now = host_now(host_ctx, host_cb);
                         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                        g.last_upkeep.insert(job.nzb_id, finish_now);
+                        g.record_upkeep(job.nzb_id, finish_now);
                     }
                 }
             }
@@ -10381,6 +10387,31 @@ mod locked_copy_tests {
         assert!(!should_skip_upkeep_schedule(false, true, Some(1000), 1050));
         assert!(!should_skip_upkeep_schedule(true, false, Some(1000), 1050));
         assert!(!should_skip_upkeep_schedule(true, true, Some(1000), 1200));
+    }
+
+    #[test]
+    fn record_upkeep_prunes_expired_entries() {
+        let mut inner = SearchInner::default();
+        inner.record_upkeep(1, 1000);
+        inner.record_upkeep(2, 1050);
+        inner.record_upkeep(3, 1100);
+        assert_eq!(inner.last_upkeep.len(), 3);
+
+        // At t = 1000 + UPKEEP_COOLDOWN_SEC (1120): id 1 is expired (120 >= 120),
+        // ids 2 (70 < 120) and 3 (20 < 120) remain, and id 4 is inserted.
+        inner.record_upkeep(4, 1000 + UPKEEP_COOLDOWN_SEC);
+        assert!(!inner.last_upkeep.contains_key(&1));
+        assert_eq!(inner.last_upkeep.get(&2), Some(&1050));
+        assert_eq!(inner.last_upkeep.get(&3), Some(&1100));
+        assert_eq!(
+            inner.last_upkeep.get(&4),
+            Some(&(1000 + UPKEEP_COOLDOWN_SEC))
+        );
+
+        // Far in the future, all prior entries are pruned and only the newest remains.
+        inner.record_upkeep(5, 5000);
+        assert_eq!(inner.last_upkeep.len(), 1);
+        assert_eq!(inner.last_upkeep.get(&5), Some(&5000));
     }
 
     #[test]

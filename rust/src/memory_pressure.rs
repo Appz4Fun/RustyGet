@@ -3,7 +3,9 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
-use std::sync::Mutex;
+#[cfg(test)]
+use std::sync::atomic::AtomicU64;
+use std::sync::{Mutex, OnceLock};
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -199,31 +201,33 @@ pub fn sample_system_metrics(mock_root: Option<&Path>) -> MemoryMetrics {
     let final_mock_root = effective_mock_root.or(env_mock_root.as_deref());
 
     // 1. Linux PSI (/proc/pressure/memory)
-    let psi_path = if let Ok(custom_path) = std::env::var("NZBGET_PSI_PATH") {
-        if !custom_path.is_empty() {
-            PathBuf::from(custom_path)
-        } else {
-            resolve_subpath(final_mock_root, "proc/pressure/memory")
-        }
-    } else {
-        resolve_subpath(final_mock_root, "proc/pressure/memory")
-    };
+    let custom_psi = std::env::var("NZBGET_PSI_PATH")
+        .ok()
+        .filter(|p| !p.is_empty());
+    let psi_pinned = custom_psi.is_some();
+    let psi_path = custom_psi
+        .map(PathBuf::from)
+        .unwrap_or_else(|| resolve_subpath(final_mock_root, "proc/pressure/memory"));
 
     if let Ok(content) = std::fs::read_to_string(&psi_path) {
         parse_psi(&content, &mut metrics);
     }
 
-    // 2. Linux Cgroups v2 (hierarchy-aware via /proc/self/cgroup & /proc/self/mountinfo).
+    // 2 & 3. Linux Cgroups v2 / v1 (hierarchy-aware via cached /proc/self/cgroup &
+    // /proc/self/mountinfo resolution; skips v1 scan when cgroup v2 is active).
     // In a cgroup of its own below the cgroup root (a systemd service, a container sharing
     // the host's cgroup namespace) the PSI that counts is that cgroup's: the host's also
     // stalls on other programs' memory (a big job swapping on a shared server), and
     // shedding our cache then only cut our downloads. A process at the root of its cgroup
     // namespace keeps /proc/pressure/memory. An explicit NZBGET_PSI_PATH still wins.
-    let psi_pinned = std::env::var("NZBGET_PSI_PATH").is_ok_and(|p| !p.is_empty());
-    sample_cgroup_v2_hierarchy(final_mock_root, &mut metrics, !psi_pinned);
-
-    // 3. Linux Cgroups v1 (hierarchy-aware with inactive_file subtraction)
-    sample_cgroup_v1_hierarchy(final_mock_root, &mut metrics);
+    with_resolved_cgroup_layout(final_mock_root, |layout| {
+        if !layout.v2_dirs.is_empty() {
+            sample_cgroup_v2_dirs(&layout.v2_dirs, &mut metrics, !psi_pinned);
+        }
+        if !layout.v1_dirs.is_empty() {
+            sample_cgroup_v1_dirs(&layout.v1_dirs, &mut metrics);
+        }
+    });
 
     // 4. Host meminfo (/proc/meminfo)
     let meminfo_path = resolve_subpath(final_mock_root, "proc/meminfo");
@@ -381,22 +385,157 @@ fn build_cgroup_hierarchy_dirs(
     dirs
 }
 
-fn sample_cgroup_v2_hierarchy(mock_root: Option<&Path>, m: &mut MemoryMetrics, own_psi: bool) {
-    let proc_cg = std::fs::read_to_string(resolve_subpath(mock_root, "proc/self/cgroup")).ok();
-    let mountinfo = std::fs::read_to_string(resolve_subpath(mock_root, "proc/self/mountinfo")).ok();
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ResolvedCgroupDirs {
+    v2_dirs: Vec<PathBuf>,
+    v1_dirs: Vec<PathBuf>,
+}
 
-    let (v2_cg_path, _) = proc_cg
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FileStamp {
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+fn file_stamp(path: &Path) -> Option<FileStamp> {
+    let meta = std::fs::metadata(path).ok()?;
+    #[cfg(unix)]
+    let ino = {
+        use std::os::unix::fs::MetadataExt;
+        meta.ino()
+    };
+    Some(FileStamp {
+        len: meta.len(),
+        modified: meta.modified().ok(),
+        #[cfg(unix)]
+        ino,
+    })
+}
+
+struct CachedMockLayout {
+    root: PathBuf,
+    proc_cg: Option<Vec<u8>>,
+    mountinfo_stamp: Option<FileStamp>,
+    layout: ResolvedCgroupDirs,
+}
+
+static REAL_CGROUP_LAYOUT: OnceLock<ResolvedCgroupDirs> = OnceLock::new();
+static MOCK_CGROUP_CACHE: Mutex<Option<CachedMockLayout>> = Mutex::new(None);
+#[cfg(test)]
+static CGROUP_RESOLVE_COUNT: AtomicU64 = AtomicU64::new(0);
+
+fn resolve_cgroup_layout(
+    mock_root: Option<&Path>,
+    preloaded_proc_cg: Option<Option<&[u8]>>,
+) -> ResolvedCgroupDirs {
+    #[cfg(test)]
+    CGROUP_RESOLVE_COUNT.fetch_add(1, Ordering::Relaxed);
+
+    let owned_proc_cg = if preloaded_proc_cg.is_none() {
+        std::fs::read_to_string(resolve_subpath(mock_root, "proc/self/cgroup")).ok()
+    } else {
+        None
+    };
+    let proc_cg_str: Option<std::borrow::Cow<'_, str>> = match preloaded_proc_cg {
+        Some(Some(bytes)) => Some(String::from_utf8_lossy(bytes)),
+        Some(None) => None,
+        None => owned_proc_cg.as_deref().map(std::borrow::Cow::Borrowed),
+    };
+    let mountinfo =
+        std::fs::read_to_string(resolve_subpath(mock_root, "proc/self/mountinfo")).ok();
+
+    let (v2_cg_path, v1_cg_path) = proc_cg_str
         .as_deref()
         .map(parse_proc_self_cgroup_paths)
         .unwrap_or((None, None));
-    let (v2_mount, _) = mountinfo
+    let (v2_mount, v1_mount) = mountinfo
         .as_deref()
         .map(parse_mountinfo_cgroup_mounts)
         .unwrap_or((None, None));
 
-    let dirs =
-        build_cgroup_hierarchy_dirs(mock_root, "sys/fs/cgroup", v2_mount, v2_cg_path.as_deref());
+    let mut v2_dirs = build_cgroup_hierarchy_dirs(
+        mock_root,
+        "sys/fs/cgroup",
+        v2_mount.clone(),
+        v2_cg_path.as_deref(),
+    );
+    let v2_any_exists = v2_dirs.iter().any(|d| d.exists());
+    let v2_has_memory_files = v2_any_exists
+        && v2_dirs
+            .iter()
+            .any(|d| d.join("memory.current").exists() || d.join("memory.max").exists());
+    let v2_present =
+        v2_has_memory_files || (v2_any_exists && (v2_cg_path.is_some() || v2_mount.is_some()));
+    let v1_declared = v1_cg_path.is_some() || v1_mount.is_some();
 
+    if (!v2_any_exists && mock_root.is_none())
+        || (v1_declared && v2_cg_path.is_none() && v2_mount.is_none() && !v2_has_memory_files)
+    {
+        v2_dirs.clear();
+    }
+
+    let skip_v1 = v2_has_memory_files || (v2_present && !v1_declared);
+    let mut v1_dirs = if skip_v1 {
+        Vec::new()
+    } else {
+        build_cgroup_hierarchy_dirs(
+            mock_root,
+            "sys/fs/cgroup/memory",
+            v1_mount,
+            v1_cg_path.as_deref(),
+        )
+    };
+    if !v1_dirs.is_empty() && mock_root.is_none() && !v1_dirs.iter().any(|d| d.exists()) {
+        v1_dirs.clear();
+    }
+
+    ResolvedCgroupDirs { v2_dirs, v1_dirs }
+}
+
+fn with_resolved_cgroup_layout<F: FnOnce(&ResolvedCgroupDirs)>(mock_root: Option<&Path>, f: F) {
+    let Some(root) = mock_root else {
+        let layout = REAL_CGROUP_LAYOUT.get_or_init(|| resolve_cgroup_layout(None, None));
+        f(layout);
+        return;
+    };
+
+    let proc_cg = std::fs::read(resolve_subpath(Some(root), "proc/self/cgroup")).ok();
+    let mountinfo_stamp = file_stamp(&resolve_subpath(Some(root), "proc/self/mountinfo"));
+    let layout = {
+        let mut cache = MOCK_CGROUP_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = cache.as_ref() {
+            if entry.root == root
+                && entry.proc_cg == proc_cg
+                && entry.mountinfo_stamp == mountinfo_stamp
+            {
+                entry.layout.clone()
+            } else {
+                let resolved = resolve_cgroup_layout(Some(root), Some(proc_cg.as_deref()));
+                *cache = Some(CachedMockLayout {
+                    root: root.to_path_buf(),
+                    proc_cg,
+                    mountinfo_stamp,
+                    layout: resolved.clone(),
+                });
+                resolved
+            }
+        } else {
+            let resolved = resolve_cgroup_layout(Some(root), Some(proc_cg.as_deref()));
+            *cache = Some(CachedMockLayout {
+                root: root.to_path_buf(),
+                proc_cg,
+                mountinfo_stamp,
+                layout: resolved.clone(),
+            });
+            resolved
+        }
+    };
+    f(&layout);
+}
+
+fn sample_cgroup_v2_dirs(dirs: &[PathBuf], m: &mut MemoryMetrics, own_psi: bool) {
     // with a cgroup path pushed, the leaf comes first and the mount's root last, so more
     // than one dir means the leaf is a cgroup below the root; its memory.pressure replaces
     // the host's PSI, both lines together (memory PSI always has "some" and "full")
@@ -458,26 +597,7 @@ fn sample_cgroup_v2_hierarchy(mock_root: Option<&Path>, m: &mut MemoryMetrics, o
     }
 }
 
-fn sample_cgroup_v1_hierarchy(mock_root: Option<&Path>, m: &mut MemoryMetrics) {
-    let proc_cg = std::fs::read_to_string(resolve_subpath(mock_root, "proc/self/cgroup")).ok();
-    let mountinfo = std::fs::read_to_string(resolve_subpath(mock_root, "proc/self/mountinfo")).ok();
-
-    let (_, v1_cg_path) = proc_cg
-        .as_deref()
-        .map(parse_proc_self_cgroup_paths)
-        .unwrap_or((None, None));
-    let (_, v1_mount) = mountinfo
-        .as_deref()
-        .map(parse_mountinfo_cgroup_mounts)
-        .unwrap_or((None, None));
-
-    let dirs = build_cgroup_hierarchy_dirs(
-        mock_root,
-        "sys/fs/cgroup/memory",
-        v1_mount,
-        v1_cg_path.as_deref(),
-    );
-
+fn sample_cgroup_v1_dirs(dirs: &[PathBuf], m: &mut MemoryMetrics) {
     let mut leaf_usage: Option<u64> = None;
     let mut leaf_stat: Option<String> = None;
 
@@ -1066,5 +1186,102 @@ mod tests {
         assert_eq!(evaluate_state(&m_v1), PressureTier::Critical);
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_cgroup_layout_caching_and_v1_skip() {
+        let _guard = MP_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp_a =
+            std::env::temp_dir().join(format!("nzbget_cg_cache_a_{}", std::process::id()));
+        let tmp_b =
+            std::env::temp_dir().join(format!("nzbget_cg_cache_b_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_a);
+        let _ = std::fs::remove_dir_all(&tmp_b);
+
+        // Setup pure cgroup v2 under tmp_a, plus a decoy v1 memory dir that must be skipped.
+        let proc_a = tmp_a.join("proc/self");
+        let cg_a_svc = tmp_a.join("sys/fs/cgroup/system.slice/svc_a");
+        let cg_a_v1 = tmp_a.join("sys/fs/cgroup/memory");
+        std::fs::create_dir_all(&proc_a).unwrap();
+        std::fs::create_dir_all(&cg_a_svc).unwrap();
+        std::fs::create_dir_all(&cg_a_v1).unwrap();
+        std::fs::write(proc_a.join("cgroup"), "0::/system.slice/svc_a\n").unwrap();
+        std::fs::write(
+            proc_a.join("mountinfo"),
+            "30 25 0:26 / /sys/fs/cgroup rw - cgroup2 cgroup2 rw\n",
+        )
+        .unwrap();
+        std::fs::write(cg_a_svc.join("memory.current"), "250000000\n").unwrap();
+        std::fs::write(cg_a_svc.join("memory.max"), "500000000\n").unwrap();
+        // Decoy v1 would show 98% Critical if scanned; v2 active must skip v1.
+        std::fs::write(cg_a_v1.join("memory.usage_in_bytes"), "490000000\n").unwrap();
+        std::fs::write(cg_a_v1.join("memory.limit_in_bytes"), "500000000\n").unwrap();
+
+        let before = CGROUP_RESOLVE_COUNT.load(Ordering::Relaxed);
+        let m1 = sample_system_metrics(Some(&tmp_a));
+        let after_first = CGROUP_RESOLVE_COUNT.load(Ordering::Relaxed);
+        assert_eq!(after_first, before + 1, "first call must resolve layout");
+        assert_eq!(m1.cgroup_utilization_pct, Some(50.0));
+        assert_eq!(evaluate_state(&m1), PressureTier::Normal);
+
+        // Updating memory.current without touching proc/self/cgroup or mountinfo hits cache.
+        std::fs::write(cg_a_svc.join("memory.current"), "400000000\n").unwrap();
+        let m2 = sample_system_metrics(Some(&tmp_a));
+        assert_eq!(
+            CGROUP_RESOLVE_COUNT.load(Ordering::Relaxed),
+            after_first,
+            "second call on same mock root must reuse cached cgroup dirs"
+        );
+        assert_eq!(m2.cgroup_utilization_pct, Some(80.0));
+        assert_eq!(evaluate_state(&m2), PressureTier::Constrained);
+
+        // Verify v1_dirs is empty when v2 is resolved.
+        with_resolved_cgroup_layout(Some(&tmp_a), |layout| {
+            assert!(!layout.v2_dirs.is_empty());
+            assert!(layout.v1_dirs.is_empty(), "v1 scan must be skipped on v2");
+        });
+
+        // Mutating proc/self/cgroup inside the SAME mock root invalidates the cache.
+        let cg_a_other = tmp_a.join("sys/fs/cgroup/system.slice/svc_other");
+        std::fs::create_dir_all(&cg_a_other).unwrap();
+        std::fs::write(cg_a_other.join("memory.current"), "475000000\n").unwrap();
+        std::fs::write(cg_a_other.join("memory.max"), "500000000\n").unwrap();
+        std::fs::write(proc_a.join("cgroup"), "0::/system.slice/svc_other\n").unwrap();
+        let m3 = sample_system_metrics(Some(&tmp_a));
+        let after_mut = CGROUP_RESOLVE_COUNT.load(Ordering::Relaxed);
+        assert_eq!(after_mut, after_first + 1, "changed proc/self/cgroup must re-resolve");
+        assert_eq!(m3.cgroup_utilization_pct, Some(95.0));
+
+        // Switching to a second isolated mock root (hybrid v2 unified without memory + v1 memory)
+        // resolves independently and retains v1_dirs.
+        let proc_b = tmp_b.join("proc/self");
+        let cg_b_v2 = tmp_b.join("sys/fs/cgroup/unified/app");
+        let cg_b_v1 = tmp_b.join("sys/fs/cgroup/memory/app");
+        std::fs::create_dir_all(&proc_b).unwrap();
+        std::fs::create_dir_all(&cg_b_v2).unwrap();
+        std::fs::create_dir_all(&cg_b_v1).unwrap();
+        std::fs::write(proc_b.join("cgroup"), "0::/app\n5:memory:/app\n").unwrap();
+        std::fs::write(
+            proc_b.join("mountinfo"),
+            "30 25 0:26 / /sys/fs/cgroup/unified rw - cgroup2 cgroup2 rw\n\
+             31 25 0:27 / /sys/fs/cgroup/memory rw - cgroup cgroup rw,memory\n",
+        )
+        .unwrap();
+        std::fs::write(cg_b_v1.join("memory.usage_in_bytes"), "450000000\n").unwrap();
+        std::fs::write(cg_b_v1.join("memory.limit_in_bytes"), "500000000\n").unwrap();
+
+        let m_b = sample_system_metrics(Some(&tmp_b));
+        assert_eq!(
+            CGROUP_RESOLVE_COUNT.load(Ordering::Relaxed),
+            after_mut + 1,
+            "switching mock root must resolve new root"
+        );
+        assert_eq!(m_b.cgroup_utilization_pct, Some(90.0));
+        with_resolved_cgroup_layout(Some(&tmp_b), |layout| {
+            assert!(!layout.v1_dirs.is_empty(), "hybrid v2-without-memory must retain v1");
+        });
+
+        let _ = std::fs::remove_dir_all(&tmp_a);
+        let _ = std::fs::remove_dir_all(&tmp_b);
     }
 }

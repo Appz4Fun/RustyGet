@@ -255,6 +255,11 @@ pub fn nzb_write_count(nzb_id: i32) -> u64 {
     lock(&NZB_WRITES).get(&nzb_id).copied().unwrap_or(0)
 }
 
+/// Drops the per-download write counter for `nzb_id` once its live extraction or lifecycle ends.
+pub fn forget_nzb_writes(nzb_id: i32) {
+    lock(&NZB_WRITES).remove(&nzb_id);
+}
+
 /// Where a live extraction read packed bytes from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReadKind {
@@ -511,6 +516,9 @@ pub fn forget(nzb_id: i32) {
         lock(&PENDING_CACHED).retain(|&(n, _), _| n != nzb_id);
         gone
     };
+    if gone.is_empty() {
+        return;
+    }
     for v in gone {
         debug_assert_eq!(v.nzb_id, nzb_id);
         if let Some(w) = v.forget() {
@@ -944,5 +952,39 @@ mod tests {
         ));
         assert!(wanted_in_cache(id, 3));
         forget(id);
+    }
+
+    #[test]
+    fn forget_on_untracked_nzb_does_not_grow_nzb_writes_and_forget_nzb_writes_removes() {
+        let untracked = -7_310_901;
+        let tracked = -7_310_902;
+        forget_nzb_writes(untracked);
+        forget_nzb_writes(tracked);
+
+        // Calling forget on a download that never registered any livewrite volumes
+        // must NOT insert a new entry into NZB_WRITES.
+        forget(untracked);
+        assert_eq!(nzb_write_count(untracked), 0);
+        assert!(!lock(&NZB_WRITES).contains_key(&untracked));
+
+        // A tracked download bumps NZB_WRITES on write and on its first forget.
+        register(tracked, 1, b"/d/Track.part01.rar", b"/d/1.out.tmp", 1000, true);
+        written(tracked, 1, 0, 100);
+        let after_write = nzb_write_count(tracked);
+        assert_eq!(after_write, 1);
+        forget(tracked);
+        assert_eq!(nzb_write_count(tracked), 2);
+        assert!(lock(&NZB_WRITES).contains_key(&tracked));
+
+        // A redundant forget after VOLUMES was already removed must not bump again.
+        forget(tracked);
+        assert_eq!(nzb_write_count(tracked), 2);
+
+        // forget_nzb_writes removes the tracked entry completely; subsequent forget stays absent.
+        forget_nzb_writes(tracked);
+        assert_eq!(nzb_write_count(tracked), 0);
+        assert!(!lock(&NZB_WRITES).contains_key(&tracked));
+        forget(tracked);
+        assert!(!lock(&NZB_WRITES).contains_key(&tracked));
     }
 }

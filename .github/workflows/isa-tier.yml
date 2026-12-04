@@ -159,7 +159,11 @@ jobs:
           CRATES_READ_TOKEN: ${{ secrets.CRATES_READ_TOKEN }}
           TMPDIR: ${{ runner.temp }}
         run: |
-          if [ -n "$CRATES_READ_TOKEN" ] && [ -z "${GIT_SSH_COMMAND:-}" ]; then
+          # Keep token fallback enabled whenever CRATES_READ_TOKEN is set so
+          # private repos without a deploy key still authenticate; per-repo SSH
+          # insteadOf rules in ~/.gitconfig have a longer match prefix and win
+          # for any repo whose deploy key is configured.
+          if [ -n "$CRATES_READ_TOKEN" ]; then
             export CARGO_NET_GIT_FETCH_WITH_CLI=true GIT_CONFIG_COUNT=1 \
               GIT_CONFIG_KEY_0="url.https://x-access-token:${CRATES_READ_TOKEN}@github.com/Appz4Fun/.insteadOf" \
               GIT_CONFIG_VALUE_0=https://github.com/Appz4Fun/

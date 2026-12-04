@@ -9,13 +9,20 @@ permissions:
   contents: read
 jobs:
   format:
-    runs-on: ubuntu-latest
+    runs-on: home-linux
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
       - name: Install Rust tools
-        run: rustup toolchain install 1.99.0 --profile minimal --component rustfmt
+        run: |
+          if ! command -v rustup >/dev/null 2>&1 && [ ! -x "$HOME/.cargo/bin/rustup" ]; then
+            curl --proto '=https' --tlsv1.2 -sSf --retry 5 https://sh.rustup.rs \
+              | sh -s -- -y --profile minimal --default-toolchain none --no-modify-path
+          fi
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.cargo/bin:$PATH"
+          rustup toolchain install 1.99.0 --profile minimal --component rustfmt
       - name: Check formatting
         run: cargo +1.99.0 fmt --manifest-path tools/nzbget-observe/Cargo.toml --check

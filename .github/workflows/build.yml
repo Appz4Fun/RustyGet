@@ -1,10 +1,11 @@
 # Required pre-merge check for main. Builds the daemon (Rust only, with
 # cargo), then runs the Rust unit and integration tests, the daemon tests and a
-# short duplicate-recovery smoke on Linux x86_64, Linux arm64 and macOS.
-# The Linux legs run on the home-linux and home-linux-arm64 runner scale sets;
-# the macOS leg runs in a throwaway macOS VM that is created for one job and
-# deleted afterwards. Branch protection requires the aggregate job below, whose
-# check name is exactly `build`.
+# short duplicate-recovery smoke on Linux x86_64 (Ubuntu 24.04 & 26.04), Linux
+# ARM64 (Ubuntu 24.04 & 26.04 on OrbStack with NEON), and macOS.
+# Linux X64 legs run on the home-linux / home-linux-2604 ARC scale sets;
+# Linux ARM64 legs run on the OrbStack ARM64 runners; the macOS leg runs in a
+# throwaway Tart macOS VM created for one job and deleted afterwards.
+# Branch protection requires the aggregate job below, whose check name is `build`.
 # Pull-request code runs with a read-only token. The only credentials are the
 # optional read-only deploy keys for the private git dependencies.
 name: build
@@ -39,13 +40,13 @@ jobs:
         # when xbmc4lyfe opened it from this repository and is both the actor of
         # the triggering event (the push, open or reopen) and the one who started
         # this run (the PR opener alone stays xbmc4lyfe when someone else pushes
-        # to the branch or re-runs the job). Other pull requests still get both
+        # to the branch or re-runs the job). Other pull requests still get all
         # Linux legs, and `build` below passes on those. push (main only),
         # merge_group and workflow_dispatch need write access.
         # Defense in depth only: a pull request runs its own copy of this file and
         # can delete the condition; the org rule that workflows of outside
         # contributors need approval is the real gate.
-        include: ${{ fromJSON((github.event_name != 'pull_request' || (github.event.pull_request.user.login == 'xbmc4lyfe' && github.event.pull_request.head.repo.full_name == github.repository && github.actor == 'xbmc4lyfe' && github.triggering_actor == 'xbmc4lyfe')) && '[{"os":"ubuntu-24.04","runs_on":"home-linux"},{"os":"ubuntu-24.04-arm","runs_on":"home-linux-arm64"},{"os":"macos-15","runs_on":["self-hosted","macOS","ARM64","macos-15"]}]' || '[{"os":"ubuntu-24.04","runs_on":"home-linux"},{"os":"ubuntu-24.04-arm","runs_on":"home-linux-arm64"}]') }}
+        include: ${{ fromJSON((github.event_name != 'pull_request' || (github.event.pull_request.user.login == 'xbmc4lyfe' && github.event.pull_request.head.repo.full_name == github.repository && github.actor == 'xbmc4lyfe' && github.triggering_actor == 'xbmc4lyfe')) && '[{"os":"ubuntu-24.04","runs_on":"home-linux"},{"os":"ubuntu-26.04","runs_on":"home-linux-2604"},{"os":"ubuntu-24.04-arm","runs_on":["self-hosted","Linux","ARM64","neon","orbstack-vm","ubuntu-24.04"]},{"os":"ubuntu-26.04-arm","runs_on":["self-hosted","Linux","ARM64","neon","orbstack-vm","ubuntu-26.04"]},{"os":"macos-15","runs_on":["self-hosted","macOS","ARM64","macos-15","tart"]}]' || '[{"os":"ubuntu-24.04","runs_on":"home-linux"},{"os":"ubuntu-26.04","runs_on":"home-linux-2604"},{"os":"ubuntu-24.04-arm","runs_on":["self-hosted","Linux","ARM64","neon","orbstack-vm","ubuntu-24.04"]},{"os":"ubuntu-26.04-arm","runs_on":["self-hosted","Linux","ARM64","neon","orbstack-vm","ubuntu-26.04"]}]') }}
     runs-on: ${{ matrix.runs_on }}
     timeout-minutes: 60
     steps:
@@ -56,13 +57,16 @@ jobs:
       - name: Install build dependencies (Linux)
         if: runner.os == 'Linux'
         run: |
+          pkgs="build-essential pkg-config libssl-dev just python3 par2 mold curl ca-certificates openssh-client"
+          if dpkg -s $pkgs >/dev/null 2>&1; then
+            echo "Linux build dependencies already installed"
+            exit 0
+          fi
           # Mirrors (security.ubuntu.com especially) sometimes answer 503 for
           # minutes at a time; retry the whole fetch with backoff before failing.
           for attempt in 1 2 3 4 5; do
             if sudo apt-get -o Acquire::Retries=3 update \
-              && sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
-                build-essential pkg-config libssl-dev just python3 par2 \
-                mold curl ca-certificates; then
+              && sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends $pkgs; then
               exit 0
             fi
             echo "apt attempt $attempt failed; retrying in $((attempt * 30))s"
@@ -88,7 +92,7 @@ jobs:
           fi
 
       # rust/rust-toolchain.toml pins the version; rustup installs it on first use.
-      # Runners without rustup (the scale-set runner image has none) get it here.
+      # Runners without rustup (fresh ARC pods) get it here.
       - name: Install Rust toolchain
         working-directory: rust
         run: |
@@ -105,9 +109,9 @@ jobs:
           rustc -Vv
           uname -sm
 
-      # This leg's labels name no instruction set, so which SIMD kernels it
-      # ran depends on the CPU it landed on; the isa workflow tests each
-      # tier on a runner labelled with it (docs/CPU_TIERS.md, "CI tiers").
+      # This leg's labels name no instruction set (or neon on ARM64), so which
+      # SIMD kernels it ran depends on the CPU it landed on; the isa workflow
+      # tests each tier on a runner labelled with it (docs/CPU_TIERS.md, "CI tiers").
       - name: Report the CPU's instruction sets (informational)
         run: |
           for t in avx512 avx2 neon apple-m; do

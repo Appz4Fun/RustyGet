@@ -2,11 +2,15 @@
 title = "Install and build"
 description = "Build RustyGet from source on Linux or macOS with Just and the pinned Rust toolchain, then run it as a service."
 eyebrow = "Get started"
-lede = "RustyGet runs on Linux and macOS, and builds from source with Just and Rust. Release packages come back once the build workflows are rebuilt for the rewrite."
+lede = "RustyGet is not ready for production use and has no release packages of its own yet. Building it requires compiling from source and understanding the codebase."
 +++
 
-> [!IMPORTANT] No release packages yet
-> RustyGet has no installers, Docker images, or NAS packages yet. Until it publishes its own packages, build it from source.
+> [!CAUTION] Not ready for production use
+> RustyGet is not ready for production use. NZBGet is being completely rebuilt from the ground up across all areas of downloading and processing, and this repository is in active development. RustyGet has no installers, Docker images, or NAS packages of its own yet.
+>
+> For production use today, use the [NZBGet fork release bundle (`dupe-article-fallback-b4618ca`)](https://github.com/Appz4Fun/RustyGet/releases/tag/dupe-article-fallback-b4618ca) or rebuild NZBGet with [`nzbgetcom/nzbget#850`](https://github.com/nzbgetcom/nzbget/pull/850).
+>
+> Anyone who downloads RustyGet must compile it from source themselves and fully understand the codebase to get it working.
 
 ## Requirements
 

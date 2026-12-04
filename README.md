@@ -6,10 +6,23 @@
 </p>
 
 <p align="center">
+  <img alt="Status: not ready for production use" src="https://img.shields.io/badge/status-not%20ready%20for%20production%20use-b02a1f">
   <a href="https://rustyget.xbmc4lyfe.com/"><img alt="Documentation" src="https://img.shields.io/badge/docs-rustyget.xbmc4lyfe.com-a8400f"></a>
   <img alt="Rust 1.99.0" src="https://img.shields.io/badge/rust-1.99.0-1d6f60">
   <a href="COPYING"><img alt="License: GPL v2 or later" src="https://img.shields.io/badge/license-GPL--2.0--or--later-3d5a73"></a>
 </p>
+
+> [!CAUTION]
+> **Not ready for production use**
+>
+> RustyGet is not ready for production use. NZBGet is being completely rebuilt from the ground up across all areas of downloading and processing, and this repository is in active development.
+>
+> To use duplicate article recovery and failover features today, choose one of these alternatives instead:
+>
+> - **Use the NZBGet fork release bundle:** download the prebuilt `.deb` packages from the [`dupe-article-fallback-b4618ca` release](https://github.com/Appz4Fun/RustyGet/releases/tag/dupe-article-fallback-b4618ca) (see [Releases](https://github.com/Appz4Fun/RustyGet/releases)).
+> - **Rebuild NZBGet with the original PR:** apply and build [`nzbgetcom/nzbget#850`](https://github.com/nzbgetcom/nzbget/pull/850) (`DupeArticleFallback`).
+>
+> Anyone who downloads RustyGet from this repository must compile it from source themselves and fully understand the codebase to get it working.
 
 RustyGet is a Usenet downloader written in Rust. It treats every copy of a release as one **fleet**: an article that's missing on every news server comes from another copy instead of failing the download, and when a copy can't complete, the next best one takes over within seconds.
 
@@ -76,7 +89,7 @@ RustyGet targets macOS (Apple Silicon) and x86_64 Linux. Every build runs on an 
 
 ## Build and run
 
-RustyGet runs on Linux and macOS. It has no release packages yet, so build it from source with `just` and Rust (plus a C compiler and linker, which Rust uses to link and to build the bundled zstd library). The repository pins Rust 1.99.0, and rustup installs it on the first build.
+RustyGet runs on Linux and macOS. RustyGet has no release packages of its own yet (the bundle on the [Releases](https://github.com/Appz4Fun/RustyGet/releases) page is the C++ NZBGet fork), so running RustyGet requires compiling it from source with `just` and Rust (plus a C compiler and linker, which Rust uses to link and to build the bundled zstd library) and understanding the codebase. The repository pins Rust 1.99.0, and rustup installs it on the first build.
 
 ```bash
 git clone https://github.com/Appz4Fun/RustyGet.git rustyget

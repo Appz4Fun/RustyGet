@@ -94,6 +94,8 @@ pub struct NzbArchiveSummary {
     pub has_unknown: bool,
     /// Estimated decoded byte sum of queued archive/split files.
     pub queued_archive_bytes: u64,
+    /// Estimated decoded byte sum of queued non-PAR unknown/obfuscated files.
+    pub queued_unknown_bytes: u64,
     /// Estimated decoded byte sum of queued non-PAR files.
     pub queued_non_par_bytes: u64,
 }
@@ -131,6 +133,8 @@ impl NzbArchiveSummary {
             FileExtractKind::Unknown => {
                 if !par_file {
                     self.has_unknown = true;
+                    self.queued_unknown_bytes =
+                        self.queued_unknown_bytes.saturating_add(est_bytes);
                 }
             }
             FileExtractKind::NonArchive => {}
@@ -139,8 +143,11 @@ impl NzbArchiveSummary {
 
     /// Best in-memory estimate of expected extraction bytes when no active tracker total exists.
     pub fn estimated_total_bytes(&self, nzb_size: i64, nzb_par_size: i64) -> u64 {
-        if self.queued_archive_bytes > 0 {
-            return self.queued_archive_bytes;
+        let archive_and_unknown = self
+            .queued_archive_bytes
+            .saturating_add(self.queued_unknown_bytes);
+        if archive_and_unknown > 0 {
+            return archive_and_unknown;
         }
         let non_par_nzb = nzb_size.saturating_sub(nzb_par_size).max(0) as u64;
         if non_par_nzb > 0 {
@@ -393,8 +400,8 @@ pub fn begin_direct_archive(nzb_id: i32, archive_packed_bytes: u64) {
     } else {
         remaining
     };
-    if job.nzb_archive_packed == 0 {
-        job.nzb_archive_packed = packed;
+    if job.nzb_archive_packed < job.completed_est_packed.saturating_add(packed) {
+        job.nzb_archive_packed = job.completed_est_packed.saturating_add(packed);
     }
     job.current_done = 0;
     job.current_packed = packed;
@@ -444,8 +451,13 @@ pub fn end_direct_unpack(nzb_id: i32, status: DirectUnpackStatus) {
                 job.password_locked = false;
             }
             DirectUnpackStatus::Failure => {
-                if job.in_archive && !job.password_locked {
-                    job.finish_current(false, None);
+                if !job.password_locked {
+                    if job.in_archive {
+                        job.finish_current(false, None);
+                    }
+                    // DirectUnpack deletes `_unpack` on failure so post-download unpack starts fresh.
+                    job.completed_done = 0;
+                    job.completed_est_packed = 0;
                 }
             }
             // Interrupted / preserved partial state keeps `current_done` intact.
@@ -797,34 +809,25 @@ fn resolve_with_job(input: ResolveInput, job: Option<&JobProgress>) -> Snapshot 
         };
     }
 
-    // 9. DirectUnpack failed: password-locked is terminal FAILED; otherwise post-download unpack
-    //    will still run after repair, so report QUEUED.
-    if input.direct_unpack_status == DirectUnpackStatus::Failure {
-        if job.is_some_and(|j| j.password_locked) {
-            let (permille, done, total) = match job {
-                Some(j) => j.clamped_permille(est_total),
-                None => (0, 0, est_total),
-            };
-            return Snapshot {
-                state: UnpackState::Failed,
-                progress: permille,
-                done,
-                total,
-            };
-        }
-        let total = job
-            .map(|j| j.total_bytes())
-            .filter(|&t| t > 0)
-            .unwrap_or(est_total);
+    // 9. Password-locked DirectUnpack is terminal FAILED.
+    if input.direct_unpack_status == DirectUnpackStatus::Failure
+        && job.is_some_and(|j| j.password_locked)
+    {
+        let (permille, done, total) = match job {
+            Some(j) => j.clamped_permille(est_total),
+            None => (0, 0, est_total),
+        };
         return Snapshot {
-            state: UnpackState::Queued,
-            progress: 0,
-            done: 0,
+            state: UnpackState::Failed,
+            progress: permille,
+            done,
             total,
         };
     }
 
-    // 10. Post-processing entered Unpacking stage before controller registered its tracker.
+    // 10. Post-processing entered Unpacking stage before controller registered its tracker
+    //     (takes precedence over non-locked DirectUnpackStatus::Failure so entering post-download
+    //     unpack after repair never flickers back to QUEUED).
     if input.has_post_info && input.post_stage == PostStage::Unpacking {
         let (permille, done, total) = match job {
             Some(j) => j.clamped_permille(est_total),
@@ -834,6 +837,21 @@ fn resolve_with_job(input: ResolveInput, job: Option<&JobProgress>) -> Snapshot 
             state: UnpackState::Running,
             progress: permille,
             done,
+            total,
+        };
+    }
+
+    // 11. Non-locked DirectUnpack failure: post-download unpack will still run after repair, so
+    //     report QUEUED.
+    if input.direct_unpack_status == DirectUnpackStatus::Failure {
+        let total = job
+            .map(|j| j.total_bytes())
+            .filter(|&t| t > 0)
+            .unwrap_or(est_total);
+        return Snapshot {
+            state: UnpackState::Queued,
+            progress: 0,
+            done: 0,
             total,
         };
     }
@@ -1021,7 +1039,7 @@ mod tests {
         );
         assert_eq!(queued.state, UnpackState::Queued);
         assert_eq!(queued.progress, 0);
-        assert_eq!(queued.total, 9_750);
+        assert_eq!(queued.total, 10_000);
 
         // Once DirectRename renames the file to Movie.mkv, it flips cleanly to NONE (-1).
         let mut renamed = NzbArchiveSummary::default();
@@ -1297,5 +1315,155 @@ mod tests {
         let after_clear = resolve(base_input(id));
         assert_eq!(after_clear.state, UnpackState::None);
         assert_eq!(after_clear.progress, -1);
+    }
+
+    #[test]
+    fn slot_wait_transitions_direct_waiting_to_running_and_back() {
+        let id = 910_006;
+        clear(id);
+
+        // Fresh DirectUnpack starts in WAITING until take_slot succeeds and extraction begins.
+        begin_direct_unpack(id, 10_000);
+        let initial_wait = resolve(ResolveInput {
+            direct_unpack_status: DirectUnpackStatus::Running,
+            ..base_input(id)
+        });
+        assert_eq!(initial_wait.state, UnpackState::Waiting);
+        assert_eq!(initial_wait.progress, 0);
+
+        // Once slot acquired and archive started -> RUNNING.
+        begin_direct_archive(id, 10_000);
+        assert_eq!(note_written(id, 3_000), Some(300));
+        let running = resolve(ResolveInput {
+            direct_unpack_status: DirectUnpackStatus::Running,
+            ..base_input(id)
+        });
+        assert_eq!(running.state, UnpackState::Running);
+        assert_eq!(running.progress, 300);
+
+        // Yielding slot / blocking in take_slot flips to WAITING while preserving progress.
+        set_direct_waiting(id, true);
+        let slot_wait = resolve(ResolveInput {
+            direct_unpack_status: DirectUnpackStatus::Running,
+            ..base_input(id)
+        });
+        assert_eq!(slot_wait.state, UnpackState::Waiting);
+        assert_eq!(slot_wait.progress, 300);
+
+        // Re-acquiring slot flips cleanly back to RUNNING.
+        set_direct_waiting(id, false);
+        let resumed = resolve(ResolveInput {
+            direct_unpack_status: DirectUnpackStatus::Running,
+            ..base_input(id)
+        });
+        assert_eq!(resumed.state, UnpackState::Running);
+        assert_eq!(resumed.progress, 300);
+
+        // Finishing archive parks in WAITING for any next archive.
+        finish_direct_archive(id, true, Some(10_000));
+        let between = resolve(ResolveInput {
+            direct_unpack_status: DirectUnpackStatus::Running,
+            ..base_input(id)
+        });
+        assert_eq!(between.state, UnpackState::Waiting);
+        clear(id);
+    }
+
+    #[test]
+    fn obfuscated_partial_rename_grows_total_in_summary_and_begin_direct_archive() {
+        let id = 910_007;
+        clear(id);
+
+        // Mixed named small archive + large obfuscated non-PAR payload + PAR2.
+        let mut mixed = NzbArchiveSummary::default();
+        mixed.record_file(b"Sample.rar", false, Some((50_000, 50_000)));
+        mixed.record_file(b"9f8e7d6c5b4a", false, Some((5_000_000, 5_000_000)));
+        mixed.record_file(b"9f8e7d6c5b4a.par2", true, Some((500_000, 500_000)));
+        assert_eq!(mixed.queued_archive_bytes, 50_000);
+        assert_eq!(mixed.queued_unknown_bytes, 5_000_000);
+        assert_eq!(
+            mixed.estimated_total_bytes(5_550_000, 500_000),
+            5_050_000,
+            "must include both named archives and non-PAR unknown files"
+        );
+
+        // DirectUnpack initially sees only 50 MB renamed (`part01.rar`), then `execute_unrar`
+        // passes the full 5 GB renamed set to `begin_direct_archive`.
+        let small = 50u64 << 20;
+        let full_set = 5u64 << 30;
+        let second_set = 1u64 << 30;
+        begin_direct_unpack(id, small);
+        begin_direct_archive(id, full_set);
+        assert_eq!(note_written(id, full_set / 2), Some(500));
+        let mid = resolve(ResolveInput {
+            direct_unpack_status: DirectUnpackStatus::Running,
+            ..base_input(id)
+        });
+        assert_eq!(mid.total, full_set);
+        assert_eq!(mid.progress, 500);
+
+        // After Archive 1 finishes, a second archive grows `nzb_archive_packed` past `completed_est_packed`
+        // so `remaining_packed` never underflows.
+        finish_direct_archive(id, true, Some(full_set));
+        begin_direct_archive(id, second_set);
+        let second_start = resolve(ResolveInput {
+            direct_unpack_status: DirectUnpackStatus::Running,
+            ..base_input(id)
+        });
+        assert_eq!(second_start.done, full_set);
+        assert_eq!(second_start.total, full_set + second_set);
+        assert_eq!(second_start.progress, 833);
+        clear(id);
+    }
+
+    #[test]
+    fn post_stage_unpacking_after_non_locked_direct_unpack_failure_reports_running() {
+        let id = 910_008;
+        clear(id);
+
+        // DirectUnpack extracted Archive 1, then failed on Archive 2 (aborted for repair).
+        begin_direct_unpack(id, 10_000);
+        begin_direct_archive(id, 4_000);
+        note_written(id, 4_000);
+        finish_direct_archive(id, true, Some(4_000));
+        begin_direct_archive(id, 6_000);
+        note_written(id, 2_000);
+        end_direct_unpack(id, DirectUnpackStatus::Failure);
+
+        // While repairing (before Unpacking stage), reports QUEUED at 0.
+        let repairing = resolve(ResolveInput {
+            direct_unpack_status: DirectUnpackStatus::Failure,
+            has_post_info: true,
+            post_stage: PostStage::Repairing,
+            ..base_input(id)
+        });
+        assert_eq!(repairing.state, UnpackState::Queued);
+        assert_eq!(repairing.progress, 0);
+        assert_eq!(repairing.done, 0);
+        assert_eq!(repairing.total, 10_000);
+
+        // Entering PostStage::Unpacking (even before begin_post_unpack runs) reports RUNNING,
+        // never flickering back to QUEUED, and starts cleanly at 0 bytes done.
+        let entering = resolve(ResolveInput {
+            direct_unpack_status: DirectUnpackStatus::Failure,
+            has_post_info: true,
+            post_stage: PostStage::Unpacking,
+            ..base_input(id)
+        });
+        assert_eq!(entering.state, UnpackState::Running);
+        assert_eq!(entering.progress, 0);
+        assert_eq!(entering.done, 0);
+        assert_eq!(entering.total, 10_000);
+
+        // Password-locked DirectUnpack failure still reports FAILED.
+        mark_password_locked(id);
+        let locked = resolve(ResolveInput {
+            direct_unpack_status: DirectUnpackStatus::Failure,
+            has_post_info: true,
+            post_stage: PostStage::Unpacking,
+            ..base_input(id)
+        });
+        assert_eq!(locked.state, UnpackState::Failed);
+        clear(id);
     }
 }

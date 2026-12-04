@@ -2466,7 +2466,7 @@ impl NzbgetRsUnpackController {
     ) {
         st.log_prefix = Some(b"Join");
         q.set_progress_label(b"");
-        q.set_stage_progress(0);
+        q.set_stage_progress(crate::unpack_progress::current_permille(st.nzb_id).unwrap_or(0));
 
         let dest_dir = st.dest_dir.clone();
         let unpack_dir = st.unpack_dir.clone();
@@ -5626,6 +5626,7 @@ impl NzbgetRsDirectUnpack {
             &mut || self.slot_class(host),
             &mut || self.is_stopped_or_terminated(host),
             &mut |in_use, cap| {
+                crate::unpack_progress::set_direct_waiting(self.nzb_id, true);
                 if self.slot_wait_told.swap(true, Ordering::AcqRel) {
                     return;
                 }
@@ -5676,6 +5677,7 @@ impl NzbgetRsDirectUnpack {
             .as_ref()
             .and_then(|slot| crate::unpackslots::should_yield(slot, class));
         if let Some(why) = why {
+            crate::unpack_progress::set_direct_waiting(self.nzb_id, true);
             self.yield_slot();
             host.with_locked_queue(|dq_ptr| {
                 let n = host.queue_find_by_id(dq_ptr, self.nzb_id);
@@ -5695,7 +5697,9 @@ impl NzbgetRsDirectUnpack {
                 }
             });
             // (stopped meanwhile: it goes on without one, and ends at its next look)
-            let _ = self.take_slot(host);
+            if self.take_slot(host) {
+                crate::unpack_progress::set_direct_waiting(self.nzb_id, false);
+            }
         }
     }
 
@@ -5715,8 +5719,9 @@ impl NzbgetRsDirectUnpack {
             self.yield_slot();
         } else {
             // (stopped meanwhile: it goes on without one, and ends at its next look)
-            let _ = self.take_slot(host);
-            self.set_waiting(false);
+            if self.take_slot(host) {
+                self.set_waiting(false);
+            }
         }
     }
 
@@ -6604,6 +6609,10 @@ impl NzbgetRsDirectUnpack {
             self.add_message(host, MK_DETAIL, summary.as_bytes(), local);
         }
 
+        self.set_unpacking(false);
+        self.exec_thread_key.store(0, Ordering::Release);
+        self.set_waiting(false);
+
         match outcome {
             Outcome::Done { files, bytes, .. } => {
                 Self::global_log(
@@ -6649,10 +6658,6 @@ impl NzbgetRsDirectUnpack {
                 local.unpack_ok = false;
             }
         }
-
-        self.set_unpacking(false);
-        self.exec_thread_key.store(0, Ordering::Release);
-        self.set_waiting(false);
     }
 
     fn execute_unrar(
@@ -6770,8 +6775,8 @@ impl NzbgetRsDirectUnpack {
                     std::thread::sleep(Duration::from_millis(20));
                     self.apply_releases(host);
                 }
-                if log_wait {
-                    let _ = self.take_slot(host);
+                if log_wait && self.take_slot(host) {
+                    crate::unpack_progress::set_direct_waiting(self.nzb_id, false);
                 }
             },
             &mut || {
@@ -6890,8 +6895,9 @@ impl NzbgetRsDirectUnpack {
                     if crate::filetypes::is_rar_file(fname) {
                         queued += 1;
                     }
-                    if crate::unpack_progress::classify_filename(fname)
-                        == crate::unpack_progress::FileExtractKind::Archive
+                    let kind = crate::unpack_progress::classify_filename(fname);
+                    if kind == crate::unpack_progress::FileExtractKind::Archive
+                        || (!f.par_file && kind == crate::unpack_progress::FileExtractKind::Unknown)
                     {
                         let est = if f.decoded_file_size > 0 {
                             f.decoded_file_size as u64
@@ -6931,8 +6937,9 @@ impl NzbgetRsDirectUnpack {
         let dest_path = crate::fsops::path(&local.dest_dir);
         for cf in &completed_files {
             let fname = cstr::until_nul(&cf.filename);
-            if crate::unpack_progress::classify_filename(fname)
-                == crate::unpack_progress::FileExtractKind::Archive
+            let kind = crate::unpack_progress::classify_filename(fname);
+            if kind == crate::unpack_progress::FileExtractKind::Archive
+                || (!cf.par_file && kind == crate::unpack_progress::FileExtractKind::Unknown)
             {
                 if let Ok(meta) = std::fs::metadata(dest_path.join(crate::fsops::path(fname))) {
                     total_archive_bytes = total_archive_bytes.saturating_add(meta.len());
@@ -6973,7 +6980,6 @@ impl NzbgetRsDirectUnpack {
                     continue;
                 }
                 started.push(archive.clone());
-                self.set_waiting(false);
                 // A 7z, ZIP or split-file set prepares its unpack folder only once it is known
                 // to be extracted live.
                 let live = crate::livefeed::is_live_first(&archive);
@@ -7012,7 +7018,7 @@ impl NzbgetRsDirectUnpack {
         }
 
         self.set_unpacking(false);
-        self.set_waiting(false);
+        self.account_busy(&self.waiting_volume, false);
         // Nothing is extracted live any more: the download goes on in its own order.
         crate::liveorder::clear(self.nzb_id);
 

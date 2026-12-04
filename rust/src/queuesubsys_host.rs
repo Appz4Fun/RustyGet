@@ -90,6 +90,7 @@ pub(crate) const CF_PARTIAL: i32 = 2;
 pub(crate) const CF_FAILURE: i32 = 3;
 
 pub(crate) const AD_RUNNING: i32 = 1;
+pub(crate) const AD_WAITING: i32 = 2;
 pub(crate) const AD_FINISHED: i32 = 3;
 pub(crate) const AD_FAILED: i32 = 4;
 pub(crate) const AD_RETRY: i32 = 5;

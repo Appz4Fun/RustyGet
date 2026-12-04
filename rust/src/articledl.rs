@@ -38,12 +38,11 @@ use crate::nntp::{
 use crate::queuesubsys_host::{
     FileRef,
     ActiveDownloadSnap, OpArgs, QueueSubsysHost, AD_FAILED, AD_FATAL_ERROR, AD_FINISHED, AD_RETRY,
-    AD_RUNNING, MK_DEBUG, MK_DETAIL, MK_ERROR, MK_INFO, MK_WARNING,
+    AD_RUNNING, AD_WAITING, MK_DEBUG, MK_DETAIL, MK_ERROR, MK_INFO, MK_WARNING,
 };
 use crate::renameanalyzer::Analyzer;
 use crate::status::DupeMode;
 
-const AD_WAITING: i32 = 2;
 const AD_CRC_ERROR: i32 = 6;
 const AD_NOT_FOUND: i32 = 7;
 const AD_CONNECT_ERROR: i32 = 8;
@@ -3757,6 +3756,9 @@ pub struct NzbgetRsArticleDownloader {
     /// When the current request started (`liveorder::now_ms`, 0: none yet): a request far
     /// slower than the others is asked again for a live extraction (see `liveorder`).
     running_since_ms: std::sync::atomic::AtomicU64,
+    /// When the current pooled fetch entered `AD_WAITING` inside `fetch_shared`
+    /// (`liveorder::now_ms`, 0: not waiting inside the pool).
+    waiting_since_ms: std::sync::atomic::AtomicU64,
     /// Pool server index currently running for this article (`usize::MAX` when waiting/idle).
     active_server: std::sync::atomic::AtomicUsize,
     /// Set when [`Self::abort_side_file_tail`] stops a stalling tail side-file so cancellation
@@ -3801,6 +3803,7 @@ impl NzbgetRsArticleDownloader {
             status: AtomicI32::new(AD_UNDEFINED),
             last_update_time: AtomicI64::new(now_sec()),
             running_since_ms: std::sync::atomic::AtomicU64::new(0),
+            waiting_since_ms: std::sync::atomic::AtomicU64::new(0),
             active_server: std::sync::atomic::AtomicUsize::new(usize::MAX),
             side_file_aborted: AtomicBool::new(false),
             request_state: std::sync::atomic::AtomicU8::new(REQ_READING),
@@ -3849,9 +3852,33 @@ impl NzbgetRsArticleDownloader {
         self.set_status(AD_RUNNING, true);
     }
 
+    /// Marks the download waiting inside the pool since `since_ms` (for unit tests).
+    #[cfg(test)]
+    pub(crate) fn test_mark_waiting(&self, since_ms: u64) {
+        self.request_state.store(REQ_READING, Ordering::SeqCst);
+        self.running_since_ms.store(0, Ordering::SeqCst);
+        self.clear_active_server();
+        self.waiting_since_ms
+            .store(since_ms.max(1), Ordering::SeqCst);
+        self.status.store(AD_WAITING, Ordering::SeqCst);
+    }
+
+    /// Clears `waiting_since_ms` while leaving `status` unchanged (simulates `AD_WAITING`
+    /// outside `fetch_shared`, e.g. during retry backoff).
+    #[cfg(test)]
+    pub(crate) fn test_clear_waiting(&self) {
+        self.clear_pool_waiting();
+    }
+
     /// When the request running now started (`liveorder::now_ms`); `None` before the first.
     pub(crate) fn running_since_ms(&self) -> Option<u64> {
         Some(self.running_since_ms.load(Ordering::SeqCst)).filter(|&ms| ms > 0)
+    }
+
+    /// When the current pooled fetch began waiting for a connection (`liveorder::now_ms`);
+    /// `None` when not waiting inside `fetch_shared`.
+    pub(crate) fn waiting_since_ms(&self) -> Option<u64> {
+        Some(self.waiting_since_ms.load(Ordering::SeqCst)).filter(|&ms| ms > 0)
     }
 
     /// Pool server index currently running this article, if any.
@@ -4059,9 +4086,32 @@ impl NzbgetRsArticleDownloader {
         }
         self.active_server.store(server, Ordering::Relaxed);
         self.last_update_time.store(now_sec(), Ordering::SeqCst);
+        self.waiting_since_ms.store(0, Ordering::SeqCst);
         self.running_since_ms
             .store(crate::liveorder::now_ms().max(1), Ordering::SeqCst);
         self.status.store(AD_RUNNING, Ordering::SeqCst);
+    }
+
+    /// A pooled fetch is actively blocked inside `fetch_shared` waiting for a pool slot
+    /// or `Conn::connect`, unless a live restart already claimed this request.
+    #[cfg_attr(not(any(unix, test)), allow(dead_code))]
+    fn mark_pool_waiting(&self) {
+        if self.request_state.load(Ordering::SeqCst) == REQ_RESTART {
+            return;
+        }
+        self.running_since_ms.store(0, Ordering::SeqCst);
+        self.clear_active_server();
+        self.waiting_since_ms
+            .store(crate::liveorder::now_ms().max(1), Ordering::SeqCst);
+        self.last_update_time.store(now_sec(), Ordering::SeqCst);
+        self.status.store(AD_WAITING, Ordering::SeqCst);
+    }
+
+    /// Clears `waiting_since_ms` once `fetch_shared` returns so backoff sleeps, decode,
+    /// or disk writes are never mistaken for a pool-wait stall.
+    #[cfg_attr(not(any(unix, test)), allow(dead_code))]
+    fn clear_pool_waiting(&self) {
+        self.waiting_since_ms.store(0, Ordering::SeqCst);
     }
 
     fn shift_running_since_ms(&self, delta_ms: u64) {
@@ -4081,10 +4131,15 @@ impl NzbgetRsArticleDownloader {
         }
         if st == AD_RUNNING && touch_now {
             self.request_state.store(REQ_READING, Ordering::SeqCst);
+            self.waiting_since_ms.store(0, Ordering::SeqCst);
             self.running_since_ms
                 .store(crate::liveorder::now_ms().max(1), Ordering::SeqCst);
         } else if st != AD_RUNNING {
+            self.running_since_ms.store(0, Ordering::SeqCst);
             self.clear_active_server();
+            if st != AD_WAITING {
+                self.waiting_since_ms.store(0, Ordering::SeqCst);
+            }
         }
         self.status.store(st, Ordering::SeqCst);
     }
@@ -4785,7 +4840,11 @@ impl NzbgetRsArticleDownloader {
                 priority: if job.extra_priority || job.force {
                     nntp_rs::Priority::Next
                 } else {
-                    nntp_rs::Priority::Bulk
+                    match crate::liveorder::fetch_tier(nzb_id, &file_name, host.article_ptr) {
+                        crate::liveorder::FetchTier::Urgent => nntp_rs::Priority::Next,
+                        crate::liveorder::FetchTier::Ahead => nntp_rs::Priority::Ahead,
+                        crate::liveorder::FetchTier::Bulk => nntp_rs::Priority::Bulk,
+                    }
                 },
                 skip_crc_check: !crc_check,
                 // RawArticle=yes wrote the ARTICLE reply exactly as it arrived
@@ -4799,7 +4858,7 @@ impl NzbgetRsArticleDownloader {
                     shared,
                     Some({
                         let dl = std::sync::Arc::clone(self);
-                        std::sync::Arc::new(move || dl.set_status(AD_WAITING, true))
+                        std::sync::Arc::new(move || dl.mark_pool_waiting())
                     }),
                     // a connection in hand: running, as the per-connection
                     // download was once connected (the hanging-download check
@@ -4844,7 +4903,17 @@ impl NzbgetRsArticleDownloader {
             }
             let got = match stored {
                 Some(d) => Ok(std::sync::Arc::new(d)),
-                None => shared.pool.fetch_shared(&id, &fetch_opts),
+                None => {
+                    struct PoolWaitGuard<'a>(&'a NzbgetRsArticleDownloader);
+                    impl Drop for PoolWaitGuard<'_> {
+                        fn drop(&mut self) {
+                            self.0.clear_pool_waiting();
+                        }
+                    }
+                    self.mark_pool_waiting();
+                    let _wait_guard = PoolWaitGuard(self);
+                    shared.pool.fetch_shared(&id, &fetch_opts)
+                }
             };
             let recs = attempts.take();
             self.log_attempts(w, host, shared, posted, &recs, &mut noted_backbones);
@@ -6808,5 +6877,61 @@ mod deferred_output_tests {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .contains_key(&(nzb_b, 20)));
+    }
+
+    #[test]
+    fn pool_waiting_and_running_timestamps_are_mutually_exclusive_and_guard_restarts() {
+        let dl = NzbgetRsArticleDownloader::new_for_queue(
+            FileRef::NONE,
+            1,
+            false,
+            false,
+            0,
+            b"test/art [1/1]".to_vec(),
+        );
+        assert_eq!(dl.waiting_since_ms(), None);
+        assert_eq!(dl.running_since_ms(), None);
+
+        // Entering pool wait sets waiting_since_ms and clears running/active_server.
+        dl.mark_pool_waiting();
+        assert_eq!(dl.status(), AD_WAITING);
+        assert!(dl.waiting_since_ms().is_some());
+        assert_eq!(dl.running_since_ms(), None);
+        assert_eq!(dl.active_server(), None);
+
+        // Acquiring a connection transitions to AD_RUNNING and clears waiting_since_ms.
+        dl.mark_attempt_running(3);
+        assert_eq!(dl.status(), AD_RUNNING);
+        assert_eq!(dl.waiting_since_ms(), None);
+        assert!(dl.running_since_ms().is_some());
+        assert_eq!(dl.active_server(), Some(3));
+
+        // Miss re-enters pool wait, clearing running_since_ms and active_server.
+        dl.mark_pool_waiting();
+        assert_eq!(dl.status(), AD_WAITING);
+        assert!(dl.waiting_since_ms().is_some());
+        assert_eq!(dl.running_since_ms(), None);
+        assert_eq!(dl.active_server(), None);
+
+        // Exiting fetch_shared clears waiting_since_ms while keeping status until next step.
+        dl.clear_pool_waiting();
+        assert_eq!(dl.status(), AD_WAITING);
+        assert_eq!(dl.waiting_since_ms(), None);
+
+        // set_status(AD_RUNNING, true) clears waiting_since_ms; set_status(AD_WAITING, true) clears running.
+        dl.mark_pool_waiting();
+        dl.set_status(AD_RUNNING, true);
+        assert_eq!(dl.waiting_since_ms(), None);
+        assert!(dl.running_since_ms().is_some());
+        dl.set_status(AD_WAITING, true);
+        assert_eq!(dl.running_since_ms(), None);
+        assert_eq!(dl.active_server(), None);
+
+        // Once restart_for_live claims REQ_RESTART, late mark_pool_waiting is a no-op.
+        dl.mark_pool_waiting();
+        dl.clear_pool_waiting();
+        assert!(dl.restart_for_live());
+        dl.mark_pool_waiting();
+        assert_eq!(dl.waiting_since_ms(), None);
     }
 }

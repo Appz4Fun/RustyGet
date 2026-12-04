@@ -33,6 +33,9 @@ use std::time::{Duration, Instant};
 pub const WINDOW: usize = 3;
 /// An article of the window is restarted after running at least this long ...
 pub const HEDGE_MIN_MS: u64 = 3_000;
+/// Minimum wait time in `AD_WAITING` before hedging a stalled connect or slot-wait request,
+/// giving normal TCP/TLS handshakes room while rescuing 60–120 s connect hangs or slot starvation.
+pub const WAITING_HEDGE_MIN_MS: u64 = 5_000;
 /// ... and this many times the median time articles took lately.
 pub const HEDGE_FACTOR: u64 = 3;
 /// A tail straggler (no other files waiting behind this file) is hedged after at least this long ...
@@ -675,6 +678,72 @@ pub fn hedged_skip_servers(nzb_id: i32, article: usize) -> Vec<usize> {
         .unwrap_or_default()
 }
 
+/// Whether `(nzb_id, article)` has been restarted as a straggler hedge at least once
+/// (including hedges triggered from `AD_WAITING`, where `slow_servers` is empty).
+#[cfg_attr(not(any(unix, test)), allow(dead_code))]
+pub fn has_straggler_hedge(nzb_id: i32, article: usize) -> bool {
+    lock(&TAIL_HEDGES)
+        .get(&nzb_id)
+        .and_then(|articles| articles.get(&article))
+        .is_some_and(|h| h.restarts > 0)
+}
+
+/// Pool priority tier for an article fetch in `download_pooled`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(any(unix, test)), allow(dead_code))]
+pub enum FetchTier {
+    /// Active direct-unpack front volume, explicit `urgent` file, or straggler-hedged retry.
+    Urgent,
+    /// Lookahead volumes within [`WINDOW`] ahead of the active direct-unpack front.
+    Ahead,
+    /// Everything else (volumes past [`WINDOW`], non-archive files, non-live downloads).
+    Bulk,
+}
+
+/// Classifies the pool scheduling priority tier for an article of `filename` in `nzb_id`.
+#[cfg_attr(not(any(unix, test)), allow(dead_code))]
+pub fn fetch_tier(nzb_id: i32, filename: &[u8], article: usize) -> FetchTier {
+    if has_straggler_hedge(nzb_id, article) {
+        return FetchTier::Urgent;
+    }
+    if !any() {
+        return FetchTier::Bulk;
+    }
+    let map = lock(&ORDERS);
+    let Some(order) = map.get(&nzb_id) else {
+        return FetchTier::Bulk;
+    };
+    let base = basename(filename);
+    if order
+        .urgent
+        .iter()
+        .any(|u| basename(u.name()).eq_ignore_ascii_case(base))
+    {
+        return FetchTier::Urgent;
+    }
+    if let Some(rank) = order.ranks.of(base) {
+        let front = if let Some(front) = order.unpack_rank {
+            Some(front)
+        } else if !order.volume_cum_sizes.is_empty()
+            && order
+                .pace
+                .as_ref()
+                .is_some_and(|p| p.unpacked >= *order.volume_cum_sizes.last().unwrap_or(&0))
+        {
+            None
+        } else {
+            Some(0)
+        };
+        if front == Some(rank) {
+            return FetchTier::Urgent;
+        }
+        if front.is_some_and(|f| in_window(rank, f)) {
+            return FetchTier::Ahead;
+        }
+    }
+    FetchTier::Bulk
+}
+
 /// Clears straggler hedge state for a single completed or permanently failed article.
 pub fn clear_article_hedge(nzb_id: i32, article: usize) {
     let mut map = lock(&TAIL_HEDGES);
@@ -1173,5 +1242,86 @@ mod tests {
         assert!(note_straggler_restart(nzb_id, art, Some(1)));
         clear_hedges(nzb_id);
         assert!(hedged_skip_servers(nzb_id, art).is_empty());
+    }
+
+    #[test]
+    fn fetch_tier_prioritizes_hedged_urgent_front_window_and_done_unpack() {
+        let id = -7_320_301;
+        let art = 42_usize;
+        clear(id);
+
+        // No live order registered yet: Bulk, except straggler-hedged retries become Urgent
+        // even when slow_server is None (e.g. hedged from AD_WAITING).
+        assert_eq!(fetch_tier(id, b"Show.part01.rar", art), FetchTier::Bulk);
+        assert!(!has_straggler_hedge(id, art));
+        assert!(note_straggler_restart(id, art, None));
+        assert!(has_straggler_hedge(id, art));
+        assert!(hedged_skip_servers(id, art).is_empty());
+        assert_eq!(fetch_tier(id, b"Show.part01.rar", art), FetchTier::Urgent);
+        clear_article_hedge(id, art);
+        assert!(!has_straggler_hedge(id, art));
+        assert_eq!(fetch_tier(id, b"Show.part01.rar", art), FetchTier::Bulk);
+
+        // Live order registered with 6 volumes; before unpack_rank is pinned, front is rank 0.
+        let vols: Vec<Vec<u8>> = (1..=6)
+            .map(|i| format!("Show.part{i:02}.rar").into_bytes())
+            .collect();
+        set_order(id, &vols);
+        assert_eq!(
+            fetch_tier(id, b"/dl/SHOW.PART01.RAR", art),
+            FetchTier::Urgent,
+            "initial rank 0 must be Urgent before unpack_rank is pinned"
+        );
+        assert_eq!(fetch_tier(id, b"Show.part02.rar", art), FetchTier::Ahead);
+        assert_eq!(fetch_tier(id, b"Show.part03.rar", art), FetchTier::Ahead);
+        assert_eq!(
+            fetch_tier(id, b"Show.part04.rar", art),
+            FetchTier::Bulk,
+            "volumes past WINDOW must stay Bulk"
+        );
+        assert_eq!(
+            fetch_tier(id, b"Show.vol01+02.par2", art),
+            FetchTier::Bulk,
+            "non-archive files must stay Bulk"
+        );
+
+        // Explicit urgent files are Urgent regardless of rank or archive status.
+        urge(id, b"/dl/Show.part06.rar", 1234);
+        urge_whole(id, b"Show.nfo");
+        assert_eq!(fetch_tier(id, b"show.part06.rar", art), FetchTier::Urgent);
+        assert_eq!(fetch_tier(id, b"/dl/SHOW.NFO", art), FetchTier::Urgent);
+        for u in urgent(id) {
+            done_urgent(id, &u);
+        }
+        assert_eq!(fetch_tier(id, b"Show.part06.rar", art), FetchTier::Bulk);
+        assert_eq!(fetch_tier(id, b"Show.nfo", art), FetchTier::Bulk);
+
+        // Pinning unpack_rank to part03 (rank 2) shifts Urgent to rank 2 and Ahead to 3..=4.
+        note_unpack_volume(id, b"/dl/Show.part03.rar");
+        assert_eq!(fetch_tier(id, b"Show.part01.rar", art), FetchTier::Bulk);
+        assert_eq!(fetch_tier(id, b"Show.part02.rar", art), FetchTier::Bulk);
+        assert_eq!(fetch_tier(id, b"Show.part03.rar", art), FetchTier::Urgent);
+        assert_eq!(fetch_tier(id, b"Show.part04.rar", art), FetchTier::Ahead);
+        assert_eq!(fetch_tier(id, b"Show.part05.rar", art), FetchTier::Ahead);
+        assert_eq!(fetch_tier(id, b"Show.part06.rar", art), FetchTier::Bulk);
+
+        // A straggler hedge promotes only that specific article even on a Bulk volume.
+        assert!(note_straggler_restart(id, 77, None));
+        assert_eq!(fetch_tier(id, b"Show.part06.rar", 77), FetchTier::Urgent);
+        assert_eq!(fetch_tier(id, b"Show.part06.rar", 78), FetchTier::Bulk);
+        clear_article_hedge(id, 77);
+
+        // Once pace.unpacked reaches total volume_cum_sizes (unpack_rank == None),
+        // do not fall back to rank 0; all ranked volumes return Bulk.
+        set_volume_sizes(id, &[100 << 20; 6]);
+        begin_unpack_pacing(id, 0);
+        note_unpacked(id, 600 << 20);
+        assert_eq!(unpack_rank(id), None);
+        assert_eq!(fetch_tier(id, b"Show.part01.rar", art), FetchTier::Bulk);
+        assert_eq!(fetch_tier(id, b"Show.part02.rar", art), FetchTier::Bulk);
+        assert_eq!(fetch_tier(id, b"Show.part06.rar", art), FetchTier::Bulk);
+
+        clear(id);
+        assert_eq!(fetch_tier(id, b"Show.part01.rar", art), FetchTier::Bulk);
     }
 }

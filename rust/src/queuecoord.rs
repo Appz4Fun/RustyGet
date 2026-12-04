@@ -1003,6 +1003,22 @@ fn straggler_test_pause() {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static STRAGGLER_BEFORE_RESTART_HOOK: std::cell::RefCell<
+        Option<Box<dyn FnMut(&crate::articledl::NzbgetRsArticleDownloader)>>,
+    > = std::cell::RefCell::new(None);
+}
+
+#[cfg(test)]
+fn run_straggler_before_restart_hook(ad: &crate::articledl::NzbgetRsArticleDownloader) {
+    STRAGGLER_BEFORE_RESTART_HOOK.with(|slot| {
+        if let Some(f) = slot.borrow_mut().as_mut() {
+            f(ad);
+        }
+    });
+}
+
 /// Set while the download next in line waits for its dead-pick probe's connection (see
 /// `dupeprobe::probe_waiting_for_connection`): the queue has work left, so it neither idles
 /// nor, in standalone mode, ends with the download unfinished.
@@ -5193,19 +5209,30 @@ impl NzbgetRsQueueCoordinator {
         // off the list and its file freed (`delete_downloader`) in one locked section, so every
         // download read here has its file still.
         host.with_locked_queue(|_| {
+            let min_waiting_after = min_after.max(crate::liveorder::WAITING_HEDGE_MIN_MS);
             let slow: Vec<_> = self
                 .active_downloads
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .iter()
-                .filter(|ad| {
-                    ad.status() == crate::queuesubsys_host::AD_RUNNING
-                        && !ad.stopped.load(std::sync::atomic::Ordering::SeqCst)
-                        && ad
-                            .running_since_ms()
-                            .is_some_and(|t| now.saturating_sub(t) >= min_after)
+                .filter_map(|ad| {
+                    if ad.stopped.load(std::sync::atomic::Ordering::SeqCst) {
+                        return None;
+                    }
+                    match ad.status() {
+                        crate::queuesubsys_host::AD_RUNNING => {
+                            let since = ad.running_since_ms()?;
+                            (now.saturating_sub(since) >= min_after)
+                                .then(|| (ad.clone(), false, since))
+                        }
+                        crate::queuesubsys_host::AD_WAITING => {
+                            let since = ad.waiting_since_ms()?;
+                            (now.saturating_sub(since) >= min_waiting_after)
+                                .then(|| (ad.clone(), true, since))
+                        }
+                        _ => None,
+                    }
                 })
-                .cloned()
                 .collect();
             if slow.is_empty() {
                 return;
@@ -5213,13 +5240,25 @@ impl NzbgetRsQueueCoordinator {
             let opts = host.opts();
             let mut orders: Vec<(i32, Option<LiveOrder>)> = Vec::new();
             let mut tail_cache: Vec<(i32, (usize, bool))> = Vec::new();
-            for ad in slow {
+            let still_eligible = |ad: &crate::articledl::NzbgetRsArticleDownloader,
+                                  is_waiting: bool,
+                                  min_wait: u64| {
+                if is_waiting {
+                    ad.status() == crate::queuesubsys_host::AD_WAITING
+                        && ad
+                            .waiting_since_ms()
+                            .is_some_and(|t| now.saturating_sub(t) >= min_wait)
+                } else {
+                    ad.status() == crate::queuesubsys_host::AD_RUNNING
+                }
+            };
+            for (ad, is_waiting, since_ms) in slow {
                 let f = host.file_snap(ad.file_ptr);
                 if f.deleted {
                     continue;
                 }
                 let nzb = host.nzb_snap(f.nzb_ptr, false);
-                let ran = now.saturating_sub(ad.running_since_ms().unwrap_or(now));
+                let ran = now.saturating_sub(since_ms);
                 let is_side = is_side_file(&f.filename, &opts.ext_cleanup_disk);
                 let (remaining_non_par_non_side, has_unstarted_non_par_non_side) =
                     if let Some((_, cached)) = tail_cache.iter().find(|(id, _)| *id == nzb.id) {
@@ -5255,14 +5294,15 @@ impl NzbgetRsQueueCoordinator {
                     && remaining_non_par_non_side == 0
                     && ran >= crate::liveorder::SIDE_FILE_TAIL_MAX_MS
                 {
-                    if ad.status() == crate::queuesubsys_host::AD_RUNNING
+                    if still_eligible(&ad, is_waiting, crate::liveorder::SIDE_FILE_TAIL_MAX_MS)
                         && ad.abort_side_file_tail()
                     {
                         let mut msg = b"Stopping stalled tail side file ".to_vec();
                         msg.extend_from_slice(ad.info_name());
+                        let state = if is_waiting { "waiting" } else { "running" };
                         msg.extend_from_slice(
                             format!(
-                                ": running {:.1} s after payload completed",
+                                ": {state} {:.1} s after payload completed",
                                 ran as f64 / 1000.0
                             )
                             .as_bytes(),
@@ -5291,6 +5331,15 @@ impl NzbgetRsQueueCoordinator {
                         ),
                         None => (None, None),
                     };
+                let (eff_live, eff_tail, eff_extreme) = if is_waiting {
+                    (
+                        live_after.map(|t| t.max(crate::liveorder::WAITING_HEDGE_MIN_MS)),
+                        tail_after.map(|t| t.max(crate::liveorder::WAITING_HEDGE_MIN_MS)),
+                        extreme_after.map(|t| t.max(crate::liveorder::WAITING_HEDGE_MIN_MS)),
+                    )
+                } else {
+                    (live_after, tail_after, extreme_after)
+                };
                 let action = classify_straggler_action(
                     ran,
                     f.par_file,
@@ -5300,9 +5349,9 @@ impl NzbgetRsQueueCoordinator {
                     live_window_rank,
                     live_unpack_rank,
                     crate::liveorder::is_unpack_pacing(nzb.id),
-                    live_after,
-                    tail_after,
-                    extreme_after,
+                    eff_live,
+                    eff_tail,
+                    eff_extreme,
                 );
                 let reason = match action {
                     StragglerAction::None | StragglerAction::AbortSideFileTail => continue,
@@ -5311,15 +5360,25 @@ impl NzbgetRsQueueCoordinator {
                     StragglerAction::HedgeExtreme => "extreme per-article stall",
                 };
 
+                #[cfg(test)]
+                run_straggler_before_restart_hook(&ad);
+
+                // Re-verify before consuming a restart budget or cancelling: an AD_WAITING
+                // request that just acquired a connection and transitioned to AD_RUNNING
+                // (or finished meanwhile) must not be cancelled.
+                if !still_eligible(&ad, is_waiting, min_waiting_after) {
+                    continue;
+                }
+                let slow_server = if is_waiting { None } else { ad.active_server() };
                 if !crate::liveorder::note_straggler_restart(
                     nzb.id,
                     ad.article_ptr,
-                    ad.active_server(),
+                    slow_server,
                 ) {
                     continue;
                 }
-                // Finished meanwhile: nothing to ask again.
-                if ad.status() != crate::queuesubsys_host::AD_RUNNING {
+                // Finished or transitioned to running meanwhile: nothing to ask again.
+                if !still_eligible(&ad, is_waiting, min_waiting_after) {
                     continue;
                 }
                 // Its body read already (decoded and written now): not stopped.
@@ -5329,14 +5388,20 @@ impl NzbgetRsQueueCoordinator {
                 let median_s = median_opt.unwrap_or(0) as f64 / 1000.0;
                 let mut msg = b"Asking again for ".to_vec();
                 msg.extend_from_slice(ad.info_name());
-                msg.extend_from_slice(
+                let detail = if is_waiting {
+                    format!(
+                        ": waiting {:.1} s for connection where articles take {:.1} s ({reason})",
+                        ran as f64 / 1000.0,
+                        median_s,
+                    )
+                } else {
                     format!(
                         ": running {:.1} s where articles take {:.1} s ({reason})",
                         ran as f64 / 1000.0,
                         median_s,
                     )
-                    .as_bytes(),
-                );
+                };
+                msg.extend_from_slice(detail.as_bytes());
                 host.nzb_print_message(f.nzb_ptr, crate::queuesubsys_host::MK_DETAIL, &msg);
             }
         });
@@ -11556,6 +11621,183 @@ mod tests {
         assert!(!super::should_probe_first_article(true, false, b"Show.nfo"));
         assert!(super::should_probe_first_article(true, true, b"Show.vol-02.par2"));
         assert!(super::should_probe_first_article(true, false, b"Show.vol-02.PAR2"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn waiting_stragglers_are_hedged_after_floor_and_guarded_against_races() {
+        use crate::articledl::NzbgetRsArticleDownloader;
+        use crate::qnzb::{self, MessageRange, ParsedFile};
+        use crate::qqueue;
+        use crate::queuesubsys_host::{NzbRef, QueueSubsysHost, AD_RUNNING};
+        use std::sync::atomic::Ordering;
+        use std::sync::Arc;
+
+        let _s = qqueue::tests::serial();
+        qqueue::daemon_queue_init();
+        let opts_guard = crate::options::test_options(&[c"WriteLog=none", c"LogBuffer=100"]);
+        let host = QueueSubsysHost::active();
+        let qc = super::NzbgetRsQueueCoordinator::new();
+
+        let (hn, nzb_addr) = qqueue::new_nzb_handle();
+        let nzb = NzbRef::from_addr(nzb_addr);
+        qqueue::with_current_locked(|dq| unsafe {
+            qqueue::queue_add_handle(dq, hn);
+        });
+        let nzb_id = host.nzb_snap(nzb, false).id;
+
+        let parts = [1i32, 2i32];
+        let sizes = [700_000i64, 700_000i64];
+        let msg_ids_1 = [c"<p1a1@example>".as_ptr(), c"<p1a2@example>".as_ptr()];
+        let msg_ids_2 = [c"<p2a1@example>".as_ptr(), c"<p2a2@example>".as_ptr()];
+        let file1 = qnzb::add_parsed_file(
+            nzb,
+            &ParsedFile {
+                id: 0,
+                subject: c"Show.part01.rar".as_ptr(),
+                filename: c"Show.part01.rar".as_ptr(),
+                time: 0,
+                size: 1_400_000,
+                remaining_size: 1_400_000,
+                missed_size: 0,
+                total_articles: 2,
+                missed_articles: 0,
+                par_file: false,
+                groups: &[],
+                article_parts: &parts,
+                article_sizes: &sizes,
+                article_msg_ids: &msg_ids_1,
+            },
+        );
+        let _file2 = qnzb::add_parsed_file(
+            nzb,
+            &ParsedFile {
+                id: 0,
+                subject: c"Show.part02.rar".as_ptr(),
+                filename: c"Show.part02.rar".as_ptr(),
+                time: 0,
+                size: 1_400_000,
+                remaining_size: 1_400_000,
+                missed_size: 0,
+                total_articles: 2,
+                missed_articles: 0,
+                par_file: false,
+                groups: &[],
+                article_parts: &parts,
+                article_sizes: &sizes,
+                article_msg_ids: &msg_ids_2,
+            },
+        );
+        let art0 = host.article_at(file1, 0).ptr;
+        let art1 = host.article_at(file1, 1).ptr;
+
+        crate::liveorder::set_order(
+            nzb_id,
+            &[b"Show.part01.rar".to_vec(), b"Show.part02.rar".to_vec()],
+        );
+
+        let now = 50_000u64;
+        let min_wait = crate::liveorder::WAITING_HEDGE_MIN_MS;
+        let new_ad = |art_ptr: usize, name: &[u8]| {
+            Arc::new(NzbgetRsArticleDownloader::new_for_queue(
+                file1,
+                art_ptr,
+                false,
+                false,
+                0,
+                name.to_vec(),
+            ))
+        };
+
+        // 1. AD_WAITING under WAITING_HEDGE_MIN_MS is skipped even when live_after is lower (3s).
+        let ad_short = new_ad(art0, b"Show/Show.part01.rar [1/2]");
+        ad_short.test_mark_waiting(now - (min_wait - 1));
+        qc.active_downloads.lock().unwrap().push(ad_short.clone());
+        qc.restart_stragglers_inner(&host, now, 3_000, Some(3_000), Some(5_000), Some(20_000), Some(100));
+        assert!(!ad_short.stopped.load(Ordering::SeqCst));
+        assert!(!crate::liveorder::has_straggler_hedge(nzb_id, art0));
+
+        // 2. AD_WAITING with waiting_since_ms == None (e.g. backoff outside fetch_shared) is skipped.
+        ad_short.test_mark_waiting(now - min_wait - 5_000);
+        ad_short.test_clear_waiting();
+        assert_eq!(ad_short.waiting_since_ms(), None);
+        qc.restart_stragglers_inner(&host, now, 3_000, Some(3_000), Some(5_000), Some(20_000), Some(100));
+        assert!(!ad_short.stopped.load(Ordering::SeqCst));
+        assert!(!crate::liveorder::has_straggler_hedge(nzb_id, art0));
+        qc.active_downloads.lock().unwrap().clear();
+
+        // 3. Live-window AD_WAITING past WAITING_HEDGE_MIN_MS is hedged, leaves hedged_skip_servers
+        //    empty (active_server is None), logs waiting wording, and respects MAX_RESTARTS.
+        for attempt in 0..crate::liveorder::MAX_RESTARTS {
+            let ad = new_ad(art0, b"Show/Show.part01.rar [1/2]");
+            ad.test_mark_waiting(now - min_wait);
+            qc.active_downloads.lock().unwrap().push(ad.clone());
+            qc.restart_stragglers_inner(&host, now, 3_000, Some(3_000), Some(5_000), Some(20_000), Some(100));
+            assert!(
+                ad.stopped.load(Ordering::SeqCst),
+                "waiting hedge attempt {attempt} should restart"
+            );
+            assert!(crate::liveorder::has_straggler_hedge(nzb_id, art0));
+            assert!(
+                crate::liveorder::hedged_skip_servers(nzb_id, art0).is_empty(),
+                "hedging from AD_WAITING must not blame any server"
+            );
+            qc.active_downloads.lock().unwrap().clear();
+        }
+        let msgs = qnzb::cached_messages(nzb, MessageRange::Last(10));
+        assert!(
+            msgs.iter().any(|m| {
+                m.text.to_bytes()
+                    == b"Asking again for Show/Show.part01.rar [1/2]: waiting 5.0 s for connection where articles take 0.1 s (and the live extraction will wait for it)"
+            }),
+            "expected waiting hedge message, got: {:?}",
+            msgs.iter().map(|m| m.text.to_string_lossy()).collect::<Vec<_>>()
+        );
+
+        // Next attempt exceeds MAX_RESTARTS and must not restart again.
+        let ad_over = new_ad(art0, b"Show/Show.part01.rar [1/2]");
+        ad_over.test_mark_waiting(now - min_wait - 10_000);
+        qc.active_downloads.lock().unwrap().push(ad_over.clone());
+        qc.restart_stragglers_inner(&host, now, 3_000, Some(3_000), Some(5_000), Some(20_000), Some(100));
+        assert!(
+            !ad_over.stopped.load(Ordering::SeqCst),
+            "must respect MAX_RESTARTS for AD_WAITING hedges"
+        );
+        qc.active_downloads.lock().unwrap().clear();
+
+        // 4. If AD_WAITING transitions to AD_RUNNING just before restart (connection acquired),
+        //    the race guard skips cancelling and does not consume a hedge restart.
+        let ad_race = new_ad(art1, b"Show/Show.part01.rar [2/2]");
+        ad_race.test_mark_waiting(now - min_wait - 1_000);
+        qc.active_downloads.lock().unwrap().push(ad_race.clone());
+        super::STRAGGLER_BEFORE_RESTART_HOOK.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(|ad| {
+                ad.test_mark_running();
+            }));
+        });
+        qc.restart_stragglers_inner(&host, now, 3_000, Some(3_000), Some(5_000), Some(20_000), Some(100));
+        super::STRAGGLER_BEFORE_RESTART_HOOK.with(|slot| {
+            *slot.borrow_mut() = None;
+        });
+        assert!(
+            !ad_race.stopped.load(Ordering::SeqCst),
+            "must not cancel an AD_WAITING download that just transitioned to AD_RUNNING"
+        );
+        assert_eq!(ad_race.status(), AD_RUNNING);
+        assert!(
+            !crate::liveorder::has_straggler_hedge(nzb_id, art1),
+            "must not record a hedge restart when transition race aborts the hedge"
+        );
+
+        qc.active_downloads.lock().unwrap().clear();
+        crate::liveorder::clear(nzb_id);
+        crate::options::release_options(opts_guard);
+        qqueue::with_current_locked(|dq| {
+            while qqueue::queue_len(dq) > 0 {
+                qqueue::queue_remove(dq, qqueue::queue_at(dq, 0));
+            }
+        });
+        qqueue::daemon_queue_final();
     }
 }
 

@@ -243,6 +243,30 @@ var DupeGroup = (new function()
 		return false;
 	}
 
+	// releasename.rs trailing_bracket_copy_start: "[<optional label> copy <digits>]"
+	// (e.g. "[NZBDAV copy 01]", "[NZBgeek copy 01]"); non-copy tags like "[1080p]" stay intact.
+	function trailingBracketCopyStart(s)
+	{
+		if (s.length < 2 || s[s.length - 1] !== ']') return -1;
+		var open = s.lastIndexOf('[', s.length - 2);
+		if (open < 0) return -1;
+		var body = s.substr(open + 1, s.length - open - 2);
+		if (body.indexOf(']') > -1) return -1;
+		var inner = trim(body, ' \t\r\n');
+		var d = trailingDigits(inner);
+		if (d === 0 || inner.length <= d) return -1;
+		var beforeDigits = inner.substr(0, inner.length - d);
+		var lenWithSpace = beforeDigits.length;
+		while (beforeDigits.length && isSpace(beforeDigits[beforeDigits.length - 1]))
+		{
+			beforeDigits = beforeDigits.substr(0, beforeDigits.length - 1);
+		}
+		if (beforeDigits.length === lenWithSpace || !endsIcase(beforeDigits, 'copy')) return -1;
+		var prefixLen = beforeDigits.length - 4;
+		if (prefixLen > 0 && !isSpace(beforeDigits[prefixLen - 1])) return -1;
+		return open;
+	}
+
 	// releasename.rs strip_copy_suffix
 	// releasename.rs without_password: a {{password}} never reaches a key
 	this.withoutPassword = function(name)
@@ -280,29 +304,11 @@ var DupeGroup = (new function()
 					while (s.length && isSpace(s[s.length - 1])) s = s.substr(0, s.length - 1);
 				}
 			}
-			// "[<optional label> copy <digits>]" (e.g. "[NZBDAV copy 01]", "[NZBgeek copy 01]");
-			// non-copy bracket tags like "[1080p]" or "[720p]" stay intact.
-			if (s[s.length - 1] === ']')
+			var bracketOpen = trailingBracketCopyStart(s);
+			if (bracketOpen > -1)
 			{
-				var open = s.lastIndexOf('[');
-				if (open > -1)
-				{
-					var bracketInner = trim(s.substr(open + 1, s.length - open - 2), ' \t\r\n');
-					var dCopy = trailingDigits(bracketInner);
-					if (dCopy > 0)
-					{
-						var beforeDigitsRaw = bracketInner.substr(0, bracketInner.length - dCopy);
-						var beforeDigits = trim(beforeDigitsRaw, ' \t\r\n');
-						if (beforeDigits.length < beforeDigitsRaw.length && endsIcase(beforeDigits, 'copy'))
-						{
-							var prefixLen = beforeDigits.length - 4;
-							if (prefixLen === 0 || isSpace(beforeDigits[prefixLen - 1]))
-							{
-								s = trim(s.substr(0, open), ' \t\r\n');
-							}
-						}
-					}
-				}
+				s = s.substr(0, bracketOpen);
+				while (s.length && isSpace(s[s.length - 1])) s = s.substr(0, s.length - 1);
 			}
 			d = trailingDigits(s);
 			if (d > 0 && s.length > d + 1)

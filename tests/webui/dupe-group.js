@@ -45,6 +45,8 @@ check('copy suffixes are stripped', () => {
   assert.equal(DupeGroup.groupKey('X.2024.1080p-GRP [DrunkenSlug copy 02].nzb'), 'dupes:x.2024.1080p.grp');
   assert.equal(DupeGroup.stripCopySuffix('Movie.2024 [hardcopy 01]'), 'Movie.2024 [hardcopy 01]');
   assert.equal(DupeGroup.stripCopySuffix('Movie.2024 [NZBgeek copy01]'), 'Movie.2024 [NZBgeek copy01]');
+  assert.equal(DupeGroup.stripCopySuffix('[1080p] Movie copy 01]'), '[1080p] Movie copy 01]');
+  assert.equal(DupeGroup.stripCopySuffix('Movie.2024\x0b[NZBgeek copy\x0b01]'), 'Movie.2024');
   assert.equal(DupeGroup.groupKey('[NZBgeek copy 01].nzb'), '');
 });
 

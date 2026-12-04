@@ -3849,10 +3849,8 @@ pub(crate) fn record_archive_encrypted(host: &QueueSubsysHost, nzb_id: i32, encr
         host.nzb_set_int(nzb_ptr, crate::queuesubsys_host::NZB_INT_CHANGED, 1);
         if in_history {
             host.dq_history_changed(dq_ptr);
-            host.dq_save(dq_ptr);
-        } else {
-            host.dq_save_changed(dq_ptr);
         }
+        host.dq_save(dq_ptr);
     });
 }
 

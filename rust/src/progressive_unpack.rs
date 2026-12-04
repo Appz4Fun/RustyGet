@@ -1344,8 +1344,8 @@ where
                 // itself; a checksum-less member of a final set is still copied). Each volume's
                 // headers are read once.
                 let meta = meta_cache.lookup(&current_volume, req.password, &name);
-                if let Some(cb) = req.on_progress {
-                    cb(Progress::Encrypted(meta.encrypted));
+                if let (Some(cb), Some(enc)) = (req.on_progress, meta.encrypted) {
+                    cb(Progress::Encrypted(enc));
                 }
                 if let Some(sz) = size.filter(|&s| s > 0) {
                     if let Some(cb) = req.on_progress {
@@ -1935,8 +1935,9 @@ struct MemberMeta {
     separator_mapped: bool,
     /// A folder entry.
     is_dir: bool,
-    /// Whether the volume's headers or this member's payload are encrypted.
-    encrypted: bool,
+    /// Whether the volume's headers or this member's payload are encrypted,
+    /// when the member's header was read (`None` on a metadata cache miss).
+    encrypted: Option<bool>,
 }
 
 /// Member metadata by volume, each volume's headers read once. Members with the same name get
@@ -2047,7 +2048,7 @@ fn volume_metadata(
                             windows_names: !h.is_unix(),
                             separator_mapped: h.rar4.is_some(),
                             is_dir: h.is_dir(),
-                            encrypted: header_encrypted || h.encrypted,
+                            encrypted: Some(header_encrypted || h.encrypted),
                         });
                 }
                 Ok(Some(Block::End { .. })) | Ok(None) | Err(_) => break,
@@ -2074,7 +2075,7 @@ fn volume_metadata(
                 } else {
                     f.attr & 0x10 != 0
                 },
-                encrypted: rvol.encrypted || f.encrypted_data,
+                encrypted: Some(rvol.encrypted || f.encrypted_data),
             });
     }
     out

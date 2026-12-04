@@ -1230,6 +1230,8 @@ pub(crate) fn store_match_dir(
 pub(crate) fn reset_all() {
     let mut guard = twin_coord().lock().unwrap_or_else(|e| e.into_inner());
     guard.stopping = false;
+    #[cfg(unix)]
+    crate::dupecoord::reset_indexer_backfill();
 }
 
 pub(crate) fn stop_all_jobs() {
@@ -1683,6 +1685,8 @@ pub(crate) fn service_work_active() {
     let Some(qh) = crate::ffi::queue_host() else {
         return;
     };
+    // Run unlocked one-shot Indexer startup backfill even when DupeCheck=no.
+    crate::dupecoord::backfill_indexer_active(&qh);
     let gopts = qh.opts();
     if !gopts.dupe_check {
         return;

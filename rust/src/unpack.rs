@@ -1031,6 +1031,7 @@ where
         }
         log_cb(kind, msg);
     };
+    let reported_encrypted = std::cell::Cell::new(None::<bool>);
     let combined_progress = |p: pu::Progress| {
         if let Some(cb) = on_progress {
             cb(p);
@@ -1044,7 +1045,15 @@ where
                     crate::unpack_progress::current_permille(nzb_id)
                 }
                 pu::Progress::Encrypted(enc) => {
-                    crate::postproc::record_archive_encrypted_active(nzb_id, enc);
+                    let should_record = match reported_encrypted.get() {
+                        Some(true) => false,
+                        Some(false) => enc,
+                        None => true,
+                    };
+                    if should_record {
+                        reported_encrypted.set(Some(enc));
+                        crate::postproc::record_archive_encrypted_active(nzb_id, enc);
+                    }
                     None
                 }
                 pu::Progress::Reset => {
@@ -1118,6 +1127,7 @@ where
 
     let progress_nzb_id = rar.progress_nzb_id;
     let on_stage_permille = rar.on_stage_permille;
+    let reported_native_encrypted = std::cell::Cell::new(None::<bool>);
     let native_progress = |ev: crate::archive_native::ExtractProgress| {
         if let Some(nzb_id) = progress_nzb_id {
             let permille = match ev {
@@ -1129,7 +1139,15 @@ where
                     crate::unpack_progress::set_current_written(nzb_id, b)
                 }
                 crate::archive_native::ExtractProgress::Encrypted(enc) => {
-                    crate::postproc::record_archive_encrypted_active(nzb_id, enc);
+                    let should_record = match reported_native_encrypted.get() {
+                        Some(true) => false,
+                        Some(false) => enc,
+                        None => true,
+                    };
+                    if should_record {
+                        reported_native_encrypted.set(Some(enc));
+                        crate::postproc::record_archive_encrypted_active(nzb_id, enc);
+                    }
                     None
                 }
             };

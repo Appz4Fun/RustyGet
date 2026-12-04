@@ -974,6 +974,15 @@ fn progress_reports_encrypted_vs_plain_rar() {
         !flags.is_empty() && flags.iter().all(|&b| !b),
         "plain RAR5 must only report Progress::Encrypted(false), got {flags:?}"
     );
+
+    // 4. MetaCache lookup miss returns encrypted: None (never false) so callers
+    //    do not stamp ArchiveEncrypted=no when a volume header wasn't read.
+    let mut cache = super::MetaCache::default();
+    let missing_vol = t_plain.dl().join("nonexistent.part01.rar");
+    assert_eq!(cache.lookup(&missing_vol, "", b"movie.mkv").encrypted, None);
+    assert_eq!(cache.lookup(&plain_first, "", b"wrong_name.mkv").encrypted, None);
+    assert_eq!(cache.lookup(&plain_first, "", b"movie.mkv").encrypted, Some(false));
+    assert_eq!(cache.lookup(&enc_first, "pw", b"movie.mkv").encrypted, Some(true));
 }
 
 /// A RAR5 volume with only an encryption header asking for `kdf_count`.

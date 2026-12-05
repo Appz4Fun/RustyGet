@@ -4750,7 +4750,9 @@ impl NzbgetRsQueueCoordinator {
                 // before (their articles go out and sleep at unpack speed).
                 if yield_paced && !yielded.is_empty() {
                     yield_paced = false;
-                    yielded.clear();
+                    for (id, _) in yielded.drain(..) {
+                        crate::liveorder::clear_unpack_yield(id);
+                    }
                     continue;
                 }
                 if let Some((pw_nzb, pw_file)) = prop_wait_file {
@@ -11884,7 +11886,7 @@ mod tests {
 
         // 2. A second queued download gets the connections; the paced one's articles in
         //    flight stop sleeping in their slots.
-        let (nzb_b, _id_b, _) = add_two_volume_download(&host, "NextB");
+        let (nzb_b, _id_b, files_b) = add_two_volume_download(&host, "NextB");
         assert_eq!(pick(&qc), Some(nzb_b));
         assert!(crate::liveorder::is_unpack_yielding(id_a));
         assert_eq!(
@@ -11892,6 +11894,23 @@ mod tests {
             std::time::Duration::ZERO
         );
         assert!(crate::liveorder::unpack_pace_status(id_a).is_some_and(|s| s.yielding));
+
+        // 2b. The other download's work runs out: the paced download is paced again at once.
+        for i in 0..2 {
+            for f in &files_b {
+                let art = host.article_at(*f, i).ptr;
+                host.article_edit(art, crate::qarticle::ArticleEdit::Status(crate::qarticle::AI_RUNNING));
+            }
+        }
+        assert_eq!(pick(&qc), Some(nzb_a));
+        assert!(!crate::liveorder::is_unpack_yielding(id_a));
+        for i in 0..2 {
+            for f in &files_b {
+                let art = host.article_at(*f, i).ptr;
+                host.article_edit(art, crate::qarticle::ArticleEdit::Status(crate::qarticle::AI_UNDEFINED));
+            }
+        }
+        assert_eq!(pick(&qc), Some(nzb_b));
 
         // 3. The volume unpack is reading still goes to the paced download first.
         set_vol1(crate::qarticle::AI_UNDEFINED);

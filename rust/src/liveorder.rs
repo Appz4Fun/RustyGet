@@ -788,6 +788,17 @@ pub fn note_unpack_yield(nzb_id: i32) {
     }
 }
 
+/// Nothing else in the queue can use the connections: `nzb_id` is paced again at once
+/// rather than when its yield hold lapses.
+pub fn clear_unpack_yield(nzb_id: i32) {
+    if !PACING_ACTIVE.load(Ordering::Acquire) {
+        return;
+    }
+    if let Some(pace) = lock(&ORDERS).get_mut(&nzb_id).and_then(|o| o.pace.as_mut()) {
+        pace.yield_until = None;
+    }
+}
+
 /// Whether `nzb_id` currently yields its connections to another download.
 #[cfg_attr(not(test), allow(dead_code))]
 pub fn is_unpack_yielding(nzb_id: i32) -> bool {

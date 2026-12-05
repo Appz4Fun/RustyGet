@@ -3870,6 +3870,18 @@ impl NzbgetRsArticleDownloader {
         self.set_status(AD_RUNNING, true);
     }
 
+    /// Simulates a pooled attempt acquiring a server connection and entering `AD_RUNNING`.
+    #[cfg(test)]
+    pub(crate) fn test_mark_attempt_running(&self, server: usize) {
+        self.mark_attempt_running(server);
+    }
+
+    /// Sets downloader status without altering caller test setup beyond `set_status`.
+    #[cfg(test)]
+    pub(crate) fn test_set_status(&self, st: i32, touch_now: bool) {
+        self.set_status(st, touch_now);
+    }
+
     /// Marks the download waiting inside the pool since `since_ms` (for unit tests).
     #[cfg(test)]
     pub(crate) fn test_mark_waiting(&self, since_ms: u64) {
@@ -4153,7 +4165,9 @@ impl NzbgetRsArticleDownloader {
             self.running_since_ms
                 .store(crate::liveorder::now_ms().max(1), Ordering::SeqCst);
         } else if st != AD_RUNNING {
-            self.running_since_ms.store(0, Ordering::SeqCst);
+            if st != AD_FINISHED {
+                self.running_since_ms.store(0, Ordering::SeqCst);
+            }
             self.clear_active_server();
             if st != AD_WAITING {
                 self.waiting_since_ms.store(0, Ordering::SeqCst);
@@ -6969,5 +6983,22 @@ mod deferred_output_tests {
         assert!(dl.restart_for_live());
         dl.mark_pool_waiting();
         assert_eq!(dl.waiting_since_ms(), None);
+
+        // Terminal AD_FINISHED preserves running_since_ms so article_completed can record duration,
+        // while AD_FAILED / AD_RETRY clear it.
+        dl.test_set_status(AD_RUNNING, true);
+        let since = dl.running_since_ms().expect("AD_RUNNING sets running_since_ms");
+        dl.test_set_status(AD_FINISHED, false);
+        assert_eq!(dl.running_since_ms(), Some(since));
+        assert_eq!(dl.active_server(), None);
+        dl.test_set_status(AD_FAILED, false);
+        assert_eq!(dl.running_since_ms(), None);
+
+        dl.test_mark_attempt_running(2);
+        let pooled_since = dl.running_since_ms().expect("mark_attempt_running sets running_since_ms");
+        dl.test_set_status(AD_FINISHED, false);
+        assert_eq!(dl.running_since_ms(), Some(pooled_since));
+        dl.test_set_status(AD_RETRY, false);
+        assert_eq!(dl.running_since_ms(), None);
     }
 }

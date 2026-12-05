@@ -99,6 +99,7 @@ struct LiveOrder {
     unpack_rank: Option<usize>,
     has_urgent: bool,
     is_unpack_pacing: bool,
+    unpack_waiting: bool,
 }
 
 impl LiveOrder {
@@ -242,6 +243,7 @@ fn cached_live_order<'c>(
                     unpack_rank,
                     has_urgent: snap.has_urgent,
                     is_unpack_pacing: snap.is_unpack_pacing,
+                    unpack_waiting: snap.unpack_waiting,
                 }
             });
             cache.push((nzb_id, order));
@@ -4617,9 +4619,14 @@ impl NzbgetRsQueueCoordinator {
                     }
                     let propagation_delay = opts.propagation_delay;
                     let order = cached_live_order(&mut orders, host, nzb_ptr, nzb.id);
-                    let (unpack_pace_cap, unpack_rank, has_urgent) = match order {
-                        Some(o) => (o.unpack_pace_cap, o.unpack_rank, o.has_urgent),
-                        None => (None, None, false),
+                    let (unpack_pace_cap, unpack_rank, has_urgent, unpack_waiting) = match order {
+                        Some(o) => (
+                            o.unpack_pace_cap,
+                            o.unpack_rank,
+                            o.has_urgent,
+                            o.unpack_waiting,
+                        ),
+                        None => (None, None, false, false),
                     };
                     // A par2 file with articles to fetch seen earlier in the list: the window
                     // does not go ahead of it (live PAR reads it early).
@@ -4637,16 +4644,27 @@ impl NzbgetRsQueueCoordinator {
                         let prop_wait = is_propagation_wait(f.time, propagation_delay, cur_date);
                         if !prop_wait {
                             // When unpack pacing is heavily engaged (lag past HARD, disk stall,
-                            // or bucket debt backed up), cap concurrent dispatches for archive
-                            // volumes ahead of unpack while leaving par2, extra-priority, urgent,
-                            // and the volume unpack is actually reading unthrottled.
+                            // wait-overflow bulk cap, or bucket debt backed up), cap concurrent
+                            // dispatches for archive volumes ahead of unpack while leaving par2,
+                            // extra-priority, urgent, the volume unpack is actually reading (and
+                            // lookahead window volumes while unpack is waiting) unthrottled.
                             if !has_urgent
                                 && !par_file
                                 && !f.extra_priority
                                 && unpack_pace_cap.is_some_and(|cap| nzb.active_downloads >= cap)
                             {
                                 let vol_rank = order.as_ref().and_then(|o| o.ranks.of(&f.filename));
-                                if vol_rank.is_some() && vol_rank != unpack_rank {
+                                let exempt = vol_rank.is_some_and(|r| {
+                                    unpack_rank == Some(r)
+                                        || (unpack_waiting
+                                            && (unpack_rank
+                                                .is_some_and(|f| crate::liveorder::in_window(r, f))
+                                                || order
+                                                    .as_ref()
+                                                    .and_then(|o| o.window_rank(&f.filename))
+                                                    .is_some()))
+                                });
+                                if vol_rank.is_some() && !exempt {
                                     continue;
                                 }
                             }
@@ -5365,7 +5383,7 @@ impl NzbgetRsQueueCoordinator {
                         Some(order) => (
                             order.window_rank(&f.filename),
                             order.unpack_rank,
-                            order.is_unpack_pacing,
+                            order.is_unpack_pacing && !order.unpack_waiting,
                         ),
                         None => (None, None, crate::liveorder::is_unpack_pacing(nzb.id)),
                     };
@@ -11958,6 +11976,94 @@ mod tests {
         assert!(!crate::liveorder::has_straggler_hedge(nzb_id, art1));
         assert!(!crate::liveorder::has_straggler_hedge(nzb_id, art2));
 
+        crate::options::release_options(opts_guard);
+        qqueue::with_current_locked(|dq| {
+            while qqueue::queue_len(dq) > 0 {
+                qqueue::queue_remove(dq, qqueue::queue_at(dq, 0));
+            }
+        });
+        qqueue::daemon_queue_final();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn article_completed_records_duration_from_ad_finished() {
+        use crate::articledl::NzbgetRsArticleDownloader;
+        use crate::qnzb::{self, ParsedFile};
+        use crate::qqueue;
+        use crate::queuesubsys_host::{AD_FINISHED, NzbRef, QueueSubsysHost};
+        use std::sync::Arc;
+
+        let _s = qqueue::tests::serial();
+        qqueue::daemon_queue_init();
+        let opts_guard = crate::options::test_options(&[c"WriteLog=none", c"LogBuffer=100"]);
+        let host = QueueSubsysHost::active();
+        let qc = Arc::new(super::NzbgetRsQueueCoordinator::new());
+        crate::ffi::set_active_queue_coord(Some(Arc::downgrade(&qc)));
+        struct ClearActiveQc;
+        impl Drop for ClearActiveQc {
+            fn drop(&mut self) {
+                crate::ffi::set_active_queue_coord(None);
+            }
+        }
+        let _clear_qc = ClearActiveQc;
+
+        let (hn, nzb_addr) = qqueue::new_nzb_handle();
+        let nzb = NzbRef::from_addr(nzb_addr);
+        qqueue::with_current_locked(|dq| unsafe {
+            qqueue::queue_add_handle(dq, hn);
+        });
+
+        let parts: Vec<i32> = (1..=17).collect();
+        let sizes = [100_000i64; 17];
+        let cids: Vec<std::ffi::CString> = (0..17)
+            .map(|i| std::ffi::CString::new(format!("<dur{i}@example>")).unwrap())
+            .collect();
+        let msg_ids: Vec<*const std::ffi::c_char> = cids.iter().map(|c| c.as_ptr()).collect();
+        let file1 = qnzb::add_parsed_file(
+            nzb,
+            &ParsedFile {
+                id: 0,
+                subject: c"Dur.part01.rar".as_ptr(),
+                filename: c"Dur.part01.rar".as_ptr(),
+                time: 0,
+                size: 1_700_000,
+                remaining_size: 1_700_000,
+                missed_size: 0,
+                total_articles: 17,
+                missed_articles: 0,
+                par_file: false,
+                groups: &[],
+                article_parts: &parts,
+                article_sizes: &sizes,
+                article_msg_ids: &msg_ids,
+            },
+        );
+
+        let before = crate::liveorder::duration_sample_count();
+        for i in 0..16usize {
+            let art_ptr = host.article_at(file1, i).ptr;
+            let ad = Arc::new(NzbgetRsArticleDownloader::new_for_queue(
+                file1,
+                art_ptr,
+                false,
+                false,
+                0,
+                format!("Dur/Dur.part01.rar [{}/17]", i + 1).into_bytes(),
+            ));
+            ad.test_mark_attempt_running(0);
+            ad.test_set_status(AD_FINISHED, false);
+            qc.active_downloads.lock().unwrap().push(ad.clone());
+            qc.on_article_finished(&ad, &host);
+        }
+        let after = crate::liveorder::duration_sample_count();
+        assert!(
+            after >= before + 16,
+            "expected at least 16 duration samples from AD_FINISHED articles (before={before}, after={after})"
+        );
+        assert!(crate::liveorder::median_ms().is_some());
+
+        qc.active_downloads.lock().unwrap().clear();
         crate::options::release_options(opts_guard);
         qqueue::with_current_locked(|dq| {
             while qqueue::queue_len(dq) > 0 {

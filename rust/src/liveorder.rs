@@ -121,6 +121,9 @@ impl Urgent {
 
 const UNPACK_LAG_SOFT: u64 = 1536 << 20;
 const UNPACK_LAG_HARD: u64 = 3072 << 20;
+/// Maximum lead allowed for far-ahead `Bulk` volumes while direct unpack is waiting on a
+/// slow front volume, keeping lookahead volumes hot in page cache without multi-GB cold spills.
+const UNPACK_WAIT_LAG_CAP: u64 = 2048 << 20;
 const UNPACK_STALE_PROGRESS: Duration = Duration::from_secs(2);
 const UNPACK_MIN_SAMPLE_BYTES: u64 = 32 << 20;
 const UNPACK_UPDATE_SAMPLE_BYTES: u64 = 8 << 20;
@@ -184,6 +187,9 @@ impl UnpackPace {
     /// True when unpack is not waiting for network data yet has made no progress for longer
     /// than `UNPACK_STALE_PROGRESS` (e.g., blocked in `fsync` or dirty-page writeback).
     fn is_stalled(&self) -> bool {
+        if self.waiting {
+            return false;
+        }
         match self.last_progress {
             Some(t) => t.elapsed() > UNPACK_STALE_PROGRESS,
             None => self.sample_start.elapsed() > UNPACK_STALE_PROGRESS,
@@ -191,16 +197,17 @@ impl UnpackPace {
     }
 
     fn is_active(&self) -> bool {
-        !self.waiting
-            && self.lag() > UNPACK_LAG_SOFT
-            && (self.unpack_bps > 0.0 || self.is_stalled())
+        if self.waiting {
+            return self.lag() > UNPACK_WAIT_LAG_CAP;
+        }
+        self.lag() > UNPACK_LAG_SOFT && (self.unpack_bps > 0.0 || self.is_stalled())
     }
 
     fn target_bps(&self) -> Option<f64> {
         if !self.is_active() {
             return None;
         }
-        if self.is_stalled() || self.unpack_bps <= 0.0 {
+        if self.waiting || self.is_stalled() || self.unpack_bps <= 0.0 {
             return Some(UNPACK_MIN_PACE_BPS);
         }
         let scale = pace_scale_for_lag(self.lag());
@@ -210,6 +217,9 @@ impl UnpackPace {
     fn max_active(&self) -> Option<i32> {
         if !self.is_active() {
             return None;
+        }
+        if self.waiting {
+            return Some(UNPACK_HARD_MAX_ACTIVE);
         }
         if self.is_stalled() {
             return Some(UNPACK_STALL_MAX_ACTIVE);
@@ -275,17 +285,21 @@ static TAIL_HEDGES: LazyLock<Mutex<HashMap<i32, HashMap<usize, StragglerHedge>>>
     LazyLock::new(|| Mutex::new(HashMap::new()));
 /// Whether any download has an order: the queue's hot path looks only at this otherwise.
 static ANY: AtomicBool = AtomicBool::new(false);
-/// True whenever any order has `!pace.waiting && pace.lag() > UNPACK_LAG_SOFT`.
+/// True whenever any order can need unpack-lag pacing (`!waiting && lag > UNPACK_LAG_SOFT`,
+/// or `waiting && lag > UNPACK_WAIT_LAG_CAP`).
 /// Deliberately independent of `unpack_bps` / `is_stalled()` so time-based stalls are never missed
-/// while the common case (`lag <= 1.5 GiB` or `waiting == true`) exits in a single atomic load.
+/// while the common case exits in a single atomic load.
 static PACING_ACTIVE: AtomicBool = AtomicBool::new(false);
 /// Whether any article currently has straggler-hedge state in `TAIL_HEDGES`.
 static ANY_HEDGES: AtomicBool = AtomicBool::new(false);
 
 fn sync_pacing_active(map: &HashMap<i32, Order>) {
-    let active = map
-        .values()
-        .any(|o| o.pace.as_ref().is_some_and(|p| !p.waiting && p.lag() > UNPACK_LAG_SOFT));
+    let active = map.values().any(|o| {
+        o.pace.as_ref().is_some_and(|p| {
+            (!p.waiting && p.lag() > UNPACK_LAG_SOFT)
+                || (p.waiting && p.lag() > UNPACK_WAIT_LAG_CAP)
+        })
+    });
     PACING_ACTIVE.store(active, Ordering::Release);
 }
 
@@ -413,7 +427,8 @@ pub fn end_unpack_pacing(nzb_id: i32) {
 }
 
 /// Marks whether `nzb_id`'s direct unpack is waiting on an incoming volume or repair.
-/// While waiting, any download throttle clears immediately so the waited volume arrives fast.
+/// While waiting, the waited front and lookahead window volumes remain unthrottled while far-ahead
+/// bulk volumes are still capped past `UNPACK_WAIT_LAG_CAP`.
 pub fn set_unpack_waiting(nzb_id: i32, waiting: bool) {
     if !any() {
         return;
@@ -432,9 +447,11 @@ pub fn set_unpack_waiting(nzb_id: i32, waiting: bool) {
         if pace.last_progress.is_some() {
             pace.last_progress = Some(now);
         }
+        // Drop any waiting-cap bulk debt before resuming at unpack throughput.
+        pace.bucket_until = None;
     }
     pace.waiting = waiting;
-    if waiting {
+    if waiting && pace.lag() <= UNPACK_WAIT_LAG_CAP {
         pace.bucket_until = None;
     }
     sync_pacing_active(&map);
@@ -575,18 +592,23 @@ pub fn unpack_pace_delay(nzb_id: i32, filename: &[u8], wire_bytes: usize) -> Dur
     let Some(order) = map.get_mut(&nzb_id) else {
         return Duration::ZERO;
     };
-    let Some(target_bps) = order.pace.as_mut().and_then(|pace| {
-        let bps = pace.target_bps();
-        if bps.is_none() && (pace.waiting || pace.lag() <= UNPACK_LAG_SOFT) {
-            pace.bucket_until = None;
+    let (target_bps, waiting) = match order.pace.as_mut() {
+        Some(pace) => {
+            let bps = pace.target_bps();
+            if bps.is_none() && (pace.waiting || pace.lag() <= UNPACK_LAG_SOFT) {
+                pace.bucket_until = None;
+            }
+            let Some(bps) = bps else {
+                return Duration::ZERO;
+            };
+            (bps, pace.waiting)
         }
-        bps
-    }) else {
-        return Duration::ZERO;
+        None => return Duration::ZERO,
     };
     let rank = order.ranks.of(base);
+    let front = order.unpack_rank.unwrap_or(0);
     if rank.is_none()
-        || rank.is_some_and(|r| order.unpack_rank == Some(r))
+        || rank.is_some_and(|r| order.unpack_rank == Some(r) || (waiting && in_window(r, front)))
         || order
             .urgent
             .iter()
@@ -620,6 +642,7 @@ pub struct QueueOrderSnapshot {
     pub unpack_rank: Option<usize>,
     pub has_urgent: bool,
     pub is_unpack_pacing: bool,
+    pub unpack_waiting: bool,
 }
 
 /// Reads `nzb_id`'s live extraction order and pacing state in a single `ORDERS` lock without
@@ -633,9 +656,10 @@ pub fn queue_snapshot(nzb_id: i32) -> Option<QueueOrderSnapshot> {
     if order.ranks.is_empty() {
         return None;
     }
+    let unpack_waiting = order.pace.as_ref().is_some_and(|p| p.waiting);
     let (is_unpack_pacing, unpack_pace_cap) = if PACING_ACTIVE.load(Ordering::Acquire) {
         match order.pace.as_ref() {
-            Some(pace) if pace.is_active() => (true, pace.max_active()),
+            Some(pace) if pace.is_active() => (!pace.waiting, pace.max_active()),
             _ => (false, None),
         }
     } else {
@@ -648,6 +672,7 @@ pub fn queue_snapshot(nzb_id: i32) -> Option<QueueOrderSnapshot> {
         unpack_rank: order.unpack_rank,
         has_urgent: !order.urgent.is_empty(),
         is_unpack_pacing,
+        unpack_waiting,
     })
 }
 
@@ -905,6 +930,8 @@ pub fn now_ms() -> u64 {
 }
 
 static DURATIONS: Mutex<(Vec<u32>, usize)> = Mutex::new((Vec::new(), 0));
+#[cfg(test)]
+static DURATION_SAMPLES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// An article took `ms` from its request to its last byte.
 pub fn note_duration(ms: u64) {
@@ -917,6 +944,13 @@ pub fn note_duration(ms: u64) {
         d.0[at] = v;
     }
     d.1 = (d.1 + 1) % SAMPLES;
+    #[cfg(test)]
+    DURATION_SAMPLES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(test)]
+pub fn duration_sample_count() -> u64 {
+    DURATION_SAMPLES.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// The median of the article times noted lately; `None` before there are enough.
@@ -1172,10 +1206,11 @@ mod tests {
         assert!(hard_delay > mid_delay, "hard={hard_delay:?} mid={mid_delay:?}");
         assert_eq!(unpack_pace_max_active(id), Some(UNPACK_HARD_MAX_ACTIVE));
 
-        // Waiting releases throttle immediately.
+        // Waiting keeps front + lookahead window unthrottled while bounding Bulk past
+        // UNPACK_WAIT_LAG_CAP (here lag > UNPACK_LAG_HARD, so cap holds for Bulk).
         set_unpack_waiting(id, true);
-        assert!(!is_unpack_pacing(id));
-        assert_eq!(unpack_pace_max_active(id), None);
+        assert!(is_unpack_pacing(id));
+        assert_eq!(unpack_pace_max_active(id), Some(UNPACK_HARD_MAX_ACTIVE));
         assert_eq!(
             unpack_pace_delay(id, b"/dl/Movie.part01.rar", 8 << 20),
             Duration::ZERO
@@ -1219,9 +1254,10 @@ mod tests {
             stall_delay >= Duration::from_millis(900),
             "stalled unpack should clamp to MIN_PACE_BPS (~1s per 2 MiB), got {stall_delay:?}"
         );
-        // Waiting still clears stall throttle immediately, and resuming refreshes the stall clock.
+        // Waiting exits disk-stall mode and clears front/window delay; resuming refreshes stall clock.
         set_unpack_waiting(id, true);
-        assert!(!is_unpack_pacing(id));
+        assert!(is_unpack_pacing(id));
+        assert_eq!(unpack_pace_max_active(id), Some(UNPACK_HARD_MAX_ACTIVE));
         assert_eq!(
             unpack_pace_delay(id, b"/dl/Movie.part01.rar", 2 << 20),
             Duration::ZERO
@@ -1607,5 +1643,60 @@ mod tests {
             assert!(!map.contains_key(&id));
             assert_eq!(ANY_HEDGES.load(Ordering::Acquire), !map.is_empty());
         }
+    }
+
+    #[test]
+    fn waiting_caps_bulk_past_wait_lag_cap_while_exempting_window_and_unblock_hedging() {
+        let _guard = lock(&PACING_TEST_LOCK);
+        let id = -7_320_501;
+        clear(id);
+        let vols: Vec<Vec<u8>> = (1..=6)
+            .map(|i| format!("Show.part{i:02}.rar").into_bytes())
+            .collect();
+        set_order(id, &vols);
+        note_unpack_volume(id, b"Show.part01.rar");
+        begin_unpack_pacing(id, UNPACK_LAG_SOFT + (64 << 20));
+
+        // 1. Lag below UNPACK_WAIT_LAG_CAP while waiting leaves PACING_ACTIVE off.
+        set_unpack_waiting(id, true);
+        assert!(!PACING_ACTIVE.load(Ordering::Acquire));
+        assert!(!is_unpack_pacing(id));
+        let under_cap = queue_snapshot(id).expect("snapshot under cap");
+        assert!(under_cap.unpack_waiting);
+        assert!(!under_cap.is_unpack_pacing);
+        assert_eq!(under_cap.unpack_pace_cap, None);
+        assert_eq!(
+            unpack_pace_delay(id, b"Show.part05.rar", 8 << 20),
+            Duration::ZERO
+        );
+
+        // 2. Pushing lag past UNPACK_WAIT_LAG_CAP while waiting activates PACING_ACTIVE and caps
+        //    Bulk volumes (part04+) while keeping front (part01) and WINDOW (part02..03) unthrottled
+        //    and leaving QueueOrderSnapshot::is_unpack_pacing=false so window straggler hedging stays on.
+        note_downloaded(id, b"Show.part05.rar", 1024 << 20);
+        assert!(PACING_ACTIVE.load(Ordering::Acquire));
+        assert!(is_unpack_pacing(id));
+        let over_cap = queue_snapshot(id).expect("snapshot over cap");
+        assert!(over_cap.unpack_waiting);
+        assert!(!over_cap.is_unpack_pacing);
+        assert_eq!(over_cap.unpack_pace_cap, Some(UNPACK_HARD_MAX_ACTIVE));
+
+        assert_eq!(unpack_pace_delay(id, b"Show.part01.rar", 8 << 20), Duration::ZERO);
+        assert_eq!(unpack_pace_delay(id, b"Show.part02.rar", 8 << 20), Duration::ZERO);
+        assert_eq!(unpack_pace_delay(id, b"Show.part03.rar", 8 << 20), Duration::ZERO);
+        assert!(
+            unpack_pace_delay(id, b"Show.part04.rar", 8 << 20) > Duration::from_millis(50),
+            "Bulk volume past WINDOW must yield during wait overflow"
+        );
+
+        // Exiting wait clears waiting-cap debt cleanly and restores normal pacing state.
+        set_unpack_waiting(id, false);
+        let resumed = queue_snapshot(id).expect("snapshot resumed");
+        assert!(!resumed.unpack_waiting);
+        {
+            let map = lock(&ORDERS);
+            assert!(map.get(&id).unwrap().pace.as_ref().unwrap().bucket_until.is_none());
+        }
+        clear(id);
     }
 }

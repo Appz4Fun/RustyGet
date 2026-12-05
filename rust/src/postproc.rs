@@ -2872,6 +2872,10 @@ impl crate::progressive_unpack::VolumeFeed for DirectUnpackFeed {
         self.volume_on_disk(path, &mut |p| p.is_file())
     }
 
+    fn note_active_volume(&mut self, path: &std::path::Path) {
+        crate::liveorder::note_unpack_volume(self.nzb_id, &path_bytes(path));
+    }
+
     fn expected_volumes(&self) -> u64 {
         self.expected_volumes
     }

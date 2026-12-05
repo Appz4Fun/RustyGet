@@ -209,6 +209,8 @@ pub trait VolumeFeed: Send + 'static {
     }
     /// The member [`VolumeFeed::splice`] completed went into place (`placed`), or could not.
     fn splice_placed(&mut self, _placed: bool) {}
+    /// Records that sequential progressive extraction is opening or waiting on `path`.
+    fn note_active_volume(&mut self, _path: &Path) {}
 }
 
 /// Put before the member's extension for the file a splice completes beside the volumes: the
@@ -3553,6 +3555,7 @@ impl VolumeSource for FeedProvider {
     ) -> ProgressiveResult<VolumeAnswer> {
         let path = self.dir.join(&request.expected);
         let mut feed = self.feed.lock().unwrap_or_else(|e| e.into_inner());
+        feed.note_active_volume(&path);
         match feed.volume(&path) {
             VolumeView::Ready { holes } => {
                 self.late.saw_holes |= !holes.is_empty();

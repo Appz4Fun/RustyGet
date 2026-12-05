@@ -1540,8 +1540,14 @@ fn write_group_item_start(
     .unwrap_or("QUEUED");
     let direct_unpack_str = table_get(&DIRECT_UNPACK_STATUS_NAMES, g.direct_unpack_status, "NONE");
     let unpack_state_str = crate::unpack_progress::UnpackState::from_code(g.unpack_state).as_str();
+    // Download held to its direct unpack's speed (`UnpackPacing`): shown as "paced to unpack
+    // (X MB/s)" so a lower speed is not read as a slow downloader.
+    let pace = crate::liveorder::unpack_pace_status(g.nzb_id);
+    let paced_str = bool_str(json, pace.is_some());
+    let pace_rate = pace.map_or(0, |p| p.rate_bps.clamp(0.0, f64::from(i32::MAX)) as i32);
+    let pace_yield_str = bool_str(json, pace.is_some_and(|p| p.yielding));
 
-    out.reserve(768);
+    out.reserve(864);
     if json {
         if index > 0 {
             out.extend_from_slice(b",\n");
@@ -1569,7 +1575,10 @@ fn write_group_item_start(
             \"UnpackDoneLo\" : {},\n\
             \"UnpackDoneHi\" : {},\n\
             \"UnpackTotalLo\" : {},\n\
-            \"UnpackTotalHi\" : {},\n",
+            \"UnpackTotalHi\" : {},\n\
+            \"UnpackPaced\" : {},\n\
+            \"UnpackPaceRate\" : {},\n\
+            \"UnpackPaceYield\" : {},\n",
             g.nzb_id,
             g.nzb_id,
             rem_lo,
@@ -1590,7 +1599,10 @@ fn write_group_item_start(
             unpack_done_lo,
             unpack_done_hi,
             unpack_total_lo,
-            unpack_total_hi
+            unpack_total_hi,
+            paced_str,
+            pace_rate,
+            pace_yield_str
         );
     } else {
         let _ = write!(
@@ -1616,7 +1628,10 @@ fn write_group_item_start(
             <member><name>UnpackDoneLo</name><value><i4>{}</i4></value></member>\n\
             <member><name>UnpackDoneHi</name><value><i4>{}</i4></value></member>\n\
             <member><name>UnpackTotalLo</name><value><i4>{}</i4></value></member>\n\
-            <member><name>UnpackTotalHi</name><value><i4>{}</i4></value></member>\n",
+            <member><name>UnpackTotalHi</name><value><i4>{}</i4></value></member>\n\
+            <member><name>UnpackPaced</name><value><boolean>{}</boolean></value></member>\n\
+            <member><name>UnpackPaceRate</name><value><i4>{}</i4></value></member>\n\
+            <member><name>UnpackPaceYield</name><value><boolean>{}</boolean></value></member>\n",
             g.nzb_id,
             g.nzb_id,
             rem_lo,
@@ -1637,7 +1652,10 @@ fn write_group_item_start(
             unpack_done_lo,
             unpack_done_hi,
             unpack_total_lo,
-            unpack_total_hi
+            unpack_total_hi,
+            paced_str,
+            pace_rate,
+            pace_yield_str
         );
     }
 }

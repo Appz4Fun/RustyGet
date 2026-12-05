@@ -10,7 +10,7 @@
 # head already ran it on this machine), ISA_SKIP_DAEMON=1 the daemon smoke.
 set -uo pipefail
 tier=${1:?usage: isa-tests.sh avx512|avx2|neon|apple-m [jobs]}
-jobs=${2:-3}
+jobs=${2:-${CARGO_BUILD_JOBS:-3}}
 root=$(cd "$(dirname "$0")/../.." && pwd)
 export CARGO_BUILD_JOBS=$jobs RUSTFLAGS="-D warnings"
 unset NNTP_RS_SIMD RUSTYGET_SIMD PAR_RS_SIMD RUSTYGET_CPU_LEVEL

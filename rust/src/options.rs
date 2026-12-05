@@ -1804,7 +1804,7 @@ pub(crate) fn known_enum_names(option: &str) -> Option<&'static [&'static CStr]>
 /// Emits all default option `(name, value)` pairs for `Options::InitDefaults`.
 pub fn init_defaults_with(disable_curses: bool, mut set_opt: impl FnMut(&CStr, &CStr)) {
     let output_mode = if disable_curses { c"color" } else { c"curses" };
-    let defaults: [(&CStr, &CStr); 135] = [
+    let defaults: [(&CStr, &CStr); 136] = [
         (c"MainDir", c"~/downloads"),
         (c"WebDir", c""),
         (c"ConfigTemplate", c""),
@@ -1936,6 +1936,7 @@ pub fn init_defaults_with(disable_curses: bool, mut set_opt: impl FnMut(&CStr, &
         (c"ArticleCache", c"500"),
         (c"MemoryPressureInterval", c"500"),
         (c"MemoryPressurePath", c""),
+        (c"MemoryBudget", c"0"),
         (c"EventInterval", c"0"),
         (c"ShellOverride", c""),
         (c"MonthlyQuota", c"0"),
@@ -2126,6 +2127,9 @@ pub struct NzbgetRsParsedOptions {
     pub propagation_delay: i32,
     pub article_cache: i32,
     pub memory_pressure_interval: i32,
+    /// `MemoryBudget` (MB): our own resident memory budget for the memory-pressure
+    /// monitor; 0 = automatic (ArticleCache + ParBuffer + 1024 MB).
+    pub memory_budget: i32,
     pub event_interval: i32,
     pub par_buffer: i32,
     pub par_threads: i32,
@@ -2255,6 +2259,7 @@ impl NzbgetRsParsedOptions {
             nzb_dir_archive_action: 1,
             use_temp_unpack_dir: 1,
             memory_pressure_interval: 500,
+            memory_budget: 0,
             file_naming: 1,
             post_download_rename: 1,
             rename_after_unpack: 1,
@@ -2666,6 +2671,7 @@ pub fn init_scalar_options_host<H: OptionsHost>(
     } else {
         500
     };
+    s.memory_budget = host.parse_int_value(c"MemoryBudget", 10).max(0);
     s.event_interval = host.parse_int_value(c"EventInterval", 10);
     s.par_buffer = host.parse_int_value(c"ParBuffer", 10);
     s.par_threads = host.parse_int_value(c"ParThreads", 10);

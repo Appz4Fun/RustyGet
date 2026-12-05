@@ -7,7 +7,7 @@
 //! after its inner record, as the C++ destructors did.
 
 use std::ffi::{c_char, c_int, CStr};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard};
 
 use crate::qdup::{Dup, DupEdit};
@@ -54,28 +54,105 @@ unsafe extern "C" fn hist_drop_fn(p: usize) {
 }
 
 /// A lock that is taken and released in separate calls (the C++ guard).
+///
+/// An uncontended take or release is one atomic operation. A contended take
+/// spins briefly (the queue lock is mostly held for microseconds) and only
+/// then parks on a condvar. The old `Mutex<bool>` + `Condvar` lock put every
+/// contended take to sleep and paid a thread wake on every hand-off, which
+/// capped a fast line at about 924 MB/s.
+///
+/// `state` is `UNLOCKED`, `LOCKED` (no thread parked) or `CONTENDED` (held, and
+/// a thread may be parked). A thread only parks after setting `CONTENDED` and
+/// re-checking it under `park`; `unlock` clears `state` before it takes `park`
+/// to notify, so a waiter either sees the release or is already waiting when
+/// the notification comes: no wakeup is lost. Nothing panics while `park` is
+/// held, and a poisoned `park` is taken over as before.
 #[derive(Default)]
 struct RawLock {
-    held: Mutex<bool>,
+    state: AtomicU8,
+    park: Mutex<()>,
     cv: Condvar,
 }
 
+const UNLOCKED: u8 = 0;
+const LOCKED: u8 = 1;
+const CONTENDED: u8 = 2;
+/// Spins before a contended take parks (the same bound as std's futex mutex).
+const RAW_LOCK_SPINS: u32 = 100;
+
 impl RawLock {
-    fn state(&self) -> MutexGuard<'_, bool> {
-        self.held.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
+    #[inline]
     fn lock(&self) {
-        let mut held = self.state();
-        while *held {
-            held = self.cv.wait(held).unwrap_or_else(|e| e.into_inner());
+        if self
+            .state
+            .compare_exchange(UNLOCKED, LOCKED, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            self.lock_contended();
         }
-        *held = true;
     }
 
+    #[cold]
+    fn lock_contended(&self) {
+        // Spin while the holder has no parked waiters; once a thread is parked,
+        // queue up behind it instead of spinning.
+        let mut state = self.spin();
+        if state == UNLOCKED {
+            match self.state.compare_exchange(
+                UNLOCKED,
+                LOCKED,
+                Ordering::Acquire,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return,
+                Err(s) => state = s,
+            }
+        }
+        loop {
+            // Taking it as CONTENDED is conservative: another thread may still be
+            // parked, so this thread's unlock must notify.
+            if state != CONTENDED && self.state.swap(CONTENDED, Ordering::Acquire) == UNLOCKED {
+                return;
+            }
+            {
+                let mut g = self.park.lock().unwrap_or_else(|e| e.into_inner());
+                while self.state.load(Ordering::Relaxed) == CONTENDED {
+                    g = self.cv.wait(g).unwrap_or_else(|e| e.into_inner());
+                }
+            }
+            state = self.spin();
+        }
+    }
+
+    fn spin(&self) -> u8 {
+        let mut spins = RAW_LOCK_SPINS;
+        loop {
+            let state = self.state.load(Ordering::Relaxed);
+            if state != LOCKED || spins == 0 {
+                return state;
+            }
+            std::hint::spin_loop();
+            spins -= 1;
+        }
+    }
+
+    #[inline]
     fn unlock(&self) {
-        *self.state() = false;
+        if self.state.swap(UNLOCKED, Ordering::Release) == CONTENDED {
+            self.wake_one();
+        }
+    }
+
+    #[cold]
+    fn wake_one(&self) {
+        // Taking `park` orders this notify after a waiter's re-check (see above).
+        let _g = self.park.lock().unwrap_or_else(|e| e.into_inner());
         self.cv.notify_one();
+    }
+
+    #[cfg(test)]
+    fn is_locked(&self) -> bool {
+        self.state.load(Ordering::SeqCst) != UNLOCKED
     }
 }
 
@@ -846,11 +923,11 @@ pub(crate) mod tests {
         assert_eq!(current() as usize, q);
         let seen = with_current_locked(|key| {
             // the lock is held while the closure runs
-            assert!(*unsafe { &*(key as *const Queue) }.lock.state());
+            assert!(unsafe { &*(key as *const Queue) }.lock.is_locked());
             key
         });
         assert_eq!(seen, q);
-        assert!(!*unsafe { &*(q as *const Queue) }.lock.state());
+        assert!(!unsafe { &*(q as *const Queue) }.lock.is_locked());
         daemon_queue_loaded();
         assert!(crate::ffi::is_queue_loaded());
         daemon_queue_final();
@@ -872,6 +949,93 @@ pub(crate) mod tests {
         assert!(!t.is_finished());
         lock.unlock();
         t.join().unwrap();
+    }
+
+    /// Many threads take and release the lock in separate calls; a plain
+    /// read-modify-write counter under it loses no increment (mutual exclusion)
+    /// and every thread finishes (no lost wakeup or deadlock).
+    #[test]
+    fn raw_lock_stress_mutual_exclusion() {
+        use std::sync::atomic::AtomicBool;
+        use std::sync::Arc;
+        struct Shared {
+            lock: RawLock,
+            inside: AtomicBool,
+            count: std::cell::UnsafeCell<u64>,
+        }
+        unsafe impl Sync for Shared {}
+        const THREADS: usize = 16;
+        const ROUNDS: u64 = 20_000;
+        let sh = Arc::new(Shared {
+            lock: RawLock::default(),
+            inside: AtomicBool::new(false),
+            count: std::cell::UnsafeCell::new(0),
+        });
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        for t in 0..THREADS {
+            let sh = sh.clone();
+            let done_tx = done_tx.clone();
+            std::thread::spawn(move || {
+                for i in 0..ROUNDS {
+                    sh.lock.lock();
+                    assert!(!sh.inside.swap(true, Ordering::Relaxed), "two holders");
+                    unsafe {
+                        let c = sh.count.get();
+                        let v = std::ptr::read_volatile(c);
+                        if (i as usize + t) % 64 == 0 {
+                            // hold it long enough for others to park
+                            std::thread::yield_now();
+                        }
+                        std::ptr::write_volatile(c, v + 1);
+                    }
+                    sh.inside.store(false, Ordering::Relaxed);
+                    sh.lock.unlock();
+                }
+                done_tx.send(()).unwrap();
+            });
+        }
+        drop(done_tx);
+        for _ in 0..THREADS {
+            done_rx
+                .recv_timeout(std::time::Duration::from_secs(120))
+                .expect("a thread never finished: deadlock or lost wakeup");
+        }
+        assert!(!sh.lock.is_locked());
+        assert_eq!(unsafe { *sh.count.get() }, THREADS as u64 * ROUNDS);
+    }
+
+    /// The lock is released by a different call (and thread) than the one that
+    /// took it, as the C++ guard and `CurrentQueueLock` do; parked waiters all
+    /// get through, one at a time.
+    #[test]
+    fn raw_lock_released_from_another_thread_wakes_every_parked_waiter() {
+        use std::sync::Arc;
+        let lock = Arc::new(RawLock::default());
+        let order = Arc::new(Mutex::new(Vec::new()));
+        for round in 0..50 {
+            lock.lock();
+            let waiters: Vec<_> = (0..8)
+                .map(|w| {
+                    let lock = lock.clone();
+                    let order = order.clone();
+                    std::thread::spawn(move || {
+                        lock.lock();
+                        order.lock().unwrap().push((round, w));
+                        lock.unlock();
+                    })
+                })
+                .collect();
+            // let them spin out and park
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            assert!(lock.is_locked());
+            let l2 = lock.clone();
+            std::thread::spawn(move || l2.unlock()).join().unwrap();
+            for w in waiters {
+                w.join().unwrap();
+            }
+            assert!(!lock.is_locked());
+        }
+        assert_eq!(order.lock().unwrap().len(), 50 * 8);
     }
 
     #[test]

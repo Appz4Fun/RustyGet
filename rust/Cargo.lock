@@ -510,7 +510,7 @@ dependencies = [
 [[package]]
 name = "nntp-rs"
 version = "0.4.4"
-source = "git+https://github.com/Appz4Fun/nntp-rs?rev=2b76f22f5f175a66ae1c57c36e8bbb9964c4c50b#2b76f22f5f175a66ae1c57c36e8bbb9964c4c50b"
+source = "git+https://github.com/Appz4Fun/nntp-rs?rev=cf5df57ac49c6709ddde86f3f7eeff49e032821d#cf5df57ac49c6709ddde86f3f7eeff49e032821d"
 dependencies = [
  "crc32fast",
  "memchr",

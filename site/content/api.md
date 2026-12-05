@@ -115,6 +115,14 @@ The result:
 | `DupeRecoveredHoles` | Holes filled from decompressed donors. |
 | `LiveRepairing` | `true` while live repair runs. |
 
+`listgroups` items also have these:
+
+| Field | Meaning |
+|---|---|
+| `UnpackPaced` | `true` while the download is held to its direct unpack's speed (option `UnpackPacing`). The web interface shows "paced to unpack (X MB/s)". |
+| `UnpackPaceRate` | The speed it is held to, in bytes per second (0 when not paced). |
+| `UnpackPaceYield` | `true` while the held download's connections go to another download in the queue. |
+
 The `listgroups` status and the `postqueue` stage can be `STREAM_REPAIRING`.
 
 RustyGet also stores its findings as NZB parameters, which the API returns in `Parameters`:

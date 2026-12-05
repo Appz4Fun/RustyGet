@@ -851,7 +851,31 @@ var DownloadsUI = (new function($)
 				I18n.translate('label_live_repair') + '</span>';
 		}
 
+		var paced = DownloadsUI.unpackPacedText(group);
+		if (paced)
+		{
+			badge += ' <span class="label label-status label-info dl-unpack-paced" title="' +
+				Util.textToAttr(DownloadsUI.unpackPacedHint(group)) + '">' + Util.textToHtml(paced) + '</span>';
+		}
+
 		return badge;
+	}
+
+	// "paced to unpack (X MB/s)" while the daemon holds this download to its direct
+	// unpack's speed (option UnpackPacing), or '' when it does not.
+	this.unpackPacedText = function(group)
+	{
+		if (!group || !group.UnpackPaced)
+		{
+			return '';
+		}
+		var rate = Number(group.UnpackPaceRate) || 0;
+		return I18n.translate('label_unpack_paced', Util.formatSpeed(rate));
+	}
+
+	this.unpackPacedHint = function(group)
+	{
+		return I18n.translate(group && group.UnpackPaceYield ? 'label_unpack_paced_yield_hint' : 'label_unpack_paced_hint');
 	}
 
 	// Combine 32-bit Hi/Lo byte words safely (Util.joinInt64 uses `hi << 32`,
@@ -1015,6 +1039,11 @@ var DownloadsUI = (new function($)
 		{
 			metaText = totalText + ' · ' + leftText;
 		}
+		var pacedText = isUrl ? '' : DownloadsUI.unpackPacedText(group);
+		if (pacedText)
+		{
+			metaText = metaText ? metaText + ' · ' + pacedText : pacedText;
+		}
 
 		var tooltip;
 		if (isUrl)
@@ -1033,6 +1062,11 @@ var DownloadsUI = (new function($)
 		else
 		{
 			tooltip = I18n.translate('progress_download_queued_tooltip', String(percent), totalText || formatSizeBytes(fileBytes));
+		}
+
+		if (pacedText)
+		{
+			tooltip += ' · ' + pacedText + ': ' + DownloadsUI.unpackPacedHint(group);
 		}
 
 		return {

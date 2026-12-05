@@ -1804,7 +1804,7 @@ pub(crate) fn known_enum_names(option: &str) -> Option<&'static [&'static CStr]>
 /// Emits all default option `(name, value)` pairs for `Options::InitDefaults`.
 pub fn init_defaults_with(disable_curses: bool, mut set_opt: impl FnMut(&CStr, &CStr)) {
     let output_mode = if disable_curses { c"color" } else { c"curses" };
-    let defaults: [(&CStr, &CStr); 135] = [
+    let defaults: [(&CStr, &CStr); 137] = [
         (c"MainDir", c"~/downloads"),
         (c"WebDir", c""),
         (c"ConfigTemplate", c""),
@@ -1918,6 +1918,8 @@ pub fn init_defaults_with(disable_curses: bool, mut set_opt: impl FnMut(&CStr, &
         (c"DirectUnpack", c"yes"),
         (c"FeedThreads", c"0"),
         (c"UnpackSlots", c"0"),
+        (c"UnpackPacing", c"yes"),
+        (c"UnpackPacingLag", c"1536"),
         (c"UseTempUnpackDir", c"yes"),
         (c"UnpackCleanupDisk", c"yes"),
         (c"UnrarCmd", c""),
@@ -2216,6 +2218,10 @@ pub struct NzbgetRsParsedOptions {
     pub feed_threads: i32,
     /// Extractions that run at once (`unpackslots::capacity_for`): 0 is one, n is n (at most 64).
     pub unpack_slots: i32,
+    /// Option `UnpackPacing`: pace a download to its direct unpack (`liveorder`).
+    pub unpack_pacing: bool,
+    /// Option `UnpackPacingLag` (MB): the lead past which pacing starts.
+    pub unpack_pacing_lag: i32,
 }
 
 impl NzbgetRsParsedOptions {
@@ -2745,6 +2751,11 @@ pub fn init_scalar_options_host<H: OptionsHost>(
         .clamp(0, crate::light_pool::LIGHT_MAX);
     s.feed_threads = host.parse_int_value(c"FeedThreads", 10).clamp(0, 64);
     s.unpack_slots = host.parse_int_value(c"UnpackSlots", 10).clamp(0, 64);
+    s.unpack_pacing = host.parse_bool_value(c"UnpackPacing");
+    s.unpack_pacing_lag = host.parse_int_value(c"UnpackPacingLag", 10).clamp(
+        crate::liveorder::UNPACK_PACING_LAG_MIN_MB as i32,
+        crate::liveorder::UNPACK_PACING_LAG_MAX_MB as i32,
+    );
     s.url_force = i32::from(host.parse_bool_value(c"UrlForce"));
     s.cert_check = i32::from(host.parse_bool_value(c"CertCheck"));
     s.reorder_files = i32::from(host.parse_bool_value(c"ReorderFiles"));
@@ -4551,6 +4562,8 @@ pub(crate) fn set_active_options(opts: &std::sync::Arc<NzbgetRsOptions>) {
     if let Ok(mut g) = ACTIVE_OPTIONS.write() {
         *g = Some(std::sync::Arc::downgrade(opts));
     }
+    let sc = opts.scalars();
+    crate::liveorder::configure_unpack_pacing(sc.unpack_pacing, i64::from(sc.unpack_pacing_lag));
 }
 
 /// Monotonic counter incremented every time configuration is hot-reloaded or reset on boot.
@@ -5778,6 +5791,10 @@ fn build_options(
         if let Ok(mut g) = ACTIVE_OPTIONS.write() {
             *g = Some(std::sync::Arc::downgrade(&arc));
         }
+        crate::liveorder::configure_unpack_pacing(
+            arc.scalars.unpack_pacing,
+            i64::from(arc.scalars.unpack_pacing_lag),
+        );
         // "detect" tests the intermediate folder's disk once per process, in the background.
         if arc.daemon_subsystems && !arc.no_disk_access && par_preset() == crate::parpreset::DETECT {
             crate::parpreset::start_probe(

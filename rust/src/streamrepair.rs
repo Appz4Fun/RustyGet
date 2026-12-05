@@ -10,6 +10,7 @@
 use crate::dupefallback::NzbgetRsByteRange;
 use crate::releasename::lower as c_lower_bytes;
 use crate::status::NzbParStatus;
+use zipfast::zipview;
 
 pub const MAX_DECOMPRESS_BYTES: i64 = 16 * 1024 * 1024 * 1024;
 

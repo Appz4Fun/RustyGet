@@ -224,6 +224,9 @@ fn cached_live_order<'c>(
                         }
                     }
                 }
+                if snap.lowest_queued_rank != lowest {
+                    crate::liveorder::set_lowest_queued_rank(nzb_id, lowest);
+                }
                 let mut unpack_rank = snap.unpack_rank;
                 if need_sizes {
                     if let Some(&fallback) = sizes.iter().find(|&&s| s > 0) {
@@ -6616,6 +6619,9 @@ impl NzbgetRsQueueCoordinator {
                     crate::queuesubsys_host::NZB_I64_PAR_CUR_FAILED_SIZE,
                     npf_sz,
                 );
+                if !file.par_file && nf_art == 1 {
+                    crate::dupefallback::prewarm_donor_maps_async(host, dq_ptr, &nzb);
+                }
 
                 if !file.par_file
                     && crate::parchecker::streaming_session_has_session(nzb.id)

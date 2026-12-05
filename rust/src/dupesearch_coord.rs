@@ -2958,6 +2958,32 @@ impl crate::dupeintake::ArticleFetch for HostArticles<'_> {
         })
     }
 
+    fn fetch_batch(&self, message_ids: &[&[u8]]) -> Vec<Option<crate::dupeintake::Fetched>> {
+        if message_ids.len() <= 1 || self.expired() {
+            return message_ids.iter().map(|id| self.fetch(id)).collect();
+        }
+        let workers = message_ids.len().min(8);
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let slots: Vec<Mutex<Option<crate::dupeintake::Fetched>>> =
+            (0..message_ids.len()).map(|_| Mutex::new(None)).collect();
+        std::thread::scope(|s| {
+            for _ in 0..workers {
+                s.spawn(|| loop {
+                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if i >= message_ids.len() || self.expired() {
+                        break;
+                    }
+                    let got = self.fetch(message_ids[i]);
+                    *slots[i].lock().unwrap_or_else(|e| e.into_inner()) = got;
+                });
+            }
+        });
+        slots
+            .into_iter()
+            .map(|m| m.into_inner().unwrap_or_else(|e| e.into_inner()))
+            .collect()
+    }
+
     fn expired(&self) -> bool {
         now_unix_sec() >= self.deadline || donor_stopping() || http_stopped()
     }

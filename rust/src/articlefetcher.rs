@@ -2105,6 +2105,10 @@ impl BatchFetcherPool {
         self.batch.next()
     }
 
+    pub fn next_ready(&self) -> Option<(usize, BatchFetchedArticle)> {
+        self.batch.next_ready()
+    }
+
     pub fn cancel_remaining(&self) {
         self.batch.cancel_remaining();
     }

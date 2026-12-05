@@ -31,6 +31,7 @@ pub struct LiveVolume {
     /// The volume's decoded length (its yEnc `size`), which the output was created with.
     size: u64,
     state: Mutex<State>,
+    notify: Condvar,
     read_live: AtomicU64,
 }
 
@@ -112,6 +113,48 @@ impl LiveVolume {
         }
     }
 
+    /// Whether a reader gave up on or finished with this volume.
+    pub fn is_forgotten(&self) -> bool {
+        lock(&self.state).forgotten
+    }
+
+    /// Waits up to `timeout` on this volume's condition variable until `offset` is written
+    /// or the volume is forgotten. Returns `true` when `offset` is available (or forgotten).
+    pub fn wait_offset(&self, offset: u64, timeout: Duration) -> bool {
+        let path = {
+            let mut st = lock(&self.state);
+            if st.forgotten || run_holding(&st.written, offset).is_some() {
+                return true;
+            }
+            if !matches!(st.waiting, Some((_, Some(_)))) {
+                st.waiting = Some((offset, None));
+            }
+            st.final_path.clone()
+        };
+        crate::liveorder::note_unpack_volume(self.nzb_id, &path);
+        let mut st = lock(&self.state);
+        if st.forgotten || run_holding(&st.written, offset).is_some() {
+            return true;
+        }
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            let Some(rem) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                return false;
+            };
+            let (next, res) = self
+                .notify
+                .wait_timeout(st, rem)
+                .unwrap_or_else(|e| e.into_inner());
+            st = next;
+            if st.forgotten || run_holding(&st.written, offset).is_some() {
+                return true;
+            }
+            if res.timed_out() {
+                return false;
+            }
+        }
+    }
+
     /// Gives zipfast's writer-fed source the written ranges when anything was written since
     /// the last call (`synced` is the write generation handed over; marking a range again is
     /// harmless).
@@ -156,8 +199,8 @@ impl LiveVolume {
     }
 
     /// Records a write; also says whether it was the first one holding offset 0 of a first
-    /// volume (see [`take_new_heads`]).
-    fn written(&self, range: Range<u64>) -> (Option<Waker>, bool) {
+    /// volume (see [`take_new_heads`]) and whether it satisfied a registered reader wait.
+    fn written(&self, range: Range<u64>) -> (Option<Waker>, bool, bool) {
         let mut st = lock(&self.state);
         remove_range(&mut st.cached, range.clone());
         insert(&mut st.written, range);
@@ -165,21 +208,24 @@ impl LiveVolume {
         let new_head = !st.head && run_holding(&st.written, 0).is_some();
         st.head |= new_head;
         let first_volume = new_head && is_first_volume(&st.final_path);
-        let waker = match st.waiting.take() {
-            Some((offset, waker)) if run_holding(&st.written, offset).is_some() => waker,
+        let (waker, wait_satisfied) = match st.waiting.take() {
+            Some((offset, waker)) if run_holding(&st.written, offset).is_some() => (waker, true),
             other => {
                 st.waiting = other;
-                None
+                (None, false)
             }
         };
-        (waker, first_volume)
+        self.notify.notify_all();
+        (waker, first_volume, wait_satisfied)
     }
 
     fn forget(&self) -> Option<Waker> {
         let mut st = lock(&self.state);
         st.forgotten = true;
         st.cached.clear();
-        st.waiting.take().and_then(|(_, w)| w)
+        let w = st.waiting.take().and_then(|(_, w)| w);
+        self.notify.notify_all();
+        w
     }
 }
 
@@ -241,18 +287,35 @@ static PENDING_CACHED: std::sync::LazyLock<Mutex<HashMap<(i32, i32), Vec<Range<u
 /// Bumped on every reported write, for live extractions that poll (see [`wait_any`]).
 static WRITES: (Mutex<u64>, Condvar) = (Mutex::new(0), Condvar::new());
 
-/// Writes (and forgets) reported per download, so an extraction can tell whether anything
-/// of its own download was written (see [`nzb_write_count`]).
-static NZB_WRITES: std::sync::LazyLock<Mutex<HashMap<i32, u64>>> =
+/// Writes `(0)` and significant state transitions `(1)` per download (`register`,
+/// `forget`, first-head arrival, satisfied waiter offset), so extractions can detect writes
+/// vs state transitions cleanly (see [`nzb_write_count`] and [`nzb_state_count`]).
+static NZB_WRITES: std::sync::LazyLock<Mutex<HashMap<i32, (u64, u64)>>> =
     std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
 
-fn bump_nzb(nzb_id: i32) {
-    *lock(&NZB_WRITES).entry(nzb_id).or_insert(0) += 1;
+fn bump_nzb(nzb_id: i32, bump_state: bool) {
+    let mut map = lock(&NZB_WRITES);
+    let entry = map.entry(nzb_id).or_insert((0, 0));
+    entry.0 = entry.0.wrapping_add(1);
+    if bump_state {
+        entry.1 = entry.1.wrapping_add(1);
+    }
+}
+
+fn bump_nzb_state(nzb_id: i32) {
+    let mut map = lock(&NZB_WRITES);
+    let entry = map.entry(nzb_id).or_insert((0, 0));
+    entry.1 = entry.1.wrapping_add(1);
 }
 
 /// How many writes (and forgets) download `nzb_id` reported so far.
 pub fn nzb_write_count(nzb_id: i32) -> u64 {
-    lock(&NZB_WRITES).get(&nzb_id).copied().unwrap_or(0)
+    lock(&NZB_WRITES).get(&nzb_id).map_or(0, |v| v.0)
+}
+
+/// How many volume-registration/head/wait-satisfied/forget transitions `nzb_id` saw so far.
+pub fn nzb_state_count(nzb_id: i32) -> u64 {
+    lock(&NZB_WRITES).get(&nzb_id).map_or(0, |v| v.1)
 }
 
 /// Drops the per-download write counter for `nzb_id` once its live extraction or lifecycle ends.
@@ -333,12 +396,14 @@ pub fn register(
                         drop(st);
                         drop(map);
                         note_head(nzb_id);
+                        bump_nzb_state(nzb_id);
                         return false;
                     } else {
                         let v = v.clone();
                         drop(st);
                         drop(map);
                         v.want(0);
+                        bump_nzb_state(nzb_id);
                         return v.has_wanted_in_cache();
                     }
                 }
@@ -371,11 +436,13 @@ pub fn register(
                 .collect(),
             ..State::default()
         }),
+        notify: Condvar::new(),
         read_live: AtomicU64::new(0),
     });
     let want_head = is_first_volume(final_path);
     list.push(v.clone());
     drop(map);
+    bump_nzb_state(nzb_id);
     // A set's first volume: the article cache writes its first article out at once (instead of
     // holding it until the volume is done), so direct unpack can start from its headers while
     // the rest downloads (see `take_new_heads`).
@@ -482,14 +549,14 @@ fn report(nzb_id: i32, file_id: i32, path: Option<&Path>, offset: u64, len: u64)
     if offset >= end {
         return;
     }
-    let (waker, first_head) = v.written(offset..end);
+    let (waker, first_head, wait_satisfied) = v.written(offset..end);
     if let Some(w) = waker {
         w.wake();
     }
     if first_head {
         note_head(nzb_id);
     }
-    bump_nzb(nzb_id);
+    bump_nzb(nzb_id, first_head || wait_satisfied);
     let (m, cv) = &WRITES;
     *lock(m) += 1;
     cv.notify_all();
@@ -525,15 +592,18 @@ pub fn forget(nzb_id: i32) {
             w.wake();
         }
     }
-    bump_nzb(nzb_id);
+    bump_nzb(nzb_id, true);
     let (m, cv) = &WRITES;
     *lock(m) += 1;
     cv.notify_all();
 }
 
+/// Minimum cached bytes accumulated in a live unpack front volume before pre-flushing.
+pub const FRONT_PREFLUSH_MIN_BYTES: u64 = 4 * 1024 * 1024;
+
 /// Records that bytes `offset..offset + len` of file `file_id` of download `nzb_id` are now
 /// held in `ArticleCache` RAM (not yet written to disk). Returns `true` when a live extraction
-/// is currently waiting on an offset inside this range so the caller can wake the cache flusher.
+/// is currently waiting on an offset inside this range or a front volume crossed the pre-flush threshold.
 pub fn cached(nzb_id: i32, file_id: i32, offset: u64, len: u64) -> bool {
     if len == 0 {
         return false;
@@ -562,14 +632,27 @@ pub fn cached(nzb_id: i32, file_id: i32, offset: u64, len: u64) -> bool {
     if offset >= end {
         return false;
     }
-    let mut st = lock(&v.state);
-    if st.forgotten {
-        return false;
-    }
-    insert(&mut st.cached, offset..end);
-    st.waiting
-        .as_ref()
-        .is_some_and(|(want, _)| run_holding(&st.cached, *want).is_some())
+    let (want_hit, front_check) = {
+        let mut st = lock(&v.state);
+        if st.forgotten {
+            return false;
+        }
+        let before_bytes: u64 = st.cached.iter().map(|r| r.end - r.start).sum();
+        insert(&mut st.cached, offset..end);
+        let after_bytes: u64 = st.cached.iter().map(|r| r.end - r.start).sum();
+        let want_hit = st
+            .waiting
+            .as_ref()
+            .is_some_and(|(want, _)| run_holding(&st.cached, *want).is_some());
+        let front_check = (!want_hit
+            && before_bytes < FRONT_PREFLUSH_MIN_BYTES
+            && after_bytes >= FRONT_PREFLUSH_MIN_BYTES)
+            .then(|| st.final_path.clone());
+        (want_hit, front_check)
+    };
+    want_hit
+        || front_check
+            .is_some_and(|path| crate::liveorder::is_unpack_front_volume(nzb_id, &path))
 }
 
 /// Removes only bytes `offset..offset + len` from tracked `ArticleCache` ranges for
@@ -673,6 +756,27 @@ pub fn any_wanted_in_cache() -> bool {
             .as_ref()
             .is_some_and(|(off, _)| run_holding(&st.cached, *off).is_some())
     })
+}
+
+/// Whether a non-forgotten live volume at or behind the unpack frontier holds at least
+/// [`FRONT_PREFLUSH_MIN_BYTES`] in `ArticleCache` RAM ready to pre-flush.
+pub fn any_front_batch_in_cache() -> bool {
+    let candidates: Vec<(i32, Vec<u8>)> = {
+        let map = lock(&VOLUMES);
+        map.values()
+            .flatten()
+            .filter_map(|v| {
+                let st = lock(&v.state);
+                (!st.forgotten
+                    && st.cached.iter().map(|r| r.end - r.start).sum::<u64>()
+                        >= FRONT_PREFLUSH_MIN_BYTES)
+                    .then(|| (v.nzb_id, st.final_path.clone()))
+            })
+            .collect()
+    };
+    candidates
+        .iter()
+        .any(|(id, p)| crate::liveorder::is_unpack_front_volume(*id, p))
 }
 
 /// The current write count, for [`wait_any`].
@@ -986,5 +1090,26 @@ mod tests {
         assert!(!lock(&NZB_WRITES).contains_key(&tracked));
         forget(tracked);
         assert!(!lock(&NZB_WRITES).contains_key(&tracked));
+    }
+
+    #[test]
+    fn wait_offset_wakes_only_for_covering_range() {
+        let id = -7_310_950;
+        forget_nzb_writes(id);
+        register(id, 1, b"/d/Wait.7z.001", b"/d/wait.out.tmp", 4096, true);
+        let v = lookup(id, b"/d/Wait.7z.001").expect("registered");
+        // Writing an unrelated range [0..512] must not satisfy wait_offset(2048).
+        written(id, 1, 0, 512);
+        assert!(!v.wait_offset(2048, Duration::from_millis(15)));
+
+        let v2 = v.clone();
+        let h = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(15));
+            written(id, 1, 2000, 100);
+        });
+        assert!(v2.wait_offset(2048, Duration::from_secs(2)));
+        h.join().unwrap();
+        forget(id);
+        forget_nzb_writes(id);
     }
 }

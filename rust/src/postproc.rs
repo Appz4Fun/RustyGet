@@ -2876,6 +2876,18 @@ impl crate::progressive_unpack::VolumeFeed for DirectUnpackFeed {
         crate::liveorder::note_unpack_volume(self.nzb_id, &path_bytes(path));
     }
 
+    fn note_packed_read(&self, bytes: u64) {
+        crate::liveorder::note_packed_read(self.nzb_id, bytes);
+    }
+
+    fn state_gen(&self) -> u64 {
+        if direct_unpack_declared_damage(self.nzb_id) {
+            release_declared_verified(self.nzb_id);
+        }
+        direct_unpack_state_gen_val(self.nzb_id)
+            .wrapping_add(crate::livewrite::nzb_state_count(self.nzb_id))
+    }
+
     fn expected_volumes(&self) -> u64 {
         self.expected_volumes
     }
@@ -3143,6 +3155,34 @@ static DIRECT_UNPACK_HOLDS: std::sync::LazyLock<
     Mutex<std::collections::HashMap<i32, DirectUnpackHoldState>>,
 > = std::sync::LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
 
+static DIRECT_UNPACK_STATE_GEN: std::sync::LazyLock<
+    Mutex<std::collections::HashMap<i32, std::sync::Arc<std::sync::atomic::AtomicU64>>>,
+> = std::sync::LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
+
+fn direct_unpack_state_gen_entry(nzb_id: i32) -> std::sync::Arc<std::sync::atomic::AtomicU64> {
+    let mut map = DIRECT_UNPACK_STATE_GEN
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    map.entry(nzb_id)
+        .or_insert_with(|| std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1)))
+        .clone()
+}
+
+fn direct_unpack_state_gen_val(nzb_id: i32) -> u64 {
+    direct_unpack_state_gen_entry(nzb_id).load(Ordering::Acquire)
+}
+
+fn direct_unpack_bump_state(nzb_id: i32) {
+    direct_unpack_state_gen_entry(nzb_id).fetch_add(1, Ordering::Release);
+}
+
+fn direct_unpack_drop_state_gen(nzb_id: i32) {
+    DIRECT_UNPACK_STATE_GEN
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&nzb_id);
+}
+
 fn direct_unpack_holds(
 ) -> std::sync::MutexGuard<'static, std::collections::HashMap<i32, DirectUnpackHoldState>> {
     DIRECT_UNPACK_HOLDS
@@ -3162,15 +3202,20 @@ fn hold_path_filename(path: &[u8]) -> &[u8] {
 
 /// Marks `full_path` (a damaged volume of download `nzb_id`) as not readable by direct unpack.
 pub(crate) fn direct_unpack_hold(nzb_id: i32, full_path: &[u8]) {
-    let mut map = direct_unpack_holds();
-    let st = map.entry(nzb_id).or_default();
-    if splice_takes_hold(st, full_path) {
-        return;
-    }
-    if !st.held.iter().any(|p| p == full_path) {
-        st.held.push(full_path.to_vec());
-        st.repaired.remove(full_path);
-    }
+    let held = {
+        let mut map = direct_unpack_holds();
+        let st = map.entry(nzb_id).or_default();
+        if splice_takes_hold(st, full_path) {
+            return;
+        }
+        if !st.held.iter().any(|p| p == full_path) {
+            st.held.push(full_path.to_vec());
+            st.repaired.remove(full_path);
+        }
+        !st.held.is_empty()
+    };
+    crate::liveorder::set_unpack_has_holds(nzb_id, held);
+    direct_unpack_bump_state(nzb_id);
 }
 
 /// A volume going dead after the extraction gave its damaged volumes up for a splice (the live
@@ -3190,20 +3235,25 @@ fn splice_takes_hold(st: &mut DirectUnpackHoldState, full_path: &[u8]) -> bool {
 /// Holds `full_path` and records its lost byte ranges (`offset`, `len`), so extraction can run
 /// past them while the volume is repaired.
 pub(crate) fn direct_unpack_hold_with_holes(nzb_id: i32, full_path: &[u8], holes: Vec<(u64, u64)>) {
-    let mut map = direct_unpack_holds();
-    let st = map.entry(nzb_id).or_default();
-    if splice_takes_hold(st, full_path) {
-        return;
-    }
-    if !st.held.iter().any(|p| p == full_path) {
-        st.held.push(full_path.to_vec());
-        st.repaired.remove(full_path);
-    }
-    if holes.is_empty() {
-        st.holes.remove(full_path);
-    } else {
-        st.holes.insert(full_path.to_vec(), holes);
-    }
+    let held = {
+        let mut map = direct_unpack_holds();
+        let st = map.entry(nzb_id).or_default();
+        if splice_takes_hold(st, full_path) {
+            return;
+        }
+        if !st.held.iter().any(|p| p == full_path) {
+            st.held.push(full_path.to_vec());
+            st.repaired.remove(full_path);
+        }
+        if holes.is_empty() {
+            st.holes.remove(full_path);
+        } else {
+            st.holes.insert(full_path.to_vec(), holes);
+        }
+        !st.held.is_empty()
+    };
+    crate::liveorder::set_unpack_has_holds(nzb_id, held);
+    direct_unpack_bump_state(nzb_id);
 }
 
 /// Replaces the lost ranges of a volume still on hold with `holes`; false when the hold is gone
@@ -3224,6 +3274,8 @@ pub(crate) fn direct_unpack_widen_hold(nzb_id: i32, full_path: &[u8], holes: Vec
         // is queued for extraction.
         st.released.push(hold_path_filename(full_path).to_vec());
     }
+    drop(map);
+    direct_unpack_bump_state(nzb_id);
     true
 }
 
@@ -3232,16 +3284,21 @@ pub(crate) fn direct_unpack_widen_hold(nzb_id: i32, full_path: &[u8], holes: Vec
 /// download left), so the refill reads the volume as it is. One lock, so `NzbDownloaded` sees
 /// either no hold or this one.
 fn direct_unpack_rehold(nzb_id: i32, full_path: &[u8], holes: Vec<(u64, u64)>) -> bool {
-    let mut map = direct_unpack_holds();
-    let st = map.entry(nzb_id).or_default();
-    if st.download_finished || st.abandoned || holes.is_empty() {
-        return false;
-    }
-    if !st.held.iter().any(|p| p == full_path) {
-        st.held.push(full_path.to_vec());
-        st.repaired.remove(full_path);
-    }
-    st.holes.insert(full_path.to_vec(), holes);
+    let held = {
+        let mut map = direct_unpack_holds();
+        let st = map.entry(nzb_id).or_default();
+        if st.download_finished || st.abandoned || holes.is_empty() {
+            return false;
+        }
+        if !st.held.iter().any(|p| p == full_path) {
+            st.held.push(full_path.to_vec());
+            st.repaired.remove(full_path);
+        }
+        st.holes.insert(full_path.to_vec(), holes);
+        !st.held.is_empty()
+    };
+    crate::liveorder::set_unpack_has_holds(nzb_id, held);
+    direct_unpack_bump_state(nzb_id);
     true
 }
 
@@ -3264,40 +3321,45 @@ fn path_bytes(path: &std::path::Path) -> Vec<u8> {
 /// holds were given up: nothing repairs the volume any more. True without a hold once
 /// post-processing resumed direct unpack after its repair stages: the volume is repaired.
 pub(crate) fn direct_unpack_declare_damaged(nzb_id: i32, full_path: &[u8], holes: Vec<(u64, u64)>) -> bool {
-    let mut map = direct_unpack_holds();
-    let st = map.entry(nzb_id).or_default();
-    if st.abandoned {
-        return false;
-    }
-    if st.resumed_after_repair {
-        // Post-processing ran its repair stages before it resumed direct unpack: the volume on
-        // disk is as repaired as it gets, so it is read back now (holding it would wait for a
-        // repair that never comes). A member still bad after that fails.
-        return true;
-    }
-    if !st.held.iter().any(|p| p == full_path) {
-        st.held.push(full_path.to_vec());
-        st.repaired.remove(full_path);
-    }
-    if !st.declared.iter().any(|p| p == full_path) {
-        st.declared.push(full_path.to_vec());
-    }
-    if !holes.is_empty() {
-        let known = st.holes.entry(full_path.to_vec()).or_default();
-        known.extend(holes);
-        known.sort_unstable();
-        let mut merged: Vec<(u64, u64)> = Vec::with_capacity(known.len());
-        for &(off, len) in known.iter() {
-            match merged.last_mut() {
-                Some((o, l)) if off <= *o + *l => *l = (*l).max(off + len - *o),
-                _ => merged.push((off, len)),
-            }
+    let held = {
+        let mut map = direct_unpack_holds();
+        let st = map.entry(nzb_id).or_default();
+        if st.abandoned {
+            return false;
         }
-        *known = merged;
-    }
-    if st.download_finished {
-        st.awaiting_repair = true;
-    }
+        if st.resumed_after_repair {
+            // Post-processing ran its repair stages before it resumed direct unpack: the volume on
+            // disk is as repaired as it gets, so it is read back now (holding it would wait for a
+            // repair that never comes). A member still bad after that fails.
+            return true;
+        }
+        if !st.held.iter().any(|p| p == full_path) {
+            st.held.push(full_path.to_vec());
+            st.repaired.remove(full_path);
+        }
+        if !st.declared.iter().any(|p| p == full_path) {
+            st.declared.push(full_path.to_vec());
+        }
+        if !holes.is_empty() {
+            let known = st.holes.entry(full_path.to_vec()).or_default();
+            known.extend(holes);
+            known.sort_unstable();
+            let mut merged: Vec<(u64, u64)> = Vec::with_capacity(known.len());
+            for &(off, len) in known.iter() {
+                match merged.last_mut() {
+                    Some((o, l)) if off <= *o + *l => *l = (*l).max(off + len - *o),
+                    _ => merged.push((off, len)),
+                }
+            }
+            *known = merged;
+        }
+        if st.download_finished {
+            st.awaiting_repair = true;
+        }
+        !st.held.is_empty()
+    };
+    crate::liveorder::set_unpack_has_holds(nzb_id, held);
+    direct_unpack_bump_state(nzb_id);
     true
 }
 
@@ -3351,6 +3413,7 @@ fn direct_unpack_mark_downloaded(nzb_id: i32) {
         .entry(nzb_id)
         .or_default()
         .download_finished = true;
+    direct_unpack_bump_state(nzb_id);
     // Nothing is written any more: extractions parked on a volume being written look again.
     crate::livewrite::forget(nzb_id);
 }
@@ -3366,6 +3429,7 @@ fn direct_unpack_mark_rar_volumes_finished(nzb_id: i32) {
         .entry(nzb_id)
         .or_default()
         .rar_volumes_finished = true;
+    direct_unpack_bump_state(nzb_id);
 }
 
 fn direct_unpack_rar_volumes_finished(nzb_id: i32) -> bool {
@@ -4030,6 +4094,8 @@ pub(crate) fn direct_unpack_offer_virtual(
     st.offered
         .retain(|k, _| !k.eq_ignore_ascii_case(full_path));
     st.offered.insert(full_path.to_vec(), volume);
+    drop(map);
+    direct_unpack_bump_state(nzb_id);
 }
 
 /// Hands direct unpack of download `nzb_id` a rebuilt stand-in for dead volume `full_path`,
@@ -4040,59 +4106,75 @@ pub(crate) fn direct_unpack_set_virtual(
     full_path: &[u8],
     volume: crate::deadvolume::VirtualVolume,
 ) {
-    let mut map = direct_unpack_holds();
-    let id = nzb_id;
-    let st = map.entry(id).or_default();
-    st.offered
-        .retain(|k, _| !k.eq_ignore_ascii_case(full_path));
-    st.virtuals.insert(full_path.to_vec(), volume);
-    // counted once per volume, whatever the spelling
-    crate::repairsummary::note_dead_volume(id, full_path);
-    // The extractor derives volume names from part 1's spelling, a dead job keeps its posted
-    // spelling: match the hold case-blind.
-    if let Some(i) = st.held.iter().position(|p| p.eq_ignore_ascii_case(full_path)) {
-        let held = st.held.remove(i);
-        st.holes.remove(&held);
-    } else if let Some(i) = st.held.iter().position(|p| {
-        // A held part-numbered volume stands only for itself.
-        !crate::fsops::path(p).exists()
-            && crate::streamrepair::rar_part_number(hold_path_filename(p)).is_none()
-    }) {
-        // Under obfuscated names a dead file is held under its posted name, which tells nothing
-        // of its place in the set: drop one held file of this download that never reached the
-        // disk for each stand-in, so the holds still count the volumes that wait for a repair.
-        // Its own name is never reported released: it is no archive to extract.
-        let stand_in = st.held.remove(i);
-        st.holes.remove(&stand_in);
-    } else {
-        // The volume arrived intact under a name not renamed yet: nothing was lost for it.
-        return;
-    }
-    *dead_volumes_borrowed().entry(nzb_id).or_default() += 1;
-    st.released.push(hold_path_filename(full_path).to_vec());
-    if st.held.is_empty() {
-        st.awaiting_repair = false;
-    }
+    let held = {
+        let mut map = direct_unpack_holds();
+        let id = nzb_id;
+        let st = map.entry(id).or_default();
+        st.offered
+            .retain(|k, _| !k.eq_ignore_ascii_case(full_path));
+        st.virtuals.insert(full_path.to_vec(), volume);
+        // counted once per volume, whatever the spelling
+        crate::repairsummary::note_dead_volume(id, full_path);
+        // The extractor derives volume names from part 1's spelling, a dead job keeps its posted
+        // spelling: match the hold case-blind.
+        if let Some(i) = st.held.iter().position(|p| p.eq_ignore_ascii_case(full_path)) {
+            let held_path = st.held.remove(i);
+            st.holes.remove(&held_path);
+        } else if let Some(i) = st.held.iter().position(|p| {
+            // A held part-numbered volume stands only for itself.
+            !crate::fsops::path(p).exists()
+                && crate::streamrepair::rar_part_number(hold_path_filename(p)).is_none()
+        }) {
+            // Under obfuscated names a dead file is held under its posted name, which tells nothing
+            // of its place in the set: drop one held file of this download that never reached the
+            // disk for each stand-in, so the holds still count the volumes that wait for a repair.
+            // Its own name is never reported released: it is no archive to extract.
+            let stand_in = st.held.remove(i);
+            st.holes.remove(&stand_in);
+        } else {
+            // The volume arrived intact under a name not renamed yet: nothing was lost for it.
+            return;
+        }
+        *dead_volumes_borrowed().entry(nzb_id).or_default() += 1;
+        st.released.push(hold_path_filename(full_path).to_vec());
+        if st.held.is_empty() {
+            st.awaiting_repair = false;
+        }
+        !st.held.is_empty()
+    };
+    crate::liveorder::set_unpack_has_holds(nzb_id, held);
+    direct_unpack_bump_state(nzb_id);
 }
 
 /// Releases one repaired volume by path. Returns true when it was on hold.
 pub(crate) fn direct_unpack_release_path(full_path: &[u8]) -> bool {
     let settled = settle_offered(full_path);
-    let mut map = direct_unpack_holds();
-    for st in map.values_mut() {
-        if let Some(i) = st.held.iter().position(|p| p == full_path) {
-            let path = st.held.remove(i);
-            drop_offered(st, &path, settled.as_ref());
-            st.holes.remove(&path);
-            st.released.push(hold_path_filename(&path).to_vec());
-            st.repaired.insert(path.clone());
-            if st.held.is_empty() {
-                st.awaiting_repair = false;
+    let released = {
+        let mut map = direct_unpack_holds();
+        let mut found = None;
+        for (&nzb_id, st) in map.iter_mut() {
+            if let Some(i) = st.held.iter().position(|p| p == full_path) {
+                let path = st.held.remove(i);
+                drop_offered(st, &path, settled.as_ref());
+                st.holes.remove(&path);
+                st.released.push(hold_path_filename(&path).to_vec());
+                st.repaired.insert(path.clone());
+                if st.held.is_empty() {
+                    st.awaiting_repair = false;
+                }
+                found = Some((nzb_id, !st.held.is_empty()));
+                break;
             }
-            return true;
         }
+        found
+    };
+    if let Some((nzb_id, held)) = released {
+        crate::liveorder::set_unpack_has_holds(nzb_id, held);
+        direct_unpack_bump_state(nzb_id);
+        true
+    } else {
+        false
     }
-    false
 }
 
 /// The stand-in for `full_path` handed over with holes, completed from the real volume now on
@@ -4201,19 +4283,23 @@ pub(crate) fn direct_unpack_release_if_all(nzb_id: i32, complete: &[Vec<u8>]) ->
 /// Releases every held volume of download `nzb_id`: its repair succeeded (`repaired`), or only
 /// obfuscated files that never arrived are held (they may not be volumes; not repaired).
 pub(crate) fn direct_unpack_release_all(nzb_id: i32, repaired: bool) {
-    let mut map = direct_unpack_holds();
-    if let Some(st) = map.get_mut(&nzb_id) {
-        let held = std::mem::take(&mut st.held);
-        st.holes.clear();
-        for path in held {
-            st.released.push(hold_path_filename(&path).to_vec());
-            if repaired {
-                st.repaired.insert(path);
+    {
+        let mut map = direct_unpack_holds();
+        if let Some(st) = map.get_mut(&nzb_id) {
+            let held = std::mem::take(&mut st.held);
+            st.holes.clear();
+            for path in held {
+                st.released.push(hold_path_filename(&path).to_vec());
+                if repaired {
+                    st.repaired.insert(path);
+                }
             }
+            st.awaiting_repair = false;
+            st.resumed_after_repair = true;
         }
-        st.awaiting_repair = false;
-        st.resumed_after_repair = true;
     }
+    crate::liveorder::set_unpack_has_holds(nzb_id, false);
+    direct_unpack_bump_state(nzb_id);
 }
 
 struct LiveHoldRun {
@@ -5052,13 +5138,17 @@ fn reap_live_helpers(
 
 /// Gives up on the held volumes of download `nzb_id` (its repair failed).
 pub(crate) fn direct_unpack_abandon(nzb_id: i32) {
-    let mut map = direct_unpack_holds();
-    if let Some(st) = map.get_mut(&nzb_id) {
-        st.held.clear();
-        st.holes.clear();
-        st.awaiting_repair = false;
-        st.abandoned = true;
+    {
+        let mut map = direct_unpack_holds();
+        if let Some(st) = map.get_mut(&nzb_id) {
+            st.held.clear();
+            st.holes.clear();
+            st.awaiting_repair = false;
+            st.abandoned = true;
+        }
     }
+    crate::liveorder::set_unpack_has_holds(nzb_id, false);
+    direct_unpack_bump_state(nzb_id);
 }
 
 /// As [`direct_unpack_abandon`], when the damaged volumes cannot be rebuilt as the download's own
@@ -5066,14 +5156,18 @@ pub(crate) fn direct_unpack_abandon(nzb_id: i32) {
 /// rest from another copy's video (flip-continue, `VolumeFeed::splice`). The volumes held now
 /// are never read with their holes: they count as missing.
 pub(crate) fn direct_unpack_abandon_for_splice(nzb_id: i32) {
-    let mut map = direct_unpack_holds();
-    if let Some(st) = map.get_mut(&nzb_id) {
-        st.splice_unread = std::mem::take(&mut st.held);
-        st.holes.clear();
-        st.awaiting_repair = false;
-        // not `abandoned`: that stops the extraction thread, which must go on to the splice
-        st.splice_wanted = true;
+    {
+        let mut map = direct_unpack_holds();
+        if let Some(st) = map.get_mut(&nzb_id) {
+            st.splice_unread = std::mem::take(&mut st.held);
+            st.holes.clear();
+            st.awaiting_repair = false;
+            // not `abandoned`: that stops the extraction thread, which must go on to the splice
+            st.splice_wanted = true;
+        }
     }
+    crate::liveorder::set_unpack_has_holds(nzb_id, false);
+    direct_unpack_bump_state(nzb_id);
 }
 
 /// Full paths of the volumes direct unpack of `nzb_id` holds for a repair now.
@@ -5142,19 +5236,22 @@ pub(crate) fn direct_unpack_take_splice(nzb_id: i32) -> Option<SpliceTarget> {
 /// The repair run filling the splice target of `nzb_id` ended: `filled` when every byte is in
 /// and proven.
 pub(crate) fn direct_unpack_splice_done(nzb_id: i32, filled: bool) {
-    let mut map = direct_unpack_holds();
-    let Some(st) = map.get_mut(&nzb_id) else {
-        return;
-    };
-    // the extraction goes on (or gives up) by itself: post-processing waits for it to end
-    st.awaiting_repair = false;
-    if let Some(t) = st.splice.as_mut() {
-        t.ledger = None;
-        t.sink = None;
-        if t.state == SpliceState::Repairing || t.state == SpliceState::Pending {
-            t.state = if filled { SpliceState::Filled } else { SpliceState::Failed };
+    {
+        let mut map = direct_unpack_holds();
+        let Some(st) = map.get_mut(&nzb_id) else {
+            return;
+        };
+        // the extraction goes on (or gives up) by itself: post-processing waits for it to end
+        st.awaiting_repair = false;
+        if let Some(t) = st.splice.as_mut() {
+            t.ledger = None;
+            t.sink = None;
+            if t.state == SpliceState::Repairing || t.state == SpliceState::Pending {
+                t.state = if filled { SpliceState::Filled } else { SpliceState::Failed };
+            }
         }
     }
+    direct_unpack_bump_state(nzb_id);
 }
 
 fn spliced() -> std::sync::MutexGuard<'static, std::collections::HashSet<i32>> {
@@ -5335,6 +5432,9 @@ fn direct_unpack_forget_holds_with_cut(nzb_id: i32, forget_cut: bool) {
     // (`direct_unpack_forget_holds_keep_borrows`): its repair maps the donor again.
     crate::donorstore::forget(nzb_id);
     let gone = direct_unpack_holds().remove(&nzb_id);
+    crate::liveorder::set_unpack_has_holds(nzb_id, false);
+    direct_unpack_bump_state(nzb_id);
+    direct_unpack_drop_state_gen(nzb_id);
     let kept = kept_borrows().remove(&nzb_id);
     for v in gone
         .iter()
@@ -5357,6 +5457,9 @@ pub(crate) fn direct_unpack_forget_holds_keep_borrows(nzb_id: i32) {
     let Some(gone) = direct_unpack_holds().remove(&nzb_id) else {
         return;
     };
+    crate::liveorder::set_unpack_has_holds(nzb_id, false);
+    direct_unpack_bump_state(nzb_id);
+    direct_unpack_drop_state_gen(nzb_id);
     let DirectUnpackHoldState {
         virtuals, offered, ..
     } = gone;
@@ -5530,18 +5633,23 @@ fn direct_unpack_should_skip_rehold(nzb_id: i32, full_path: &[u8]) -> bool {
 }
 
 fn direct_unpack_reset_interrupted_splice(nzb_id: i32) {
-    let mut map = direct_unpack_holds();
-    let Some(st) = map.get_mut(&nzb_id) else {
-        return;
-    };
-    st.splice_wanted = false;
-    st.splice = None;
-    for path in std::mem::take(&mut st.splice_unread) {
-        if !st.held.iter().any(|p| p.eq_ignore_ascii_case(&path)) {
-            st.held.push(path.clone());
-            st.repaired.remove(&path);
+    let held = {
+        let mut map = direct_unpack_holds();
+        let Some(st) = map.get_mut(&nzb_id) else {
+            return;
+        };
+        st.splice_wanted = false;
+        st.splice = None;
+        for path in std::mem::take(&mut st.splice_unread) {
+            if !st.held.iter().any(|p| p.eq_ignore_ascii_case(&path)) {
+                st.held.push(path.clone());
+                st.repaired.remove(&path);
+            }
         }
-    }
+        !st.held.is_empty()
+    };
+    crate::liveorder::set_unpack_has_holds(nzb_id, held);
+    direct_unpack_bump_state(nzb_id);
 }
 
 /// Cross-checks `CompletedFiles` at Direct Unpack startup so any already-completed damaged
@@ -6229,6 +6337,7 @@ impl NzbgetRsDirectUnpack {
         {
             direct_unpack_mark_rar_volumes_finished(self.nzb_id);
         }
+        direct_unpack_bump_state(self.nzb_id);
     }
 
     pub(crate) fn nzb_downloaded(&self, host: &QueueSubsysHost, nzb_ptr: NzbRef) {
@@ -6595,6 +6704,7 @@ impl NzbgetRsDirectUnpack {
         let nzb_id = self.nzb_id;
         crate::unpack_progress::begin_direct_archive(nzb_id, set_packed_bytes);
         crate::liveorder::begin_unpack_pacing(nzb_id, initial_downloaded);
+        crate::liveorder::set_unpack_has_holds(nzb_id, direct_unpack_has_holds(nzb_id));
         let _end_pace = EndUnpackPacing(nzb_id);
         let password = String::from_utf8_lossy(&local.password).into_owned();
         let mut feed = DirectUnpackFeed {

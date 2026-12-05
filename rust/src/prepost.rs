@@ -3248,15 +3248,19 @@ impl NzbgetRsPrePostProcessor {
                 // A volume of a 7z, ZIP or split-file set: its feed decoders read past any
                 // lost range they can, and its headers wait for the repair on their own.
                 let live = infozip_last || crate::livefeed::is_live_volume(&file.filename);
+                let spans = byte_spans(&ranges);
                 let placement = if live {
                     crate::progressive_unpack::HolePlacement::Data(
-                        crate::progressive_unpack::merge_holes(&byte_spans(&ranges)),
+                        crate::progressive_unpack::merge_holes(&spans),
                     )
                 } else if crate::filetypes::is_rar_file(&file.filename) {
-                    crate::progressive_unpack::place_holes(
-                        crate::fsops::path(&full),
-                        &byte_spans(&ranges),
-                    )
+                    crate::progressive_unpack::take_preplaced_holes(nzb.id, file.id, &full, &spans)
+                        .unwrap_or_else(|| {
+                            crate::progressive_unpack::place_holes(
+                                crate::fsops::path(&full),
+                                &spans,
+                            )
+                        })
                 } else {
                     crate::progressive_unpack::HolePlacement::Unknown
                 };

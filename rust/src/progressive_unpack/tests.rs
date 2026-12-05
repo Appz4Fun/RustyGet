@@ -8697,3 +8697,143 @@ fn rar_extract_emits_member_size_written_and_inline_refill_progress() {
         "initial writes + inline hole refill must sum to exact member size: events={evs:?}"
     );
 }
+
+#[test]
+fn multi_member_stored_rar_patches_both_members_without_reextracting() {
+    let t = TestDir::new("multi-member-patch");
+    let first_data = pattern(160_000);
+    let second_data: Vec<u8> = (0..120_000)
+        .map(|i| ((i as u64).wrapping_mul(1_140_071_481) >> 9) as u8)
+        .collect();
+
+    // Build 4 stored RAR5 volumes across two archive members (`first.bin` and `second.bin`):
+    // - part01: first.bin[0..80_000] (intact header + first chunk)
+    // - part02: first.bin[80_000..160_000] (data hole in payload)
+    // - part03: second.bin[0..60_000] (intact header + first chunk)
+    // - part04: second.bin[60_000..120_000] (data hole in payload)
+    let make_vol = |idx: usize,
+                    more_vols: bool,
+                    member_name: &str,
+                    total_len: u64,
+                    slice: &[u8],
+                    crc: u32,
+                    before: bool,
+                    after: bool| {
+        let mut out = SIG.to_vec();
+        out.extend(main_block(true, (idx > 0).then_some(idx as u64)));
+        out.extend(file_block(member_name, total_len, slice, crc, before, after));
+        out.extend(end_block(more_vols));
+        out
+    };
+
+    let vols = vec![
+        make_vol(
+            0,
+            true,
+            "first.bin",
+            first_data.len() as u64,
+            &first_data[..80_000],
+            crc32fast::hash(&first_data[..80_000]),
+            false,
+            true,
+        ),
+        make_vol(
+            1,
+            true,
+            "first.bin",
+            first_data.len() as u64,
+            &first_data[80_000..],
+            crc32fast::hash(&first_data),
+            true,
+            false,
+        ),
+        make_vol(
+            2,
+            true,
+            "second.bin",
+            second_data.len() as u64,
+            &second_data[..60_000],
+            crc32fast::hash(&second_data[..60_000]),
+            false,
+            true,
+        ),
+        make_vol(
+            3,
+            false,
+            "second.bin",
+            second_data.len() as u64,
+            &second_data[60_000..],
+            crc32fast::hash(&second_data),
+            true,
+            false,
+        ),
+    ];
+
+    let first = write_set(&t.dl(), &vols);
+    let v2 = t.dl().join(volume_name(1, vols.len()));
+    let v4 = t.dl().join(volume_name(3, vols.len()));
+    let p2 = payload_offset(&vols[1], 80_000) as u64;
+    let p4 = payload_offset(&vols[3], 60_000) as u64;
+    let hole2 = (p2 + 5_000, 10_000);
+    let hole4 = (p4 + 5_000, 10_000);
+
+    let mut dmg2 = vols[1].clone();
+    dmg2[hole2.0 as usize..(hole2.0 + hole2.1) as usize].fill(0);
+    std::fs::write(&v2, &dmg2).unwrap();
+
+    let mut dmg4 = vols[3].clone();
+    dmg4[hole4.0 as usize..(hole4.0 + hole4.1) as usize].fill(0);
+    std::fs::write(&v4, &dmg4).unwrap();
+
+    struct MultiRepairFeed {
+        v2: PathBuf,
+        h2: (u64, u64),
+        orig2: Vec<u8>,
+        v4: PathBuf,
+        h4: (u64, u64),
+        orig4: Vec<u8>,
+        repaired: bool,
+    }
+    impl VolumeFeed for MultiRepairFeed {
+        fn volume(&mut self, path: &Path) -> VolumeView {
+            if !self.repaired && path == self.v2 {
+                VolumeView::Ready { holes: vec![self.h2] }
+            } else if !self.repaired && path == self.v4 {
+                VolumeView::Ready { holes: vec![self.h4] }
+            } else if path.is_file() {
+                VolumeView::Ready { holes: Vec::new() }
+            } else {
+                VolumeView::Missing
+            }
+        }
+        fn wait_repaired(&mut self, _cancel: &mut dyn FnMut() -> bool) -> bool {
+            std::fs::write(&self.v2, &self.orig2).unwrap();
+            std::fs::write(&self.v4, &self.orig4).unwrap();
+            self.repaired = true;
+            true
+        }
+    }
+
+    let (r, log) = run(
+        &first,
+        &t.out(),
+        Box::new(MultiRepairFeed {
+            v2,
+            h2: hole2,
+            orig2: vols[1].clone(),
+            v4,
+            h4: hole4,
+            orig4: vols[3].clone(),
+            repaired: false,
+        }),
+    );
+    expect_ok(r, &log);
+    assert_eq!(std::fs::read(t.out().join("first.bin")).unwrap(), first_data);
+    assert_eq!(std::fs::read(t.out().join("second.bin")).unwrap(), second_data);
+    assert!(
+        !log.iter()
+            .any(|l| l.contains("is not the set's main payload")
+                || l.contains("extracting the repaired set again to patch it")),
+        "smaller member must patch via ContentMap without re-extraction: {log:?}"
+    );
+}

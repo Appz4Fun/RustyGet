@@ -799,6 +799,8 @@ fn daemon_article_cache_check_flush(allocated: usize, flush_everything: bool) ->
                 let f = qh.file_snap(fp);
                 let wanted_in_cache =
                     f.cached_articles > 0 && crate::livewrite::wanted_in_cache(nzb.id, f.id);
+                let front_volume_ready = f.cached_articles >= 6
+                    && crate::liveorder::is_unpack_front_volume(nzb.id, &f.filename);
                 let Some(priority) = article_cache_flush_priority(
                     f.cached_articles,
                     f.active_downloads,
@@ -806,6 +808,7 @@ fn daemon_article_cache_check_flush(allocated: usize, flush_everything: bool) ->
                     f.articles_len,
                     flush_everything,
                     wanted_in_cache,
+                    front_volume_ready,
                 ) else {
                     continue;
                 };
@@ -1241,13 +1244,14 @@ fn flush_cache_streamed<'a>(
         }
 
         let chunk = &items[base..end];
+        let chunk_shapes = &mut shapes[base..end];
         let dropped = std::cell::RefCell::new(Vec::new());
         let chunk_lost = std::cell::RefCell::new(Vec::new());
         let (chunk_flushed, chunk_bytes) = flush_cache_then_hand_off(
             chunk,
             hand_off,
             |discard, not_written| {
-                flush_chunk(
+                let (flushed, bytes) = flush_chunk(
                     chunk,
                     discard,
                     &mut |idx| {
@@ -1255,25 +1259,24 @@ fn flush_cache_streamed<'a>(
                         not_written(idx);
                     },
                     &mut |idx| chunk_lost.borrow_mut().push(idx),
-                )
+                );
+                if notify_written {
+                    for &idx in dropped.borrow().iter() {
+                        if let Some(shape) = chunk_shapes.get_mut(idx) {
+                            shape.2 = false;
+                        }
+                    }
+                    for (offset, len) in flushed_ranges(chunk_shapes, flushed, bytes) {
+                        on_written_range(offset, len);
+                    }
+                }
+                (flushed, bytes)
             },
             |idx| discard_abs(base + idx),
             |written, complete| live(written, complete),
         );
         total_flushed = total_flushed.saturating_add(chunk_flushed);
         total_bytes += chunk_bytes;
-
-        let chunk_shapes = &mut shapes[base..end];
-        if notify_written {
-            for &idx in dropped.borrow().iter() {
-                if let Some(shape) = chunk_shapes.get_mut(idx) {
-                    shape.2 = false;
-                }
-            }
-            for (offset, len) in flushed_ranges(chunk_shapes, chunk_flushed, chunk_bytes) {
-                on_written_range(offset, len);
-            }
-        }
         let processed = usize::try_from(chunk_flushed)
             .unwrap_or(0)
             .min(chunk_shapes.len());
@@ -1372,7 +1375,9 @@ fn daemon_article_cache_run() {
         );
         // A live extraction waits for an offset held in cache right now: write that file out
         // at once instead of flushing unrelated articles one by one (see `livewrite::wanted_in_cache`).
-        should_flush |= allocated > 0 && crate::livewrite::any_wanted_in_cache();
+        should_flush |= allocated > 0
+            && (crate::livewrite::any_wanted_in_cache()
+                || crate::livewrite::any_front_batch_in_cache());
         if should_flush {
             just_flushed = daemon_article_cache_check_flush(allocated, flush_everything);
             trim_pending |= just_flushed;
@@ -3618,6 +3623,45 @@ impl RsArticleWriter {
             post_meta[5],
             &full_info_path,
         );
+
+        // Precompute RAR header hole placement off the download queue lock so `file_downloaded`
+        // consumes it without performing archive metadata reads under lock.
+        if post_meta[5] > 0
+            && !skip_disk_write
+            && !raw_article
+            && crate::filetypes::is_rar_file(&filename)
+            && crate::filetypes::may_hold_for_direct_unpack(&filename, post_meta[4])
+            && !crate::livefeed::is_live_volume(&filename)
+            && host.qh.opts().direct_unpack
+        {
+            let (nzb_id, file_id, decoded_file_size, articles) = host.qh.with_locked_queue(|_| {
+                let file = host.qh.file_snap(host.file_ptr);
+                let nzb = host.qh.nzb_snap(file.nzb_ptr, false);
+                let articles: Vec<_> = (0..file.total_articles.max(0) as usize)
+                    .map(|i| host.qh.article_at(host.file_ptr, i))
+                    .collect();
+                (nzb.id, file.id, file.decoded_file_size, articles)
+            });
+            let ranges = crate::dupefallback::compute_holes_slice(&articles, decoded_file_size);
+            let spans: Vec<(u64, u64)> = ranges
+                .iter()
+                .filter_map(|r| {
+                    let start = u64::try_from(r.offset).ok()?;
+                    let len = u64::try_from(r.size).ok().filter(|&l| l > 0)?;
+                    Some((start, len))
+                })
+                .collect();
+            let full_bytes = cstr::until_nul(&final_output_path);
+            let placement =
+                crate::progressive_unpack::place_holes(crate::fsops::path(full_bytes), &spans);
+            crate::progressive_unpack::stash_preplaced_holes(
+                nzb_id,
+                file_id,
+                full_bytes.to_vec(),
+                spans,
+                placement,
+            );
+        }
 
         self.post_crc = crc;
         self.post_final_path = final_output_path;
@@ -6589,6 +6633,10 @@ mod tests {
                     for &(off, bytes) in written {
                         let idx = off as usize / SZ;
                         assert!(!freed.borrow()[idx], "live PAR read freed segment {idx}");
+                        assert!(
+                            written_offsets.borrow().contains(&off),
+                            "written range {off} must wake livewrite before live PAR"
+                        );
                         assert_eq!(bytes[0], (idx as u8) + 1);
                         live_offsets.borrow_mut().push(off);
                     }

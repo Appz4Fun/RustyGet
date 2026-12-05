@@ -1480,6 +1480,8 @@ var Config = (new function($)
 				(section.id === 'NEWS-SERVERS' ? '<span class="config-list-backbone"></span>' : '') +
 				'<span class="config-list-status"></span>' +
 				'<span class="config-list-connections"></span><span class="config-list-health"></span>' +
+				(section.id === 'NEWS-SERVERS' ? '<button type="button" class="btn config-button config-list-route" data-multiid="' + multiid +
+					'" onclick="Config.inspectServerRoute(this)" hidden></button>' : '') +
 				'<button type="button" class="btn config-button config-list-edit" data-multiid="' + multiid +
 				'" aria-expanded="false" onclick="Config.editList(this)"></button></div>';
 		}
@@ -2083,6 +2085,7 @@ var Config = (new function($)
 			'Server.Backbone',
 			'Server.Port',
 			'Server.Encryption',
+			'Server.Cipher',
 			'Server.Username',
 			'Server.Password',
 			'Server.Connections',
@@ -2857,6 +2860,10 @@ var Config = (new function($)
 			{
 				enhanceHost(option, control);
 			}
+			else if (optionFamily(option.name) === 'Server.Address' && control.is('input') && !control.hasClass('config-address-source'))
+			{
+				enhanceAddress(option, control);
+			}
 			else if (optionFamily(option.name) === 'Server.Backbone' && control.is('input') && !control.hasClass('config-backbone-source'))
 			{
 				enhanceBackbone(option, control);
@@ -2873,6 +2880,7 @@ var Config = (new function($)
 	function syncControls()
 	{
 		$('select.config-cipher__menu', $ConfigData).each(function() { syncCipher($(this)); });
+		$('input.config-address-source', $ConfigData).each(function() { syncAddress($(this)); });
 		$('input.config-backbone-source', $ConfigData).each(function() { syncBackbone($(this)); });
 		$('select.config-select', $ConfigData).not('.config-cipher__menu').not('.config-backbone__menu').each(function()
 		{
@@ -4656,6 +4664,16 @@ var Config = (new function($)
 			}
 			edit.text(caption).attr('aria-label', caption + ': ' + name);
 			edit.attr('aria-controls', details.find('input[id],.btn-switch[id]').map(function() { return this.id; }).get().join(' '));
+			if (prefix === 'Server')
+			{
+				var rawHost = $.trim(value('Host'));
+				var showRoute = !!rawHost && !/\$\{/.test(rawHost) && rawHost.toLowerCase() !== 'my.newsserver.com' &&
+					!(row.hasClass('is-editing') && $ConfigContent.hasClass('server-page-open'));
+				row.find('.config-list-route')
+					.prop('hidden', !showRoute)
+					.text(hostText('route_btn', 'Route \u2197'))
+					.attr('aria-label', hostText('route_btn', 'Route') + ': ' + name);
+			}
 		});
 		refreshServerPane();
 	}
@@ -4713,6 +4731,10 @@ var Config = (new function($)
 		$('.config-list-row.' + sectionId + '.multiid' + multiid + ' .config-list-edit', $ConfigData).attr('aria-expanded', expanded);
 		$('.config-list-detail.' + sectionId + '.multiid' + multiid, $ConfigData).toggleClass('list-closed', !expanded);
 		refreshListRows();
+		if (sectionId === 'NEWS-SERVERS' && expanded)
+		{
+			ensureServerHostLookup(multiid);
+		}
 	}
 
 	this.editList = function(control)
@@ -4720,6 +4742,17 @@ var Config = (new function($)
 		var row = $(control).closest('.config-list-row');
 		setListEditor(row.attr('data-section'), row.attr('data-multiid'), $(control).attr('aria-expanded') !== 'true');
 	}
+
+	this.inspectServerRoute = function(control)
+	{
+		var row = $(control).closest('.config-list-row');
+		var multiid = parseInt(row.attr('data-multiid'), 10);
+		var box = ensureServerHostLookup(multiid);
+		if (box.length && typeof HostRouteDialog !== 'undefined')
+		{
+			HostRouteDialog.showModal(box);
+		}
+	};
 
 	/*** SERVER EDITOR: SIDE PANE OR OWN PAGE ****************************************/
 
@@ -5458,6 +5491,41 @@ var Config = (new function($)
 		});
 	}
 
+	function enhanceAddress(option, input)
+	{
+		if (input.hasClass('config-address-source'))
+		{
+			return;
+		}
+		var wrap = $('<div class="config-address"></div>');
+		var badge = $('<span class="config-cipher__badge config-address__badge"></span>');
+		var button = $('<button type="button" class="btn config-address__inspect"></button>')
+			.text(hostText('inspect_btn', 'Inspect IPs & Route \u2197'))
+			.on('click', function()
+			{
+				var opt = findOptionById(input.attr('id'));
+				var box = opt ? ensureServerHostLookup(opt.multiid) : $();
+				if (box.length && typeof HostRouteDialog !== 'undefined')
+				{
+					HostRouteDialog.showModal(box);
+				}
+			});
+		input.addClass('config-address-source')
+			.attr('placeholder', hostText('address_auto', 'Automatic (fastest IP)'));
+		input.before(wrap);
+		wrap.append(input).append(badge).append(button);
+		input.on('input.address change.address', function() { syncAddress($(this)); });
+		syncAddress(input);
+	}
+
+	function syncAddress(input)
+	{
+		var val = $.trim(input.val() || '');
+		input.siblings('.config-address__badge')
+			.toggleClass('is-pinned', !!val)
+			.text(val ? I18n.defaultValue('config_cipher_pinned_badge', 'Pinned') : I18n.defaultValue('config_cipher_auto_badge', 'Auto Fastest'));
+	}
+
 	/*** SERVER BACKBONE ***********************************************************/
 
 	// Servers on one backbone read from one article store: a 430 from one of them
@@ -5959,6 +6027,20 @@ var Config = (new function($)
 		});
 	}
 
+	function ensureServerHostLookup(multiid)
+	{
+		var hostOpt = findOptionByName('Server' + multiid + '.Host');
+		if (!hostOpt) return $();
+		var host = $.trim(getOptionValue(hostOpt) || '');
+		var box = $('#' + hostOpt.formId).siblings('.config-host-lookup');
+		if (!box.length || !host || /\$\{/.test(host) || host.toLowerCase() === 'my.newsserver.com')
+		{
+			return box;
+		}
+		scheduleHostLookup(box, 0, true);
+		return box;
+	}
+
 	// Any edit makes a pending reply stale at once, so its addresses can't be picked
 	// during the pause before the next lookup starts.
 	// A change event that only confirms what was already looked up (leaving the field
@@ -6279,6 +6361,7 @@ var Config = (new function($)
 				setOptionValue(ipVersion, 'auto');
 			}
 		}
+		if (addrOption) syncAddress($('#' + addrOption.formId));
 		refreshChangeState();
 		refreshListRows();
 		clearTimeout(box.data('timer'));

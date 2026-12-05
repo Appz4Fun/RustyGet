@@ -22,7 +22,7 @@ const { installDetailsFixture } = require('./details-fixture');
     for (const theme of ['light', 'dark']) for (const [width, height] of [[1440, 900], [390, 844]]) {
       const context = await browser.newContext({ viewport: { width, height } });
       await context.addInitScript(t => localStorage.setItem('Theme', t), theme);
-      await context.addInitScript(() => localStorage.setItem('SettingsMode', 'expert'));
+      await context.addInitScript(() => localStorage.removeItem('SettingsMode'));
       const page = await context.newPage();
       const errors = [], lookups = [], tests = [], traces = [];
       let geoip = true;
@@ -31,6 +31,7 @@ const { installDetailsFixture } = require('./details-fixture');
         if (method === 'config' || method === 'loadconfig') {
           const set = (name, value) => { const o = result.find(x => x.Name === name); if (o) o.Value = value; else result.push({ Name: name, Value: value }); };
           set('Server1.Encryption', 'yes'); set('Server1.CertVerification', 'strict');
+          set('Server2.Host', 'news.example.com'); set('Server2.Port', '563'); set('Server2.Encryption', 'yes');
         }
         return result;
       } });
@@ -96,8 +97,6 @@ const { installDetailsFixture } = require('./details-fixture');
       await page.waitForFunction(() => document.querySelector('#ConfigMode'));
       await page.evaluate(() => Config.showSection('NEWS-SERVERS', false));
       await page.waitForTimeout(200);
-      await page.locator('.config-list-row.NEWS-SERVERS.multiid1 .config-list-edit').click();
-      await page.waitForTimeout(150);
 
       const check = async (label, action) => {
         cases++;
@@ -108,6 +107,30 @@ const { installDetailsFixture } = require('./details-fixture');
       const modal = page.locator('#HostRouteDialog');
       const address = (n = 1) => page.evaluate(n => Config.getOptionValue(Config.findOptionByName('Server' + n + '.Address')), n);
       const certValue = () => page.evaluate(() => String(Config.getOptionValue(Config.findOptionByName('Server1.CertVerification'))).toLowerCase());
+
+      await check('Simple mode exposes Route button on saved row, auto-loads lookup on Edit, and shows Cipher Optimize', async () => {
+        assert.equal(await page.evaluate(() => Config.mode()), 'simple');
+        const routeBtn2 = page.locator('.config-list-row.NEWS-SERVERS.multiid2 .config-list-route');
+        assert(await routeBtn2.isVisible(), 'Row Route button visible for saved server');
+        await routeBtn2.click();
+        await modal.waitFor({ state: 'visible' });
+        await page.waitForFunction(() => /192\.0\.2\.10/.test($('#HostRouteRail').text()), null, { timeout: 5000 });
+        await page.waitForFunction(() => /edge1\.example\.nl/.test($('#HostRouteTrace').text()), null, { timeout: 5000 });
+        await modal.locator('#HostRouteClose').click();
+        await modal.waitFor({ state: 'hidden' });
+
+        await page.locator('.config-list-row.NEWS-SERVERS.multiid2 .config-list-edit').click();
+        await page.waitForFunction(() => /Auto \u2192 192\.0\.2\.10/.test($('.config-host-lookup[data-multiid="2"]').text()), null, { timeout: 5000 });
+        assert(await page.locator('.config-host-lookup[data-multiid="2"] .config-host-lookup__open').isVisible(), 'Host lookup opens without retyping Host');
+        assert(await page.locator('#S_Server2_Cipher').locator('xpath=..').locator('.config-cipher__optimize').isVisible(), 'Cipher Optimize visible in Simple mode');
+        if (width >= 1180) await page.locator('#ConfigServerPane .config-pane__close').click();
+        else await page.locator('.config-list-row.NEWS-SERVERS.multiid2 .config-list-edit').click();
+        await page.waitForTimeout(150);
+        await page.locator('#ConfigMode button[data-mode="expert"]').click();
+        await page.waitForTimeout(150);
+        await page.locator('.config-list-row.NEWS-SERVERS.multiid1 .config-list-edit').click();
+        await page.waitForTimeout(150);
+      });
 
       await check('typing a host shows compact Active Route summary with immediate Auto IP & hops', async () => {
         await host.fill('news.example.com');
@@ -145,8 +168,12 @@ const { installDetailsFixture } = require('./details-fixture');
         assert.equal(tests[0][0], 'news.example.com', 'host name preserved for TLS');
 
         // Pin selected endpoint
+        const addrWrap = page.locator('#S_Server1_Address').locator('xpath=..');
+        assert(await addrWrap.locator('.config-address__inspect').isVisible(), 'Expert Address field has Inspect IPs & Route button');
+        assert.equal(await addrWrap.locator('.config-address__badge').textContent(), 'Auto Fastest');
         await modal.locator('#HostRoutePinBtn').click();
         await page.waitForFunction(() => Config.getOptionValue(Config.findOptionByName('Server1.Address')) === '192.0.2.10', null, { timeout: 5000 });
+        assert.equal(await addrWrap.locator('.config-address__badge').textContent(), 'Pinned');
         assert.equal(await host.inputValue(), 'news.example.com');
         assert.equal(await certValue(), 'strict');
 
@@ -157,6 +184,7 @@ const { installDetailsFixture } = require('./details-fixture');
         // Revert to Auto and close modal
         await modal.locator('#HostRouteAutoBtn').click();
         await page.waitForFunction(() => Config.getOptionValue(Config.findOptionByName('Server1.Address')) === '', null, { timeout: 5000 });
+        assert.equal(await addrWrap.locator('.config-address__badge').textContent(), 'Auto Fastest');
         await modal.locator('#HostRouteClose').click();
         await modal.waitFor({ state: 'hidden' });
       });

@@ -671,6 +671,9 @@
 
 /* cipher: a menu of suites with mode badge, Inspect & Optimize button, and summary strip */
 #ConfigContent .config-cipher { display: flex; flex-wrap: wrap; gap: var(--space-2); align-items: center; justify-self: stretch; width: 100%; }
+#ConfigContent .config-address { display: flex; flex-wrap: wrap; gap: var(--space-2); align-items: center; justify-self: stretch; width: 100%; }
+#ConfigContent .config-address input.config-address-source { flex: 1 1 180px; min-width: 0; }
+#ConfigContent .config-address__inspect { flex: 0 0 auto; }
 #ConfigContent .config-cipher__menu { flex: 1 1 200px; min-width: 0; }
 #ConfigContent .config-cipher__badge {
 	flex: 0 0 auto;
@@ -716,7 +719,8 @@
 #ConfigContent .config-pane div.config-option-tile > .controls > * { justify-self: start; }
 #ConfigContent .config-pane div.config-option-tile > .controls > input[type="text"],
 #ConfigContent .config-pane div.config-option-tile > .controls > input[type="password"],
-#ConfigContent .config-pane div.config-option-tile > .controls > .config-cipher { justify-self: stretch; }
+#ConfigContent .config-pane div.config-option-tile > .controls > .config-cipher,
+#ConfigContent .config-pane div.config-option-tile > .controls > .config-address { justify-self: stretch; }
 #ConfigContent .config-pane div.config-option-tile:has(.btn-switch.is-toggle) {
 	grid-template-columns: minmax(0, 1fr) auto auto;
 	grid-template-areas: "label control help" "summary summary summary" "detail detail detail" "check check check";

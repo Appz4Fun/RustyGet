@@ -3287,12 +3287,18 @@ td:hover span.none-category {
 .config-list-status,
 .config-list-connections { font-size: 12px; color: var(--label-secondary); }
 .config-list-health { color: var(--yellow-text); font-size: 12px; }
+#ConfigContent .config-list-route { margin: 0 0 0 auto; flex: 0 0 auto; }
+#ConfigContent .config-list-route[hidden] { display: none !important; }
+#ConfigContent .config-list-route:not([hidden]) + .config-list-edit { margin-left: 0; }
+#ConfigContent.server-page-open .config-list-route { display: none !important; }
+#ConfigContent.server-page-open .config-list-route + .config-list-edit { margin-left: auto; }
 #ConfigContent .config-list-edit { margin: 0 0 0 auto; flex: 0 0 auto; }
 #ConfigContent:not(.search) .config-list-detail.list-closed { display: none !important; }
 .phone #ConfigContent .config-list-row { gap: 6px 12px; }
 .phone #ConfigContent .config-list-name { flex-basis: calc(100% - 90px); }
 .phone #ConfigContent .config-list-host { flex-basis: 100%; }
 .phone #ConfigContent .config-list-backbone { max-width: 100%; }
+.phone #ConfigContent .config-list-route,
 .phone #ConfigContent .config-list-edit { min-height: 40px; }
 .phone #ConfigContent .config-help-toggle { width: 36px; height: 40px; top: 0; }
 .phone #ConfigContent .control-group.config-has-help > .controls { padding-right: 40px; }

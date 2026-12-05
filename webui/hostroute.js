@@ -226,7 +226,8 @@ var HostRouteDialog = (new function($)
 		if (!list.length)
 		{
 			$('<p class="host-route__empty"></p>').text(
-				(ctx.lookupResult && ctx.lookupResult.Error) || 'No endpoints resolved for this host.'
+				!ctx.lookupResult ? (hostText('looking', 'Looking up') + ' ' + (ctx.host || 'server') + '\u2026') :
+				((ctx.lookupResult && ctx.lookupResult.Error) || 'No endpoints resolved for this host.')
 			).appendTo(rail);
 		}
 		list.forEach(function(item)
@@ -478,6 +479,14 @@ var HostRouteDialog = (new function($)
 		if (visible && currentBox && box && box[0] === currentBox[0])
 		{
 			render();
+			if (selectedIp && selectedIp.indexOf('%') === -1 && !activeTraces[selectedIp])
+			{
+				var cached = traceCache[selectedIp];
+				if (!cached || (Date.now() - cached.ts) >= 120000)
+				{
+					startTrace(selectedIp, { force: false });
+				}
+			}
 		}
 	};
 

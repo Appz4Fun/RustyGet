@@ -5370,16 +5370,29 @@ var Config = (new function($)
 			group[1].forEach(function(name) { optgroup.append($('<option></option>').attr('value', name).text(name)); });
 			select.append(optgroup);
 		});
+		var badge = $('<span class="config-cipher__badge"></span>');
 		var button = $('<button type="button" class="btn config-cipher__optimize"></button>')
-			.text(I18n.defaultValue('config_cipher_optimize', 'Optimize'))
-			.attr('title', I18n.defaultValue('config_cipher_optimize_title', 'Save this server and pick the fastest cipher it accepts'))
-			.on('click', function() { Config.saveServer(option.multiid, true); });
+			.text(I18n.defaultValue('config_cipher_optimize_inspect', 'Optimize & Inspect \u2197'))
+			.attr('title', I18n.defaultValue('config_cipher_optimize_title', 'Inspect cipher throughput, handshake speed, and pick the fastest cipher'))
+			.on('click', function()
+			{
+				if (typeof CipherInspectDialog !== 'undefined')
+				{
+					CipherInspectDialog.showModal(option.multiid);
+				}
+				else
+				{
+					Config.saveServer(option.multiid, true);
+				}
+			});
+		var strip = $('<div class="config-cipher__strip" hidden></div>');
 		input.before(wrap);
-		wrap.append(select).append(button).append(input);
+		wrap.append(select).append(badge).append(button).append(input).append(strip);
 		input.addClass('config-cipher-source');
 		select.on('change', function()
 		{
 			input.val(this.value).trigger('input').trigger('change');
+			syncCipher($(this));
 			refreshChangeState();
 		});
 		syncCipher(select);
@@ -5394,6 +5407,9 @@ var Config = (new function($)
 			select.append($('<option class="config-cipher__other"></option>').attr('value', value).text(value));
 		}
 		select.val(value);
+		select.siblings('.config-cipher__badge')
+			.toggleClass('is-pinned', !!value)
+			.text(value ? I18n.defaultValue('config_cipher_pinned_badge', 'Pinned') : I18n.defaultValue('config_cipher_auto_badge', 'Auto Fastest'));
 	}
 
 	/*** SERVER HOST LOOKUP ***********************************************************/
@@ -5845,16 +5861,17 @@ var Config = (new function($)
 		if (result.Match === 'confirmed' && matches.length)
 		{
 			var auto = input.data('autoValue');
+			var ruleSuffix = result.Rule ? ' (' + result.Rule + ')' : '';
 			if (edited && (!current || (auto !== undefined && sameBackbone(current, auto))))
 			{
 				setBackbone(input, matches[0], true);
 				note('ok', host + ' ' + backboneText('reads_from', 'reads from') + ' ' + matches[0] + '. ' +
-					backboneText('filled', 'Filled in for you.'));
+					backboneText('filled', 'Filled in for you.') + ruleSuffix);
 			}
 			else if (!current)
 			{
 				note('suggest', host + ' ' + backboneText('reads_from', 'reads from') + ' ' + matches[0] + '. ' +
-					backboneText('confirm', 'Use it?'));
+					backboneText('confirm', 'Use it?') + ruleSuffix);
 				addBackboneButtons(input, hint, matches);
 			}
 			else if (!sameBackbone(current, matches[0]))
@@ -5882,18 +5899,23 @@ var Config = (new function($)
 				return;
 			}
 		}
-		if (result.Match === 'suggested' && matches.length)
+		if (result.Match === 'suggested' && matches.length === 1)
 		{
-			if (matches.some(function(name) { return sameBackbone(name, current); }))
+			if (!sameBackbone(matches[0], current))
 			{
-				return;
+				if (edited && (!current || isAuto))
+				{
+					setBackbone(input, matches[0], true);
+					note('ok', host + ' ' + backboneText('reads_from', 'reads from') + ' ' + matches[0] + '. ' +
+						backboneText('filled', 'Filled in for you.'));
+				}
+				else
+				{
+					note('suggest', host + ' ' + backboneText('reads_from', 'reads from') + ' ' + matches[0] + '. ' +
+						backboneText('confirm', 'Use it?'));
+					addBackboneButtons(input, hint, matches);
+				}
 			}
-			note('suggest', matches.length === 1 ?
-				host + ' ' + backboneText('looks_like', 'looks like') + ' ' + result.Provider + ', ' +
-					backboneText('sells_one', 'which sells') + ' ' + matches[0] + '. ' + backboneText('confirm', 'Use it?') :
-				result.Provider + ' ' + backboneText('sells_many', 'sells access to several backbones:') + ' ' +
-					matches.join(', ') + '. ' + backboneText('pick_plan', 'Pick the one your plan uses.'));
-			addBackboneButtons(input, hint, matches);
 			return;
 		}
 		if (result.Match === 'unknown' && !current)
@@ -6000,11 +6022,11 @@ var Config = (new function($)
 			box.data('hostName', host);
 		}
 		var seq = ++hostLookupSeq;
-		box.data('seq', seq).data('lookupSeq', seq);
+		box.data('seq', seq).data('lookupSeq', seq).removeData('logins');
 		box.prop('hidden', false).attr('data-state', 'busy').empty()
 			.append($('<p class="config-host-lookup__note"></p>').text(hostText('looking', 'Looking up') + ' ' + host + '…'));
 		var port = parseInt(portOption ? getOptionValue(portOption) : '', 10) || 563;
-		RPC.call('hostlookup', [host, port], function(result)
+		RPC.call('hostlookup', [host, port, multiid], function(result)
 		{
 			if (seq !== box.data('seq'))
 			{
@@ -6038,6 +6060,42 @@ var Config = (new function($)
 		return findOptionByName('Server' + parseInt(box.attr('data-multiid'), 10) + '.Address');
 	}
 
+	function hostLocationText(address)
+	{
+		var parts = [];
+		if (address.City) parts.push(address.City);
+		if (address.State) parts.push(address.State);
+		if (address.Country) parts.push(address.Country);
+		if (!parts.length && address.CountryName) parts.push(address.CountryName);
+		if (address.City && !address.State && address.Country) parts = [address.City, address.Country];
+		if (!address.City && address.Country && address.CountryName) return address.Country + ' ' + address.CountryName;
+		return parts.join(', ');
+	}
+
+	function filterFamilyAddresses(box, result)
+	{
+		var addrOption = addressOption(box);
+		var hostOption = findOptionByName('Server' + parseInt(box.attr('data-multiid'), 10) + '.Host');
+		var host = $.trim(hostOption ? getOptionValue(hostOption) || '' : '');
+		var literal = isIpLiteral(host);
+		var current = literal ? host : $.trim(addrOption ? getOptionValue(addrOption) || '' : '');
+		var family = serverIpVersion(box);
+		return (result.Addresses || []).filter(function(address)
+		{
+			return !family || ipFamily(address.IP) === family || address.IP === current;
+		});
+	}
+
+	function fastestFromAddresses(addresses)
+	{
+		var best = null;
+		addresses.forEach(function(a)
+		{
+			if (typeof a.LatencyMs === 'number' && (!best || a.LatencyMs < best.LatencyMs)) best = a;
+		});
+		return best || addresses[0] || null;
+	}
+
 	function renderHostLookup(box, host, result)
 	{
 		box.data('result', result).data('resultHost', host);
@@ -6045,6 +6103,7 @@ var Config = (new function($)
 		if (result.Error)
 		{
 			box.append($('<p class="config-host-lookup__note"></p>').text(result.Error));
+			if (typeof HostRouteDialog !== 'undefined') HostRouteDialog.syncFromBox(box);
 			return;
 		}
 		var name = box.data('hostName');
@@ -6052,78 +6111,112 @@ var Config = (new function($)
 		var literal = isIpLiteral(host);
 		var addrOption = addressOption(box);
 		var current = literal ? host : $.trim(addrOption ? getOptionValue(addrOption) || '' : '');
-		// a server set to IPv4 or IPv6 only can't use an address of the other kind
-		var family = serverIpVersion(box);
-		var addresses = (result.Addresses || []).filter(function(address)
-		{
-			return !family || ipFamily(address.IP) === family || address.IP === current;
-		});
-		var head = $('<p class="config-host-lookup__head"></p>');
-		head.text(literal ? hostText('literal', 'Host is an address') + (name ? ' (' + name + ')' : '') :
-			addresses.length === 1 ? hostText('one', '1 address for') + ' ' + host :
-			addresses.length + ' ' + hostText('many', 'addresses for') + ' ' + host);
-		box.append(head);
-		var list = $('<div class="config-host-lookup__list" role="radiogroup"></div>').attr('aria-label', head.text());
-		var group = 'ConfigHostPick' + (++hostLookupSeq);
-		var choice = function(value, checked, main, details)
-		{
-			var label = $('<label class="config-host-lookup__item"><input type="radio"><span class="config-host-lookup__main"></span>' +
-				'<span class="config-host-lookup__details"></span><span class="config-host-lookup__check" hidden></span></label>');
-			label.attr('data-ip', value);
-			label.find('input').attr({ name: group, value: value }).prop('checked', checked);
-			label.find('.config-host-lookup__main').text(main);
-			label.find('.config-host-lookup__details').text(details || '');
-			list.append(label);
-		};
+		var addresses = filterFamilyAddresses(box, result);
+		var fastestObj = fastestFromAddresses(addresses);
+		var activeIp = literal ? host : (current || (result.ActiveIP && addresses.some(function(a) { return a.IP === result.ActiveIP; }) ? result.ActiveIP : (fastestObj ? fastestObj.IP : '')));
+		var actObj = addresses.find(function(a) { return a.IP === activeIp; }) || null;
+		var gone = !literal && !!current && !actObj;
+
+		// Top bar: Auto/Pinned active chip + count + "Inspect IPs & Route" button
+		var bar = $('<div class="config-host-lookup__bar"></div>').appendTo(box);
+		var chip = $('<span class="config-host-lookup__chip"></span>').appendTo(bar);
+		var dot = $('<span class="host-route__dot"></span>').appendTo(chip);
 		if (literal)
 		{
-			if (!name)
-			{
-				box.append($('<p class="config-host-lookup__note"></p>').text(hostText('literal_text',
-					'Type the host name instead and pick this address below: the name is then kept for the certificate check.')));
-			}
-			if (name)
-			{
-				choice('\u0001name', false, hostText('use_name', 'Use the name again') + ': ' + name,
-					hostText('use_name_text', 'Keeps this address as the first to try, and the name for the certificate check.'));
-			}
+			dot.addClass('is-pinned');
+			chip.append(document.createTextNode(hostText('literal', 'Host is an address') + (name ? ' (' + name + ')' : '')));
+		}
+		else if (current)
+		{
+			dot.addClass(gone ? 'is-bad' : 'is-pinned');
+			chip.append(document.createTextNode('Pinned: ' + current));
 		}
 		else
 		{
-			choice('', !current, hostText('auto', 'Auto: the fastest (recommended)'),
-				hostText('auto_text', 'RustyGet times each address, uses the fastest, and follows the provider if the addresses change.'));
+			dot.addClass('is-live is-pulse');
+			chip.append(document.createTextNode(activeIp ? 'Auto \u2192 ' + activeIp : 'Auto'));
 		}
-		var listed = false;
-		addresses.forEach(function(address)
+
+		var barActions = $('<div class="config-host-lookup__bar-actions"></div>').appendTo(bar);
+		if (!literal)
 		{
-			var where = [];
-			if (address.Country) where.push(address.Country + (address.CountryName ? ' ' + address.CountryName : ''));
-			if (address.ASN) where.push('AS' + address.ASN + (address.Org ? ' ' + address.Org : ''));
-			where.push(address.LatencyMs === null || address.LatencyMs === undefined ? hostText('no_answer', 'no answer') :
-				Math.round(address.LatencyMs) + ' ms');
-			listed = listed || address.IP === current;
-			choice(address.IP, address.IP === current, address.IP, where.join(' · '));
-		});
-		if (current && !listed && !literal)
-		{
-			choice(current, true, current, hostText('gone', 'Not an address of this host now: skipped unless the certificate is checked strictly.'));
+			$('<span class="config-host-lookup__count"></span>').text(
+				addresses.length === 1 ? hostText('one', '1 address for') + ' ' + host :
+				addresses.length + ' ' + hostText('many', 'addresses for') + ' ' + host
+			).appendTo(barActions);
 		}
-		if (list.children().length)
+		if (literal && name)
 		{
-			box.append(list);
+			$('<button type="button" class="btn btn-small config-host-lookup__use-name"></button>')
+				.text(hostText('use_name', 'Use the name again'))
+				.on('click', function() { pickHostAddress(box, '\u0001name'); })
+				.appendTo(barActions);
 		}
-		list.on('change', 'input', function() { pickHostAddress(box, this.value); });
-		if (!literal && addresses.length)
+		if (gone)
 		{
-			$('<p class="config-host-lookup__actions"></p>').append(
-				$('<button type="button" class="btn btn-small config-host-lookup__login"></button>')
-					.text(hostText('check_login', 'Check login on each address'))
-					.on('click', function() { checkAddressLogins(box, this); }))
-				.appendTo(box);
+			$('<button type="button" class="btn btn-small config-host-lookup__switch-auto"></button>')
+				.text('Switch to Auto')
+				.on('click', function() { pickHostAddress(box, ''); })
+				.appendTo(barActions);
 		}
+		$('<button type="button" class="btn btn-small config-host-lookup__open"></button>')
+			.text(literal ? 'Inspect Route \u2197' : 'Inspect IPs & Route \u2197')
+			.on('click', function()
+			{
+				if (typeof HostRouteDialog !== 'undefined') HostRouteDialog.showModal(box);
+			})
+			.appendTo(barActions);
+
+		// Active route summary strip
+		if (literal && !name)
+		{
+			$('<p class="config-host-lookup__note"></p>').text(hostText('literal_text',
+				'Type the host name instead and pick this address below: the name is then kept for the certificate check.')).appendTo(box);
+		}
+		if (gone)
+		{
+			$('<p class="config-host-lookup__note config-host-lookup__note--warn"></p>').text(
+				hostText('gone', 'Not an address of this host now: skipped unless the certificate is checked strictly.')
+			).appendTo(box);
+		}
+		else if (actObj)
+		{
+			var summary = $('<div class="config-host-lookup__summary"></div>').appendTo(box);
+			$('<span class="mono config-host-lookup__sum-ip"></span>').text(actObj.IP + ' (IPv' + actObj.Family + ')').appendTo(summary);
+			var hasMs = actObj.LatencyMs !== null && actObj.LatencyMs !== undefined;
+			$('<span class="mono config-host-lookup__sum-ms"></span>')
+				.addClass(hasMs ? (actObj.LatencyMs < 50 ? 'is-good' : (actObj.LatencyMs < 150 ? 'is-warn' : 'is-bad')) : 'is-bad')
+				.text(hasMs ? actObj.LatencyMs.toFixed(1) + ' ms' : hostText('no_answer', 'no answer'))
+				.appendTo(summary);
+			$('<span class="mono config-host-lookup__sum-hops"></span>')
+				.text(actObj.Hops ? actObj.Hops + ' hops' : (hasMs ? 'tracing\u2026' : '\u2014'))
+				.appendTo(summary);
+			var loc = hostLocationText(actObj);
+			if (loc) $('<span></span>').text(loc).appendTo(summary);
+			if (actObj.ASN) $('<span class="mono"></span>').text('AS' + actObj.ASN + (actObj.Org ? ' ' + actObj.Org : '')).appendTo(summary);
+			else if (actObj.Org) $('<span></span>').text(actObj.Org).appendTo(summary);
+			if (addresses.length > 1)
+			{
+				var reachable = addresses.filter(function(a) { return a.LatencyMs !== null && a.LatencyMs !== undefined; }).length;
+				$('<span class="config-host-lookup__reachable"></span>')
+					.text(reachable + '/' + addresses.length + ' IPs reachable')
+					.appendTo(summary);
+			}
+		}
+
 		box.append($('<p class="config-host-lookup__source"></p>').append(result.GeoIP ?
 			$('<a href="https://db-ip.com" target="_blank" rel="noopener"></a>').text(hostText('source', 'IP location data by DB-IP')) :
 			$('<span></span>').text(hostText('no_geoip', 'Country and network need the DB-IP Lite files, which this install does not have.'))));
+
+		if (!literal && actObj && actObj.LatencyMs !== null && actObj.LatencyMs !== undefined &&
+			!actObj.Hops && activeIp.indexOf('%') === -1 && typeof HostRouteDialog !== 'undefined')
+		{
+			HostRouteDialog.ensureBackgroundTrace(box, activeIp);
+		}
+		if (typeof HostRouteDialog !== 'undefined')
+		{
+			HostRouteDialog.syncFromBox(box);
+		}
 	}
 
 	function ipFamily(ip)
@@ -6194,7 +6287,7 @@ var Config = (new function($)
 
 	// Logs in on each listed address, one at a time (each check sends QUIT when done), with
 	// the server's current username, password and encryption settings.
-	function checkAddressLogins(box, button)
+	function checkAddressLogins(box, onProgress, onDone)
 	{
 		var multiid = parseInt(box.attr('data-multiid'), 10);
 		var value = function(field)
@@ -6203,43 +6296,154 @@ var Config = (new function($)
 			return option ? getOptionValue(option) : '';
 		};
 		var host = $.trim(value('Host') || '');
-		var rows = box.find('.config-host-lookup__item').filter(function() { return isIpLiteral($(this).attr('data-ip') || ''); }).toArray();
+		var result = box.data('result') || {};
+		var ips = filterFamilyAddresses(box, result)
+			.map(function(a) { return a.IP; })
+			.filter(function(ip) { return isIpLiteral(ip); });
 		var seq = box.data('seq');
 		var timeout = Math.min(parseInt(getOptionValue(findOptionByName('ArticleTimeout')), 10) || 10, 10);
-		$(button).prop('disabled', true);
+		var logins = box.data('logins') || {};
+		box.data('logins', logins);
 		var next = function()
 		{
-			var row = $(rows.shift());
-			if (!row.length || seq !== box.data('seq'))
+			var ip = ips.shift();
+			if (!ip || seq !== box.data('seq'))
 			{
-				$(button).prop('disabled', false);
+				if (typeof onDone === 'function') onDone();
 				return;
 			}
-			var mark = row.find('.config-host-lookup__check').prop('hidden', false)
-				.attr('data-state', 'busy').text(hostText('checking', 'checking…'));
+			logins[ip] = { state: 'busy', text: hostText('checking', 'checking…') };
+			if (typeof onProgress === 'function') onProgress(ip, logins[ip]);
 			var done = function(state, text)
 			{
 				if (seq === box.data('seq'))
 				{
-					mark.attr('data-state', state).text(text);
+					logins[ip] = { state: state, text: text };
+					if (typeof onProgress === 'function') onProgress(ip, logins[ip]);
 				}
 				next();
 			};
 			RPC.call('testserver', [host, parseInt(value('Port'), 10), value('Username'), value('Password'),
 				String(value('Encryption')).toLowerCase() === 'yes', value('Cipher'), timeout,
-				getCertVerifLevel(value('CertVerification')), row.attr('data-ip')],
+				getCertVerifLevel(value('CertVerification')), ip],
 				function(errtext)
 				{
 					if (errtext === '') done('ok', hostText('login_ok', 'login OK'));
 					else done('error', String(errtext));
 				},
-				function(message, result)
+				function(message, res)
 				{
-					done('error', result && result.error && result.error.message ? String(result.error.message) : String(message));
+					done('error', res && res.error && res.error.message ? String(res.error.message) : String(message));
 				}, { timeout: (timeout + 5) * 1000 });
 		};
 		next();
 	}
+
+	this.getHostInspectContext = function(box)
+	{
+		if (!box || !box.length) return null;
+		var multiid = parseInt(box.attr('data-multiid'), 10);
+		var getVal = function(field)
+		{
+			var opt = findOptionByName('Server' + multiid + '.' + field);
+			return opt ? getOptionValue(opt) : '';
+		};
+		var host = $.trim(getVal('Host') || '');
+		return {
+			multiid: multiid,
+			host: host,
+			hostName: box.data('hostName') || '',
+			literal: isIpLiteral(host),
+			port: parseInt(getVal('Port'), 10) || 563,
+			address: $.trim(getVal('Address') || ''),
+			ipVersion: String(getVal('IpVersion') || 'auto').toLowerCase(),
+			backbone: $.trim(getVal('Backbone') || ''),
+			lookupResult: box.data('result') || null,
+			logins: box.data('logins') || {}
+		};
+	};
+
+	this.pickHostInspectAddress = function(box, ip)
+	{
+		if (box && box.length) pickHostAddress(box, ip);
+	};
+
+	this.checkHostInspectLogins = function(box, onProgress, onDone)
+	{
+		if (box && box.length) checkAddressLogins(box, onProgress, onDone);
+		else if (typeof onDone === 'function') onDone();
+	};
+
+	this.refreshHostRouteSummary = function(box)
+	{
+		if (!box || !box.length || box.prop('hidden')) return;
+		var res = box.data('result'), host = box.data('resultHost');
+		if (!res || !host) return;
+		var hopMap = {};
+		(res.Addresses || []).forEach(function(a) { if (a.Hops) hopMap[a.IP] = a.Hops; });
+		box.find('.config-host-lookup__sum-hops').each(function()
+		{
+			var ipText = $(this).siblings('.config-host-lookup__sum-ip').text().split(' ')[0];
+			if (hopMap[ipText]) $(this).text(hopMap[ipText] + ' hops');
+		});
+	};
+
+	this.getServerInspectContext = function(multiid)
+	{
+		var getVal = function(field)
+		{
+			var opt = findOptionByName('Server' + multiid + '.' + field);
+			return opt ? getOptionValue(opt) : '';
+		};
+		var hostOpt = findOptionByName('Server' + multiid + '.Host');
+		var box = hostOpt ? $('#' + hostOpt.formId).siblings('.config-host-lookup') : $();
+		var res = box.length ? box.data('result') : null;
+		return {
+			multiid: multiid,
+			name: $.trim(getVal('Name') || ('Server ' + multiid)),
+			host: $.trim(getVal('Host') || ''),
+			port: parseInt(getVal('Port'), 10) || 563,
+			encryption: String(getVal('Encryption') || '').toLowerCase() === 'yes',
+			cipher: $.trim(getVal('Cipher') || ''),
+			address: $.trim(getVal('Address') || ''),
+			activeIp: (res && (res.ActiveIP || res.FastestIP)) || '',
+			ipVersion: String(getVal('IpVersion') || 'auto').toLowerCase(),
+			certVerif: String(getVal('CertVerification') || 'strict').toLowerCase(),
+			username: String(getVal('Username') || ''),
+			password: String(getVal('Password') || '')
+		};
+	};
+
+	this.setServerCipherValue = function(multiid, value)
+	{
+		var cipherOpt = findOptionByName('Server' + multiid + '.Cipher');
+		if (!cipherOpt) return;
+		var input = $('#' + cipherOpt.formId);
+		input.val(value).trigger('input').trigger('change');
+		syncCipher(input.siblings('select.config-cipher__menu'));
+		refreshChangeState();
+		refreshListRows();
+	};
+
+	this.updateCipherStrip = function(multiid, meta)
+	{
+		var cipherOpt = findOptionByName('Server' + multiid + '.Cipher');
+		if (!cipherOpt) return;
+		var strip = $('#' + cipherOpt.formId).siblings('.config-cipher__strip');
+		if (!strip.length) return;
+		strip.empty();
+		if (!meta || (!meta.protocol && !meta.speedText && !meta.hsText))
+		{
+			strip.prop('hidden', true);
+			return;
+		}
+		if (meta.protocol) $('<span class="config-cipher__proto"></span>').text(meta.protocol).appendTo(strip);
+		if (meta.speedText) $('<span class="mono is-good"></span>').text(meta.speedText).appendTo(strip);
+		if (meta.hsText) $('<span class="mono"></span>').text(meta.hsText).appendTo(strip);
+		if (meta.cpuText) $('<span class="mono"></span>').text(meta.cpuText).appendTo(strip);
+		if (meta.certText) $('<span class="config-cipher__cert"></span>').text(meta.certText).appendTo(strip);
+		strip.prop('hidden', false);
+	};
 
 	/*** RSS FEEDS ********************************************************************/
 

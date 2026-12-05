@@ -669,11 +669,39 @@
 #ConfigContent.server-page-open #ConfigData > .NEWS-SERVERS.config-list-row:not(.is-editing),
 #ConfigContent.server-page-open #ConfigData > .config-card.NEWS-SERVERS { display: none !important; }
 
-/* cipher: a menu of suites with Optimize beside it */
-#ConfigContent .config-cipher { display: flex; gap: var(--space-2); align-items: center; justify-self: stretch; width: 100%; }
-#ConfigContent .config-cipher__menu { flex: 1 1 auto; min-width: 0; }
+/* cipher: a menu of suites with mode badge, Inspect & Optimize button, and summary strip */
+#ConfigContent .config-cipher { display: flex; flex-wrap: wrap; gap: var(--space-2); align-items: center; justify-self: stretch; width: 100%; }
+#ConfigContent .config-cipher__menu { flex: 1 1 200px; min-width: 0; }
+#ConfigContent .config-cipher__badge {
+	flex: 0 0 auto;
+	padding: 3px 8px;
+	border-radius: var(--radius-sm, 4px);
+	background: var(--fill-quaternary);
+	border: 1px solid var(--separator);
+	font-size: 11px;
+	font-weight: 600;
+	color: var(--label-secondary);
+}
+#ConfigContent .config-cipher__badge.is-pinned { background: var(--accent-soft); color: var(--accent); border-color: var(--accent); }
 #ConfigContent .config-cipher__optimize { flex: 0 0 auto; }
 #ConfigContent .config-cipher-source { display: none !important; }
+#ConfigContent .config-cipher__strip {
+	flex: 1 0 100%;
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 6px 14px;
+	padding: 8px 10px;
+	border-radius: var(--radius-md, 6px);
+	border: 1px solid var(--rule);
+	background: var(--bg-elevated);
+	font-size: 12px;
+	color: var(--label-secondary);
+}
+#ConfigContent .config-cipher__strip[hidden] { display: none !important; }
+#ConfigContent .config-cipher__proto { font-weight: 600; color: var(--label-primary); }
+#ConfigContent .config-cipher__strip .is-good { color: var(--green-text); font-weight: 600; }
+#ConfigContent .config-cipher__cert { margin-left: auto; overflow-wrap: anywhere; }
 
 /* inside the pane each option stacks like on a phone: label, text, then the control */
 #ConfigContent .config-pane div.config-option-tile {
@@ -792,45 +820,69 @@
 #ConfigContent #ConfigCaFile { display: none !important; }
 #ConfigContent div.config-option-tile.config-https-tools > .control-label,
 #ConfigContent div.config-option-tile.config-ca-tools > .control-label { align-self: start; }
-/* host lookup under a news server's Host: addresses, where they are, connect time */
+/* host lookup under a news server's Host: compact Active Route card + Inspect IPs & Route trigger */
 #ConfigContent div.config-option-tile > .controls > .config-host-lookup {
 	grid-column: 1 / -1;
 	grid-row: auto;
 	justify-self: stretch;
 	margin-top: var(--space-2);
-	padding: var(--space-3);
+	padding: var(--space-2) var(--space-3);
 	border: 1px solid var(--rule);
 	border-radius: var(--radius-md, 6px);
 	background: var(--bg-elevated);
-	font-size: 13px;
+	font-size: 12.5px;
 }
 #ConfigContent .config-host-lookup[hidden] { display: none !important; }
 #ConfigContent .config-host-lookup[data-state="error"] { border-left: 3px solid var(--danger, #c0392b); }
 #ConfigContent .config-host-lookup p { margin: 0; }
-#ConfigContent .config-host-lookup__head { font-weight: 600; color: var(--label-primary); margin-bottom: var(--space-2) !important; }
-#ConfigContent .config-host-lookup__note { color: var(--label-secondary); }
-#ConfigContent .config-host-lookup__list { display: flex; flex-direction: column; gap: 2px; }
-#ConfigContent .config-host-lookup__item {
-	display: grid;
-	grid-template-columns: auto minmax(0, 1fr);
-	column-gap: var(--space-2);
-	align-items: baseline;
-	margin: 0;
-	padding: 4px 6px;
-	border-radius: var(--radius-md, 6px);
-	cursor: pointer;
+#ConfigContent .config-host-lookup__bar {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	justify-content: space-between;
+	gap: var(--space-2);
 }
-#ConfigContent .config-host-lookup__item:hover { background: var(--fill-quaternary); }
-#ConfigContent .config-host-lookup__item input { margin: 0; accent-color: var(--accent-fill); }
-#ConfigContent .config-host-lookup__main { font-family: var(--font-mono); color: var(--label-primary); overflow-wrap: anywhere; }
-#ConfigContent .config-host-lookup__details { grid-column: 2; color: var(--label-secondary); overflow-wrap: anywhere; }
-#ConfigContent .config-host-lookup__cert {
-	margin-top: var(--space-2) !important;
-	padding-left: var(--space-2);
-	border-left: 3px solid var(--accent);
+#ConfigContent .config-host-lookup__chip {
+	display: inline-flex;
+	align-items: center;
+	gap: 6px;
+	padding: 2px 8px;
+	border-radius: var(--radius-sm, 4px);
+	background: var(--fill-quaternary);
+	border: 1px solid var(--separator);
+	font-family: var(--font-mono);
+	font-size: 12px;
+	font-weight: 600;
 	color: var(--label-primary);
 }
-#ConfigContent .config-host-lookup__source { margin-top: var(--space-2) !important; font-size: 12px; color: var(--label-secondary); }
+#ConfigContent .config-host-lookup__bar-actions {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: var(--space-2);
+}
+#ConfigContent .config-host-lookup__count { color: var(--label-secondary); font-size: 12px; }
+#ConfigContent .config-host-lookup__summary {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 4px 12px;
+	margin-top: 8px;
+	padding: 7px 10px;
+	border-radius: var(--radius-sm, 4px);
+	border: 1px solid var(--separator);
+	background: var(--bg-content);
+	color: var(--label-secondary);
+	font-size: 12px;
+}
+#ConfigContent .config-host-lookup__sum-ip { font-weight: 600; color: var(--label-primary); }
+#ConfigContent .config-host-lookup__sum-ms.is-good { color: var(--green-text); font-weight: 600; }
+#ConfigContent .config-host-lookup__sum-ms.is-warn { color: var(--amber); font-weight: 600; }
+#ConfigContent .config-host-lookup__sum-ms.is-bad { color: var(--red-text); font-weight: 600; }
+#ConfigContent .config-host-lookup__reachable { margin-left: auto; color: var(--accent); font-weight: 500; }
+#ConfigContent .config-host-lookup__note { color: var(--label-secondary); margin-top: 6px !important; }
+#ConfigContent .config-host-lookup__note--warn { color: var(--red-text); }
+#ConfigContent .config-host-lookup__source { margin-top: 6px !important; font-size: 11.5px; color: var(--label-secondary); }
 /* backbone of a news server: a menu, a name of your own, and a suggestion from the host */
 #ConfigContent .config-backbone { display: flex; flex-direction: column; gap: var(--space-2); min-width: 0; }
 #ConfigContent .config-backbone > input[hidden] { display: none !important; }

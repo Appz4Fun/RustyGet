@@ -553,6 +553,12 @@ pub fn match_command(method: &[u8]) -> c_int {
         b"configbackups" => 66,
         b"restoreconfig" => 67,
         b"checkconfig" => 68,
+        b"hosttracestart" => 69,
+        b"hosttracestatus" => 70,
+        b"hosttracecancel" => 71,
+        b"tlscipherinspectstart" => 72,
+        b"tlscipherinspectstatus" => 73,
+        b"tlscipherinspectcancel" => 74,
         _ => 0,
     }
 }
@@ -2731,6 +2737,12 @@ pub fn xmlrpc_check_user_access_denied(
             || method_name.eq_ignore_ascii_case(b"configbackups")
             || method_name.eq_ignore_ascii_case(b"restoreconfig")
             || method_name.eq_ignore_ascii_case(b"checkconfig")
+            || method_name.eq_ignore_ascii_case(b"hosttracestart")
+            || method_name.eq_ignore_ascii_case(b"hosttracestatus")
+            || method_name.eq_ignore_ascii_case(b"hosttracecancel")
+            || method_name.eq_ignore_ascii_case(b"tlscipherinspectstart")
+            || method_name.eq_ignore_ascii_case(b"tlscipherinspectstatus")
+            || method_name.eq_ignore_ascii_case(b"tlscipherinspectcancel")
             || method_name.eq_ignore_ascii_case(b"testserver")
             || method_name.eq_ignore_ascii_case(b"testserverspeed");
         if forbidden {
@@ -6489,11 +6501,42 @@ unsafe fn execute_xml_command(
             };
             (false, reply)
         }
-        // hostlookup(host, port): addresses, location and connect time for a news server name
+        // hostlookup(host, port[, server_id]): addresses, location, PTR and connect time
         56 => {
             let host_name = cur.next_str().map(|off| cur.decode_at(off, is_json)).unwrap_or_default();
             let port = cur.next_int().unwrap_or(0);
-            (false, crate::hostlookup::rpc_reply(is_json, &host_name, port))
+            let server_id = cur.next_int().unwrap_or(0);
+            (false, crate::hostlookup::rpc_reply(is_json, &host_name, port, server_id))
+        }
+        // hosttracestart / hosttracestatus / hosttracecancel
+        69..=71 => {
+            if eff_access != crate::rpcroute::UA_CONTROL || http_method != crate::rpcroute::HM_POST {
+                return err_resp(401, b"Traceroute requires control-account POST access");
+            }
+            let arg = cur.next_str().map(|off| cur.decode_at(off, is_json)).unwrap_or_default();
+            match cmd_id {
+                69 => crate::hosttrace::rpc_start(is_json, &arg),
+                70 => crate::hosttrace::rpc_status(is_json, &arg),
+                _ => crate::hosttrace::rpc_cancel(is_json, &arg),
+            }
+        }
+        // tlscipherinspectstart / tlscipherinspectstatus / tlscipherinspectcancel
+        72..=74 => {
+            if eff_access != crate::rpcroute::UA_CONTROL
+                || proto != crate::rpcroute::RP_JSON_RPC
+                || http_method != crate::rpcroute::HM_POST
+            {
+                return err_resp(
+                    401,
+                    b"TLS cipher inspection requires control-account JSON-RPC POST access",
+                );
+            }
+            let full_req = c_bytes(buf);
+            match cmd_id {
+                72 => crate::tlscipher::inspect::rpc_start(is_json, full_req, RPC_JSON_LIMITS),
+                73 => crate::tlscipher::inspect::rpc_status(is_json, full_req, RPC_JSON_LIMITS),
+                _ => crate::tlscipher::inspect::rpc_cancel(is_json, full_req, RPC_JSON_LIMITS),
+            }
         }
         // backbones(host): the bundled backbone list and what is known about host
         62 => {
@@ -7589,6 +7632,24 @@ mod remote_xmlrpc_tests {
         );
         assert!(stale.contains("unknown cipher job"));
         assert!(status_reply.len() <= 1024 * 1024);
+
+        for method in [
+            "hosttracestart",
+            "hosttracestatus",
+            "hosttracecancel",
+            "tlscipherinspectstart",
+            "tlscipherinspectstatus",
+            "tlscipherinspectcancel",
+        ] {
+            for access_lvl in [UA_RESTRICTED, UA_ADD] {
+                let req = format!("{{\"method\":\"{method}\",\"params\":[],\"id\":1}}");
+                let reply =
+                    rpc_reply_with_options("/jsonrpc", HM_POST, access_lvl, &req, true, None);
+                assert!(reply.contains("Access denied"), "{method}: {reply}");
+            }
+            let get_reply = rpc_reply(&format!("/jsonrpc/{method}"), HM_GET, "", true);
+            assert!(get_reply.contains("\"error\""), "{method}: {get_reply}");
+        }
     }
 
     #[test]

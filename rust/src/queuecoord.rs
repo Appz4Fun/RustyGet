@@ -3853,8 +3853,13 @@ impl NzbgetRsQueueCoordinator {
                 wait_interval = (wait_interval * 2).min(2000);
                 host.self_standby_wait(wait_interval);
             } else {
-                let sleep_interval = if download_started { 0 } else { 5 };
-                host.sleep_ms(sleep_interval);
+                // Nothing started this pass (no free connection, the download limit, a hold,
+                // pause): wait up to 5 ms, but go on at once when an article thread ends, work
+                // is added, the work state changes or the coordinator is stopped (all of these
+                // signal `wait_lock`). A blind 5 ms sleep here capped a fast line.
+                if !download_started {
+                    host.self_busy_wait(5);
+                }
                 host.stat_meter_add_zero_speed();
                 wait_interval = 100;
             }
@@ -9043,6 +9048,14 @@ impl NzbgetRsQueueCoordinator {
         self.wait_lock.1.notify_all();
     }
 
+    /// Wakes the run loop's wait without the debug line `wakeup` logs; used on every
+    /// article thread end, so a connection or download slot it freed is reused at once.
+    fn signal_run_loop(&self) {
+        let mut g = self.wait_lock.0.lock().unwrap_or_else(|e| e.into_inner());
+        *g = true;
+        self.wait_lock.1.notify_all();
+    }
+
     pub(crate) fn standby_wait(&self, wait_ms: i32) {
         let mut g = self.wait_lock.0.lock().unwrap_or_else(|e| e.into_inner());
         if !*g && !self.stopped.load(std::sync::atomic::Ordering::SeqCst) && wait_ms > 0 {
@@ -9339,6 +9352,8 @@ impl NzbgetRsQueueCoordinator {
                             .unwrap_or_else(|e| e.into_inner());
                         *cnt = cnt.saturating_sub(1);
                         self.0.active_dl_threads.1.notify_all();
+                        drop(cnt);
+                        self.0.signal_run_loop();
                     }
                 }
                 let _cnt_guard = ActiveDlGuard(std::sync::Arc::clone(&coord_cl));
@@ -9379,6 +9394,8 @@ impl NzbgetRsQueueCoordinator {
                 .unwrap_or_else(|e| e.into_inner());
             *cnt = cnt.saturating_sub(1);
             self.active_dl_threads.1.notify_all();
+            drop(cnt);
+            self.signal_run_loop();
         }
     }
 

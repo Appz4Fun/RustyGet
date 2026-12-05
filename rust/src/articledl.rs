@@ -525,12 +525,17 @@ fn memory_monitor_update_state() -> i32 {
     let slot_current = PressureTier::from_i32(MEM_SLOT_TIER.load(Ordering::Relaxed));
     let (slot_next, slot_changed) = {
         let mut gate = MEM_SLOT_GATE.lock().unwrap_or_else(|e| e.into_inner());
-        mp::slot_gate_step(
-            slot_raw,
-            slot_current,
-            &mut gate,
-            mp::slot_persist_samples(interval),
-        )
+        if (slot_current as i32) > next_tier {
+            *gate = Default::default();
+            (PressureTier::from_i32(next_tier), true)
+        } else {
+            mp::slot_gate_step(
+                slot_raw,
+                slot_current,
+                &mut gate,
+                mp::slot_persist_samples(interval),
+            )
+        }
     };
 
     if transitioned {
@@ -557,7 +562,12 @@ fn memory_monitor_update_state() -> i32 {
 
     if slot_changed {
         MEM_SLOT_TIER.store(slot_next as i32, Ordering::Release);
-        let why = mp::describe_source(decision.slot_source, &metrics, budget);
+        let src = if decision.slot_source == mp::PressureSource::None {
+            decision.cache_source
+        } else {
+            decision.slot_source
+        };
+        let why = mp::describe_source(src, &metrics, budget);
         let msg = match slot_next {
             PressureTier::Critical => {
                 format!("Memory pressure persisted ({why}): download slots cut to a quarter")

@@ -3774,66 +3774,90 @@ impl NzbgetRsQueueCoordinator {
             host.with_locked_queue(|dq_ptr| {
                 let opts = host.opts();
                 let pass_start = std::time::Instant::now();
+                let mut conn_blocked: Vec<NzbRef> = Vec::new();
                 for n in 0..MAX_STARTS_PER_PASS {
-                    if n > 0 && pass_start.elapsed() >= MAX_START_PASS_TIME {
-                        break;
-                    }
-                    let next_pair = self.get_next_article(host, &opts, dq_ptr);
-                    // The download next in line waits while its dead-pick probe waits for a
-                    // connection (see `dupeprobe::probe_waiting_for_connection`): the connection it
-                    // would take goes to the probe. Nothing of lower priority takes it meanwhile
-                    // (a fleet's primary stays first), and the queue stays busy (`PROBE_HELD`).
-                    let held = next_pair.as_ref().is_some_and(|(file, _)| {
-                        crate::dupeprobe::probe_waiting_for_connection(
-                            host.nzb_snap(file.nzb_ptr, false).id,
-                        )
-                    });
-                    PROBE_HELD.store(held, std::sync::atomic::Ordering::Relaxed);
-                    let next_pair = if held { None } else { next_pair };
-                    let has_more_articles = next_pair.is_some() || held;
-                    let active_len = host.active_downloads_len();
-                    article_downloads_running = active_len > 0;
-                    host.self_set_has_more_jobs(has_more_articles || article_downloads_running);
-
-                    let dl_limit = self
-                        .downloads_limit
-                        .load(std::sync::atomic::Ordering::Relaxed);
-                    let effective_limit = host.effective_downloads_limit(dl_limit);
-                    let can_proceed =
-                        !host.self_is_stopped() && (active_len as i32) < effective_limit;
-
-                    let Some((file, art)) = next_pair else {
-                        break;
-                    };
-                    if !(can_proceed && (!opts.download_held || file.extra_priority)) {
-                        break;
-                    }
-                    let nzb = host.nzb_snap(file.nzb_ptr, false);
-                    let conn_ptr = host.server_pool_get_connection(
-                        nzb.has_desired_server,
-                        nzb.desired_server_id,
-                    );
-                    if conn_ptr != 0 {
-                        downloads_checked = true;
-                        article_downloads_running = true;
-                        download_started = true;
-                        self.start_dead_pick_probe(host, &opts, dq_ptr, &nzb);
-                        self.start_article_download(host, &opts, &nzb, &file, &art, conn_ptr);
-                        continue;
-                    } else if nzb.has_desired_server {
-                        let mut dbg = b"Could not start download for ".to_vec();
-                        dbg.extend_from_slice(&nzb.name);
-                        dbg.extend_from_slice(
-                            format!(
-                                ": desired server {} has no available connections",
-                                nzb.desired_server_id
-                            )
-                            .as_bytes(),
+                    let mut started_this_slot = false;
+                    loop {
+                        if (n > 0 || !conn_blocked.is_empty())
+                            && pass_start.elapsed() >= MAX_START_PASS_TIME
+                        {
+                            break;
+                        }
+                        let mut yielded: Vec<(i32, NzbRef)> = Vec::new();
+                        let (next_pair, used_paced_fallback) = self.pick_next_article(
+                            host,
+                            &opts,
+                            dq_ptr,
+                            &conn_blocked,
+                            &mut yielded,
                         );
-                        host.log(crate::queuesubsys_host::MK_DEBUG, &dbg);
+                        // The download next in line waits while its dead-pick probe waits for a
+                        // connection (see `dupeprobe::probe_waiting_for_connection`): the connection it
+                        // would take goes to the probe. Nothing of lower priority takes it meanwhile
+                        // (a fleet's primary stays first), and the queue stays busy (`PROBE_HELD`).
+                        let held = next_pair.as_ref().is_some_and(|(file, _)| {
+                            crate::dupeprobe::probe_waiting_for_connection(
+                                host.nzb_snap(file.nzb_ptr, false).id,
+                            )
+                        });
+                        PROBE_HELD.store(held, std::sync::atomic::Ordering::Relaxed);
+                        let next_pair = if held { None } else { next_pair };
+                        let has_more_articles =
+                            next_pair.is_some() || held || !conn_blocked.is_empty();
+                        let active_len = host.active_downloads_len();
+                        article_downloads_running = active_len > 0;
+                        host.self_set_has_more_jobs(
+                            has_more_articles || article_downloads_running,
+                        );
+
+                        let dl_limit = self
+                            .downloads_limit
+                            .load(std::sync::atomic::Ordering::Relaxed);
+                        let effective_limit = host.effective_downloads_limit(dl_limit);
+                        let can_proceed =
+                            !host.self_is_stopped() && (active_len as i32) < effective_limit;
+
+                        let Some((file, art)) = next_pair else {
+                            break;
+                        };
+                        if !(can_proceed && (!opts.download_held || file.extra_priority)) {
+                            break;
+                        }
+                        let nzb = host.nzb_snap(file.nzb_ptr, false);
+                        let conn_ptr = host.server_pool_get_connection(
+                            nzb.has_desired_server,
+                            nzb.desired_server_id,
+                        );
+                        if conn_ptr != 0 {
+                            apply_pick_yield(file.nzb_ptr, used_paced_fallback, &yielded);
+                            downloads_checked = true;
+                            article_downloads_running = true;
+                            download_started = true;
+                            self.start_dead_pick_probe(host, &opts, dq_ptr, &nzb);
+                            self.start_article_download(host, &opts, &nzb, &file, &art, conn_ptr);
+                            started_this_slot = true;
+                            break;
+                        }
+                        if nzb.has_desired_server && !conn_blocked.contains(&file.nzb_ptr) {
+                            let mut dbg = b"Could not start download for ".to_vec();
+                            dbg.extend_from_slice(&nzb.name);
+                            dbg.extend_from_slice(
+                                format!(
+                                    ": desired server {} has no available connections",
+                                    nzb.desired_server_id
+                                )
+                                .as_bytes(),
+                            );
+                            host.log(crate::queuesubsys_host::MK_DEBUG, &dbg);
+                            conn_blocked.push(file.nzb_ptr);
+                            continue;
+                        }
+                        // No connection free: the rest waits for the next pass.
+                        break;
                     }
-                    // No connection free: the rest waits for the next pass.
-                    break;
+                    if !started_this_slot {
+                        break;
+                    }
                 }
             });
             test_coord_pass_delay();
@@ -4552,6 +4576,7 @@ impl NzbgetRsQueueCoordinator {
         });
     }
 
+    #[cfg(test)]
     fn get_next_article(
         &self,
         host: &crate::queuesubsys_host::QueueSubsysHost,
@@ -4562,31 +4587,32 @@ impl NzbgetRsQueueCoordinator {
         crate::queuesubsys_host::ArticleSnap,
     )> {
         let mut yielded: Vec<(i32, NzbRef)> = Vec::new();
-        let picked = self.pick_next_article(host, opts, dq_ptr, &mut yielded);
-        // Another download took a connection a paced download passed over: that one's
-        // articles in flight stop sleeping at unpack speed for a while (`liveorder`).
-        if let Some((f, _)) = &picked {
-            for &(id, ptr) in &yielded {
-                if ptr != f.nzb_ptr {
-                    crate::liveorder::note_unpack_yield(id);
-                }
-            }
+        let (picked, used_paced_fallback) =
+            self.pick_next_article(host, opts, dq_ptr, &[], &mut yielded);
+        if let Some((ref f, _)) = picked {
+            apply_pick_yield(f.nzb_ptr, used_paced_fallback, &yielded);
         }
         picked
     }
 
-    /// `get_next_article`'s pick; `yielded` gets the downloads paced to their direct unpack
-    /// whose volumes it passed over for another download's.
+    /// `get_next_article`'s pick, side-effect-free with respect to `liveorder` yield state so
+    /// the coordinator can retry around `desired_server_id` exhaustion before committing yield.
+    /// Returns `(picked, used_paced_fallback)`; callers invoke `apply_pick_yield` only once a
+    /// connection is actually acquired for the picked article.
     fn pick_next_article(
         &self,
         host: &crate::queuesubsys_host::QueueSubsysHost,
         opts: &crate::queuesubsys_host::GlobalOptsSnap,
         dq_ptr: usize,
+        excluded_nzbs: &[NzbRef],
         yielded: &mut Vec<(i32, NzbRef)>,
-    ) -> Option<(
-        crate::queuesubsys_host::FileSnap,
-        crate::queuesubsys_host::ArticleSnap,
-    )> {
+    ) -> (
+        Option<(
+            crate::queuesubsys_host::FileSnap,
+            crate::queuesubsys_host::ArticleSnap,
+        )>,
+        bool,
+    ) {
         let mut checked_files: Vec<FileRef> = Vec::new();
         let cur_date = opts.cur_time;
         // Downloads extracted live, by id: their volumes' extraction order and the lowest
@@ -4602,10 +4628,6 @@ impl NzbgetRsQueueCoordinator {
         let queue: Vec<PickEntry> = (0..host.queue_len(dq_ptr))
             .map(|i| PickEntry::read(host, host.queue_at(dq_ptr, i), i))
             .collect();
-        // Under PostStrategy=Sequential (0), finish downloading the active NZB before starting
-        // another at equal or lower priority (higher-priority / Force / extra_priority still pass).
-        // Ignore fully-paused NZBs whose already-in-flight articles are merely winding down.
-        let seq_active_priority = sequential_active_priority(opts.post_strategy, &queue);
         // The queue's copies by duplicate key, indexed once per call when first needed (see
         // `has_active_dupe`).
         let mut copies_by_key: Option<CopiesByKey> = None;
@@ -4615,8 +4637,20 @@ impl NzbgetRsQueueCoordinator {
         // (its volumes ahead of unpack are passed over) while another download can use them.
         // When nothing else can, the pick goes round once more with pacing as before.
         let mut yield_paced = true;
+        let mut used_paced_fallback = false;
 
         loop {
+            // Under PostStrategy=Sequential (0), finish downloading the active NZB before starting
+            // another at equal or lower priority (higher-priority / Force / extra_priority still pass).
+            // Ignore fully-paused NZBs, downloads excluded in this pass (`conn_blocked`), and
+            // (during pass 1) unpack-paced downloads whose spare connections may go to the next job.
+            let seq_active_priority = sequential_active_priority(
+                opts.post_strategy,
+                &queue,
+                yield_paced,
+                excluded_nzbs,
+                |e| crate::liveorder::is_unpack_pacing(e.snap(host).id),
+            );
             let mut best_file: Option<(
                 crate::queuesubsys_host::NzbSnap,
                 crate::queuesubsys_host::FileSnap,
@@ -4660,6 +4694,7 @@ impl NzbgetRsQueueCoordinator {
 
                 if nzb_higher
                     && !nzb_paused
+                    && !excluded_nzbs.contains(&nzb_ptr)
                     && !budget_held.contains(&nzb_ptr)
                     && !interdir_budget_skips(host, entry, cur_date)
                     && !self.has_active_dupe(host, &queue, entry.snap(host), &mut copies_by_key)
@@ -4755,9 +4790,7 @@ impl NzbgetRsQueueCoordinator {
                 // before (their articles go out and sleep at unpack speed).
                 if yield_paced && !yielded.is_empty() {
                     yield_paced = false;
-                    for (id, _) in yielded.drain(..) {
-                        crate::liveorder::clear_unpack_yield(id);
-                    }
+                    used_paced_fallback = true;
                     continue;
                 }
                 if let Some((pw_nzb, pw_file)) = prop_wait_file {
@@ -4817,7 +4850,7 @@ impl NzbgetRsQueueCoordinator {
                 if let Some((f1, a1)) = self.get_next_urgent_article(host, opts, &nzb) {
                     self.propagation_wait_logged_id
                         .store(0, std::sync::atomic::Ordering::Relaxed);
-                    return Some((f1, a1));
+                    return (Some((f1, a1)), used_paced_fallback);
                 }
             }
 
@@ -4828,7 +4861,7 @@ impl NzbgetRsQueueCoordinator {
                 if let Some((f1, a1)) = self.get_next_first_article(host, opts, &nzb) {
                     self.propagation_wait_logged_id
                         .store(0, std::sync::atomic::Ordering::Relaxed);
-                    return Some((f1, a1));
+                    return (Some((f1, a1)), used_paced_fallback);
                 }
             }
 
@@ -4850,7 +4883,7 @@ impl NzbgetRsQueueCoordinator {
                 }
                 self.propagation_wait_logged_id
                     .store(0, std::sync::atomic::Ordering::Relaxed);
-                return Some((file, art));
+                return (Some((file, art)), used_paced_fallback);
             }
 
             if checked_files.capacity() < 100 {
@@ -4859,7 +4892,7 @@ impl NzbgetRsQueueCoordinator {
             checked_files.push(file.ptr);
         }
 
-        None
+        (None, false)
     }
 
     /// An article a live extraction waits for before it can go on (see `liveorder::urge`): the
@@ -10353,13 +10386,40 @@ fn interdir_budget_admits(
         }
     }
 }
-fn sequential_active_priority(post_strategy: i32, queue: &[PickEntry]) -> Option<i32> {
+fn apply_pick_yield(picked_nzb: NzbRef, used_paced_fallback: bool, yielded: &[(i32, NzbRef)]) {
+    if used_paced_fallback {
+        for &(id, _) in yielded {
+            crate::liveorder::clear_unpack_yield(id);
+        }
+    } else {
+        // Another download took a connection a paced download passed over: that one's
+        // articles in flight stop sleeping at unpack speed for a while (`liveorder`).
+        for &(id, ptr) in yielded {
+            if ptr != picked_nzb {
+                crate::liveorder::note_unpack_yield(id);
+            }
+        }
+    }
+}
+
+fn sequential_active_priority(
+    post_strategy: i32,
+    queue: &[PickEntry],
+    yield_paced: bool,
+    excluded_nzbs: &[NzbRef],
+    is_paced: impl Fn(&PickEntry) -> bool,
+) -> Option<i32> {
     if post_strategy != 0 {
         return None;
     }
     queue
         .iter()
-        .filter(|e| e.active_downloads > 0 && !e.is_paused())
+        .filter(|e| {
+            e.active_downloads > 0
+                && !e.is_paused()
+                && !excluded_nzbs.contains(&e.ptr)
+                && !(yield_paced && is_paced(e))
+        })
         .map(|e| e.priority)
         .max()
 }
@@ -11756,7 +11816,7 @@ mod tests {
         let paused_active = mk(100, 1, 1, 1);
         let queued_b = mk(100, 3, 0, 0);
         assert_eq!(
-            super::sequential_active_priority(0, &[paused_active, queued_b]),
+            super::sequential_active_priority(0, &[paused_active, queued_b], true, &[], |_| false),
             None
         );
 
@@ -11764,13 +11824,16 @@ mod tests {
         let running_a = mk(100, 2, 1, 1);
         let queued_b2 = mk(100, 3, 0, 0);
         assert_eq!(
-            super::sequential_active_priority(0, &[running_a, queued_b2]),
+            super::sequential_active_priority(0, &[running_a, queued_b2], true, &[], |_| false),
             Some(100)
         );
 
         // Non-sequential never gates.
         let running_a2 = mk(100, 2, 0, 1);
-        assert_eq!(super::sequential_active_priority(1, &[running_a2]), None);
+        assert_eq!(
+            super::sequential_active_priority(1, &[running_a2], true, &[], |_| false),
+            None
+        );
     }
 
     #[test]
@@ -11939,6 +12002,77 @@ mod tests {
         let off_pick = pick(&qc);
         crate::liveorder::test_set_pacing_off(false);
         assert_eq!(off_pick, Some(nzb_a));
+
+        crate::liveorder::clear(id_a);
+        drop(opts_guard);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn paced_download_falls_back_under_sequential_when_replacement_desired_server_is_excluded() {
+        use crate::qnzb;
+        use crate::qqueue;
+        use crate::queuesubsys_host::QueueSubsysHost;
+
+        let _s = qqueue::tests::serial();
+        qqueue::daemon_queue_init();
+        let opts_guard = crate::options::test_options(&[
+            c"WriteLog=none",
+            c"LogBuffer=100",
+            c"PostStrategy=sequential",
+        ]);
+        let host = QueueSubsysHost::active();
+        let qc = super::NzbgetRsQueueCoordinator::new();
+
+        let (nzb_a, id_a, files_a) = add_two_volume_download(&host, "PacedSeqA");
+        crate::liveorder::set_order(
+            id_a,
+            &[
+                b"PacedSeqA.part01.rar".to_vec(),
+                b"PacedSeqA.part02.rar".to_vec(),
+            ],
+        );
+        crate::liveorder::test_force_paced(id_a, 45.0 * 1048576.0, 1700 << 20);
+        for i in 0..2 {
+            let art = host.article_at(files_a[0], i).ptr;
+            host.article_edit(art, crate::qarticle::ArticleEdit::Status(crate::qarticle::AI_RUNNING));
+        }
+        // Even with ActiveDownloads > 0 under PostStrategy=sequential, a paced download
+        // yields spare connections to the next queued download.
+        qnzb::set_int(nzb_a, qnzb::NzbInt::ActiveDownloads, 1);
+
+        let (nzb_b, _id_b, _files_b) = add_two_volume_download(&host, "BlockedDesiredB");
+
+        let (picked_first, fallback_first, yielded_first) = host.with_locked_queue(|dq_ptr| {
+            let opts = host.opts();
+            let mut yielded = Vec::new();
+            let (p, fb) = qc.pick_next_article(&host, &opts, dq_ptr, &[], &mut yielded);
+            (p.map(|(f, _)| f.nzb_ptr), fb, yielded)
+        });
+        assert_eq!(picked_first, Some(nzb_b));
+        assert!(!fallback_first);
+        assert_eq!(yielded_first, vec![(id_a, nzb_a)]);
+        // Coordinator gets conn_ptr == 0 for BlockedDesiredB's desired_server_id, so
+        // apply_pick_yield has NOT been called yet and PacedSeqA stays paced.
+        assert!(!crate::liveorder::is_unpack_yielding(id_a));
+
+        // Retrying the same pass with BlockedDesiredB excluded skips it and falls back
+        // to PacedSeqA while keeping PacedSeqA paced (not unpaced via note_unpack_yield).
+        let blocked = [nzb_b];
+        let (picked_retry, fallback_retry, yielded_retry) = host.with_locked_queue(|dq_ptr| {
+            let opts = host.opts();
+            let mut yielded = Vec::new();
+            let (p, fb) = qc.pick_next_article(&host, &opts, dq_ptr, &blocked, &mut yielded);
+            (p.map(|(f, _)| f.nzb_ptr), fb, yielded)
+        });
+        assert_eq!(picked_retry, Some(nzb_a));
+        assert!(fallback_retry);
+        super::apply_pick_yield(nzb_a, fallback_retry, &yielded_retry);
+        assert!(!crate::liveorder::is_unpack_yielding(id_a));
+        assert!(
+            crate::liveorder::unpack_pace_delay(id_a, b"PacedSeqA.part02.rar", 8 << 20)
+                > std::time::Duration::from_millis(50)
+        );
 
         crate::liveorder::clear(id_a);
         drop(opts_guard);

@@ -85,7 +85,7 @@ impl RawLock {
     #[inline]
     fn try_take(&self) -> bool {
         self.locked
-            .compare_exchange(false, true, Ordering::SeqCst, Ordering::Relaxed)
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
             .is_ok()
     }
 

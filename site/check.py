@@ -103,6 +103,21 @@ def main() -> int:
                 mode_slug = site_build.slugify(generic)
                 if mode_slug not in option_ids:
                     errors.append(f"options.html: missing OPTION_MODES anchor #{mode_slug} for {raw_name}")
+        layout_match = _re.search(r"var\s+LAYOUT\s*=\s*\{(.*?)\n\t\};", config_js_text, _re.S)
+        if layout_match:
+            for arr_match in _re.finditer(r"\b(?:options|advanced)\s*:\s*\[(.*?)\]", layout_match.group(1), _re.S):
+                for raw_name in _re.findall(r"'([A-Za-z0-9_.]+)'", arr_match.group(1)):
+                    generic = _re.sub(r"(\D)\d+\.", r"\1N.", raw_name)
+                    opt_slug = site_build.slugify(generic)
+                    if opt_slug not in option_ids:
+                        errors.append(f"options.html: missing LAYOUT anchor #{opt_slug} for {raw_name}")
+        requires_match = _re.search(r"var\s+OPTION_REQUIRES\s*=\s*\[(.*?)\n\t\];", config_js_text, _re.S)
+        if requires_match:
+            for raw_name in _re.findall(r"\b(?:option|name)\s*:\s*'([A-Za-z0-9_.]+)'", requires_match.group(1)):
+                generic = _re.sub(r"(\D)\d+\.", r"\1N.", raw_name)
+                opt_slug = site_build.slugify(generic)
+                if opt_slug not in option_ids:
+                    errors.append(f"options.html: missing OPTION_REQUIRES anchor #{opt_slug} for {raw_name}")
         if "addRenamingControl" in config_js_text and "renaming" not in option_ids:
             errors.append("options.html: missing synthetic control anchor #renaming for Renaming")
     for name, scan in scans.items():

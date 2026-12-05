@@ -2133,6 +2133,19 @@ impl QueueSubsysHost {
         false
     }
 
+    /// The run loop's short wait while downloads run: up to `wait_ms`, ended early by
+    /// anything that wakes the coordinator (see `NzbgetRsQueueCoordinator::standby_wait`).
+    pub fn self_busy_wait(&self, wait_ms: i32) {
+        #[cfg(unix)]
+        if self.use_active {
+            if let Some(qc) = crate::ffi::active_queue_coord() {
+                qc.standby_wait(wait_ms);
+                return;
+            }
+        }
+        self.sleep_ms(wait_ms);
+    }
+
     pub fn self_standby_wait(&self, wait_ms: i32) {
         #[cfg(unix)]
         if self.use_active {

@@ -40,6 +40,11 @@ pub struct MemoryMetrics {
     pub host_available_pct: Option<f64>,
     pub host_available_mb: Option<u32>,
     pub darwin_pressure_level: Option<i32>,
+    /// The PSI above is our own cgroup's `memory.pressure`, not the host's.
+    pub psi_own_cgroup: bool,
+    /// Our own resident memory (`VmRSS`), article cache included.
+    pub own_rss_mb: Option<u32>,
+    pub host_total_mb: Option<u32>,
 }
 
 pub fn set_mock_root(path: Option<&str>) {
@@ -64,62 +69,334 @@ pub fn get_last_headroom_mb() -> Option<u32> {
     }
 }
 
-pub fn evaluate_state(m: &MemoryMetrics) -> PressureTier {
+/// What raised a pressure tier. Logged with every tier change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PressureSource {
+    None,
+    /// `set_override_tier` (tests).
+    Override,
+    /// A cgroup `memory.max` around us is nearly used up: the kernel OOM-kills inside it.
+    CgroupLimit,
+    /// Our own resident memory is over the memory budget (`MemoryBudget`).
+    OwnBudget,
+    /// The `memory.pressure` of our own cgroup (a systemd service, a container).
+    OwnPsi,
+    /// The host-wide `/proc/pressure/memory` (no cgroup of our own).
+    HostPsi,
+    /// The host's available memory is low.
+    HostAvailable,
+    /// Last-resort guard: the host is about to run out of memory (available below
+    /// `HOST_NEAR_OOM_PCT`, or macOS reports critical memory pressure).
+    HostNearOom,
+    /// macOS "warn" memory pressure level.
+    Darwin,
+}
+
+impl PressureSource {
+    pub fn label(self) -> &'static str {
+        match self {
+            PressureSource::None => "none",
+            PressureSource::Override => "override",
+            PressureSource::CgroupLimit => "cgroup limit",
+            PressureSource::OwnBudget => "own memory over budget",
+            PressureSource::OwnPsi => "own cgroup PSI",
+            PressureSource::HostPsi => "host PSI",
+            PressureSource::HostAvailable => "host available memory",
+            PressureSource::HostNearOom => "host near OOM",
+            PressureSource::Darwin => "macOS memory pressure",
+        }
+    }
+}
+
+/// Two answers: how hard to shed the article cache (any signal, own or host) and how
+/// hard to cut download slots (only signals RustyGet itself is part of, or the
+/// last-resort near-OOM guard). The slot tier never exceeds the cache tier, so the
+/// cache always goes first; the monitor also waits for the slot tier to persist
+/// (`SLOT_PERSIST_MS`) before cutting slots.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PressureDecision {
+    pub cache_tier: PressureTier,
+    pub cache_source: PressureSource,
+    pub slot_tier: PressureTier,
+    pub slot_source: PressureSource,
+}
+
+/// Host available memory below this (percent of total) shrinks the article cache.
+pub const HOST_LOW_AVAILABLE_PCT: f64 = 10.0;
+/// Last-resort guard: host available memory below this (percent of total) means the
+/// host is about to OOM. Then the cache is flushed and, if it persists, download
+/// slots are cut too, however small RustyGet is: fewer connections in flight is all
+/// that is left to give back.
+pub const HOST_NEAR_OOM_PCT: f64 = 5.0;
+/// RustyGet is a significant part of host-wide memory trouble when its resident
+/// memory is at least this share (percent) of the host's total.
+pub const OWN_SIGNIFICANT_HOST_SHARE_PCT: f64 = 20.0;
+/// How long a slot-cutting tier must persist, after the cache has been shed, before
+/// download slots are cut.
+pub const SLOT_PERSIST_MS: u32 = 10_000;
+/// Memory beyond the article cache and par buffer that the automatic budget allows
+/// for everything else (connections, queue, decoders, repair state).
+pub const AUTO_BUDGET_BASE_MB: u32 = 1024;
+
+static BUDGET_MB: AtomicU32 = AtomicU32::new(0);
+
+/// The memory budget for our own resident memory, in MB (0: no budget rule).
+pub fn set_budget_mb(mb: u32) {
+    BUDGET_MB.store(mb, Ordering::Release);
+}
+
+pub fn budget_mb() -> u32 {
+    BUDGET_MB.load(Ordering::Acquire)
+}
+
+/// `MemoryBudget` (MB): a positive value is used as is; 0 or less means automatic:
+/// article cache + par buffer + `AUTO_BUDGET_BASE_MB`.
+pub fn resolve_budget_mb(configured_mb: i32, article_cache_mb: i32, par_buffer_mb: i32) -> u32 {
+    if configured_mb > 0 {
+        return configured_mb as u32;
+    }
+    (article_cache_mb.max(0) as u32)
+        .saturating_add(par_buffer_mb.max(0) as u32)
+        .saturating_add(AUTO_BUDGET_BASE_MB)
+}
+
+fn psi_tier(some: Option<f64>, full: Option<f64>) -> PressureTier {
+    let Some(some) = some else {
+        return PressureTier::Normal;
+    };
+    if some >= 30.0 || full.unwrap_or(0.0) > 5.0 {
+        PressureTier::Critical
+    } else if some >= 10.0 {
+        PressureTier::Constrained
+    } else {
+        PressureTier::Normal
+    }
+}
+
+/// True when RustyGet's own memory is a significant part of the picture: its resident
+/// memory is at its budget or more, or `OWN_SIGNIFICANT_HOST_SHARE_PCT` of the host.
+/// (A busy daemon with a full article cache and par buffer sits well inside its budget;
+/// host trouble then sheds the cache only.)
+/// Unknown resident memory counts as not significant.
+pub fn own_is_significant(m: &MemoryMetrics, budget_mb: u32) -> bool {
+    let Some(rss) = m.own_rss_mb else {
+        return false;
+    };
+    let rss = rss as u64;
+    if budget_mb > 0 && rss >= budget_mb as u64 {
+        return true;
+    }
+    if let Some(total) = m.host_total_mb.filter(|t| *t > 0) {
+        if rss as f64 * 100.0 >= total as f64 * OWN_SIGNIFICANT_HOST_SHARE_PCT {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn decide(m: &MemoryMetrics, budget_mb: u32) -> PressureDecision {
     let override_val = OVERRIDE_TIER.load(Ordering::Acquire);
     if override_val >= 0 {
-        return PressureTier::from_i32(override_val);
+        let t = PressureTier::from_i32(override_val);
+        let src = if t == PressureTier::Normal {
+            PressureSource::None
+        } else {
+            PressureSource::Override
+        };
+        return PressureDecision {
+            cache_tier: t,
+            cache_source: src,
+            slot_tier: t,
+            slot_source: src,
+        };
     }
 
-    // Critical tier criteria (Tier 2)
-    if let (Some(some), full) = (m.psi_some_avg10, m.psi_full_avg10) {
-        if some >= 30.0 || full.unwrap_or(0.0) > 5.0 {
-            return PressureTier::Critical;
-        }
+    let significant = own_is_significant(m, budget_mb);
+    // (tier, source, may cut download slots), in priority order: own signals first
+    let mut signals: [(PressureTier, PressureSource, bool); 5] =
+        [(PressureTier::Normal, PressureSource::None, false); 5];
+
+    // 1. a cgroup memory.max around us: hitting it OOM-kills inside the group, us included
+    if let Some(pct) = m.cgroup_utilization_pct {
+        let low_headroom = m.cgroup_headroom_mb.is_some_and(|h| h < 16) && pct > 0.0;
+        let t = if pct >= 90.0 || low_headroom {
+            PressureTier::Critical
+        } else if pct >= 75.0 {
+            PressureTier::Constrained
+        } else {
+            PressureTier::Normal
+        };
+        signals[0] = (t, PressureSource::CgroupLimit, true);
     }
-    if let Some(cgroup_pct) = m.cgroup_utilization_pct {
-        if cgroup_pct >= 90.0 {
-            return PressureTier::Critical;
-        }
+
+    // 2. our own resident memory against the budget
+    if let (Some(rss), true) = (m.own_rss_mb, budget_mb > 0) {
+        let rss = rss as u64;
+        let budget = budget_mb as u64;
+        let t = if rss * 2 >= budget * 3 {
+            PressureTier::Critical
+        } else if rss >= budget {
+            PressureTier::Constrained
+        } else {
+            PressureTier::Normal
+        };
+        signals[1] = (t, PressureSource::OwnBudget, true);
     }
-    if let Some(headroom) = m.cgroup_headroom_mb {
-        if headroom < 16 && m.cgroup_utilization_pct.unwrap_or(0.0) > 0.0 {
-            return PressureTier::Critical;
-        }
+
+    // 3. PSI. Our own cgroup's PSI also rises when the host reclaims from us for others,
+    // so it cuts slots only while our own memory is significant; the host's PSI never does.
+    let t = psi_tier(m.psi_some_avg10, m.psi_full_avg10);
+    signals[2] = if m.psi_own_cgroup {
+        (t, PressureSource::OwnPsi, significant)
+    } else {
+        (t, PressureSource::HostPsi, false)
+    };
+
+    // 4. host available memory: low sheds the cache (and slots only if we are a big part
+    // of it); near OOM is the last-resort guard
+    if let Some(avail) = m.host_available_pct {
+        signals[3] = if avail < HOST_NEAR_OOM_PCT {
+            (PressureTier::Critical, PressureSource::HostNearOom, true)
+        } else if avail < HOST_LOW_AVAILABLE_PCT {
+            (
+                PressureTier::Constrained,
+                PressureSource::HostAvailable,
+                significant,
+            )
+        } else {
+            (PressureTier::Normal, PressureSource::HostAvailable, false)
+        };
     }
-    if let Some(avail_pct) = m.host_available_pct {
-        if avail_pct < 10.0 {
-            return PressureTier::Critical;
-        }
-    }
+
+    // 5. macOS: level 4 (critical) is the near-OOM guard, level 2 (warn) sheds the cache
     if let Some(level) = m.darwin_pressure_level {
-        if level >= 4 {
-            return PressureTier::Critical;
-        }
+        signals[4] = if level >= 4 {
+            (PressureTier::Critical, PressureSource::HostNearOom, true)
+        } else if level == 2 {
+            (
+                PressureTier::Constrained,
+                PressureSource::Darwin,
+                significant,
+            )
+        } else {
+            (PressureTier::Normal, PressureSource::Darwin, false)
+        };
     }
 
-    // Constrained tier criteria (Tier 1)
-    if let Some(some) = m.psi_some_avg10 {
-        if some >= 10.0 {
-            return PressureTier::Constrained;
+    let mut d = PressureDecision {
+        cache_tier: PressureTier::Normal,
+        cache_source: PressureSource::None,
+        slot_tier: PressureTier::Normal,
+        slot_source: PressureSource::None,
+    };
+    for (t, src, slots) in signals {
+        if (t as i32) > (d.cache_tier as i32) {
+            d.cache_tier = t;
+            d.cache_source = src;
+        }
+        if slots && (t as i32) > (d.slot_tier as i32) {
+            d.slot_tier = t;
+            d.slot_source = src;
         }
     }
-    if let Some(cgroup_pct) = m.cgroup_utilization_pct {
-        if cgroup_pct >= 75.0 {
-            return PressureTier::Constrained;
-        }
-    }
-    if let Some(avail_pct) = m.host_available_pct {
-        if avail_pct < 25.0 {
-            return PressureTier::Constrained;
-        }
-    }
-    if let Some(level) = m.darwin_pressure_level {
-        if level == 2 {
-            return PressureTier::Constrained;
-        }
-    }
+    d
+}
 
-    PressureTier::Normal
+/// The article-cache tier for these metrics under the current budget.
+pub fn evaluate_state(m: &MemoryMetrics) -> PressureTier {
+    decide(m, budget_mb()).cache_tier
+}
+
+/// One line naming what raised the tier, with the numbers behind it.
+pub fn describe_source(src: PressureSource, m: &MemoryMetrics, budget_mb: u32) -> String {
+    let f1 = |v: Option<f64>| v.map_or_else(|| "?".to_string(), |x| format!("{x:.2}"));
+    let rss = m
+        .own_rss_mb
+        .map_or_else(|| "?".to_string(), |r| format!("{r} MB"));
+    match src {
+        PressureSource::None => "no pressure".to_string(),
+        PressureSource::Override => "override".to_string(),
+        PressureSource::CgroupLimit => format!(
+            "cgroup limit {:.1}% used, headroom {} MB",
+            m.cgroup_utilization_pct.unwrap_or(0.0),
+            m.cgroup_headroom_mb
+                .map_or_else(|| "?".to_string(), |h| h.to_string())
+        ),
+        PressureSource::OwnBudget => format!("own RSS {rss} over budget {budget_mb} MB"),
+        PressureSource::OwnPsi => format!(
+            "own cgroup PSI some={} full={}, own RSS {rss} of budget {budget_mb} MB",
+            f1(m.psi_some_avg10),
+            f1(m.psi_full_avg10)
+        ),
+        PressureSource::HostPsi => format!(
+            "host PSI some={} full={}, own RSS {rss}",
+            f1(m.psi_some_avg10),
+            f1(m.psi_full_avg10)
+        ),
+        PressureSource::HostAvailable | PressureSource::HostNearOom | PressureSource::Darwin => {
+            let avail = m.host_available_pct.map_or_else(
+                || "host available ?".to_string(),
+                |a| {
+                    format!(
+                        "host available {a:.1}% ({} MB)",
+                        m.host_available_mb.unwrap_or(0)
+                    )
+                },
+            );
+            let darwin = m
+                .darwin_pressure_level
+                .map_or_else(String::new, |l| format!(", macOS pressure level {l}"));
+            format!("{}: {avail}{darwin}, own RSS {rss}", src.label())
+        }
+    }
+}
+
+/// Persistence gate for download-slot cuts. A higher slot tier is taken only after it
+/// (or higher) was seen for `persist_samples` samples in a row, at the lowest tier seen
+/// in that run; a lower one after two samples in a row, at the highest seen.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct SlotGate {
+    pub run_tier: i32,
+    pub run_len: u32,
+}
+
+pub fn slot_persist_samples(interval_ms: i32) -> u32 {
+    let iv = interval_ms.max(1) as u32;
+    SLOT_PERSIST_MS.div_ceil(iv).max(2)
+}
+
+pub fn slot_gate_step(
+    raw: PressureTier,
+    current: PressureTier,
+    gate: &mut SlotGate,
+    persist_samples: u32,
+) -> (PressureTier, bool) {
+    let raw_i = raw as i32;
+    let cur_i = current as i32;
+    if raw_i == cur_i {
+        *gate = SlotGate::default();
+        return (current, false);
+    }
+    let rising = raw_i > cur_i;
+    let same_direction = gate.run_len > 0 && ((gate.run_tier > cur_i) == rising);
+    if same_direction {
+        gate.run_tier = if rising {
+            gate.run_tier.min(raw_i)
+        } else {
+            gate.run_tier.max(raw_i)
+        };
+        gate.run_len += 1;
+    } else {
+        gate.run_tier = raw_i;
+        gate.run_len = 1;
+    }
+    let need = if rising { persist_samples.max(1) } else { 2 };
+    if gate.run_len >= need {
+        let next = PressureTier::from_i32(gate.run_tier);
+        *gate = SlotGate::default();
+        return (next, true);
+    }
+    (current, false)
 }
 
 pub fn calculate_effective_cache_limit(
@@ -233,6 +510,13 @@ pub fn sample_system_metrics(mock_root: Option<&Path>) -> MemoryMetrics {
     let meminfo_path = resolve_subpath(final_mock_root, "proc/meminfo");
     if let Ok(content) = std::fs::read_to_string(&meminfo_path) {
         parse_meminfo(&content, &mut metrics);
+    }
+
+    // 4b. Our own resident memory (/proc/self/status VmRSS)
+    if let Ok(content) =
+        std::fs::read_to_string(resolve_subpath(final_mock_root, "proc/self/status"))
+    {
+        metrics.own_rss_mb = parse_status_rss_mb(&content);
     }
 
     // 5. Darwin Fallback (when not mocking Linux and running on macOS)
@@ -546,6 +830,7 @@ fn sample_cgroup_v2_dirs(dirs: &[PathBuf], m: &mut MemoryMetrics, own_psi: bool)
             if own.psi_some_avg10.is_some() {
                 m.psi_some_avg10 = own.psi_some_avg10;
                 m.psi_full_avg10 = own.psi_full_avg10;
+                m.psi_own_cgroup = true;
             }
         }
     }
@@ -556,9 +841,17 @@ fn sample_cgroup_v2_dirs(dirs: &[PathBuf], m: &mut MemoryMetrics, own_psi: bool)
     let mut saw_unbounded = false;
 
     for dir in dirs {
+        // the working set, like cgroup v1 below: inactive page cache (our own finished
+        // writes, mostly) is reclaimed before anything is OOM-killed
         let cur_val = std::fs::read_to_string(dir.join("memory.current"))
             .ok()
-            .and_then(|s| s.trim().parse::<u64>().ok());
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .map(|cur| {
+                let inactive = std::fs::read_to_string(dir.join("memory.stat"))
+                    .ok()
+                    .map_or(0, |st| stat_value(&st, "inactive_file"));
+                cur.saturating_sub(inactive)
+            });
         if leaf_cur.is_none() {
             leaf_cur = cur_val;
         }
@@ -628,6 +921,24 @@ fn sample_cgroup_v1_dirs(dirs: &[PathBuf], m: &mut MemoryMetrics) {
         let effective_stat = stat_str.as_deref().or(leaf_stat.as_deref());
         parse_cgroup_v1(&usage.to_string(), &limit_str, effective_stat, m);
     }
+}
+
+fn stat_value(stat: &str, key: &str) -> u64 {
+    stat.lines()
+        .find_map(|line| {
+            let mut parts = line.split_whitespace();
+            (parts.next() == Some(key)).then(|| parts.next()?.parse::<u64>().ok())?
+        })
+        .unwrap_or(0)
+}
+
+/// `VmRSS` from `/proc/<pid>/status`, in MB.
+pub fn parse_status_rss_mb(content: &str) -> Option<u32> {
+    content
+        .lines()
+        .find(|l| l.starts_with("VmRSS:"))
+        .and_then(extract_meminfo_kb)
+        .map(|kb| (kb / 1024) as u32)
 }
 
 pub fn parse_psi(content: &str, m: &mut MemoryMetrics) {
@@ -746,6 +1057,7 @@ pub fn parse_meminfo(content: &str, m: &mut MemoryMetrics) {
         if total > 0 {
             m.host_available_pct = Some((avail as f64 / total as f64) * 100.0);
             m.host_available_mb = Some((avail / 1024) as u32);
+            m.host_total_mb = Some((total / 1024) as u32);
         }
     }
 }
@@ -779,6 +1091,26 @@ fn sample_darwin(m: &mut MemoryMetrics) {
             host_info_outCnt: *mut u32,
         ) -> i32;
         fn sysconf(name: c_int) -> c_long;
+        static mach_task_self_: u32;
+        fn task_info(
+            target_task: u32,
+            flavor: u32,
+            task_info_out: *mut i32,
+            task_info_out_cnt: *mut u32,
+        ) -> i32;
+    }
+
+    const MACH_TASK_BASIC_INFO: u32 = 20;
+
+    #[repr(C)]
+    struct MachTaskBasicInfo {
+        virtual_size: u64,
+        resident_size: u64,
+        resident_size_max: u64,
+        user_time: [i32; 2],
+        system_time: [i32; 2],
+        policy: i32,
+        suspend_count: i32,
     }
 
     const HOST_VM_INFO64: i32 = 4;
@@ -814,6 +1146,19 @@ fn sample_darwin(m: &mut MemoryMetrics) {
     }
 
     unsafe {
+        let mut info: MaybeUninit<MachTaskBasicInfo> = MaybeUninit::zeroed();
+        let mut info_cnt =
+            (std::mem::size_of::<MachTaskBasicInfo>() / std::mem::size_of::<i32>()) as u32;
+        if task_info(
+            mach_task_self_,
+            MACH_TASK_BASIC_INFO,
+            info.as_mut_ptr() as *mut i32,
+            &mut info_cnt,
+        ) == 0
+        {
+            m.own_rss_mb = Some((info.assume_init().resident_size / (1024 * 1024)) as u32);
+        }
+
         let mut level: i32 = 0;
         let mut size = std::mem::size_of::<i32>();
         let name_level = c"kern.memorystatus_vm_pressure_level".as_ptr();
@@ -864,6 +1209,7 @@ fn sample_darwin(m: &mut MemoryMetrics) {
                     * page_size;
                 m.host_available_pct = Some((avail_bytes as f64 / memsize as f64) * 100.0);
                 m.host_available_mb = Some((avail_bytes / (1024 * 1024)) as u32);
+                m.host_total_mb = Some((memsize / (1024 * 1024)) as u32);
             }
         }
     }
@@ -977,7 +1323,9 @@ mod tests {
         parse_meminfo(meminfo, &mut m);
         assert_eq!(m.host_available_pct, Some(20.0));
         assert_eq!(m.host_available_mb, Some(3200));
-        assert_eq!(evaluate_state(&m), PressureTier::Constrained);
+        assert_eq!(m.host_total_mb, Some(16000));
+        // 20% available is a busy host, not a memory problem (old rule: below 25% throttled)
+        assert_eq!(evaluate_state(&m), PressureTier::Normal);
     }
 
     #[test]
@@ -1035,6 +1383,249 @@ mod tests {
             calculate_effective_downloads_limit(20, PressureTier::Critical),
             5
         );
+    }
+
+    fn host(avail_pct: f64, total_mb: u32) -> MemoryMetrics {
+        MemoryMetrics {
+            host_available_pct: Some(avail_pct),
+            host_available_mb: Some((total_mb as f64 * avail_pct / 100.0) as u32),
+            host_total_mb: Some(total_mb),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn test_decide_host_pressure_alone_spares_download_slots() {
+        let _guard = MP_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        // 6790 (2026-12-05): 40 GB host, busy with k8s; RustyGet at 450 MB of a 3 GB budget
+        let budget = resolve_budget_mb(0, 1024, 1024);
+        assert_eq!(budget, 3072);
+
+        // 28% available: nothing (old rule: Constrained, slots halved)
+        let mut m = host(28.0, 40_000);
+        m.own_rss_mb = Some(450);
+        let d = decide(&m, budget);
+        assert_eq!(d.cache_tier, PressureTier::Normal);
+        assert_eq!(d.slot_tier, PressureTier::Normal);
+
+        // 8% available: shrink the cache, keep the slots (old rule: Critical, slots quartered)
+        let mut m = host(8.0, 40_000);
+        m.own_rss_mb = Some(450);
+        let d = decide(&m, budget);
+        assert_eq!(d.cache_tier, PressureTier::Constrained);
+        assert_eq!(d.cache_source, PressureSource::HostAvailable);
+        assert_eq!(d.slot_tier, PressureTier::Normal);
+
+        // host-wide PSI (no cgroup of our own) stalling hard: flush the cache, keep the slots
+        let m = MemoryMetrics {
+            psi_some_avg10: Some(35.0),
+            psi_full_avg10: Some(8.5),
+            own_rss_mb: Some(450),
+            ..host(30.0, 40_000)
+        };
+        let d = decide(&m, budget);
+        assert_eq!(d.cache_tier, PressureTier::Critical);
+        assert_eq!(d.cache_source, PressureSource::HostPsi);
+        assert_eq!(d.slot_tier, PressureTier::Normal);
+
+        // our service cgroup's PSI also stalls when the host reclaims from us for others:
+        // while we are small that sheds the cache only
+        let m = MemoryMetrics {
+            psi_own_cgroup: true,
+            ..m
+        };
+        let d = decide(&m, budget);
+        assert_eq!(d.cache_tier, PressureTier::Critical);
+        assert_eq!(d.cache_source, PressureSource::OwnPsi);
+        assert_eq!(d.slot_tier, PressureTier::Normal);
+    }
+
+    #[test]
+    fn test_decide_own_pressure_may_cut_download_slots() {
+        let _guard = MP_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let budget = 3072;
+
+        // own cgroup PSI while we hold 20% or more of the host: slots may follow
+        let m = MemoryMetrics {
+            psi_some_avg10: Some(12.0),
+            psi_full_avg10: Some(0.5),
+            psi_own_cgroup: true,
+            own_rss_mb: Some(1800),
+            ..host(30.0, 8_000)
+        };
+        let d = decide(&m, budget);
+        assert_eq!(d.cache_tier, PressureTier::Constrained);
+        assert_eq!(d.slot_tier, PressureTier::Constrained);
+        assert_eq!(d.slot_source, PressureSource::OwnPsi);
+
+        // a busy daemon well inside its budget (60%, a full cache and par buffer) on a big
+        // host: own PSI and low host memory shed the cache only
+        let m = MemoryMetrics {
+            psi_some_avg10: Some(12.0),
+            psi_own_cgroup: true,
+            own_rss_mb: Some(1850),
+            ..host(8.0, 40_000)
+        };
+        assert!(!own_is_significant(&m, budget));
+        let d = decide(&m, budget);
+        assert_eq!(d.cache_tier, PressureTier::Constrained);
+        assert_eq!(d.slot_tier, PressureTier::Normal);
+
+        // over budget: Constrained; past 1.5x budget: Critical
+        let mut m = host(40.0, 40_000);
+        m.own_rss_mb = Some(3500);
+        let d = decide(&m, budget);
+        assert_eq!(
+            (d.cache_tier, d.slot_tier),
+            (PressureTier::Constrained, PressureTier::Constrained)
+        );
+        assert_eq!(d.slot_source, PressureSource::OwnBudget);
+        m.own_rss_mb = Some(4700);
+        let d = decide(&m, budget);
+        assert_eq!(
+            (d.cache_tier, d.slot_tier),
+            (PressureTier::Critical, PressureTier::Critical)
+        );
+
+        // low host memory while we are a big part of it (>= 20% of the host)
+        let mut m = host(8.0, 16_000);
+        m.own_rss_mb = Some(3300);
+        let d = decide(&m, 8192);
+        assert_eq!(d.slot_tier, PressureTier::Constrained);
+        assert_eq!(d.slot_source, PressureSource::HostAvailable);
+
+        // a cgroup memory.max nearly used up: the kernel OOM-kills in there, us included
+        let m = MemoryMetrics {
+            cgroup_utilization_pct: Some(92.0),
+            cgroup_headroom_mb: Some(80),
+            own_rss_mb: Some(300),
+            ..Default::default()
+        };
+        let d = decide(&m, budget);
+        assert_eq!(d.slot_tier, PressureTier::Critical);
+        assert_eq!(d.slot_source, PressureSource::CgroupLimit);
+    }
+
+    #[test]
+    fn test_decide_near_oom_guard_and_unknown_rss() {
+        let _guard = MP_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        // last resort: the host is about to OOM (6790 2026-12-05 06:09: 0-4% available)
+        let mut m = host(3.0, 40_000);
+        m.own_rss_mb = Some(450);
+        let d = decide(&m, 3072);
+        assert_eq!(d.cache_tier, PressureTier::Critical);
+        assert_eq!(d.slot_tier, PressureTier::Critical);
+        assert_eq!(d.slot_source, PressureSource::HostNearOom);
+        assert!(describe_source(d.slot_source, &m, 3072).contains("host available 3.0%"));
+
+        // unknown own memory never counts as significant
+        let m = MemoryMetrics {
+            psi_some_avg10: Some(15.0),
+            psi_own_cgroup: true,
+            ..host(8.0, 40_000)
+        };
+        assert!(!own_is_significant(&m, 3072));
+        assert_eq!(decide(&m, 3072).slot_tier, PressureTier::Normal);
+
+        // macOS: warn level sheds the cache, critical level is the near-OOM guard
+        let mut m = MemoryMetrics {
+            darwin_pressure_level: Some(2),
+            own_rss_mb: Some(400),
+            host_total_mb: Some(16_000),
+            ..Default::default()
+        };
+        let d = decide(&m, 3072);
+        assert_eq!(
+            (d.cache_tier, d.slot_tier),
+            (PressureTier::Constrained, PressureTier::Normal)
+        );
+        m.darwin_pressure_level = Some(4);
+        let d = decide(&m, 3072);
+        assert_eq!(
+            (d.cache_tier, d.slot_tier),
+            (PressureTier::Critical, PressureTier::Critical)
+        );
+        assert_eq!(d.slot_source, PressureSource::HostNearOom);
+    }
+
+    #[test]
+    fn test_budget_resolution_and_rss_parsing() {
+        assert_eq!(resolve_budget_mb(2000, 1024, 1024), 2000);
+        assert_eq!(resolve_budget_mb(0, 500, 0), 1524);
+        assert_eq!(resolve_budget_mb(-5, -1, 64), 1088);
+        let status = "Name:\trustyget\nVmPeak:\t 900000 kB\nVmRSS:\t  471040 kB\nThreads:\t40\n";
+        assert_eq!(parse_status_rss_mb(status), Some(460));
+        assert_eq!(parse_status_rss_mb("Name:\tx\n"), None);
+    }
+
+    #[test]
+    fn test_slot_gate_waits_for_cache_first_then_cuts() {
+        let persist = slot_persist_samples(500);
+        assert_eq!(persist, 20);
+        assert_eq!(slot_persist_samples(60_000), 2);
+        let mut gate = SlotGate::default();
+        let mut cur = PressureTier::Normal;
+
+        // a short burst (under 10 s) never cuts the slots
+        for _ in 0..persist - 1 {
+            let (next, changed) = slot_gate_step(PressureTier::Critical, cur, &mut gate, persist);
+            assert!(!changed);
+            cur = next;
+        }
+        let (next, changed) = slot_gate_step(PressureTier::Normal, cur, &mut gate, persist);
+        assert!(!changed);
+        assert_eq!(next, PressureTier::Normal);
+
+        // sustained: cut, at the lowest tier seen in the run
+        for i in 0..persist {
+            let raw = if i % 2 == 0 {
+                PressureTier::Critical
+            } else {
+                PressureTier::Constrained
+            };
+            let (next, changed) = slot_gate_step(raw, cur, &mut gate, persist);
+            assert_eq!(changed, i == persist - 1);
+            cur = next;
+        }
+        assert_eq!(cur, PressureTier::Constrained);
+
+        // easing takes two samples in a row
+        let (next, changed) = slot_gate_step(PressureTier::Normal, cur, &mut gate, persist);
+        assert!(!changed);
+        assert_eq!(next, PressureTier::Constrained);
+        let (next, changed) = slot_gate_step(PressureTier::Normal, next, &mut gate, persist);
+        assert!(changed);
+        assert_eq!(next, PressureTier::Normal);
+    }
+
+    #[test]
+    fn test_cgroup_v2_working_set_excludes_inactive_file() {
+        let _guard = MP_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = std::env::temp_dir().join(format!("nzbget_cg_ws_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let svc = tmp.join("sys/fs/cgroup/system.slice/rustyget.service");
+        std::fs::create_dir_all(&svc).unwrap();
+        std::fs::create_dir_all(tmp.join("proc/self")).unwrap();
+        std::fs::write(
+            tmp.join("proc/self/cgroup"),
+            "0::/system.slice/rustyget.service\n",
+        )
+        .unwrap();
+        std::fs::write(tmp.join("proc/self/status"), "VmRSS:\t 307200 kB\n").unwrap();
+        // 900 MB charged, 600 MB of it our finished writes' page cache, limit 1000 MB
+        std::fs::write(svc.join("memory.current"), "943718400\n").unwrap();
+        std::fs::write(svc.join("memory.max"), "1048576000\n").unwrap();
+        std::fs::write(
+            svc.join("memory.stat"),
+            "anon 300000000\nfile 640000000\ninactive_file 629145600\n",
+        )
+        .unwrap();
+        let m = sample_system_metrics(Some(&tmp));
+        assert_eq!(m.own_rss_mb, Some(300));
+        let pct = m.cgroup_utilization_pct.unwrap();
+        assert!((pct - 30.0).abs() < 0.1, "pct={pct}");
+        assert_eq!(evaluate_state(&m), PressureTier::Normal);
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]

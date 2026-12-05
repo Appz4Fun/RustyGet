@@ -21451,7 +21451,7 @@ def scenario_pressureowncgroup(daemon, t):
     finally:
         os.environ.pop('NZBGET_MEMORY_PRESSURE_MOCK_ROOT', None)
     daemon.wait_ready()
-    needle = 'System memory pressure CRITICAL'
+    needle = 'Memory pressure CRITICAL'
     time.sleep(6)
     own = _grep_log(t, needle)
     # the control: the same daemon moved to the root cgroup sees the host's stalls
@@ -21461,6 +21461,59 @@ def scenario_pressureowncgroup(daemon, t):
         time.sleep(0.5)
     root = _grep_log(t, needle) - own
     return ('pressureowncgroup', own == 0 and root >= 1, 'critical_in_own_cgroup=%d critical_in_root_cgroup=%d' % (own, root))
+
+
+def scenario_pressurehostcacheonly(daemon, t):
+    """6790 throughput (2026-12-05): on a busy shared host, low host memory sheds
+    the article cache but leaves the download slots alone while RustyGet itself
+    is small; only the last-resort near-OOM guard (host available < 5%) cuts
+    slots, and only after the pressure has persisted (10 s). Each change logs
+    its source. Before, 8% available was CRITICAL at once (slots quartered)."""
+    mock = t.path('pressure-mock')
+    calm = 'some avg10=0.00 avg60=0.00 avg300=0.00 total=1\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=1\n'
+    service = os.path.join(mock, 'sys', 'fs', 'cgroup', 'system.slice', 'rustyget.service')
+    os.makedirs(os.path.join(mock, 'proc', 'self'), exist_ok=True)
+    os.makedirs(os.path.join(mock, 'proc', 'pressure'), exist_ok=True)
+    os.makedirs(service, exist_ok=True)
+
+    def put(path, text):
+        tmp = path + '.tmp'
+        with open(tmp, 'w') as f:
+            f.write(text)
+        os.replace(tmp, path)
+
+    def meminfo(avail_kb):
+        put(os.path.join(mock, 'proc', 'meminfo'), 'MemTotal: 40000000 kB\nMemFree: 1000000 kB\nMemAvailable: %d kB\n' % avail_kb)
+    put(os.path.join(mock, 'proc', 'pressure', 'memory'), calm)
+    meminfo(3200000)  # 8% available
+    put(os.path.join(mock, 'proc', 'self', 'cgroup'), '0::/system.slice/rustyget.service\n')
+    put(os.path.join(mock, 'proc', 'self', 'status'), 'Name:\trustyget\nVmRSS:\t  460800 kB\n')
+    put(os.path.join(service, 'memory.pressure'), calm)
+    put(os.path.join(service, 'memory.current'), '800000000\n')
+    put(os.path.join(service, 'memory.max'), 'max\n')
+    api = daemon.wait_ready()
+    try:
+        api.shutdown()
+    except Exception:
+        pass
+    t.procs[-1].wait(timeout=60)
+    os.environ['NZBGET_MEMORY_PRESSURE_MOCK_ROOT'] = mock
+    try:
+        daemon.start()
+    finally:
+        os.environ.pop('NZBGET_MEMORY_PRESSURE_MOCK_ROOT', None)
+    daemon.wait_ready()
+    cut = 'download slots cut'
+    time.sleep(13)
+    cache_only = _grep_log(t, 'Memory pressure CONSTRAINED (host available memory: host available 8.0%')
+    cuts_low = _grep_log(t, cut)
+    meminfo(1200000)  # 3% available: near OOM
+    deadline = time.time() + 30
+    while time.time() < deadline and _grep_log(t, cut) == cuts_low:
+        time.sleep(0.5)
+    near_oom = _grep_log(t, 'Memory pressure persisted (host near OOM: host available 3.0%')
+    ok = cache_only >= 1 and cuts_low == 0 and near_oom >= 1
+    return ('pressurehostcacheonly', ok, 'cache_only=%d slot_cuts_at_8pct=%d near_oom_cuts=%d' % (cache_only, cuts_low, near_oom))
 
 
 def scenario_fleetholdrename(daemon, t):
@@ -22090,6 +22143,7 @@ SCENARIOS = {
     'fleetparpaused': scenario_fleetparpaused,
     'fleetholdrename': scenario_fleetholdrename,
     'pressureowncgroup': scenario_pressureowncgroup,
+    'pressurehostcacheonly': scenario_pressurehostcacheonly,
     'fleetparskip': scenario_fleetparskip,
     'fleetparpausedmany': scenario_fleetparpausedmany,
     'fleetparskiprestart': scenario_fleetparskiprestart,

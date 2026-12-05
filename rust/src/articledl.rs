@@ -192,6 +192,14 @@ static MEM_ACTIVE: AtomicBool = AtomicBool::new(false);
 static MEM_TIER: AtomicI32 = AtomicI32::new(PRESSURE_NORMAL);
 static MEM_EFFECTIVE_CACHE_MB: AtomicU32 = AtomicU32::new(0);
 static MEM_HYST: Mutex<(i32, i32)> = Mutex::new((PRESSURE_NORMAL, 0));
+/// Download-slot tier: lags `MEM_TIER` (the article-cache tier) and only follows
+/// signals RustyGet itself is part of; see `memory_pressure::decide`.
+static MEM_SLOT_TIER: AtomicI32 = AtomicI32::new(PRESSURE_NORMAL);
+static MEM_SLOT_GATE: Mutex<crate::memory_pressure::SlotGate> =
+    Mutex::new(crate::memory_pressure::SlotGate {
+        run_tier: 0,
+        run_len: 0,
+    });
 
 static CACHE_ALLOCATED: AtomicUsize = AtomicUsize::new(0);
 static CACHE_FILE_INFO: AtomicUsize = AtomicUsize::new(0);
@@ -263,8 +271,16 @@ pub fn memory_monitor_effective_par_buffer_mb(configured_mb: i32) -> i32 {
     }
 }
 
+pub fn memory_monitor_slot_tier() -> i32 {
+    if MEM_ACTIVE.load(Ordering::Acquire) {
+        MEM_SLOT_TIER.load(Ordering::Acquire)
+    } else {
+        PRESSURE_NORMAL
+    }
+}
+
 pub fn memory_monitor_effective_downloads_limit(configured_limit: i32) -> i32 {
-    match memory_monitor_tier() {
+    match memory_monitor_slot_tier() {
         PRESSURE_CRITICAL => (configured_limit / 4).max(1),
         PRESSURE_CONSTRAINED => (configured_limit / 2).max(2),
         _ => configured_limit,
@@ -463,16 +479,23 @@ fn cache_free(ptr: *mut u8, cap: i32) {
 }
 
 fn memory_monitor_update_state() -> i32 {
-    let (cfg_cache, interval) = match crate::options::active_options() {
-        Some(opts) => (
-            opts.scalars().article_cache.max(0) as u32,
-            opts.scalars().memory_pressure_interval.max(100),
-        ),
-        None => (0u32, 500i32),
+    use crate::memory_pressure::{self as mp, PressureTier};
+    let (cfg_cache, interval, budget) = match crate::options::active_options() {
+        Some(opts) => {
+            let sc = opts.scalars();
+            (
+                sc.article_cache.max(0) as u32,
+                sc.memory_pressure_interval.max(100),
+                mp::resolve_budget_mb(sc.memory_budget, sc.article_cache, sc.par_buffer),
+            )
+        }
+        None => (0u32, 500i32, 0u32),
     };
+    mp::set_budget_mb(budget);
 
-    let metrics = crate::memory_pressure::sample_system_metrics(None);
-    let raw_sample = crate::memory_pressure::evaluate_state(&metrics) as i32;
+    let metrics = mp::sample_system_metrics(None);
+    let decision = mp::decide(&metrics, budget);
+    let raw_sample = decision.cache_tier as i32;
     let current_tier = MEM_TIER.load(Ordering::Relaxed);
 
     let (next_tier, transitioned) = {
@@ -488,36 +511,78 @@ fn memory_monitor_update_state() -> i32 {
     } else if next_tier == PRESSURE_NORMAL {
         cfg_cache
     } else if raw_sample == next_tier {
-        let last_tier = crate::memory_pressure::get_last_tier();
-        let headroom = crate::memory_pressure::get_last_headroom_mb();
-        crate::memory_pressure::calculate_effective_cache_limit(cfg_cache, last_tier, headroom)
+        let headroom = mp::get_last_headroom_mb();
+        mp::calculate_effective_cache_limit(cfg_cache, decision.cache_tier, headroom)
     } else {
         cfg_cache / 2
     };
     MEM_EFFECTIVE_CACHE_MB.store(eff_cache, Ordering::Release);
 
+    // Cache first: the article cache follows every signal at once (above); download
+    // slots follow only the signals RustyGet itself is part of (or the near-OOM guard),
+    // never above the cache tier, and only once they have persisted.
+    let slot_raw = PressureTier::from_i32((decision.slot_tier as i32).min(next_tier));
+    let slot_current = PressureTier::from_i32(MEM_SLOT_TIER.load(Ordering::Relaxed));
+    let (slot_next, slot_changed) = {
+        let mut gate = MEM_SLOT_GATE.lock().unwrap_or_else(|e| e.into_inner());
+        if (slot_current as i32) > next_tier {
+            *gate = Default::default();
+            (PressureTier::from_i32(next_tier), true)
+        } else {
+            mp::slot_gate_step(
+                slot_raw,
+                slot_current,
+                &mut gate,
+                mp::slot_persist_samples(interval),
+            )
+        }
+    };
+
     if transitioned {
         MEM_TIER.store(next_tier, Ordering::Release);
+        let why = mp::describe_source(decision.cache_source, &metrics, budget);
         if next_tier == PRESSURE_CRITICAL {
-            crate::log::log_active_bytes(
-                MK_WARNING,
-                b"System memory pressure CRITICAL (>=90%): shedding article cache and throttling downloads",
-            );
+            let msg = format!("Memory pressure CRITICAL ({why}): flushing article cache");
+            crate::log::log_active_bytes(MK_WARNING, msg.as_bytes());
             cache_wakeup_flush();
-            crate::memory_pressure::trim_heap();
+            mp::trim_heap();
         } else if next_tier == PRESSURE_CONSTRAINED {
-            crate::log::log_active_bytes(
-                MK_DETAIL,
-                b"System memory pressure CONSTRAINED: shrinking article cache ceiling",
+            let msg = format!(
+                "Memory pressure CONSTRAINED ({why}): article cache ceiling {eff_cache} MB of {cfg_cache} MB"
             );
+            crate::log::log_active_bytes(MK_INFO, msg.as_bytes());
             cache_wakeup_flush();
         } else if next_tier == PRESSURE_NORMAL && current_tier != PRESSURE_NORMAL {
-            crate::log::log_active_bytes(
-                MK_DETAIL,
-                b"System memory pressure returned to NORMAL: restoring cache and download capacity",
-            );
-            crate::memory_pressure::trim_heap();
+            let msg =
+                format!("Memory pressure back to NORMAL: article cache ceiling {cfg_cache} MB");
+            crate::log::log_active_bytes(MK_INFO, msg.as_bytes());
+            mp::trim_heap();
         }
+    }
+
+    if slot_changed {
+        MEM_SLOT_TIER.store(slot_next as i32, Ordering::Release);
+        let src = if decision.slot_source == mp::PressureSource::None {
+            decision.cache_source
+        } else {
+            decision.slot_source
+        };
+        let why = mp::describe_source(src, &metrics, budget);
+        let msg = match slot_next {
+            PressureTier::Critical => {
+                format!("Memory pressure persisted ({why}): download slots cut to a quarter")
+            }
+            PressureTier::Constrained => {
+                format!("Memory pressure persisted ({why}): download slots cut to half")
+            }
+            PressureTier::Normal => "Memory pressure eased: download slots restored".to_string(),
+        };
+        let kind = if slot_next == PressureTier::Normal {
+            MK_INFO
+        } else {
+            MK_WARNING
+        };
+        crate::log::log_active_bytes(kind, msg.as_bytes());
     }
 
     interval
@@ -527,6 +592,8 @@ pub(crate) fn memory_monitor_init_options(reset_state: bool) {
     MEM_ACTIVE.store(true, Ordering::Release);
     if reset_state {
         MEM_TIER.store(PRESSURE_NORMAL, Ordering::Release);
+        MEM_SLOT_TIER.store(PRESSURE_NORMAL, Ordering::Release);
+        *MEM_SLOT_GATE.lock().unwrap_or_else(|e| e.into_inner()) = Default::default();
         MEM_EFFECTIVE_CACHE_MB.store(0, Ordering::Release);
         if let Ok(mut hyst) = MEM_HYST.lock() {
             *hyst = (PRESSURE_NORMAL, 0);

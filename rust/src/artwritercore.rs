@@ -1702,15 +1702,19 @@ pub fn article_cache_flush_priority(
     articles_len: usize,
     flush_everything: bool,
     wanted_in_cache: bool,
+    front_volume_ready: bool,
 ) -> Option<(u8, i32)> {
     if cached_articles <= 0 {
         return None;
     }
     if wanted_in_cache {
-        return Some((4, cached_articles));
+        return Some((5, cached_articles));
     }
     let file_complete = articles_len > 0 && completed_articles >= articles_len as i32;
     if active_downloads == 0 && file_complete {
+        return Some((4, cached_articles));
+    }
+    if front_volume_ready {
         return Some((3, cached_articles));
     }
     if active_downloads == 0 && cached_articles > 1 {
@@ -2622,24 +2626,28 @@ mod tests {
     #[test]
     fn article_cache_flush_priority_skips_idle_probes_and_prefers_wanted_completed_largest() {
         // Idle 1-article incomplete DirectRename probe stays in RAM unless flush_everything.
-        assert_eq!(article_cache_flush_priority(1, 0, 1, 147, false, false), None);
-        // Completed 1-article file (e.g. par2 index) flushes at tier 3.
-        let complete_small = article_cache_flush_priority(1, 0, 1, 1, false, false);
-        assert_eq!(complete_small, Some((3, 1)));
-        // Live-wanted offset in cache beats everything else.
-        let wanted = article_cache_flush_priority(2, 10, 5, 147, false, true);
+        assert_eq!(article_cache_flush_priority(1, 0, 1, 147, false, false, false), None);
+        // Completed 1-article file (e.g. par2 index) flushes at tier 4.
+        let complete_small = article_cache_flush_priority(1, 0, 1, 1, false, false, false);
+        assert_eq!(complete_small, Some((4, 1)));
+        // Live-wanted offset in cache beats everything else (tier 5).
+        let wanted = article_cache_flush_priority(2, 10, 5, 147, false, true, false);
+        assert_eq!(wanted, Some((5, 2)));
         assert!(wanted > complete_small);
-        // Completed volume beats idle multi-article partial beats flush_everything.
-        let complete_vol = article_cache_flush_priority(147, 0, 147, 147, true, false);
-        let idle_partial = article_cache_flush_priority(20, 0, 20, 147, true, false);
-        let big_active = article_cache_flush_priority(120, 15, 120, 147, true, false);
-        let tiny_active = article_cache_flush_priority(2, 15, 2, 147, true, false);
+        // Front unpack volume batch (tier 3) preempts idle partial (tier 2) behind completed/wanted.
+        let complete_vol = article_cache_flush_priority(147, 0, 147, 147, true, false, false);
+        let front_batch = article_cache_flush_priority(8, 6, 10, 147, false, false, true);
+        let idle_partial = article_cache_flush_priority(20, 0, 20, 147, true, false, false);
+        let big_active = article_cache_flush_priority(120, 15, 120, 147, true, false, false);
+        let tiny_active = article_cache_flush_priority(2, 15, 2, 147, true, false, false);
+        assert_eq!(front_batch, Some((3, 8)));
         assert!(wanted > complete_vol);
-        assert!(complete_vol > idle_partial);
+        assert!(complete_vol > front_batch);
+        assert!(front_batch > idle_partial);
         assert!(idle_partial > big_active);
         assert!(big_active > tiny_active);
         // Under flush_everything, 1-article probe is eligible at lowest priority behind larger files.
-        let probe_forced = article_cache_flush_priority(1, 0, 1, 147, true, false);
+        let probe_forced = article_cache_flush_priority(1, 0, 1, 147, true, false, false);
         assert_eq!(probe_forced, Some((1, 1)));
         assert!(big_active > probe_forced);
     }

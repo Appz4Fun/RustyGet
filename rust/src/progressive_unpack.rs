@@ -211,6 +211,13 @@ pub trait VolumeFeed: Send + 'static {
     fn splice_placed(&mut self, _placed: bool) {}
     /// Records that sequential progressive extraction is opening or waiting on `path`.
     fn note_active_volume(&mut self, _path: &Path) {}
+    /// Records `bytes` read from packed archive volumes (for live unpack pacing).
+    fn note_packed_read(&self, _bytes: u64) {}
+    /// Monotonic generation bumped on hold/release/file-completion/head transitions.
+    /// Zero indicates a test/mock feed without state-generation tracking.
+    fn state_gen(&self) -> u64 {
+        0
+    }
 }
 
 /// Put before the member's extension for the file a splice completes beside the volumes: the
@@ -546,6 +553,41 @@ fn map_holed_volume(
         // A file on disk never answers NotYet.
         Poll::Pending => None,
     }
+}
+
+const PREPLACED_HOLES_CAP: usize = 256;
+
+static PREPLACED_HOLES: std::sync::LazyLock<
+    std::sync::Mutex<
+        std::collections::VecDeque<(i32, i32, Vec<u8>, Vec<(u64, u64)>, HolePlacement)>,
+    >,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::VecDeque::new()));
+
+pub(crate) fn stash_preplaced_holes(
+    nzb_id: i32,
+    file_id: i32,
+    path: Vec<u8>,
+    spans: Vec<(u64, u64)>,
+    placement: HolePlacement,
+) {
+    let mut map = PREPLACED_HOLES.lock().unwrap_or_else(|e| e.into_inner());
+    map.retain(|entry| !(entry.0 == nzb_id && entry.1 == file_id));
+    if map.len() >= PREPLACED_HOLES_CAP {
+        map.pop_front();
+    }
+    map.push_back((nzb_id, file_id, path, spans, placement));
+}
+
+pub(crate) fn take_preplaced_holes(
+    nzb_id: i32,
+    file_id: i32,
+    path: &[u8],
+    spans: &[(u64, u64)],
+) -> Option<HolePlacement> {
+    let mut map = PREPLACED_HOLES.lock().unwrap_or_else(|e| e.into_inner());
+    let pos = map.iter().position(|e| e.0 == nzb_id && e.1 == file_id)?;
+    let entry = map.remove(pos)?;
+    (entry.2 == path && entry.3 == spans).then_some(entry.4)
 }
 
 /// Places the lost ranges `holes` (`offset`, `len`) of the complete RAR volume at `path`
@@ -2150,9 +2192,27 @@ fn patch_from_repaired_volumes(
         .rsplit(|&b| b == b'/' || b == b'\\')
         .next()
         .unwrap_or(name);
-    let Some(map) = map
-        .filter(|m| m.inner_name_bytes() == base && Some(m.inner_size() as u64) == artifact.size())
-    else {
+    let matches_member = |m: &crate::streamrepair::ContentMap| {
+        m.inner_name_bytes() == base && Some(m.inner_size() as u64) == artifact.size()
+    };
+    let map = map.filter(matches_member).or_else(|| {
+        if member.occurrence > 1 {
+            return None;
+        }
+        let want_sz = i64::try_from(artifact.size()?).ok()?;
+        let pw = (!req.password.is_empty()).then_some(req.password.as_bytes());
+        ContentMapper::build_map_wanting(
+            &members,
+            &set,
+            &sources,
+            pw,
+            true,
+            &(base.to_vec(), want_sz),
+        )
+        .ok()
+        .filter(matches_member)
+    });
+    let Some(map) = map else {
         // This re-extracts the whole repaired set: worth knowing when a patch is slow.
         log_cb(
             0,

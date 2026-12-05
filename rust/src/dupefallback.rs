@@ -7,10 +7,12 @@
 use crate::queuesubsys_host::NzbRef;
 use crate::queuesubsys_host::FileRef;
 use crate::status::{DeleteStatus, DirectRenameStatus, DupeMode, NzbParStatus};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::SystemTime;
 
 pub const PART_SIZE_TOLERANCE_DIV: i32 = 16;
 pub const TOTAL_SIZE_TOLERANCE_DIV: i32 = 64;
@@ -1538,19 +1540,96 @@ fn hold_deadline(deadline: i64, now: i64) -> Option<i64> {
 }
 
 pub(crate) const CUTOVER_THRESHOLD: i32 = 3;
-const MAX_CACHED_DONORS: usize = 16;
+const MAX_CACHED_DONORS: usize = 64;
 const BAD_DONOR_RETRY_SEC: i64 = 600;
 
 #[cfg(unix)]
 #[derive(Default)]
+struct SharedParsedCache {
+    order: VecDeque<(Vec<u8>, Vec<u8>)>,
+    entries: HashMap<(Vec<u8>, Vec<u8>), ((u64, Option<SystemTime>), Arc<crate::articlefetcher::DonorParsedNzb>)>,
+}
+
+#[cfg(unix)]
+fn shared_parsed_cache() -> &'static Mutex<SharedParsedCache> {
+    static CACHE: std::sync::OnceLock<Mutex<SharedParsedCache>> = std::sync::OnceLock::new();
+    CACHE.get_or_init(Default::default)
+}
+
+#[cfg(unix)]
+fn file_stamp(path: &[u8]) -> Option<(u64, Option<SystemTime>)> {
+    let meta = std::fs::metadata(crate::fsops::path(path)).ok()?;
+    Some((meta.len(), meta.modified().ok()))
+}
+
+/// Process-wide 64-entry true-LRU cache of parsed donor NZB metadata shared between
+/// `DonorCacheState` and `StreamRepairCoordinator`, keyed by `(queued_filename, par_ignore_ext)`
+/// and validated against file size + mtime.
+#[cfg(unix)]
+pub(crate) fn parsed_donor_cached(
+    queued_filename: &[u8],
+    par_ignore_ext: &[u8],
+    mut detail_log: impl FnMut(&[u8]),
+) -> Option<Arc<crate::articlefetcher::DonorParsedNzb>> {
+    if queued_filename.is_empty() {
+        return None;
+    }
+    let stamp = file_stamp(queued_filename)?;
+    let key = (queued_filename.to_vec(), par_ignore_ext.to_vec());
+    {
+        let mut cache = shared_parsed_cache().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((cached_stamp, arc)) = cache.entries.get(&key) {
+            if *cached_stamp == stamp {
+                let arc = Arc::clone(arc);
+                if let Some(pos) = cache.order.iter().position(|k| k == &key) {
+                    cache.order.remove(pos);
+                    cache.order.push_back(key);
+                }
+                return Some(arc);
+            }
+        }
+    }
+    let parsed = crate::articlefetcher::parse_donor_nzb_file(
+        queued_filename,
+        par_ignore_ext,
+        &mut detail_log,
+    )?;
+    let arc = Arc::new(parsed);
+    let mut cache = shared_parsed_cache().lock().unwrap_or_else(|e| e.into_inner());
+    if cache.entries.contains_key(&key) {
+        if let Some(pos) = cache.order.iter().position(|k| k == &key) {
+            cache.order.remove(pos);
+        }
+    } else {
+        while cache.order.len() >= MAX_CACHED_DONORS {
+            if let Some(oldest) = cache.order.pop_front() {
+                cache.entries.remove(&oldest);
+            }
+        }
+    }
+    cache.order.push_back(key.clone());
+    cache.entries.insert(key, (stamp, Arc::clone(&arc)));
+    Some(arc)
+}
+
+#[cfg(unix)]
+#[derive(Default)]
 pub(crate) struct DonorCacheState {
-    parsed_donors: BTreeMap<i32, std::sync::Arc<crate::articlefetcher::DonorParsedNzb>>,
+    parsed_donors: HashMap<i32, std::sync::Arc<crate::articlefetcher::DonorParsedNzb>>,
+    donor_lru: VecDeque<i32>,
     bad_donors: BTreeMap<i32, i64>,
     file_parts_sizes: Option<(i32, i32, usize, Vec<i32>, Vec<i32>)>,
 }
 
 #[cfg(unix)]
 impl DonorCacheState {
+    fn touch_lru(&mut self, id: i32) {
+        if let Some(pos) = self.donor_lru.iter().position(|&x| x == id) {
+            self.donor_lru.remove(pos);
+        }
+        self.donor_lru.push_back(id);
+    }
+
     pub(crate) fn get_parsed_donor(
         &mut self,
         host: &crate::queuesubsys_host::QueueSubsysHost,
@@ -1562,26 +1641,73 @@ impl DonorCacheState {
                 return None;
             }
         }
-        if let Some(cached) = self.parsed_donors.get(&donor.id) {
-            return Some(std::sync::Arc::clone(cached));
+        if let Some(cached) = self.parsed_donors.get(&donor.id).cloned() {
+            self.touch_lru(donor.id);
+            return Some(cached);
         }
-        let parsed = crate::articlefetcher::parse_donor_nzb_file(
+        let Some(arc) = parsed_donor_cached(
             &donor.queued_filename,
             &opts.par_ignore_ext,
             |msg| host.log(crate::queuesubsys_host::MK_DETAIL, msg),
-        );
-        let Some(nzb) = parsed else {
+        ) else {
             self.bad_donors.insert(donor.id, opts.cur_time);
             return None;
         };
-        if self.parsed_donors.len() >= MAX_CACHED_DONORS {
-            self.parsed_donors.pop_first();
+        if !self.parsed_donors.contains_key(&donor.id) {
+            while self.donor_lru.len() >= MAX_CACHED_DONORS {
+                if let Some(evict) = self.donor_lru.pop_front() {
+                    self.parsed_donors.remove(&evict);
+                }
+            }
         }
-        let arc = std::sync::Arc::new(nzb);
+        self.touch_lru(donor.id);
         self.parsed_donors
             .insert(donor.id, std::sync::Arc::clone(&arc));
         Some(arc)
     }
+}
+
+/// Spawns a one-shot per-NZB background pre-parse of fleet donor NZBs into the shared LRU
+/// cache when the first permanent data-article failure lands, warming metadata before live
+/// repair/unpack needs it.
+#[cfg(unix)]
+pub(crate) fn prewarm_donor_maps_async(
+    host: &crate::queuesubsys_host::QueueSubsysHost,
+    dq_ptr: usize,
+    nzb: &crate::queuesubsys_host::NzbSnap,
+) {
+    static WARMED: std::sync::OnceLock<Mutex<BTreeSet<i32>>> = std::sync::OnceLock::new();
+    {
+        let mut set = WARMED
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if !set.insert(nzb.id) {
+            return;
+        }
+        if set.len() > 1024 {
+            set.clear();
+            set.insert(nzb.id);
+        }
+    }
+    let opts = host.opts();
+    let donor_files: Vec<Vec<u8>> = collect_donors_host(host, dq_ptr, nzb, &opts.queue_dir)
+        .into_iter()
+        .filter(|d| !d.queued_filename.is_empty())
+        .take(8)
+        .map(|d| d.queued_filename)
+        .collect();
+    if donor_files.is_empty() {
+        return;
+    }
+    let par_ignore_ext = opts.par_ignore_ext.clone();
+    let _ = std::thread::Builder::new()
+        .name("nzb-donor-warm".into())
+        .spawn(move || {
+            for qfn in donor_files {
+                let _ = parsed_donor_cached(&qfn, &par_ignore_ext, |_| {});
+            }
+        });
 }
 
 #[cfg(unix)]
@@ -5368,5 +5494,33 @@ mod tests {
                 crate::twin::kind(&b1_listed, &a2_listed).as_bytes()
             ));
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn donor_cache_evicts_least_recently_used_at_capacity_64() {
+        let mut cache = DonorCacheState::default();
+        let dummy = std::sync::Arc::new(crate::articlefetcher::DonorParsedNzb {
+            files: Vec::new(),
+        });
+        for id in 1..=MAX_CACHED_DONORS as i32 {
+            cache.touch_lru(id);
+            cache.parsed_donors.insert(id, Arc::clone(&dummy));
+        }
+        // Touch donor 1 so donor 2 becomes the least-recently-used entry.
+        cache.touch_lru(1);
+        while cache.donor_lru.len() >= MAX_CACHED_DONORS {
+            if let Some(evict) = cache.donor_lru.pop_front() {
+                cache.parsed_donors.remove(&evict);
+            }
+        }
+        let new_id = (MAX_CACHED_DONORS as i32) + 1;
+        cache.touch_lru(new_id);
+        cache.parsed_donors.insert(new_id, Arc::clone(&dummy));
+
+        assert!(cache.parsed_donors.contains_key(&1), "LRU touch must preserve hot donor 1");
+        assert!(!cache.parsed_donors.contains_key(&2), "cold donor 2 must be evicted");
+        assert!(cache.parsed_donors.contains_key(&new_id));
+        assert_eq!(cache.parsed_donors.len(), MAX_CACHED_DONORS);
     }
 }

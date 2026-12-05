@@ -40,6 +40,10 @@ pub struct Fetched {
 /// Reads articles from the news servers.
 pub trait ArticleFetch {
     fn fetch(&self, message_id: &[u8]) -> Option<Fetched>;
+    /// Fetches a batch of message IDs, allowing multi-threaded implementations to fetch edges concurrently.
+    fn fetch_batch(&self, message_ids: &[&[u8]]) -> Vec<Option<Fetched>> {
+        message_ids.iter().map(|id| self.fetch(id)).collect()
+    }
     /// The time for the intake is up, or the program stops.
     fn expired(&self) -> bool;
 }
@@ -545,6 +549,71 @@ impl ContentSourceSet for IntakeSources<'_> {
             .budget
             .set(self.shared.budget.get() + extra.max(0));
     }
+
+    fn prefetch_member_edges(&self, heads: &[i32], tails: &[i32]) {
+        let mut plan: Vec<(usize, usize)> = Vec::new();
+        for &m in heads {
+            if let Ok(mi) = usize::try_from(m) {
+                if let Some(member) = self.members.get(mi) {
+                    if !member.ids.is_empty()
+                        && !member.cache.borrow().contains_key(&0)
+                        && !member.missing.borrow().contains(&0)
+                        && !plan.contains(&(mi, 0))
+                    {
+                        plan.push((mi, 0));
+                    }
+                }
+            }
+        }
+        for &m in tails {
+            if let Ok(mi) = usize::try_from(m) {
+                if let Some(member) = self.members.get(mi) {
+                    if !member.ids.is_empty() {
+                        let last = member.ids.len() - 1;
+                        if !member.cache.borrow().contains_key(&last)
+                            && !member.missing.borrow().contains(&last)
+                            && !plan.contains(&(mi, last))
+                        {
+                            plan.push((mi, last));
+                        }
+                    }
+                }
+            }
+        }
+        if plan.len() < 2 || self.shared.fetch.expired() {
+            return;
+        }
+        let budget = self.shared.budget.get();
+        if budget <= 0 {
+            return;
+        }
+        let take = plan.len().min(budget as usize);
+        plan.truncate(take);
+        self.shared.budget.set(budget - plan.len() as i32);
+        let ids: Vec<&[u8]> = plan
+            .iter()
+            .map(|&(mi, part)| self.members[mi].ids[part].as_slice())
+            .collect();
+        let results = self.shared.fetch.fetch_batch(&ids);
+        for ((mi, part), got) in plan.into_iter().zip(results) {
+            let member = &self.members[mi];
+            match got {
+                Some(f) if !f.data.is_empty() => {
+                    let rc = Rc::new(f);
+                    if part == 0 || member.part_size.get() <= 0 {
+                        member.part_size.set(rc.data.len() as i64);
+                    }
+                    if rc.file_size > 0 {
+                        member.file_size.set(rc.file_size);
+                    }
+                    member.cache.borrow_mut().insert(part, rc);
+                }
+                _ => {
+                    member.missing.borrow_mut().insert(part);
+                }
+            }
+        }
+    }
 }
 
 fn base_name(path: &[u8]) -> &[u8] {
@@ -856,6 +925,12 @@ pub fn print_copy(
             ));
         }
     }
+    crate::streamrepair::memoize_intake_donor_map(
+        &members,
+        set,
+        password.unwrap_or(b""),
+        &map,
+    );
     Ok(Print { size, samples, mkv })
 }
 

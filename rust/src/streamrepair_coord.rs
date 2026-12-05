@@ -13,8 +13,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crate::articlefetcher::{
-    parse_donor_nzb_file, ArticleFetcher, BatchFetcherPool, DonorParsedFile, DonorParsedNzb,
-    NntpHost,
+    ArticleFetcher, BatchFetcherPool, DonorParsedFile, DonorParsedNzb, NntpHost,
 };
 use crate::dupecoord::same_name_or_key;
 use crate::dupefallback::NzbgetRsByteRange;
@@ -48,6 +47,31 @@ const RACE_MAX_DONORS: usize = 12;
 /// How long a donor that answered with the data waits for the donors ahead of it in donor
 /// order before the repair starts on it.
 const RACE_GRACE: Duration = Duration::from_millis(1500);
+/// Tighter grace once at least one donor has verified hole-article keys to probe.
+const RACE_GRACE_WITH_KEYS: Duration = Duration::from_millis(200);
+/// Reuse donor race serving order + dead verdicts across frequent live-pass yields for 30s.
+const RACE_MEMO_TTL: Duration = Duration::from_secs(30);
+
+#[derive(Clone)]
+struct CachedRace {
+    at: std::time::Instant,
+    donor_ids: Vec<i32>,
+    ordered_ids: Vec<i32>,
+    late_ids: Vec<i32>,
+    dead_verdicts: Vec<(Vec<u8>, bool, i32)>,
+}
+
+fn race_memo() -> &'static Mutex<std::collections::HashMap<i32, CachedRace>> {
+    static MEMO: std::sync::OnceLock<Mutex<std::collections::HashMap<i32, CachedRace>>> =
+        std::sync::OnceLock::new();
+    MEMO.get_or_init(Default::default)
+}
+
+fn invalidate_race_memo(target_nzb_id: i32) {
+    if target_nzb_id > 0 {
+        race_memo().lock().unwrap_or_else(|e| e.into_inner()).remove(&target_nzb_id);
+    }
+}
 
 #[inline]
 const fn map_target_msg_kind(kind: TargetMessageKind) -> MessageKind {
@@ -981,6 +1005,12 @@ fn plan_prefetch(
     (requests, plan)
 }
 
+#[derive(Default)]
+struct PrefetchReadyState {
+    held: std::collections::VecDeque<(usize, FetchedDonorArticle, bool)>,
+    req_to_plan: Vec<(usize, Vec<u8>, bool)>,
+}
+
 /// Fetches of one donor's borrow: how many went one at a time and how many in batches, and
 /// how long the repair waited on them, so a slow borrow tells whether the network or the
 /// repair itself held it up.
@@ -1109,6 +1139,7 @@ pub struct NzbgetRsStreamRepairCtrl {
     /// fetched a moment ago is served from [`RECENT_SINGLES`] in its place; the others come
     /// from `batch_fetcher`, in order, and are kept there too (see [`PrefetchSlot`]).
     prefetch_plan: Mutex<std::collections::VecDeque<PrefetchSlot>>,
+    prefetch_ready: Mutex<PrefetchReadyState>,
     timed_out: Arc<AtomicBool>,
     external_stop: AtomicBool,
     stop_lock: Mutex<()>,
@@ -1134,9 +1165,11 @@ pub struct NzbgetRsStreamRepairCtrl {
     /// The run's donors asked at once ([`crate::donorrace`]), with their queued nzb files'
     /// names in the race's order: a donor's dead check is taken from it.
     donor_race: Mutex<Option<(Arc<crate::donorrace::Race>, Vec<Vec<u8>>)>>,
+    /// Late donor IDs carried from a 30s `RACE_MEMO` hit when no active `Race` ran this pass.
+    cached_late_ids: Mutex<std::collections::BTreeSet<i32>>,
     /// Donor nzb files this run parsed, by queued file name: the race and the passes read
     /// each once.
-    parsed_donors: Mutex<BTreeMap<Vec<u8>, Option<DonorParsedNzb>>>,
+    parsed_donors: Mutex<BTreeMap<Vec<u8>, Option<Arc<DonorParsedNzb>>>>,
 }
 
 impl Drop for NzbgetRsStreamRepairCtrl {
@@ -1149,9 +1182,94 @@ impl Drop for NzbgetRsStreamRepairCtrl {
 }
 
 impl NzbgetRsStreamRepairCtrl {
-    /// The next article of the open batch, in delivery order (see [`PrefetchSlot`]): one
-    /// already held is served without the network; one fetched now is kept for a later run.
-    /// Bytes fetched count into `fetch_stats`, held ones do not.
+    /// Stores the planned prefetch slots and initializes out-of-order ready mappings.
+    fn set_prefetch_plan(&self, plan: std::collections::VecDeque<PrefetchSlot>) {
+        // Also populate out-of-order ready map for `next_planned_article_ready`.
+        let mut ready = self.prefetch_ready.lock().unwrap_or_else(|e| e.into_inner());
+        ready.held.clear();
+        ready.req_to_plan.clear();
+        for (plan_idx, slot) in plan.iter().enumerate() {
+            match slot {
+                PrefetchSlot::Held(hit, stored) => {
+                    ready.held.push_back((plan_idx, hit.clone(), *stored));
+                }
+                PrefetchSlot::Fetching(id, edge) => {
+                    ready.req_to_plan.push((plan_idx, id.clone(), *edge));
+                }
+            }
+        }
+        drop(ready);
+        *self.prefetch_plan.lock().unwrap_or_else(|e| e.into_inner()) = plan;
+    }
+
+    fn record_fetched_article(
+        &self,
+        message_id: Option<Vec<u8>>,
+        edge: bool,
+        mut fetched: crate::nntp::BatchFetchedArticle,
+    ) -> FetchedDonorArticle {
+        let filename = std::mem::take(&mut fetched.filename);
+        self.fetch_stats.lock().unwrap_or_else(|e| e.into_inner()).bytes += fetched.data.len() as u64;
+        let missing = !fetched.success
+            && !fetched.transient
+            && message_id.as_deref().is_some_and(crate::articlefetcher::known_missing_everywhere);
+        if missing && edge {
+            self.map_reads_answered.fetch_add(1, Ordering::SeqCst);
+        }
+        let article = FetchedDonorArticle {
+            success: fetched.success,
+            offset: fetched.offset,
+            file_size: fetched.file_size,
+            data: fetched.data,
+            missing,
+        };
+        if let (true, Some(id)) = (article.success, message_id) {
+            if edge {
+                crate::donorstore::put_named(
+                    self.nzb_id,
+                    &id,
+                    article.offset,
+                    article.file_size,
+                    &article.data,
+                    &filename,
+                );
+                crate::donorstore::also_owned_by(self.lending.load(Ordering::SeqCst), &id);
+            }
+            keep_batched(&id, article.clone());
+        }
+        article
+    }
+
+    fn next_planned_article_ready(&self) -> Option<(usize, FetchedDonorArticle)> {
+        if let Some((plan_idx, hit, stored)) = self
+            .prefetch_ready
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .held
+            .pop_front()
+        {
+            let mut st = self.fetch_stats.lock().unwrap_or_else(|e| e.into_inner());
+            if stored {
+                st.from_store += 1;
+            } else {
+                st.from_memory += 1;
+            }
+            return Some((plan_idx, hit));
+        }
+        let (req_idx, fetched) = self.batch_fetcher.next_ready()?;
+        let (plan_idx, msg_id, edge) = self
+            .prefetch_ready
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .req_to_plan
+            .get(req_idx)
+            .cloned()
+            .map(|(p, id, e)| (p, Some(id), e))
+            .unwrap_or((req_idx, None, false));
+        let article = self.record_fetched_article(msg_id, edge, fetched);
+        Some((plan_idx, article))
+    }
+
     fn next_planned_article(&self) -> Option<FetchedDonorArticle> {
         let slot = self.prefetch_plan.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
         let (message_id, edge) = match slot {
@@ -1234,6 +1352,7 @@ impl NzbgetRsStreamRepairCtrl {
             fetcher: ArticleFetcher::new(nntp_host.repair_light_host().unwrap_or(nntp_host)),
             batch_fetcher: BatchFetcherPool::new(nntp_host),
             prefetch_plan: Mutex::new(std::collections::VecDeque::new()),
+            prefetch_ready: Mutex::new(PrefetchReadyState::default()),
             timed_out: Arc::new(AtomicBool::new(false)),
             external_stop: AtomicBool::new(false),
             stop_lock: Mutex::new(()),
@@ -1247,6 +1366,7 @@ impl NzbgetRsStreamRepairCtrl {
             slow_reason: Arc::new(Mutex::new(Vec::new())),
             watchdog_pair: Arc::new((Mutex::new(false), Condvar::new())),
             donor_race: Mutex::new(None),
+            cached_late_ids: Mutex::new(std::collections::BTreeSet::new()),
             parsed_donors: Mutex::new(BTreeMap::new()),
         }
     }
@@ -2162,6 +2282,7 @@ impl NzbgetRsStreamRepairCtrl {
         // that donor's samples again; the old check ends on its own and is not used)
         let earlier = self.donor_race.lock().unwrap_or_else(|e| e.into_inner()).clone();
         self.end_donor_race();
+        self.cached_late_ids.lock().unwrap_or_else(|e| e.into_inner()).clear();
         let known: BTreeMap<Vec<u8>, (bool, i32)> = earlier
             .map(|(race, names)| {
                 names
@@ -2184,17 +2305,77 @@ impl NzbgetRsStreamRepairCtrl {
         if donors.len() < 2 || self.host_is_stopped(q) {
             return donors.to_vec();
         }
+        let target_id = self.target_nzb_id(q).unwrap_or(0);
+        let donor_ids: Vec<i32> = donors.iter().map(|d| d.id).collect();
+        if target_id > 0 {
+            let hit = {
+                let mut memo = race_memo().lock().unwrap_or_else(|e| e.into_inner());
+                memo.retain(|_, v| v.at.elapsed() < RACE_MEMO_TTL);
+                memo.get(&target_id)
+                    .filter(|c| c.donor_ids == donor_ids)
+                    .cloned()
+            };
+            if let Some(cached) = hit {
+                for (qfn, dead, cnt) in &cached.dead_verdicts {
+                    if let Some(donor) = donors.iter().find(|d| &d.queued_filename == qfn) {
+                        if !counters.donor_dead.contains_key(&donor.queued_filename) {
+                            self.record_donor_dead(q, donor, *dead, *cnt, counters);
+                        }
+                    }
+                }
+                *self.cached_late_ids.lock().unwrap_or_else(|e| e.into_inner()) =
+                    cached.late_ids.iter().copied().collect();
+                let mut reordered = Vec::with_capacity(donors.len());
+                for id in &cached.ordered_ids {
+                    if let Some(d) = donors.iter().find(|d| d.id == *id) {
+                        reordered.push(d.clone());
+                    }
+                }
+                for d in donors {
+                    if !cached.ordered_ids.contains(&d.id) {
+                        reordered.push(d.clone());
+                    }
+                }
+                return reordered;
+            }
+        }
         // the first ones in donor order, a thread each; any further ones are asked when their
         // turn comes, as before
         let raced = donors.len().min(RACE_MAX_DONORS);
+        let target_files: Vec<(Vec<u8>, i64, Vec<(i64, i64)>)> = targets
+            .iter()
+            .map(|t| {
+                (
+                    t.filename.clone(),
+                    t.decoded_file_size,
+                    t.holes
+                        .iter()
+                        .map(|h| (h.offset, h.size))
+                        .collect::<Vec<_>>(),
+                )
+            })
+            .collect();
         let asks: Vec<crate::donorrace::Ask> = donors[..raced]
             .iter()
             .map(|donor| {
                 let Some(nzb) = self.parse_donor(q, &donor.queued_filename, &opts.par_ignore_ext) else {
                     return crate::donorrace::Ask::default();
                 };
+                let keys = if donor.other_container {
+                    crate::streamrepair::lookup_memoized_donor_hole_keys(
+                        target_id,
+                        &target_files,
+                        &donor.queued_filename,
+                        donor.id,
+                        &nzb,
+                        &donor.password,
+                        RACE_KEYS_PER_DONOR,
+                    )
+                } else {
+                    hole_keys(targets, &nzb)
+                };
                 crate::donorrace::Ask {
-                    keys: if donor.other_container { Vec::new() } else { hole_keys(targets, &nzb) },
+                    keys,
                     samples: if counters.donor_dead.contains_key(&donor.queued_filename) {
                         Vec::new()
                     } else {
@@ -2203,13 +2384,18 @@ impl NzbgetRsStreamRepairCtrl {
                 }
             })
             .collect();
+        let grace = if asks.iter().any(|a| !a.keys.is_empty()) {
+            RACE_GRACE_WITH_KEYS
+        } else {
+            RACE_GRACE
+        };
         let race = crate::donorrace::Race::start(asks, DONOR_CHECK_SEC);
         *self.donor_race.lock().unwrap_or_else(|e| e.into_inner()) =
             Some((Arc::clone(&race), donors[..raced].iter().map(|d| d.queued_filename.clone()).collect()));
         // waiting for answers, as a donor's dead check is: the watchdog's clock stands still
         self.checking_donor.fetch_add(1, Ordering::SeqCst);
         let deadline = Duration::from_secs(u64::try_from(DONOR_CHECK_SEC).unwrap_or(20) + 2);
-        let mut answers = race.wait(RACE_GRACE, deadline, &|| self.host_is_stopped(q));
+        let mut answers = race.wait(grace, deadline, &|| self.host_is_stopped(q));
         self.checking_donor.fetch_sub(1, Ordering::SeqCst);
         answers.resize(donors.len(), None);
         let bands: Vec<u8> = donors.iter().map(|d| d.band).collect();
@@ -2235,16 +2421,42 @@ impl NzbgetRsStreamRepairCtrl {
         self.print_message(q, MessageKind::Info, &msg);
         // dead-copy verdicts already in: recorded (and a dead copy logged) now, as its turn
         // would; the others are taken when their turn comes ([`Self::donor_dead`])
+        let mut dead_verdicts = Vec::new();
         for (donor, answer) in donors.iter().zip(&answers) {
             if let Some(a) = answer.as_ref().filter(|a| a.done) {
                 if let Some(dead) = a.dead {
+                    dead_verdicts.push((donor.queued_filename.clone(), dead, a.sample_cnt));
                     if !counters.donor_dead.contains_key(&donor.queued_filename) && !self.host_is_stopped(q) {
                         self.record_donor_dead(q, donor, dead, a.sample_cnt, counters);
                     }
                 }
             }
         }
-        order.into_iter().map(|i| donors[i].clone()).collect()
+        let ordered: Vec<DonorSource> = order.into_iter().map(|i| donors[i].clone()).collect();
+        if target_id > 0 && !self.host_is_stopped(q) {
+            let late_ids: Vec<i32> = donors[..raced]
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| !race.ready_for_passes(*i))
+                .map(|(_, d)| d.id)
+                .collect();
+            let ordered_ids: Vec<i32> = ordered.iter().map(|d| d.id).collect();
+            let mut memo = race_memo().lock().unwrap_or_else(|e| e.into_inner());
+            if memo.len() >= 128 {
+                memo.clear();
+            }
+            memo.insert(
+                target_id,
+                CachedRace {
+                    at: std::time::Instant::now(),
+                    donor_ids,
+                    ordered_ids,
+                    late_ids,
+                    dead_verdicts,
+                },
+            );
+        }
+        ordered
     }
 
     /// The donors in serving order split into the ones [`crate::donorrace::ready_for_passes`]
@@ -2255,15 +2467,23 @@ impl NzbgetRsStreamRepairCtrl {
     /// when holes are left.
     fn split_late_donors(&self, donors: &[DonorSource]) -> (Vec<DonorSource>, Vec<DonorSource>) {
         let g = self.donor_race.lock().unwrap_or_else(|e| e.into_inner());
-        let Some((race, names)) = g.as_ref() else {
+        if let Some((race, names)) = g.as_ref() {
+            return donors.iter().cloned().partition(|d| {
+                names
+                    .iter()
+                    .position(|n| *n == d.queued_filename)
+                    .is_none_or(|i| race.ready_for_passes(i))
+            });
+        }
+        drop(g);
+        let late = self.cached_late_ids.lock().unwrap_or_else(|e| e.into_inner());
+        if late.is_empty() {
             return (donors.to_vec(), Vec::new());
-        };
-        donors.iter().cloned().partition(|d| {
-            names
-                .iter()
-                .position(|n| *n == d.queued_filename)
-                .is_none_or(|i| race.ready_for_passes(i))
-        })
+        }
+        donors
+            .iter()
+            .cloned()
+            .partition(|d| !late.contains(&d.id))
     }
 
     /// The donors of the cross-packing pass split into the ones that lend by range or of a
@@ -2364,6 +2584,9 @@ impl NzbgetRsStreamRepairCtrl {
         counters: &mut RunCounters,
     ) {
         if dead {
+            if let Some(target_id) = self.target_nzb_id(q) {
+                invalidate_race_memo(target_id);
+            }
             let mut msg = b"Skipping duplicate ".to_vec();
             msg.extend_from_slice(&donor.info_name);
             msg.extend_from_slice(
@@ -2383,11 +2606,11 @@ impl NzbgetRsStreamRepairCtrl {
         q: JobQueue<'_>,
         queued_filename: &[u8],
         par_ignore_ext: &[u8],
-    ) -> Option<DonorParsedNzb> {
+    ) -> Option<Arc<DonorParsedNzb>> {
         if let Some(hit) = self.parsed_donors.lock().unwrap_or_else(|e| e.into_inner()).get(queued_filename) {
             return hit.clone();
         }
-        let parsed = parse_donor_nzb_file(queued_filename, par_ignore_ext, |msg| {
+        let parsed = crate::dupefallback::parsed_donor_cached(queued_filename, par_ignore_ext, |msg| {
             self.global_log(q, MessageKind::Detail, msg);
         });
         self.parsed_donors
@@ -3056,7 +3279,7 @@ impl NzbgetRsStreamRepairCtrl {
                         let mut st = self.ctrl.fetch_stats.lock().unwrap_or_else(|e| e.into_inner());
                         st.count_batch(requests.len(), wave);
                     }
-                    *self.ctrl.prefetch_plan.lock().unwrap_or_else(|e| e.into_inner()) = plan;
+                    self.ctrl.set_prefetch_plan(plan);
                     self.ctrl.batch_fetcher.begin(requests);
                     true
                 }
@@ -3164,7 +3387,7 @@ impl NzbgetRsStreamRepairCtrl {
                         let mut st = self.ctrl.fetch_stats.lock().unwrap_or_else(|e| e.into_inner());
                         st.count_batch(requests.len(), false);
                     }
-                    *self.ctrl.prefetch_plan.lock().unwrap_or_else(|e| e.into_inner()) = plan;
+                    self.ctrl.set_prefetch_plan(plan);
                     self.ctrl.batch_fetcher.begin(requests);
                 }
 
@@ -3187,8 +3410,21 @@ impl NzbgetRsStreamRepairCtrl {
                     fetched
                 }
 
+                fn next_donor_prefetch_ready(&mut self, _fallback_index: usize) -> Option<(usize, FetchedDonorArticle)> {
+                    self.ctrl.widen_when_drained(self.q);
+                    let started = std::time::Instant::now();
+                    let fetched = self.ctrl.next_planned_article_ready();
+                    let mut st = self.ctrl.fetch_stats.lock().unwrap_or_else(|e| e.into_inner());
+                    st.waited += started.elapsed();
+                    fetched
+                }
+
                 fn cancel_donor_prefetch(&mut self) {
                     self.ctrl.prefetch_plan.lock().unwrap_or_else(|e| e.into_inner()).clear();
+                    let mut ready = self.ctrl.prefetch_ready.lock().unwrap_or_else(|e| e.into_inner());
+                    ready.held.clear();
+                    ready.req_to_plan.clear();
+                    drop(ready);
                     self.ctrl.batch_fetcher.cancel_remaining();
                 }
 
@@ -3211,7 +3447,7 @@ impl NzbgetRsStreamRepairCtrl {
                         let mut st = self.ctrl.fetch_stats.lock().unwrap_or_else(|e| e.into_inner());
                         st.count_batch(requests.len(), false);
                     }
-                    *self.ctrl.prefetch_plan.lock().unwrap_or_else(|e| e.into_inner()) = plan;
+                    self.ctrl.set_prefetch_plan(plan);
                     self.ctrl.batch_fetcher.begin(requests);
                 }
 

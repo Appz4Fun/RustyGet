@@ -6829,6 +6829,8 @@ pub const DONOR_MAX_CACHED_PARTS: usize = 16;
 /// `DonorMemberSource::prefetch_ranges_with_transport`): under the cache size, so none of
 /// them is evicted before its read.
 pub const DONOR_WAVE_PARTS: usize = DONOR_MAX_CACHED_PARTS - 2;
+/// Maximum cached donor parts retained across all members of one donor set.
+pub const DONOR_SET_MAX_CACHED_PARTS: usize = 256;
 /// How close to an estimated article edge a read must come before the neighbouring article
 /// is fetched with it (see `DonorMemberSource::needed_parts`).
 pub const DONOR_EDGE_MARGIN: i64 = 16 * 1024;
@@ -7058,20 +7060,26 @@ impl DonorMemberSource {
             fetched.success = false;
         }
         if self.cache.len() >= DONOR_MAX_CACHED_PARTS {
-            if let Some(oldest) = self.cache_order.pop_front() {
-                self.cache.remove(&oldest);
-                if let Some(was) = self.unread.remove(&oldest) {
-                    self.article_use.unread[was as usize] =
-                        self.article_use.unread[was as usize].saturating_add(1);
-                    self.dropped_unread.push(oldest);
-                }
-            }
+            self.evict_oldest_part();
         }
         self.cache_order.push_back(part_index);
         if fetched.success && !self.cache.contains_key(&part_index) {
             self.unread.insert(part_index, origin);
         }
         self.cache.entry(part_index).or_insert(fetched).success
+    }
+
+    fn evict_oldest_part(&mut self) -> bool {
+        if let Some(oldest) = self.cache_order.pop_front() {
+            self.cache.remove(&oldest);
+            if let Some(was) = self.unread.remove(&oldest) {
+                self.article_use.unread[was as usize] =
+                    self.article_use.unread[was as usize].saturating_add(1);
+                self.dropped_unread.push(oldest);
+            }
+            return true;
+        }
+        false
     }
 
     pub fn fetch_part(
@@ -9787,6 +9795,9 @@ pub trait CrossPackDonorEnv {
         self.begin_donor_prefetch_multi(parts)
     }
     fn next_donor_prefetch(&mut self) -> Option<FetchedDonorArticle>;
+    fn next_donor_prefetch_ready(&mut self, fallback_index: usize) -> Option<(usize, FetchedDonorArticle)> {
+        self.next_donor_prefetch().map(|a| (fallback_index, a))
+    }
     fn cancel_donor_prefetch(&mut self);
     fn begin_materialize_member(&mut self, member_index: i32);
     fn next_materialize_article(&mut self) -> Option<FetchedDonorArticle>;
@@ -9989,6 +10000,46 @@ impl<'a, 'b> DonorSetSources<'a, 'b> {
         }
         total
     }
+
+    fn enforce_cache_cap(&self, keep_member: Option<i32>) {
+        let mut total: usize = self
+            .slots
+            .iter()
+            .filter_map(|c| c.get())
+            .map(|s| s.inner.borrow().cache.len())
+            .sum();
+        if total <= DONOR_SET_MAX_CACHED_PARTS {
+            return;
+        }
+        let mut rr = 0usize;
+        while total > DONOR_SET_MAX_CACHED_PARTS && !self.slots.is_empty() {
+            let mut evicted = false;
+            let len = self.slots.len();
+            for pass in 0..2 {
+                for step in 0..len {
+                    let idx = (rr + step) % len;
+                    let Some(slot) = self.slots[idx].get() else {
+                        continue;
+                    };
+                    if pass == 0 && keep_member == Some(slot.member_index) {
+                        continue;
+                    }
+                    if slot.inner.borrow_mut().evict_oldest_part() {
+                        total -= 1;
+                        rr = (idx + 1) % len;
+                        evicted = true;
+                        break;
+                    }
+                }
+                if evicted {
+                    break;
+                }
+            }
+            if !evicted {
+                break;
+            }
+        }
+    }
 }
 
 impl ContentSourceSet for DonorSetSources<'_, '_> {
@@ -10092,9 +10143,13 @@ impl ContentSourceSet for DonorSetSources<'_, '_> {
             self.shared.fetch_budget.set(budget);
             return;
         }
-        for (taken, &(member, part)) in plan.iter().enumerate() {
-            let fetched = self.shared.env.borrow_mut().next_donor_prefetch();
-            let Some(fetched) = fetched else {
+        for taken in 0..plan.len() {
+            let Some((slot_idx, fetched)) = self
+                .shared
+                .env
+                .borrow_mut()
+                .next_donor_prefetch_ready(taken)
+            else {
                 if taken + 1 < plan.len() {
                     self.shared.env.borrow_mut().cancel_donor_prefetch();
                 }
@@ -10102,12 +10157,16 @@ impl ContentSourceSet for DonorSetSources<'_, '_> {
                 if let Some(left) = self.shared.fetch_budget.get().filter(|_| budget.is_some()) {
                     self.shared.fetch_budget.set(Some(left + (plan.len() - taken) as i32));
                 }
+                self.enforce_cache_cap(None);
                 return;
             };
-            if let Some(slot) = self.slots.get(member as usize).and_then(|c| c.get()) {
-                slot.inner.borrow_mut().store_edge(part, fetched);
+            if let Some(&(member, part)) = plan.get(slot_idx) {
+                if let Some(slot) = self.slots.get(member as usize).and_then(|c| c.get()) {
+                    slot.inner.borrow_mut().store_edge(part, fetched);
+                }
             }
         }
+        self.enforce_cache_cap(None);
     }
 
     fn prefetch_member_ranges(&self, by_member: &[(i32, Vec<(i64, i64)>)]) {
@@ -10147,21 +10206,29 @@ impl ContentSourceSet for DonorSetSources<'_, '_> {
             }
             return;
         }
-        for (taken, &(member, part)) in plan.iter().enumerate() {
-            let fetched = self.shared.env.borrow_mut().next_donor_prefetch();
-            let Some(fetched) = fetched else {
+        for taken in 0..plan.len() {
+            let Some((slot_idx, fetched)) = self
+                .shared
+                .env
+                .borrow_mut()
+                .next_donor_prefetch_ready(taken)
+            else {
                 if taken + 1 < plan.len() {
                     self.shared.env.borrow_mut().cancel_donor_prefetch();
                 }
+                self.enforce_cache_cap(None);
                 return;
             };
-            if let Some(slot) = self.slots.get(member as usize).and_then(|c| c.get()) {
-                let mut inner = slot.inner.borrow_mut();
-                if !inner.cache.contains_key(&part) {
-                    inner.store_fetched_from(part, fetched, DonorFetchOrigin::Wave);
+            if let Some(&(member, part)) = plan.get(slot_idx) {
+                if let Some(slot) = self.slots.get(member as usize).and_then(|c| c.get()) {
+                    let mut inner = slot.inner.borrow_mut();
+                    if !inner.cache.contains_key(&part) {
+                        inner.store_fetched_from(part, fetched, DonorFetchOrigin::Wave);
+                    }
                 }
             }
         }
+        self.enforce_cache_cap(None);
     }
 
     fn on_rar_volume_parsed(
@@ -11815,6 +11882,12 @@ struct DonorMapMemo {
     /// it: a later pass does not download the copy again (see
     /// `CrossPackRepairSession::set_live_decompress`).
     decompressed: std::collections::HashSet<(i32, (i32, Vec<u8>))>,
+    /// Payload maps `(ContentMap, source_member_sizes)` built during fleet intake (`dupeintake::print_copy`)
+    /// keyed by `(format, hash(password, member_basenames))`, promoted on first donor match.
+    intake_maps: std::collections::HashMap<(i32, u64), (ContentMap, Vec<i64>)>,
+    /// Target download payload maps `(lowercased_member_basenames, ContentMap)` keyed by `target_nzb_id`,
+    /// used to translate target hole offsets into cross-container donor article IDs during `race_donors`.
+    target_maps: std::collections::HashMap<i32, (Vec<Vec<u8>>, ContentMap)>,
 }
 
 /// More than this many sets kept (every download together) and the memo starts over.
@@ -11907,6 +11980,268 @@ pub fn forget_live_decompressed(nzb_id: i32) {
     donor_map_memo().decompressed.retain(|(owner, _)| *owner != nzb_id);
 }
 
+fn intake_map_key(
+    members: &[SetMember],
+    set: &MemberSet,
+    password: &[u8],
+) -> (i32, u64) {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    password.hash(&mut h);
+    set.members.len().hash(&mut h);
+    for &m in &set.members {
+        if let Some(member) = members.get(m as usize) {
+            for b in base_file_name(&member.name) {
+                b.to_ascii_lowercase().hash(&mut h);
+            }
+            0xffu8.hash(&mut h);
+        }
+    }
+    (set.format as i32, h.finish())
+}
+
+/// Persists a `ContentMap` already constructed during fleet intake (`dupeintake::print_copy`)
+/// so subsequent cross-container repair reuses it without re-fetching donor headers.
+pub(crate) fn memoize_intake_donor_map(
+    members: &[SetMember],
+    set: &MemberSet,
+    password: &[u8],
+    map: &ContentMap,
+) {
+    if set.format == MemberFormat::Bare
+        || set.members.is_empty()
+        || map.inner_size() <= 0
+        || map.runs().is_empty()
+    {
+        return;
+    }
+    let src_sizes: Vec<i64> = set
+        .members
+        .iter()
+        .map(|&m| members.get(m as usize).map_or(0, |x| x.size))
+        .collect();
+    if src_sizes.iter().any(|&s| s <= 0) {
+        return;
+    }
+    let key = intake_map_key(members, set, password);
+    let mut memo = donor_map_memo();
+    if memo.intake_maps.len() >= DONOR_MAP_MEMO_MAX {
+        memo.intake_maps.clear();
+    }
+    memo.intake_maps.insert(key, (map.clone(), src_sizes));
+}
+
+fn remembered_intake_map(
+    members: &[SetMember],
+    set: &MemberSet,
+    password: &[u8],
+) -> Option<ContentMap> {
+    if set.format == MemberFormat::Bare {
+        return None;
+    }
+    let key = intake_map_key(members, set, password);
+    let (hit, src_sizes) = donor_map_memo().intake_maps.get(&key)?.clone();
+    if src_sizes.len() != set.members.len() {
+        return None;
+    }
+    for (&src_sz, &m) in src_sizes.iter().zip(&set.members) {
+        let cur_sz = members.get(m as usize).map_or(0, |x| x.size);
+        if cur_sz <= 0
+            || src_sz <= 0
+            || cur_sz > src_sz.saturating_mul(105) / 100
+            || cur_sz < src_sz.saturating_mul(85) / 100
+        {
+            return None;
+        }
+    }
+    let n = members.len() as i32;
+    let runs_ok = hit.runs().iter().all(|r| {
+        if r.member_index < 0 || r.member_index >= n {
+            return false;
+        }
+        let m_sz = members[r.member_index as usize].size;
+        m_sz <= 0 || r.member_offset.saturating_add(r.size) <= m_sz
+    });
+    runs_ok.then_some(hit)
+}
+
+pub(crate) fn remember_target_content_map(
+    target_nzb_id: i32,
+    members: &[SetMember],
+    map: &ContentMap,
+) {
+    if target_nzb_id <= 0 {
+        return;
+    }
+    let names: Vec<Vec<u8>> = members
+        .iter()
+        .map(|m| {
+            base_file_name(&m.name)
+                .iter()
+                .map(|b| b.to_ascii_lowercase())
+                .collect()
+        })
+        .collect();
+    let mut memo = donor_map_memo();
+    if memo.target_maps.len() >= DONOR_MAP_MEMO_MAX {
+        memo.target_maps.clear();
+    }
+    memo.target_maps.insert(target_nzb_id, (names, map.clone()));
+}
+
+/// Looks up any already-memoized `ContentMap` for a cross-container donor and translates target
+/// holes into up to `max_keys` donor article message IDs for hole-aware `donorrace`.
+pub(crate) fn lookup_memoized_donor_hole_keys(
+    target_nzb_id: i32,
+    target_files: &[(Vec<u8>, i64, Vec<(i64, i64)>)],
+    donor_queued_filename: &[u8],
+    donor_id: i32,
+    donor_nzb: &crate::articlefetcher::DonorParsedNzb,
+    donor_password: &[u8],
+    max_keys: usize,
+) -> Vec<Vec<u8>> {
+    if max_keys == 0 || target_files.is_empty() || donor_nzb.files.is_empty() {
+        return Vec::new();
+    }
+    let mut non_par_indices = Vec::new();
+    let mut donor_members = Vec::new();
+    for (idx, df) in donor_nzb.files.iter().enumerate() {
+        if !df.par_file {
+            non_par_indices.push(idx);
+            donor_members.push(SetMember::new(base_file_name(&df.filename), df.size));
+        }
+    }
+    if donor_members.is_empty() {
+        return Vec::new();
+    }
+    let donor_sets = ContentMapper::group_sets(&donor_members);
+    let mut found_map: Option<ContentMap> = None;
+    for donor_set in &donor_sets {
+        let key = (
+            donor_id,
+            donor_map_key(donor_queued_filename, &donor_members, donor_set, donor_password),
+        );
+        if donor_id > 0 {
+            if let Some(Ok(m)) = remembered_donor_map(&key) {
+                found_map = Some(m);
+                break;
+            }
+        }
+        if let Some(m) = remembered_intake_map(&donor_members, donor_set, donor_password) {
+            found_map = Some(m);
+            break;
+        }
+    }
+    let Some(donor_map) = found_map else {
+        return Vec::new();
+    };
+    let inner_size = donor_map.inner_size();
+    if inner_size <= 0 {
+        return Vec::new();
+    }
+
+    let mut inner_ranges: Vec<(i64, i64)> = Vec::new();
+    let target_cached = (target_nzb_id > 0)
+        .then(|| donor_map_memo().target_maps.get(&target_nzb_id).cloned())
+        .flatten();
+    if let Some((ref member_names, ref target_map)) = target_cached {
+        for (name, _, holes) in target_files {
+            if holes.is_empty() {
+                continue;
+            }
+            let base: Vec<u8> = base_file_name(name)
+                .iter()
+                .map(|b| b.to_ascii_lowercase())
+                .collect();
+            let Some(mi) = member_names.iter().position(|n| n == &base) else {
+                continue;
+            };
+            let mi = mi as i32;
+            for &(off, sz) in holes {
+                let end = off.saturating_add(sz);
+                for run in target_map.runs() {
+                    if run.member_index != mi {
+                        continue;
+                    }
+                    let rs = run.member_offset;
+                    let re = rs.saturating_add(run.size);
+                    let os = off.max(rs);
+                    let oe = end.min(re);
+                    if os < oe {
+                        inner_ranges.push((run.inner_offset + (os - rs), oe - os));
+                        if inner_ranges.len() >= max_keys {
+                            break;
+                        }
+                    }
+                }
+                if inner_ranges.len() >= max_keys {
+                    break;
+                }
+            }
+        }
+    } else {
+        let total = target_files.len().max(1) as i64;
+        for (i, (_, _, holes)) in target_files.iter().enumerate() {
+            if holes.is_empty() {
+                continue;
+            }
+            let approx_off = ((i as i64 * inner_size) / total).clamp(0, inner_size.saturating_sub(1));
+            let approx_len = (inner_size - approx_off).min(64 * 1024).max(1);
+            inner_ranges.push((approx_off, approx_len));
+            if inner_ranges.len() >= max_keys {
+                break;
+            }
+        }
+    }
+    if inner_ranges.is_empty() {
+        return Vec::new();
+    }
+
+    let mut member_holes: std::collections::BTreeMap<i32, Vec<(i64, i64)>> =
+        std::collections::BTreeMap::new();
+    for (ioff, isz) in inner_ranges {
+        let iend = ioff.saturating_add(isz);
+        for run in donor_map.runs() {
+            let rs = run.inner_offset;
+            let re = rs.saturating_add(run.size);
+            let os = ioff.max(rs);
+            let oe = iend.min(re);
+            if os < oe {
+                member_holes
+                    .entry(run.member_index)
+                    .or_default()
+                    .push((run.member_offset + (os - rs), oe - os));
+            }
+        }
+    }
+
+    let mut keys = Vec::new();
+    for (mi, holes) in member_holes {
+        if keys.len() >= max_keys {
+            break;
+        }
+        let Some(&orig_idx) = usize::try_from(mi).ok().and_then(|i| non_par_indices.get(i)) else {
+            continue;
+        };
+        let df = &donor_nzb.files[orig_idx];
+        if df.size <= 0 || df.article_msg_ids.is_empty() {
+            continue;
+        }
+        for id in crate::donorrace::articles_over_holes(
+            &df.article_sizes,
+            &df.article_msg_ids,
+            df.size,
+            &holes,
+            max_keys - keys.len(),
+        ) {
+            if !keys.contains(&id) {
+                keys.push(id);
+            }
+        }
+    }
+    keys
+}
+
 /// Forgets the maps kept of duplicate `nzb_id`: it left the queue, or came back to it to
 /// start over.
 pub fn forget_donor_maps(nzb_id: i32) {
@@ -11916,6 +12251,7 @@ pub fn forget_donor_maps(nzb_id: i32) {
     memo.lzma2.retain(|(id, _), _| *id != nzb_id);
     memo.costly.retain(|(id, _), _| *id != nzb_id);
     memo.decompressed.retain(|(owner, (id, _))| *owner != nzb_id && *id != nzb_id);
+    memo.target_maps.remove(&nzb_id);
 }
 
 /// The savings a payload map of the set was stopped at before (see [`remember_costly_map`]).
@@ -11960,6 +12296,8 @@ pub struct CrossPackRepairSession {
     repair_sets: Vec<RepairSetData>,
     target_files: DiskTargetFileSet,
     decompress_tried: std::collections::BTreeSet<(usize, Vec<u8>)>,
+    /// Extracted compressed donor directories retained across `repair_set_idx` targets within this session.
+    extracted_donors: std::collections::HashMap<Vec<u8>, CachedExtractDir>,
     /// See [`Self::set_live_decompress`].
     live_decompress: bool,
     tls_enabled: bool,
@@ -12044,6 +12382,13 @@ pub struct CrossPackRepairSession {
     restart_wait_kept: bool,
 }
 
+#[derive(Clone, Debug)]
+struct CachedExtractDir {
+    temp_dir: Vec<u8>,
+    extract_dir: Vec<u8>,
+    total_bytes: i64,
+}
+
 /// What live stream repair knows about the download beyond its repair jobs.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct DeadVolumeContext {
@@ -12085,6 +12430,14 @@ impl Drop for CrossPackRepairSession {
             if crate::deadvolume::is_scratch(crate::fsops::path(&path)) {
                 let _ = std::fs::remove_file(crate::fsops::path(&path));
             }
+        }
+        for (_, cached) in self.extracted_donors.drain() {
+            let _ = crate::fsdelete::delete_directory_with_content(
+                &mut crate::fsops::PosixFsOps,
+                &cached.temp_dir,
+                std::path::MAIN_SEPARATOR as u8,
+                &mut Vec::new(),
+            );
         }
     }
 }
@@ -12413,6 +12766,7 @@ impl CrossPackRepairSession {
             header_awaits_arrival: false,
             arrival_wait_targets: Vec::new(),
             restart_wait_kept: false,
+            extracted_donors: std::collections::HashMap::new(),
         };
         // A volume that lost only its headers has nothing left to borrow: rebuilt now. Extraction
         // need not wait while the other dead volumes are borrowed: they are handed over now,
@@ -12493,6 +12847,15 @@ impl CrossPackRepairSession {
                 header_password_memo().retain(|(o, _, _), _| *o != owner);
             }
             self.header_memo_owner = HeaderMemoOwner::Download(id);
+            if let Some(rs) = self
+                .repair_sets
+                .iter()
+                .find(|r| r.want.is_none() && r.map.is_some())
+            {
+                if let Some(ref map) = rs.map {
+                    remember_target_content_map(id, &self.set_members, map);
+                }
+            }
         }
     }
 
@@ -13719,6 +14082,15 @@ impl CrossPackRepairSession {
                             }
                             set_compressed[set_index] = set_maps[set_index].is_none()
                                 && set_skips[set_index].as_ref().is_some_and(is_compressed_skip);
+                        } else if let Some(intake_map) =
+                            remembered_intake_map(&donor_members, donor_set, donor_password)
+                        {
+                            set_tried[set_index] = true;
+                            if let Some(key) = memo_key.as_ref() {
+                                remember_donor_map(key, Some(&intake_map), None);
+                            }
+                            set_maps[set_index] = Some(intake_map);
+                            set_compressed[set_index] = false;
                         }
                     }
                     // Repair cost forecast: a map expected to cost more than lending could save is
@@ -13960,14 +14332,10 @@ impl CrossPackRepairSession {
                             self.restart_wait_kept = true;
                         }
                         if can_restart_now
-                            // only for dead volumes (a dead tail): scattered holes are left to
-                            // donors that lend by range, which a restart from the first hole
-                            // would read nearly whole for (donor order: twins, range alts, then
-                            // restarted or whole alts)
-                            // (or a primary cut at its frontier for its alt: everything past
-                            // the cut is a dead tail, holes before it come from the same decode;
-                            // after the download ends too when the remaining tail reaches the end)
-                            && tail_restart
+                            // Only skip scattered-hole restarts when NOT live-decompressing (once all
+                            // files finished and live_decompress is enabled, probe restart so either
+                            // restart succeeds near first_hole or restart_refused triggers live decompress).
+                            && (tail_restart || self.live_decompress)
                         {
                             // a pass yielding for a newly dead volume waits for the restart to
                             // finish (its reads would fail half way and be fetched again)
@@ -14043,6 +14411,14 @@ impl CrossPackRepairSession {
                         // after the download ended).
                         // (once per download and copy, whatever came of it: never downloaded
                         // whole again by a later pass; never a copy labelled another video)
+                        let first_donor_name = &donor_members[donor_set.members[0] as usize].name;
+                        let mut extract_cache_key = Vec::with_capacity(
+                            donor_queued_filename.len() + 1 + first_donor_name.len(),
+                        );
+                        extract_cache_key.extend_from_slice(donor_queued_filename);
+                        extract_cache_key.push(b'|');
+                        extract_cache_key.extend_from_slice(first_donor_name);
+                        let already_extracted = self.extracted_donors.contains_key(&extract_cache_key);
                         let live_key = memo_key.as_ref().map(|k| (self.restart_owner(), k.clone()));
                         let decompress_live = !allow_decompress
                             && self.live_decompress
@@ -14050,7 +14426,10 @@ impl CrossPackRepairSession {
                             && restart_refused[set_index]
                             && set_maps[set_index].is_none()
                             && restart_maps[set_index].is_none()
-                            && live_key.as_ref().is_some_and(|k| !donor_map_memo().decompressed.contains(k));
+                            && (already_extracted
+                                || live_key
+                                    .as_ref()
+                                    .is_some_and(|k| !donor_map_memo().decompressed.contains(k)));
                         let decompress_now = allow_decompress || decompress_live;
                         let mut can_decompress = !restart_no_proof[set_index]
                             && decompress_now
@@ -14059,8 +14438,9 @@ impl CrossPackRepairSession {
                         // read of it found missing (this pass, or an earlier one) means the
                         // whole download would be for nothing (soak r0002: 40 and 47 MB of two
                         // damaged alts fetched before "not materializable").
-                        let lost = memo_key.as_ref().is_some_and(remembered_lost_article)
-                            || donor_sources.lost_article(&donor_set.members);
+                        let lost = !already_extracted
+                            && (memo_key.as_ref().is_some_and(remembered_lost_article)
+                                || donor_sources.lost_article(&donor_set.members));
                         if lost {
                             if let Some(key) = memo_key.as_ref() {
                                 remember_lost_article(key);
@@ -14080,14 +14460,10 @@ impl CrossPackRepairSession {
                                 .emit_message_bytes(TargetMessageKind::Info, &msg);
                         }
                         if can_decompress {
-                            let first_donor_name = &donor_members[donor_set.members[0] as usize].name;
-                            let mut key = Vec::with_capacity(
-                                donor_queued_filename.len() + 1 + first_donor_name.len(),
-                            );
-                            key.extend_from_slice(donor_queued_filename);
-                            key.push(b'|');
-                            key.extend_from_slice(first_donor_name);
-                            if self.decompress_tried.insert((repair_set_idx, key)) {
+                            if self
+                                .decompress_tried
+                                .insert((repair_set_idx, extract_cache_key.clone()))
+                            {
                                 // live: a yield for a newly dead volume waits for it to finish
                                 // (as for a restart), so only a stop of the download ends it
                                 let held = env_cell.borrow().finishing_volume();
@@ -14103,6 +14479,7 @@ impl CrossPackRepairSession {
                                     donor_info_name,
                                     donor_password,
                                     decompress_live,
+                                    &extract_cache_key,
                                     &env_cell,
                                 );
                                 env_cell.borrow_mut().set_finishing_volume(held);
@@ -16498,213 +16875,238 @@ impl CrossPackRepairSession {
         donor_info_name: &[u8],
         donor_password: &[u8],
         keep: bool,
+        extract_cache_key: &[u8],
         env_cell: &std::cell::RefCell<&mut dyn CrossPackDonorEnv>,
     ) -> (bool, Option<std::sync::Arc<crate::restartlend::Restarted>>) {
         let started = std::time::Instant::now();
         let set_name = &donor_members[donor_set.members[0] as usize].name;
-        let mut main_volume: Option<&[u8]> = None;
-        for &member_index in &donor_set.members {
-            let member_name = &donor_members[member_index as usize].name;
-            if crate::unpack::can_extract_with_zipfast(crate::fsops::path(member_name)) {
-                main_volume = Some(member_name);
-                break;
-            }
-        }
-        let Some(main_volume) = main_volume else {
-            let mut msg = b"Skipping decompression of ".to_vec();
-            msg.extend_from_slice(set_name);
-            msg.extend_from_slice(b" of duplicate ");
-            msg.extend_from_slice(donor_info_name);
-            msg.extend_from_slice(b": no extractable main volume");
-            env_cell
-                .borrow_mut()
-                .emit_message_bytes(TargetMessageKind::Info, &msg);
-            return (false, None);
-        };
-
-        if let Err(why) = self.check_decompress_proof_before_download(
-            repair_set_idx,
-            donor_members,
-            donor_set,
-            donor_sources,
-            donor_password,
-        ) {
-            let mut msg = b"Skipping decompression of ".to_vec();
-            msg.extend_from_slice(set_name);
-            msg.extend_from_slice(b" of duplicate ");
-            msg.extend_from_slice(donor_info_name);
-            msg.extend_from_slice(b": ");
-            msg.extend_from_slice(why.as_bytes());
-            env_cell
-                .borrow_mut()
-                .emit_message_bytes(TargetMessageKind::Info, &msg);
-            return (false, None);
-        }
-
-        let mut temp_dir: Vec<u8>;
-        let mut suffix: i32 = 0;
-        loop {
-            let candidate_name = format!(".stream-decompress.{suffix}");
-            temp_dir = crate::artwritercore::article_writer_format_dest_file_path(
-                &self.dest_dir,
-                std::path::MAIN_SEPARATOR as u8,
-                candidate_name.as_bytes(),
-            );
-            let mut c_temp = temp_dir.clone();
-            c_temp.push(0);
-            if let Ok(cstr) = std::ffi::CStr::from_bytes_with_nul(&c_temp) {
-                if crate::fsops::create_directory_exclusive(cstr) {
+        let (temp_dir, extract_dir_bytes, total_bytes) = if let Some(cached) =
+            (!extract_cache_key.is_empty())
+                .then(|| self.extracted_donors.get(extract_cache_key).cloned())
+                .flatten()
+        {
+            (cached.temp_dir, cached.extract_dir, cached.total_bytes)
+        } else {
+            let mut main_volume: Option<&[u8]> = None;
+            for &member_index in &donor_set.members {
+                let member_name = &donor_members[member_index as usize].name;
+                if crate::unpack::can_extract_with_zipfast(crate::fsops::path(member_name)) {
+                    main_volume = Some(member_name);
                     break;
                 }
             }
-            let errno = crate::fsops::last_errno();
-            if errno != libc::EEXIST {
-                let err_msg = crate::fsops::error_message(errno);
+            let Some(main_volume) = main_volume else {
                 let mut msg = b"Skipping decompression of ".to_vec();
                 msg.extend_from_slice(set_name);
                 msg.extend_from_slice(b" of duplicate ");
                 msg.extend_from_slice(donor_info_name);
-                msg.extend_from_slice(b": could not create ");
-                msg.extend_from_slice(&temp_dir);
+                msg.extend_from_slice(b": no extractable main volume");
+                env_cell
+                    .borrow_mut()
+                    .emit_message_bytes(TargetMessageKind::Info, &msg);
+                return (false, None);
+            };
+
+            if let Err(why) = self.check_decompress_proof_before_download(
+                repair_set_idx,
+                donor_members,
+                donor_set,
+                donor_sources,
+                donor_password,
+            ) {
+                let mut msg = b"Skipping decompression of ".to_vec();
+                msg.extend_from_slice(set_name);
+                msg.extend_from_slice(b" of duplicate ");
+                msg.extend_from_slice(donor_info_name);
                 msg.extend_from_slice(b": ");
-                msg.extend_from_slice(&err_msg);
+                msg.extend_from_slice(why.as_bytes());
                 env_cell
                     .borrow_mut()
                     .emit_message_bytes(TargetMessageKind::Info, &msg);
                 return (false, None);
             }
-            suffix += 1;
-        }
 
-        struct TempDirGuard {
-            dir: Vec<u8>,
-        }
-        impl Drop for TempDirGuard {
-            fn drop(&mut self) {
-                let _ = crate::fsdelete::delete_directory_with_content(
-                    &mut crate::fsops::PosixFsOps,
-                    &self.dir,
+            let mut temp_dir: Vec<u8>;
+            let mut suffix: i32 = 0;
+            loop {
+                let candidate_name = format!(".stream-decompress.{suffix}");
+                temp_dir = crate::artwritercore::article_writer_format_dest_file_path(
+                    &self.dest_dir,
                     std::path::MAIN_SEPARATOR as u8,
-                    &mut Vec::new(),
+                    candidate_name.as_bytes(),
+                );
+                let mut c_temp = temp_dir.clone();
+                c_temp.push(0);
+                if let Ok(cstr) = std::ffi::CStr::from_bytes_with_nul(&c_temp) {
+                    if crate::fsops::create_directory_exclusive(cstr) {
+                        break;
+                    }
+                }
+                let errno = crate::fsops::last_errno();
+                if errno != libc::EEXIST {
+                    let err_msg = crate::fsops::error_message(errno);
+                    let mut msg = b"Skipping decompression of ".to_vec();
+                    msg.extend_from_slice(set_name);
+                    msg.extend_from_slice(b" of duplicate ");
+                    msg.extend_from_slice(donor_info_name);
+                    msg.extend_from_slice(b": could not create ");
+                    msg.extend_from_slice(&temp_dir);
+                    msg.extend_from_slice(b": ");
+                    msg.extend_from_slice(&err_msg);
+                    env_cell
+                        .borrow_mut()
+                        .emit_message_bytes(TargetMessageKind::Info, &msg);
+                    return (false, None);
+                }
+                suffix += 1;
+            }
+
+            struct TempDirGuard {
+                dir: Vec<u8>,
+                armed: bool,
+            }
+            impl Drop for TempDirGuard {
+                fn drop(&mut self) {
+                    if self.armed {
+                        let _ = crate::fsdelete::delete_directory_with_content(
+                            &mut crate::fsops::PosixFsOps,
+                            &self.dir,
+                            std::path::MAIN_SEPARATOR as u8,
+                            &mut Vec::new(),
+                        );
+                    }
+                }
+            }
+            let mut temp_dir_guard = TempDirGuard {
+                dir: temp_dir.clone(),
+                armed: true,
+            };
+
+            {
+                let mut label = b"Downloading duplicate ".to_vec();
+                label.extend_from_slice(donor_info_name);
+                env_cell.borrow_mut().set_progress(&label, 0);
+            }
+
+            struct MaterializingGuard<'a, 'b> {
+                env: &'a std::cell::RefCell<&'b mut dyn CrossPackDonorEnv>,
+            }
+            impl<'a, 'b> MaterializingGuard<'a, 'b> {
+                fn new(env: &'a std::cell::RefCell<&'b mut dyn CrossPackDonorEnv>) -> Self {
+                    env.borrow_mut().set_materializing(1);
+                    Self { env }
+                }
+            }
+            impl Drop for MaterializingGuard<'_, '_> {
+                fn drop(&mut self) {
+                    self.env.borrow_mut().set_materializing(-1);
+                }
+            }
+            let _materializing_guard = MaterializingGuard::new(env_cell);
+
+            let file_names: Vec<&[u8]> = donor_members.iter().map(|m| m.name.as_slice()).collect();
+            let file_article_counts: Vec<i32> =
+                donor_article_sizes.iter().map(|v| v.len() as i32).collect();
+            let mut total_bytes: i64 = 0;
+            let materialized = {
+                let mut client = MaterializeClientAdapter {
+                    temp_dir: &temp_dir,
+                    donor_members,
+                    env: env_cell,
+                    current_file: None,
+                    current_path: Vec::new(),
+                };
+                materialize_donor_set(
+                    &donor_set.members,
+                    &file_names,
+                    &file_article_counts,
+                    donor_info_name,
+                    &mut total_bytes,
+                    &mut client,
+                )
+            };
+            if !materialized {
+                let mut msg = b"Skipping decompression of ".to_vec();
+                msg.extend_from_slice(set_name);
+                msg.extend_from_slice(b" of duplicate ");
+                msg.extend_from_slice(donor_info_name);
+                msg.extend_from_slice(b": donor not materializable (stopped, incomplete, over the size cap or disk error)");
+                env_cell
+                    .borrow_mut()
+                    .emit_message_bytes(TargetMessageKind::Info, &msg);
+                return (false, None);
+            }
+
+            if env_cell.borrow_mut().is_stopped() {
+                return (false, None);
+            }
+            {
+                let mut label = b"Decompressing duplicate ".to_vec();
+                label.extend_from_slice(donor_info_name);
+                env_cell.borrow_mut().set_progress(&label, 0);
+            }
+
+            let archive_path_bytes = crate::artwritercore::article_writer_format_dest_file_path(
+                &temp_dir,
+                std::path::MAIN_SEPARATOR as u8,
+                main_volume,
+            );
+            let extract_dir_bytes = crate::artwritercore::article_writer_format_dest_file_path(
+                &temp_dir,
+                std::path::MAIN_SEPARATOR as u8,
+                b"extracted",
+            );
+            let archive_path = crate::fsops::path(&archive_path_bytes);
+            let extract_dir = crate::fsops::path(&extract_dir_bytes);
+            let can_extract = crate::unpack::can_extract_with_zipfast(archive_path);
+            let extracted_ok = if can_extract {
+                let pw_str = String::from_utf8_lossy(donor_password);
+                // (stopping the download or the program stops it, live or after the download)
+                let mut never_cancel = || env_cell.borrow_mut().is_stopped();
+                crate::unpack::extract_single_archive_with_zipfast_cancellable(
+                    archive_path,
+                    extract_dir,
+                    &pw_str,
+                    0,
+                    |kind, msg| {
+                        env_cell.borrow_mut().emit_extractor_log(kind, msg);
+                    },
+                    &mut never_cancel,
+                )
+                .is_ok()
+            } else {
+                false
+            };
+            if !extracted_ok {
+                let reason: &[u8] = if can_extract {
+                    b"extraction failed"
+                } else {
+                    b"no extraction tool configured"
+                };
+                let mut msg = b"Skipping decompression of ".to_vec();
+                msg.extend_from_slice(set_name);
+                msg.extend_from_slice(b" of duplicate ");
+                msg.extend_from_slice(donor_info_name);
+                msg.extend_from_slice(b": ");
+                msg.extend_from_slice(reason);
+                env_cell
+                    .borrow_mut()
+                    .emit_message_bytes(TargetMessageKind::Info, &msg);
+                return (false, None);
+            }
+            if !extract_cache_key.is_empty() {
+                temp_dir_guard.armed = false;
+                self.extracted_donors.insert(
+                    extract_cache_key.to_vec(),
+                    CachedExtractDir {
+                        temp_dir: temp_dir.clone(),
+                        extract_dir: extract_dir_bytes.clone(),
+                        total_bytes,
+                    },
                 );
             }
-        }
-        let _temp_dir_guard = TempDirGuard {
-            dir: temp_dir.clone(),
+            (temp_dir, extract_dir_bytes, total_bytes)
         };
-
-        {
-            let mut label = b"Downloading duplicate ".to_vec();
-            label.extend_from_slice(donor_info_name);
-            env_cell.borrow_mut().set_progress(&label, 0);
-        }
-
-        struct MaterializingGuard<'a, 'b> {
-            env: &'a std::cell::RefCell<&'b mut dyn CrossPackDonorEnv>,
-        }
-        impl<'a, 'b> MaterializingGuard<'a, 'b> {
-            fn new(env: &'a std::cell::RefCell<&'b mut dyn CrossPackDonorEnv>) -> Self {
-                env.borrow_mut().set_materializing(1);
-                Self { env }
-            }
-        }
-        impl Drop for MaterializingGuard<'_, '_> {
-            fn drop(&mut self) {
-                self.env.borrow_mut().set_materializing(-1);
-            }
-        }
-        let _materializing_guard = MaterializingGuard::new(env_cell);
-
-        let file_names: Vec<&[u8]> = donor_members.iter().map(|m| m.name.as_slice()).collect();
-        let file_article_counts: Vec<i32> =
-            donor_article_sizes.iter().map(|v| v.len() as i32).collect();
-        let mut total_bytes: i64 = 0;
-        let materialized = {
-            let mut client = MaterializeClientAdapter {
-                temp_dir: &temp_dir,
-                donor_members,
-                env: env_cell,
-                current_file: None,
-                current_path: Vec::new(),
-            };
-            materialize_donor_set(
-                &donor_set.members,
-                &file_names,
-                &file_article_counts,
-                donor_info_name,
-                &mut total_bytes,
-                &mut client,
-            )
-        };
-        if !materialized {
-            let mut msg = b"Skipping decompression of ".to_vec();
-            msg.extend_from_slice(set_name);
-            msg.extend_from_slice(b" of duplicate ");
-            msg.extend_from_slice(donor_info_name);
-            msg.extend_from_slice(b": donor not materializable (stopped, incomplete, over the size cap or disk error)");
-            env_cell
-                .borrow_mut()
-                .emit_message_bytes(TargetMessageKind::Info, &msg);
-            return (false, None);
-        }
-
-        if env_cell.borrow_mut().is_stopped() {
-            return (false, None);
-        }
-        {
-            let mut label = b"Decompressing duplicate ".to_vec();
-            label.extend_from_slice(donor_info_name);
-            env_cell.borrow_mut().set_progress(&label, 0);
-        }
-
-        let archive_path_bytes = crate::artwritercore::article_writer_format_dest_file_path(
-            &temp_dir,
-            std::path::MAIN_SEPARATOR as u8,
-            main_volume,
-        );
-        let extract_dir_bytes = crate::artwritercore::article_writer_format_dest_file_path(
-            &temp_dir,
-            std::path::MAIN_SEPARATOR as u8,
-            b"extracted",
-        );
-        let archive_path = crate::fsops::path(&archive_path_bytes);
-        let extract_dir = crate::fsops::path(&extract_dir_bytes);
-        let can_extract = crate::unpack::can_extract_with_zipfast(archive_path);
-        let extracted_ok = if can_extract {
-            let pw_str = String::from_utf8_lossy(donor_password);
-            // (stopping the download or the program stops it, live or after the download)
-            let mut never_cancel = || env_cell.borrow_mut().is_stopped();
-            crate::unpack::extract_single_archive_with_zipfast_cancellable(
-                archive_path,
-                extract_dir,
-                &pw_str,
-                0,
-                |kind, msg| {
-                    env_cell.borrow_mut().emit_extractor_log(kind, msg);
-                },
-                &mut never_cancel,
-            )
-            .is_ok()
-        } else {
-            false
-        };
-        if !extracted_ok {
-            let reason: &[u8] = if can_extract {
-                b"extraction failed"
-            } else {
-                b"no extraction tool configured"
-            };
-            let mut msg = b"Skipping decompression of ".to_vec();
-            msg.extend_from_slice(set_name);
-            msg.extend_from_slice(b" of duplicate ");
-            msg.extend_from_slice(donor_info_name);
-            msg.extend_from_slice(b": ");
-            msg.extend_from_slice(reason);
-            env_cell
-                .borrow_mut()
-                .emit_message_bytes(TargetMessageKind::Info, &msg);
-            return (false, None);
-        }
 
         let (target_inner_size, target_inner_name) = {
             let Some(map) = &self.repair_sets[repair_set_idx].map else {
@@ -28723,6 +29125,7 @@ mod splice_sink_safety_tests {
             b"bad-donor",
             b"",
             false,
+            b"",
             &env_cell,
         );
         let _ = std::fs::remove_dir_all(&dir);
@@ -28905,6 +29308,260 @@ mod splice_sink_safety_tests {
             )
             .expect("dead-tail slice verified via sibling end-block + par2");
         assert!(verified >= 2);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cross_pack_repair_session_reuses_extracted_donor_across_targets_and_cleans_up() {
+        fn build_valid_zip(files: &[(&[u8], &[u8])]) -> Vec<u8> {
+            let put16 = |o: &mut Vec<u8>, v: u16| o.extend_from_slice(&v.to_le_bytes());
+            let put32 = |o: &mut Vec<u8>, v: u32| o.extend_from_slice(&v.to_le_bytes());
+            let mut out = Vec::new();
+            let mut entries = Vec::with_capacity(files.len());
+            for &(name, data) in files {
+                let off = out.len() as u32;
+                let crc = crc32fast::hash(data);
+                put32(&mut out, 0x04034b50);
+                put16(&mut out, 20);
+                put16(&mut out, 0);
+                put16(&mut out, 0);
+                put16(&mut out, 0);
+                put16(&mut out, 0);
+                put32(&mut out, crc);
+                put32(&mut out, data.len() as u32);
+                put32(&mut out, data.len() as u32);
+                put16(&mut out, name.len() as u16);
+                put16(&mut out, 0);
+                out.extend_from_slice(name);
+                out.extend_from_slice(data);
+                entries.push((name, data, off, crc));
+            }
+            let cd_start = out.len() as u32;
+            for (name, data, off, crc) in entries {
+                put32(&mut out, 0x02014b50);
+                put16(&mut out, 20);
+                put16(&mut out, 20);
+                put16(&mut out, 0);
+                put16(&mut out, 0);
+                put16(&mut out, 0);
+                put16(&mut out, 0);
+                put32(&mut out, crc);
+                put32(&mut out, data.len() as u32);
+                put32(&mut out, data.len() as u32);
+                put16(&mut out, name.len() as u16);
+                put16(&mut out, 0);
+                put16(&mut out, 0);
+                put16(&mut out, 0);
+                put16(&mut out, 0);
+                put32(&mut out, 0);
+                put32(&mut out, off);
+                out.extend_from_slice(name);
+            }
+            let cd_size = (out.len() as u32) - cd_start;
+            put32(&mut out, 0x06054b50);
+            put16(&mut out, 0);
+            put16(&mut out, 0);
+            put16(&mut out, files.len() as u16);
+            put16(&mut out, files.len() as u16);
+            put32(&mut out, cd_size);
+            put32(&mut out, cd_start);
+            put16(&mut out, 0);
+            out
+        }
+
+        let root = std::env::temp_dir().join(format!("rg-reuse-extract-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dl = root.join("dl");
+        std::fs::create_dir_all(&dl).unwrap();
+
+        let alpha: Vec<u8> = (0..180_000u64).map(|i| (i.wrapping_mul(31).wrapping_add(7)) as u8).collect();
+        let beta: Vec<u8> = (0..200_000u64).map(|i| (i.wrapping_mul(53).wrapping_add(11)) as u8).collect();
+        let alpha_vols = dead_volume_fill_tests::rar5_set("alpha.mkv", &alpha, 100_000);
+        let beta_vols = dead_volume_fill_tests::rar5_set("beta.mkv", &beta, 100_000);
+        assert_eq!(alpha_vols.len(), 2);
+        assert_eq!(beta_vols.len(), 2);
+
+        let par_a = par_rs::create::create_in_memory(
+            &[
+                (b"Alpha.part01.rar", alpha_vols[0].as_slice()),
+                (b"Alpha.part02.rar", alpha_vols[1].as_slice()),
+            ],
+            32_768,
+            &[],
+            par_rs::Kernel::detect(),
+        )
+        .expect("par2 a")
+        .0;
+        let par_b = par_rs::create::create_in_memory(
+            &[
+                (b"Beta.part01.rar", beta_vols[0].as_slice()),
+                (b"Beta.part02.rar", beta_vols[1].as_slice()),
+            ],
+            32_768,
+            &[],
+            par_rs::Kernel::detect(),
+        )
+        .expect("par2 b")
+        .0;
+        std::fs::write(dl.join("Alpha.par2"), &par_a).unwrap();
+        std::fs::write(dl.join("Beta.par2"), &par_b).unwrap();
+
+        let hole = NzbgetRsByteRange { offset: 10_000, size: 10_000 };
+        let mut alpha_dmg = alpha_vols[1].clone();
+        alpha_dmg[hole.offset as usize..(hole.offset + hole.size) as usize].fill(0);
+        let mut beta_dmg = beta_vols[1].clone();
+        beta_dmg[hole.offset as usize..(hole.offset + hole.size) as usize].fill(0);
+        std::fs::write(dl.join("Alpha.part01.rar"), &alpha_vols[0]).unwrap();
+        std::fs::write(dl.join("Alpha.part02.rar"), &alpha_dmg).unwrap();
+        std::fs::write(dl.join("Beta.part01.rar"), &beta_vols[0]).unwrap();
+        std::fs::write(dl.join("Beta.part02.rar"), &beta_dmg).unwrap();
+
+        let dest = crate::fsops::path_to_bytes(&dl).to_vec();
+        let member_names: Vec<&[u8]> = vec![
+            b"Alpha.part01.rar",
+            b"Alpha.part02.rar",
+            b"Beta.part01.rar",
+            b"Beta.part02.rar",
+        ];
+        let targets = vec![
+            CrossPackTargetInput {
+                filename: b"Alpha.part02.rar".to_vec(),
+                decoded_file_size: alpha_vols[1].len() as i64,
+                encoded_size: hole.size,
+                patch_eligible: true,
+                holes: vec![hole],
+                all_articles_failed: false,
+            },
+            CrossPackTargetInput {
+                filename: b"Beta.part02.rar".to_vec(),
+                decoded_file_size: beta_vols[1].len() as i64,
+                encoded_size: hole.size,
+                patch_eligible: true,
+                holes: vec![hole],
+                all_articles_failed: false,
+            },
+        ];
+        let mut init_msgs = Vec::new();
+        let mut emit = |_: TargetMessageKind, m: &[u8]| {
+            init_msgs.push(String::from_utf8_lossy(m).into_owned());
+        };
+        let mut session = CrossPackRepairSession::new(
+            &dest,
+            &member_names,
+            &targets,
+            None,
+            true,
+            None,
+            &mut emit,
+            None,
+        )
+        .unwrap_or_else(|| panic!("session created: {init_msgs:?}"));
+        assert_eq!(session.repair_sets.len(), 2);
+
+        struct ExtractEnv {
+            donor_bytes: Vec<u8>,
+            materialize_calls: usize,
+            delivered_once: bool,
+            messages: Vec<String>,
+        }
+        impl CrossPackDonorEnv for ExtractEnv {
+            fn is_stopped(&mut self) -> bool { false }
+            fn has_batch_fetcher(&self) -> bool { false }
+            fn fetch_donor_part(&mut self, member: i32, part: i32) -> Option<FetchedDonorArticle> {
+                (member == 0 && part == 0).then(|| FetchedDonorArticle {
+                    success: true,
+                    offset: 0,
+                    file_size: self.donor_bytes.len() as i64,
+                    data: self.donor_bytes.clone(),
+                    missing: false,
+                })
+            }
+            fn begin_donor_prefetch(&mut self, _: i32, _: &[i32]) {}
+            fn next_donor_prefetch(&mut self) -> Option<FetchedDonorArticle> { None }
+            fn cancel_donor_prefetch(&mut self) {}
+            fn begin_materialize_member(&mut self, _: i32) {
+                self.materialize_calls += 1;
+                self.delivered_once = false;
+            }
+            fn next_materialize_article(&mut self) -> Option<FetchedDonorArticle> {
+                if self.delivered_once {
+                    return None;
+                }
+                self.delivered_once = true;
+                Some(FetchedDonorArticle {
+                    success: true,
+                    offset: 0,
+                    file_size: self.donor_bytes.len() as i64,
+                    data: self.donor_bytes.clone(),
+                    missing: false,
+                })
+            }
+            fn cancel_materialize_member(&mut self) {}
+            fn set_progress(&mut self, _: &[u8], _: i32) {}
+            fn set_materializing(&mut self, _: i32) {}
+            fn add_recovered(&mut self, _: i64, _: i32) {}
+            fn sync_target_holes(&mut self, _: &[Vec<NzbgetRsByteRange>]) {}
+            fn drop_uncredited(&mut self) {}
+            fn emit_message_bytes(&mut self, _: TargetMessageKind, text: &[u8]) {
+                self.messages.push(String::from_utf8_lossy(text).into_owned());
+            }
+            fn emit_extractor_log(&mut self, _: i32, _: &str) {}
+        }
+
+        let donor_zip = build_valid_zip(&[(b"alpha.mkv", &alpha), (b"beta.mkv", &beta)]);
+        let mut env = ExtractEnv {
+            donor_bytes: donor_zip.clone(),
+            materialize_calls: 0,
+            delivered_once: false,
+            messages: Vec::new(),
+        };
+        let env_cell: std::cell::RefCell<&mut dyn CrossPackDonorEnv> =
+            std::cell::RefCell::new(&mut env);
+        let donor_members = vec![SetMember::new(b"Donor.zip", donor_zip.len() as i64)];
+        let donor_sets = ContentMapper::group_sets(&donor_members);
+        let donor_article_sizes = vec![vec![donor_zip.len() as i32]];
+        let donor_sources = DonorSetSources::new(&env_cell, donor_article_sizes.clone());
+        let cache_key = b"donor.nzb|Donor.zip";
+
+        session.exec_decompress_repair(
+            0,
+            &donor_members,
+            &donor_sets[0],
+            &donor_sources,
+            &donor_article_sizes,
+            b"donor",
+            b"",
+            false,
+            cache_key,
+            &env_cell,
+        );
+        let cached_dir = session
+            .extracted_donors
+            .get(cache_key.as_slice())
+            .expect("extracted donor dir cached")
+            .temp_dir
+            .clone();
+        assert!(crate::fsops::path(&cached_dir).exists());
+
+        session.exec_decompress_repair(
+            1,
+            &donor_members,
+            &donor_sets[0],
+            &donor_sources,
+            &donor_article_sizes,
+            b"donor",
+            b"",
+            false,
+            cache_key,
+            &env_cell,
+        );
+        drop(env_cell);
+        assert_eq!(env.materialize_calls, 1, "second target must reuse extracted donor: {:?}", env.messages);
+        assert_eq!(std::fs::read(dl.join("Alpha.part02.rar")).unwrap(), alpha_vols[1]);
+        assert_eq!(std::fs::read(dl.join("Beta.part02.rar")).unwrap(), beta_vols[1]);
+
+        drop(session);
+        assert!(!crate::fsops::path(&cached_dir).exists(), "cached extract dir must be removed on Drop");
         let _ = std::fs::remove_dir_all(&root);
     }
 }

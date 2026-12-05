@@ -157,8 +157,10 @@ fn pace_scale_for_lag(lag: u64) -> f64 {
 
 struct UnpackPace {
     downloaded: u64,
+    packed_read: u64,
     unpacked: u64,
     waiting: bool,
+    has_holds: bool,
     last_progress: Option<Instant>,
     unpack_bps: f64,
     sample_bytes: u64,
@@ -167,11 +169,13 @@ struct UnpackPace {
 }
 
 impl UnpackPace {
-    fn new(initial_downloaded: u64) -> Self {
+    fn new(initial_downloaded: u64, has_holds: bool) -> Self {
         Self {
             downloaded: initial_downloaded,
+            packed_read: 0,
             unpacked: 0,
             waiting: false,
+            has_holds,
             last_progress: None,
             unpack_bps: 0.0,
             sample_bytes: 0,
@@ -180,14 +184,22 @@ impl UnpackPace {
         }
     }
 
+    fn lag_progress(&self) -> u64 {
+        if self.packed_read > 0 {
+            self.packed_read
+        } else {
+            self.unpacked
+        }
+    }
+
     fn lag(&self) -> u64 {
-        self.downloaded.saturating_sub(self.unpacked)
+        self.downloaded.saturating_sub(self.lag_progress())
     }
 
     /// True when unpack is not waiting for network data yet has made no progress for longer
     /// than `UNPACK_STALE_PROGRESS` (e.g., blocked in `fsync` or dirty-page writeback).
     fn is_stalled(&self) -> bool {
-        if self.waiting {
+        if self.waiting || self.has_holds {
             return false;
         }
         match self.last_progress {
@@ -197,6 +209,9 @@ impl UnpackPace {
     }
 
     fn is_active(&self) -> bool {
+        if self.has_holds {
+            return false;
+        }
         if self.waiting {
             return self.lag() > UNPACK_WAIT_LAG_CAP;
         }
@@ -243,8 +258,15 @@ struct Order {
     /// Volume rank direct unpack is currently reading (the only archive rank exempt from
     /// unpack-lag pacing and straggler suppression, aside from explicit `urgent` entries).
     unpack_rank: Option<usize>,
+    /// Explicit volume rank pinned directly from live unpack (`note_unpack_volume`/`set_unpack_rank`)
+    /// rather than estimated purely from byte progress.
+    authoritative_rank: Option<usize>,
+    /// Lowest unpaused archive volume rank still remaining in `DownloadQueue`.
+    lowest_queued_rank: Option<usize>,
+    /// True while one or more volumes are held in `DIRECT_UNPACK_HOLDS`.
+    has_holds: bool,
     /// Cumulative byte endpoints of ranked volumes (`0..ranks.len()`), used to map
-    /// `pace.unpacked` to `unpack_rank` when unpack reads already-completed volumes.
+    /// `pace.lag_progress()` to `unpack_rank` when unpack reads already-completed volumes.
     volume_cum_sizes: Vec<u64>,
     urgent: Vec<Urgent>,
     /// Restarts so far, by article (retained for legacy `note_restart` callers/tests).
@@ -261,16 +283,41 @@ impl Order {
         let Some(pace) = self.pace.as_ref() else {
             return;
         };
+        let progress = pace.lag_progress();
         let idx = self
             .volume_cum_sizes
-            .partition_point(|&end| end <= pace.unpacked);
+            .partition_point(|&end| end <= progress);
         // Keep `unpack_rank` monotonic so yEnc wire-size bloat (~2-3% larger than decoded
         // output) cannot pull an exact `note_unpack_volume` pin backwards on `note_unpacked`.
         self.unpack_rank = if idx >= self.volume_cum_sizes.len() {
+            self.authoritative_rank = None;
             None
         } else {
-            Some(self.unpack_rank.map_or(idx, |cur| cur.max(idx)))
+            let next = self.unpack_rank.map_or(idx, |cur| cur.max(idx));
+            if self.authoritative_rank.is_some_and(|auth| next > auth) {
+                self.authoritative_rank = None;
+            }
+            Some(next)
         };
+    }
+
+    /// Front rank used for lookahead window exemption while waiting on incoming volumes.
+    fn effective_front_rank(&self, waiting: bool) -> Option<usize> {
+        if let Some(front) = self.unpack_rank {
+            Some(match self.lowest_queued_rank {
+                Some(lowest) if waiting => front.max(lowest),
+                _ => front,
+            })
+        } else if !self.volume_cum_sizes.is_empty()
+            && self
+                .pace
+                .as_ref()
+                .is_some_and(|p| p.lag_progress() >= *self.volume_cum_sizes.last().unwrap_or(&0))
+        {
+            None
+        } else {
+            Some(self.lowest_queued_rank.unwrap_or(0))
+        }
     }
 }
 
@@ -295,10 +342,11 @@ static ANY_HEDGES: AtomicBool = AtomicBool::new(false);
 
 fn sync_pacing_active(map: &HashMap<i32, Order>) {
     let active = map.values().any(|o| {
-        o.pace.as_ref().is_some_and(|p| {
-            (!p.waiting && p.lag() > UNPACK_LAG_SOFT)
-                || (p.waiting && p.lag() > UNPACK_WAIT_LAG_CAP)
-        })
+        !o.has_holds
+            && o.pace.as_ref().is_some_and(|p| {
+                (!p.waiting && p.lag() > UNPACK_LAG_SOFT)
+                    || (p.waiting && p.lag() > UNPACK_WAIT_LAG_CAP)
+            })
     });
     PACING_ACTIVE.store(active, Ordering::Release);
 }
@@ -316,6 +364,8 @@ pub fn set_order(nzb_id: i32, volumes: &[Vec<u8>]) {
     let order = map.entry(nzb_id).or_default();
     order.ranks = Arc::new(ranks);
     order.unpack_rank = None;
+    order.authoritative_rank = None;
+    order.lowest_queued_rank = None;
     order.volume_cum_sizes.clear();
     ANY.store(true, Ordering::Release);
 }
@@ -330,6 +380,7 @@ pub fn set_unpack_rank(nzb_id: i32, unpack_rank: Option<usize>) {
     }
     if let Some(order) = lock(&ORDERS).get_mut(&nzb_id) {
         order.unpack_rank = unpack_rank;
+        order.authoritative_rank = unpack_rank;
     }
 }
 
@@ -352,7 +403,60 @@ pub fn note_unpack_volume(nzb_id: i32, filename: &[u8]) {
     };
     if let Some(rank) = order.ranks.of(filename) {
         order.unpack_rank = Some(rank);
+        order.authoritative_rank = Some(rank);
     }
+}
+
+/// Updates the lowest unpaused archive volume rank still remaining in `DownloadQueue` for `nzb_id`.
+pub fn set_lowest_queued_rank(nzb_id: i32, lowest: Option<usize>) {
+    if !any() {
+        return;
+    }
+    if let Some(order) = lock(&ORDERS).get_mut(&nzb_id) {
+        order.lowest_queued_rank = lowest;
+    }
+}
+
+/// Returns `true` when `name` is at or behind the current live-unpack frontier for `nzb_id`.
+pub fn is_unpack_front_volume(nzb_id: i32, name: &[u8]) -> bool {
+    if !any() {
+        return false;
+    }
+    let map = lock(&ORDERS);
+    let Some(o) = map.get(&nzb_id) else {
+        return false;
+    };
+    let Some(pace) = o.pace.as_ref() else {
+        return false;
+    };
+    let waiting = pace.waiting;
+    let Some(front) = o.effective_front_rank(waiting) else {
+        return false;
+    };
+    o.ranks.of(name).is_some_and(|r| r <= front)
+}
+
+/// Marks whether `nzb_id` currently has damaged/missing volumes held in `DIRECT_UNPACK_HOLDS`.
+/// While held, unpack pacing stays inactive so remaining volumes and PAR2 blocks download at full speed.
+pub fn set_unpack_has_holds(nzb_id: i32, held: bool) {
+    let mut map = lock(&ORDERS);
+    let order = if held {
+        ANY.store(true, Ordering::Release);
+        map.entry(nzb_id).or_default()
+    } else {
+        let Some(o) = map.get_mut(&nzb_id) else {
+            return;
+        };
+        o
+    };
+    order.has_holds = held;
+    if let Some(pace) = order.pace.as_mut() {
+        pace.has_holds = held;
+        if held {
+            pace.bucket_until = None;
+        }
+    }
+    sync_pacing_active(&map);
 }
 
 /// Whether `nzb_id` already has cumulative volume sizes recorded for `unpack_rank` tracking.
@@ -408,7 +512,7 @@ pub fn clear(nzb_id: i32) {
 pub fn begin_unpack_pacing(nzb_id: i32, initial_downloaded: u64) {
     let mut map = lock(&ORDERS);
     let order = map.entry(nzb_id).or_default();
-    order.pace = Some(UnpackPace::new(initial_downloaded));
+    order.pace = Some(UnpackPace::new(initial_downloaded, order.has_holds));
     order.sync_unpack_rank_from_bytes();
     ANY.store(true, Ordering::Release);
     sync_pacing_active(&map);
@@ -518,6 +622,29 @@ pub fn note_adopted(nzb_id: i32, bytes: u64) {
     sync_pacing_active(&map);
 }
 
+/// Records packed archive bytes read by live unpack for `nzb_id`, keeping lag and rank
+/// alignment accurate even on compressed archives where output size differs from packed size.
+pub fn note_packed_read(nzb_id: i32, bytes: u64) {
+    if !any() || bytes == 0 {
+        return;
+    }
+    let now = Instant::now();
+    let mut map = lock(&ORDERS);
+    let Some(order) = map.get_mut(&nzb_id) else {
+        return;
+    };
+    let Some(pace) = order.pace.as_mut() else {
+        return;
+    };
+    pace.packed_read = pace.packed_read.saturating_add(bytes);
+    pace.last_progress = Some(now);
+    if pace.lag() <= UNPACK_LAG_SOFT {
+        pace.bucket_until = None;
+    }
+    order.sync_unpack_rank_from_bytes();
+    sync_pacing_active(&map);
+}
+
 /// Resets unpack progress (e.g. on fallback from persistent partial extraction to copy path).
 pub fn reset_unpack_progress(nzb_id: i32) {
     if !any() {
@@ -528,6 +655,7 @@ pub fn reset_unpack_progress(nzb_id: i32) {
         return;
     };
     if let Some(pace) = order.pace.as_mut() {
+        pace.packed_read = 0;
         pace.unpacked = 0;
         pace.last_progress = None;
         pace.unpack_bps = 0.0;
@@ -536,6 +664,7 @@ pub fn reset_unpack_progress(nzb_id: i32) {
         pace.bucket_until = None;
     }
     order.unpack_rank = None;
+    order.authoritative_rank = None;
     order.sync_unpack_rank_from_bytes();
     sync_pacing_active(&map);
 }
@@ -606,7 +735,7 @@ pub fn unpack_pace_delay(nzb_id: i32, filename: &[u8], wire_bytes: usize) -> Dur
         None => return Duration::ZERO,
     };
     let rank = order.ranks.of(base);
-    let front = order.unpack_rank.unwrap_or(0);
+    let front = order.effective_front_rank(waiting).unwrap_or(0);
     if rank.is_none()
         || rank.is_some_and(|r| order.unpack_rank == Some(r) || (waiting && in_window(r, front)))
         || order
@@ -640,6 +769,7 @@ pub struct QueueOrderSnapshot {
     pub has_volume_sizes: bool,
     pub unpack_pace_cap: Option<i32>,
     pub unpack_rank: Option<usize>,
+    pub lowest_queued_rank: Option<usize>,
     pub has_urgent: bool,
     pub is_unpack_pacing: bool,
     pub unpack_waiting: bool,
@@ -670,6 +800,7 @@ pub fn queue_snapshot(nzb_id: i32) -> Option<QueueOrderSnapshot> {
         has_volume_sizes: !order.volume_cum_sizes.is_empty(),
         unpack_pace_cap,
         unpack_rank: order.unpack_rank,
+        lowest_queued_rank: order.lowest_queued_rank,
         has_urgent: !order.urgent.is_empty(),
         is_unpack_pacing,
         unpack_waiting,
@@ -841,18 +972,8 @@ fn fetch_tier_from_orders(nzb_id: i32, filename: &[u8]) -> FetchTier {
         return FetchTier::Urgent;
     }
     if let Some(rank) = order.ranks.of(base) {
-        let front = if let Some(front) = order.unpack_rank {
-            Some(front)
-        } else if !order.volume_cum_sizes.is_empty()
-            && order
-                .pace
-                .as_ref()
-                .is_some_and(|p| p.unpacked >= *order.volume_cum_sizes.last().unwrap_or(&0))
-        {
-            None
-        } else {
-            Some(0)
-        };
+        let waiting = order.pace.as_ref().is_some_and(|p| p.waiting);
+        let front = order.effective_front_rank(waiting);
         if front == Some(rank) {
             return FetchTier::Urgent;
         }
@@ -1697,6 +1818,60 @@ mod tests {
             let map = lock(&ORDERS);
             assert!(map.get(&id).unwrap().pace.as_ref().unwrap().bucket_until.is_none());
         }
+        clear(id);
+    }
+
+    #[test]
+    fn holds_disable_pacing_while_lowest_queued_and_packed_read_prevent_false_throttle() {
+        let _guard = lock(&PACING_TEST_LOCK);
+        let id = -7_320_601;
+        clear(id);
+        let vols: Vec<Vec<u8>> = (1..=8)
+            .map(|i| format!("Set.7z.{i:03}").into_bytes())
+            .collect();
+        set_order(id, &vols);
+        set_volume_sizes(id, &[100 << 20; 8]);
+        begin_unpack_pacing(id, 0);
+
+        // Jumping to the tail volume for central-directory probe and returning to volume 0
+        // updates both authoritative_rank and unpack_rank cleanly.
+        note_unpack_volume(id, b"Set.7z.008");
+        assert_eq!(unpack_rank(id), Some(7));
+        note_unpack_volume(id, b"Set.7z.001");
+        assert_eq!(unpack_rank(id), Some(0));
+
+        // On compressed archives, unpacked output growing past multiple volume sizes does not
+        // pull unpack_rank or lag ahead when packed_read reports actual compressed volume reads.
+        note_packed_read(id, 40 << 20);
+        note_unpacked(id, 350 << 20);
+        assert_eq!(unpack_rank(id), Some(0));
+        note_downloaded(id, b"Set.7z.005", UNPACK_WAIT_LAG_CAP + (128 << 20));
+
+        // Waiting with lowest_queued_rank=4 exempts ranks 4..7 instead of keeping window at 0..3.
+        set_unpack_waiting(id, true);
+        set_lowest_queued_rank(id, Some(4));
+        assert!(is_unpack_pacing(id));
+        assert_eq!(fetch_tier(id, b"Set.7z.005", 1), FetchTier::Urgent);
+        assert_eq!(fetch_tier(id, b"Set.7z.006", 1), FetchTier::Ahead);
+        assert_eq!(
+            unpack_pace_delay(id, b"Set.7z.005", 8 << 20),
+            Duration::ZERO
+        );
+
+        // Any held volume disables unpack pacing altogether so remaining volumes & PAR2 fetch at full speed.
+        set_unpack_has_holds(id, true);
+        assert!(!PACING_ACTIVE.load(Ordering::Acquire));
+        assert!(!is_unpack_pacing(id));
+        assert_eq!(unpack_pace_max_active(id), None);
+        assert_eq!(queue_snapshot(id).unwrap().unpack_pace_cap, None);
+        assert_eq!(
+            unpack_pace_delay(id, b"Set.7z.008", 8 << 20),
+            Duration::ZERO
+        );
+
+        // Releasing holds restores pacing if waiting lag still exceeds cap.
+        set_unpack_has_holds(id, false);
+        assert!(PACING_ACTIVE.load(Ordering::Acquire));
         clear(id);
     }
 }

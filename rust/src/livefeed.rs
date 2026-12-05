@@ -149,6 +149,8 @@ struct Waiting<'a> {
     writes: u64,
     /// The feed's own write count when it last looked (`VolumeFeed::writes`).
     own: u64,
+    /// Last observed state generation (`VolumeFeed::state_gen`).
+    state_gen: u64,
 }
 
 impl Waiting<'_> {
@@ -159,18 +161,17 @@ impl Waiting<'_> {
             waiting: false,
             writes: crate::livewrite::write_count(),
             own: 0,
+            state_gen: 0,
         }
     }
 
-    /// Waits for anything new: a volume, or an article written into a volume being read.
-    /// When something of the feed's own set was written meanwhile (`feed.writes()`), the
-    /// caller is told it works again before its next step decodes it (a direct unpack takes
-    /// its unpack slot back then: it decodes only while it holds one). Writes of other
-    /// downloads wake it to look, but do not take a slot.
+    /// Waits for anything new during header mapping: a volume, or an article written into a
+    /// volume being read. Keeps short `IDLE` cadence so `MAP_RETRY` / `HEADER_BY_OFFSET` timers fire.
     fn idle(&mut self, feed: &dyn VolumeFeed) {
         if !self.waiting {
             self.waiting = true;
             self.own = feed.writes();
+            self.state_gen = feed.state_gen();
             (self.on_wait)(true);
         }
         crate::livewrite::wait_any(self.writes, IDLE);
@@ -178,7 +179,64 @@ impl Waiting<'_> {
         let own = feed.writes();
         if own != self.own {
             self.own = own;
+            self.state_gen = feed.state_gen();
             self.busy();
+        }
+    }
+
+    /// Waits on exact `(live_volume, offset)` `Condvar` when parked on a live write, or on
+    /// `state_gen` transitions (`release`, `download_finished`, file completion) when holding or
+    /// waiting on a non-live volume, avoiding 200 Hz `UnpackSlots` yield/re-take thrashing.
+    fn idle_parked(
+        &mut self,
+        feed: &dyn VolumeFeed,
+        parked: Option<(std::sync::Arc<crate::livewrite::LiveVolume>, u64)>,
+        is_cancelled: &mut dyn FnMut() -> bool,
+    ) {
+        if !self.waiting {
+            self.waiting = true;
+            self.own = feed.writes();
+            self.state_gen = feed.state_gen();
+            (self.on_wait)(true);
+        }
+        let use_state_gen = self.state_gen > 0;
+        loop {
+            if is_cancelled() {
+                return;
+            }
+            if let Some((ref live, offset)) = parked {
+                let ready = live.wait_offset(offset, IDLE);
+                self.writes = crate::livewrite::write_count();
+                let next_gen = feed.state_gen();
+                let own = feed.writes();
+                if ready
+                    || (use_state_gen && next_gen != self.state_gen)
+                    || (!use_state_gen && own != self.own)
+                    || feed.set_became_final()
+                {
+                    self.own = own;
+                    self.state_gen = next_gen;
+                    self.busy();
+                    return;
+                }
+            } else {
+                crate::livewrite::wait_any(self.writes, IDLE);
+                self.writes = crate::livewrite::write_count();
+                let next_gen = feed.state_gen();
+                let own = feed.writes();
+                if (use_state_gen && next_gen != self.state_gen)
+                    || (!use_state_gen && own != self.own)
+                    || feed.set_became_final()
+                {
+                    self.own = own;
+                    self.state_gen = next_gen;
+                    self.busy();
+                    return;
+                }
+            }
+            if !use_state_gen {
+                return;
+            }
         }
     }
     fn busy(&mut self) {
@@ -316,6 +374,12 @@ struct Volumes<'f> {
     live: Vec<Option<(std::sync::Arc<crate::livewrite::LiveVolume>, u64)>>,
     /// zipfast's writer-fed source over those volumes' outputs, by volume index.
     written: zipfast::map::VolumeFiles,
+    /// Last volume index reported to `VolumeFeed::note_active_volume`.
+    active_vol: Option<usize>,
+    /// Unflushed packed bytes read since the last `note_packed_read` report.
+    pending_packed_read: u64,
+    /// Exact `(live_volume, offset)` that caused `PackedRead::NotYet` on this pass.
+    parked: Option<(std::sync::Arc<crate::livewrite::LiveVolume>, u64)>,
 }
 
 impl<'f> Volumes<'f> {
@@ -335,6 +399,38 @@ impl<'f> Volumes<'f> {
             wrong: None,
             live: (0..n).map(|_| None).collect(),
             written: zipfast::map::VolumeFiles::new(),
+            active_vol: None,
+            pending_packed_read: 0,
+            parked: None,
+        }
+    }
+
+    fn take_parked(&mut self) -> Option<(std::sync::Arc<crate::livewrite::LiveVolume>, u64)> {
+        self.parked.take()
+    }
+
+    fn note_vol(&mut self, i: usize) {
+        if self.active_vol != Some(i) {
+            self.active_vol = Some(i);
+            self.flush_packed_read();
+            self.feed.note_active_volume(&self.paths[i]);
+        }
+    }
+
+    fn record_packed_read(&mut self, n: usize) {
+        if n == 0 {
+            return;
+        }
+        self.pending_packed_read = self.pending_packed_read.saturating_add(n as u64);
+        if self.pending_packed_read >= (256 << 10) {
+            self.flush_packed_read();
+        }
+    }
+
+    fn flush_packed_read(&mut self) {
+        let n = std::mem::take(&mut self.pending_packed_read);
+        if n > 0 {
+            self.feed.note_packed_read(n);
         }
     }
 
@@ -349,9 +445,17 @@ impl<'f> Volumes<'f> {
         let (live, synced) = self.live[i].as_mut()?;
         live.sync(&mut self.written, i as u32, synced);
         let read = self.written.read_packed(i as u32, offset, buf);
+        let live_arc = live.clone();
         match read {
-            PackedRead::Data(n) => live.count_live(n as u64),
-            PackedRead::NotYet { .. } => live.want(offset),
+            PackedRead::Data(n) => {
+                live.count_live(n as u64);
+                self.record_packed_read(n);
+            }
+            PackedRead::NotYet { .. } => {
+                live.want(offset);
+                self.parked = Some((live_arc, offset));
+                self.flush_packed_read();
+            }
             PackedRead::Hole { .. } => {}
         }
         Some(read)
@@ -437,12 +541,14 @@ impl<'f> Volumes<'f> {
             crate::livewrite::ReadKind::Finished
         };
         crate::livewrite::count_read(n as u64, kind);
+        self.record_packed_read(n);
         Ok(n)
     }
 }
 
 impl Drop for Volumes<'_> {
     fn drop(&mut self) {
+        self.flush_packed_read();
         // The extraction ended: it waits for no volume's writes any more.
         for (live, _) in self.live.iter().flatten() {
             live.stop_waiting();
@@ -456,6 +562,7 @@ impl PackedSource for Volumes<'_> {
         if i >= self.paths.len() {
             return PackedRead::Hole { len: u64::MAX };
         }
+        self.note_vol(i);
         // Bytes the writer reported are read from what it wrote, also once the volume is
         // complete (it is the same file).
         if self.live[i].is_some() {
@@ -887,12 +994,87 @@ struct Member {
     /// Dropped once the member is done: a decoder holds its window and packed bytes.
     decoder: Option<FeedDecoder>,
     size: u64,
-    out: OutFile,
+    out: Option<OutFile>,
     tmp: PathBuf,
     target: PathBuf,
     mtime: Option<(i64, u32)>,
     unix_mode: Option<u32>,
     done: bool,
+}
+
+struct CloseTask {
+    file: File,
+    tmp: PathBuf,
+    target: PathBuf,
+    unix_mode: Option<u32>,
+    mtime: Option<(i64, u32)>,
+}
+
+fn finish_close_task(task: CloseTask) -> Result<(), String> {
+    let io = |e: std::io::Error| format!("cannot write {}: {e}", task.target.display());
+    task.file.sync_all().map_err(io)?;
+    apply_meta(&task.file, task.unix_mode, task.mtime);
+    drop(task.file);
+    std::fs::rename(&task.tmp, &task.target).map_err(io)
+}
+
+#[derive(Default)]
+struct Closer {
+    tx: Option<std::sync::mpsc::SyncSender<CloseTask>>,
+    handle: Option<std::thread::JoinHandle<Result<(), String>>>,
+}
+
+impl Closer {
+    fn submit(&mut self, task: CloseTask, inline_if_unstarted: bool) -> Result<(), String> {
+        if inline_if_unstarted && self.tx.is_none() {
+            return finish_close_task(task);
+        }
+        if self.tx.is_none() {
+            let (tx, rx) = std::sync::mpsc::sync_channel::<CloseTask>(8);
+            let handle = std::thread::Builder::new()
+                .name("nzb-live-close".into())
+                .spawn(move || {
+                    while let Ok(item) = rx.recv() {
+                        finish_close_task(item)?;
+                    }
+                    Ok(())
+                })
+                .map_err(|e| format!("cannot start closer worker: {e}"))?;
+            self.tx = Some(tx);
+            self.handle = Some(handle);
+        }
+        if let Some(tx) = self.tx.as_ref() {
+            if tx.send(task).is_err() {
+                self.tx = None;
+                return self.join();
+            }
+        }
+        Ok(())
+    }
+
+    fn join(&mut self) -> Result<(), String> {
+        self.tx.take();
+        if let Some(handle) = self.handle.take() {
+            return handle
+                .join()
+                .unwrap_or_else(|_| Err("closer worker panicked".into()));
+        }
+        Ok(())
+    }
+
+    fn drain(&mut self) {
+        let _ = self.join();
+    }
+
+    fn finish(mut self) -> Result<(), String> {
+        self.join()
+    }
+}
+
+impl Drop for Closer {
+    fn drop(&mut self) {
+        self.drain();
+    }
 }
 
 /// How a live extraction ended.
@@ -1206,10 +1388,10 @@ fn feed_members(
             name: p.name,
             decoder: Some(decoder),
             size: p.size,
-            out: OutFile {
+            out: Some(OutFile {
                 file,
                 written: Ranges::default(),
-            },
+            }),
             tmp,
             target,
             mtime: p.mtime,
@@ -1217,36 +1399,56 @@ fn feed_members(
             done: false,
         });
     }
+    let mut closer = Closer::default();
     // Decode as the volumes arrive.
     loop {
         if is_cancelled() {
+            closer.drain();
             return fail(&members, &empties, "Aborted".into());
         }
         let was_final = vols.feed.set_became_final();
+        let _ = vols.take_parked();
         let mut progressed = false;
         let mut failure: Option<String> = None;
+        let mut remaining_undone = members.iter().filter(|m| !m.done).count();
         for m in members.iter_mut().filter(|m| !m.done) {
             if is_cancelled() {
+                closer.drain();
                 return fail(&members, &empties, "Aborted".into());
             }
-            if let Err(why) = step(m, vols, &mut progressed, req.on_progress, is_cancelled) {
+            if let Err(why) = step(
+                m,
+                vols,
+                &mut progressed,
+                req.on_progress,
+                is_cancelled,
+                &mut closer,
+                remaining_undone > 1,
+            ) {
                 failure = Some(why);
                 break;
             }
             if m.done {
+                remaining_undone = remaining_undone.saturating_sub(1);
                 summary.0 += 1;
                 summary.2 += m.size;
             }
         }
         if is_cancelled() {
+            closer.drain();
             return fail(&members, &empties, "Aborted".into());
         }
         let failure = failure.or_else(|| vols.wrong.take().map(|why| format!("Unrar: ERROR: {why}")));
         if let Some(why) = failure {
+            closer.drain();
             log(1, &why);
             return fail(&members, &empties, why);
         }
         if members.iter().all(|m| m.done) {
+            if let Err(why) = closer.finish() {
+                log(1, &why);
+                return fail(&members, &empties, why);
+            }
             break;
         }
         if progressed {
@@ -1265,7 +1467,8 @@ fn feed_members(
             log(1, &why);
             return fail(&members, &empties, why);
         } else {
-            waiting.idle(&*vols.feed);
+            let parked = vols.take_parked();
+            waiting.idle_parked(&*vols.feed, parked, is_cancelled);
         }
     }
     remove_temp_dir(&dest);
@@ -1285,13 +1488,18 @@ fn step(
     progressed: &mut bool,
     on_progress: Option<&dyn Fn(u64)>,
     is_cancelled: &mut dyn FnMut() -> bool,
+    closer: &mut Closer,
+    has_other_undone: bool,
 ) -> Result<(), String> {
     let Some(decoder) = m.decoder.as_mut() else {
         return Ok(());
     };
+    let Some(out) = m.out.as_mut() else {
+        return Ok(());
+    };
     let mut reported = decoder.stats().written;
     let status = loop {
-        match decoder.run(vols, &mut m.out) {
+        match decoder.run(vols, out) {
             Ok(s) => {
                 let written = decoder.stats().written;
                 if written > reported {
@@ -1320,14 +1528,20 @@ fn step(
     if status.crc_ok == Some(false) || status.auth_ok == Some(false) || status.unproven {
         return Err(format!("Unrar: {} - CRC failed", m.name));
     }
-    let io = |e: std::io::Error| format!("cannot write {}: {e}", m.target.display());
-    m.out.file.sync_all().map_err(io)?;
-    apply_meta(&m.out.file, m.unix_mode, m.mtime);
-    std::fs::rename(&m.tmp, &m.target).map_err(io)?;
+    let out = m.out.take().expect("active member output");
     m.decoder = None;
     m.done = true;
     *progressed = true;
-    Ok(())
+    closer.submit(
+        CloseTask {
+            file: out.file,
+            tmp: m.tmp.clone(),
+            target: m.target.clone(),
+            unix_mode: m.unix_mode,
+            mtime: m.mtime,
+        },
+        !has_other_undone,
+    )
 }
 
 fn apply_meta(file: &File, unix_mode: Option<u32>, mtime: Option<(i64, u32)>) {
@@ -1368,7 +1582,20 @@ fn set_directory_times(mut dirs: Vec<(PathBuf, Option<(i64, u32)>)>) {
 
 // ---- Split files ----
 
-/// Places each piece of a split file at its offset in the joined output as the piece completes.
+fn file_has_rar_sig_at_zero(file: &File) -> bool {
+    let mut hdr = [0u8; 8];
+    let mut got = 0usize;
+    while got < hdr.len() {
+        match read_at(file, &mut hdr[got..], got as u64) {
+            Ok(0) | Err(_) => return false,
+            Ok(k) => got += k,
+        }
+    }
+    hdr.starts_with(b"Rar!\x1a\x07")
+}
+
+/// Places each piece of a split file at its offset in the joined output as the piece completes
+/// (streaming contiguous written prefixes from `livewrite` as articles land).
 /// Every piece but the last has the same length (the first complete one's).
 fn join_live(
     req: &Request<'_>,
@@ -1386,7 +1613,9 @@ fn join_live(
         return Outcome::Declined(format!("{name:?} is not a safe path"));
     };
     // Pieces that are really RAR volumes are no split file (post-processing's join leaves them).
-    if crate::unpack::file_has_rar_signature(&req.dir.join(crate::fsops::path(first))) {
+    let first_path = req.dir.join(crate::fsops::path(first));
+    let mut checked_rar0 = first_path.is_file();
+    if checked_rar0 && crate::unpack::file_has_rar_signature(&first_path) {
         return Outcome::Declined("its pieces are RAR volumes".into());
     }
     let Some((dest, guard)) = prepare() else {
@@ -1417,6 +1646,11 @@ fn join_live(
         remove_temp_dir(&dest);
         Outcome::Failed(why)
     };
+    let decline = |why: String| {
+        let _ = std::fs::remove_file(&tmp);
+        remove_temp_dir(&dest);
+        Outcome::Declined(why)
+    };
     log(
         4,
         &format!("Unrar: Extracting from {}", String::from_utf8_lossy(first)),
@@ -1426,6 +1660,9 @@ fn join_live(
     let mut waiting = Waiting::new(on_wait, on_boundary);
     let n = req.set.volumes.len();
     let mut placed = vec![false; n];
+    let mut copied = vec![0u64; n];
+    let mut live_open: Vec<Option<(std::sync::Arc<crate::livewrite::LiveVolume>, File)>> =
+        (0..n).map(|_| None).collect();
     let mut piece_len: Option<u64> = None;
     let mut last_len = 0u64;
     let (mut total, mut after_download) = (0u64, 0u64);
@@ -1433,22 +1670,156 @@ fn join_live(
         if is_cancelled() {
             return fail("Aborted".into());
         }
-        // Whether the set is final is asked before its pieces are looked at, never after a pass
-        // that placed nothing: a repair releasing the last held piece during the pass makes the
-        // set final, and the pass had seen that piece still held (repairbudgetsplit soak
-        // 2026-11-29: the join failed as the cross-packing repair released its damaged pieces).
-        // A set final before the pass stays final, so a pass after it that placed nothing is
-        // the last word.
         let was_final = vols.feed.set_became_final();
+        let _ = vols.take_parked();
         let mut progressed = false;
         for k in 0..n {
             if placed[k] {
                 continue;
             }
-            let len = match vols.view(k) {
-                // A damaged piece waits for its repair.
-                View::Ready { len, holes } if holes.is_empty() => len,
-                View::Ready { .. } | View::NotYet => continue,
+            vols.note_vol(k);
+            let is_last = k + 1 == n;
+            match vols.view(k) {
+                View::Ready { len, holes } if holes.is_empty() => {
+                    let size = match piece_len {
+                        Some(l) => l,
+                        None if !is_last => {
+                            piece_len = Some(len);
+                            len
+                        }
+                        None => continue,
+                    };
+                    if (!is_last && len != size) || (is_last && (len == 0 || len > size)) {
+                        let why = format!(
+                            "Unrar: ERROR: piece {} of {name} has {len} bytes, the others {size}",
+                            String::from_utf8_lossy(&req.set.volumes[k])
+                        );
+                        log(1, &why);
+                        return fail(why);
+                    }
+                    let Some(src) = vols.files[k].as_ref() else {
+                        continue;
+                    };
+                    if k == 0 && !checked_rar0 {
+                        if file_has_rar_sig_at_zero(src) {
+                            drop(out);
+                            return decline("its pieces are RAR volumes".into());
+                        }
+                        checked_rar0 = true;
+                    }
+                    if let Some((ref old_live, _)) = live_open[k] {
+                        if old_live.size() != len {
+                            copied[k] = 0;
+                        }
+                    }
+                    live_open[k] = None;
+                    let start = copied[k].min(len);
+                    let rem = len - start;
+                    if rem > 0 {
+                        let finished = vols.feed.download_finished();
+                        let offset = k as u64 * size + start;
+                        if let Err(e) = copy_range(src, start, rem, &out, offset) {
+                            return fail(format!("cannot write {}: {e}", target.display()));
+                        }
+                        vols.record_packed_read(rem as usize);
+                        if let Some(cb) = req.on_progress {
+                            cb(rem);
+                        }
+                        copied[k] = len;
+                        progressed = true;
+                        total += rem;
+                        if finished {
+                            after_download += rem;
+                        }
+                    }
+                    vols.files[k] = None;
+                    placed[k] = true;
+                    if is_last {
+                        last_len = len;
+                    }
+                }
+                View::Ready { .. } => {}
+                View::NotYet => {
+                    let attach = match live_open[k].as_ref() {
+                        Some((live, _)) if !live.is_forgotten() => false,
+                        _ => true,
+                    };
+                    if attach {
+                        live_open[k] = None;
+                        if let Some(live) = vols.feed.growing(&vols.paths[k]) {
+                            if let Ok(f) = File::open(live.out_path()) {
+                                if f.metadata().is_ok_and(|m| m.len() == live.size()) {
+                                    copied[k] = 0;
+                                    live_open[k] = Some((live, f));
+                                }
+                            }
+                        }
+                    }
+                    if let Some((ref live, ref live_file)) = live_open[k] {
+                        if k == 0 && !checked_rar0 && copied[0] == 0 {
+                            if live.written_end(0).is_some_and(|e| e >= 8) {
+                                if file_has_rar_sig_at_zero(live_file) {
+                                    drop(out);
+                                    return decline("its pieces are RAR volumes".into());
+                                }
+                                checked_rar0 = true;
+                            } else {
+                                live.want(0);
+                                if vols.parked.is_none() {
+                                    vols.parked = Some((live.clone(), 0));
+                                }
+                                continue;
+                            }
+                        }
+                        let size = match piece_len {
+                            Some(l) => l,
+                            None if !is_last => {
+                                piece_len = Some(live.size());
+                                live.size()
+                            }
+                            None => continue,
+                        };
+                        let live_size = live.size();
+                        if (!is_last && live_size != size)
+                            || (is_last && (live_size == 0 || live_size > size))
+                        {
+                            continue;
+                        }
+                        while copied[k] < live_size {
+                            let Some(end) = live.written_end(copied[k]) else {
+                                break;
+                            };
+                            let end = end.min(live_size);
+                            if end <= copied[k] {
+                                break;
+                            }
+                            let start = copied[k];
+                            let chunk = end - start;
+                            let finished = vols.feed.download_finished();
+                            let offset = k as u64 * size + start;
+                            if let Err(e) = copy_range(live_file, start, chunk, &out, offset) {
+                                return fail(format!("cannot write {}: {e}", target.display()));
+                            }
+                            live.count_live(chunk);
+                            vols.record_packed_read(chunk as usize);
+                            if let Some(cb) = req.on_progress {
+                                cb(chunk);
+                            }
+                            copied[k] = end;
+                            progressed = true;
+                            total += chunk;
+                            if finished {
+                                after_download += chunk;
+                            }
+                        }
+                        if copied[k] < live_size {
+                            live.want(copied[k]);
+                            if vols.parked.is_none() {
+                                vols.parked = Some((live.clone(), copied[k]));
+                            }
+                        }
+                    }
+                }
                 View::Missing => {
                     let why = format!(
                         "Unrar: ERROR: piece {} of {name} is missing",
@@ -1457,44 +1828,6 @@ fn join_live(
                     log(1, &why);
                     return fail(why);
                 }
-            };
-            let is_last = k + 1 == n;
-            let size = match piece_len {
-                Some(l) => l,
-                None if !is_last => {
-                    piece_len = Some(len);
-                    len
-                }
-                // The last piece alone says nothing about the others' length.
-                None => continue,
-            };
-            if (!is_last && len != size) || (is_last && (len == 0 || len > size)) {
-                let why = format!(
-                    "Unrar: ERROR: piece {} of {name} has {len} bytes, the others {size}",
-                    String::from_utf8_lossy(&req.set.volumes[k])
-                );
-                log(1, &why);
-                return fail(why);
-            }
-            let Some(src) = vols.files[k].as_ref() else {
-                continue;
-            };
-            let finished = vols.feed.download_finished();
-            let offset = k as u64 * size;
-            if let Err(e) = copy_range(src, len, &out, offset) {
-                return fail(format!("cannot write {}: {e}", target.display()));
-            }
-            if let Some(cb) = req.on_progress {
-                cb(len);
-            }
-            placed[k] = true;
-            progressed = true;
-            total += len;
-            if finished {
-                after_download += len;
-            }
-            if is_last {
-                last_len = len;
             }
         }
         if placed.iter().all(|&p| p) {
@@ -1507,7 +1840,8 @@ fn join_live(
             log(1, &why);
             return fail(why);
         } else {
-            waiting.idle(&*vols.feed);
+            let parked = vols.take_parked();
+            waiting.idle_parked(&*vols.feed, parked, is_cancelled);
         }
     }
     let size = piece_len.unwrap_or(0) * (n as u64 - 1) + last_len;
@@ -1583,14 +1917,14 @@ fn in_temp_dir(rel: &Path) -> bool {
         .is_some_and(|c| c.as_os_str().eq_ignore_ascii_case(LIVE_TEMP_DIR))
 }
 
-/// Copies `len` bytes from the start of `src` to `dst` at `at`. On Linux the kernel copies
+/// Copies `len` bytes from `from` in `src` to `dst` at `at`. On Linux the kernel copies
 /// (`copy_file_range`: no data through user space, a reflink where the file system shares
 /// extents); elsewhere through a buffer.
-fn copy_range(src: &File, len: u64, dst: &File, at: u64) -> std::io::Result<()> {
+fn copy_range(src: &File, from: u64, len: u64, dst: &File, at: u64) -> std::io::Result<()> {
     #[cfg(target_os = "linux")]
     {
         use std::os::fd::AsRawFd;
-        let (mut off_in, mut off_out) = (0i64, at as i64);
+        let (mut off_in, mut off_out) = (from as i64, at as i64);
         let mut left = len;
         while left > 0 {
             let chunk = left.min(1 << 30) as usize;
@@ -1628,7 +1962,7 @@ fn copy_range(src: &File, len: u64, dst: &File, at: u64) -> std::io::Result<()> 
         Ok(())
     }
     #[cfg(not(target_os = "linux"))]
-    copy_buffered(src, 0, len, dst, at)
+    copy_buffered(src, from, len, dst, at)
 }
 
 fn copy_buffered(src: &File, from: u64, len: u64, dst: &File, at: u64) -> std::io::Result<()> {

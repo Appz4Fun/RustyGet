@@ -1457,3 +1457,192 @@ fn byte_split_zip_reports_exact_total_and_written_progress() {
     assert_eq!(written.load(Ordering::Relaxed), expected_total);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn join_live_streams_split_pieces_via_livewrite_before_completion() {
+    use std::io::Write;
+    use std::sync::atomic::AtomicU64;
+
+    struct GrowingSplitFeed {
+        nzb_id: i32,
+        finished: Arc<AtomicBool>,
+    }
+    impl VolumeFeed for GrowingSplitFeed {
+        fn writes(&self) -> u64 {
+            crate::livewrite::nzb_write_count(self.nzb_id)
+        }
+        fn volume(&mut self, path: &Path) -> VolumeView {
+            if path.is_file() {
+                VolumeView::Ready { holes: Vec::new() }
+            } else {
+                VolumeView::NotYet
+            }
+        }
+        fn growing(&mut self, path: &Path) -> Option<Arc<crate::livewrite::LiveVolume>> {
+            let full = path.to_string_lossy().into_owned();
+            let live = crate::livewrite::lookup(self.nzb_id, full.as_bytes())?;
+            live.written_end(0).map(|_| live)
+        }
+        fn download_finished(&self) -> bool {
+            self.finished.load(Ordering::Acquire)
+        }
+        fn set_became_final(&self) -> bool {
+            self.finished.load(Ordering::Acquire)
+        }
+    }
+
+    let id = -7_310_960;
+    crate::livewrite::forget(id);
+    crate::livewrite::forget_nzb_writes(id);
+    let dir = std::env::temp_dir().join(format!("rg_join_live_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let dest = dir.join("out");
+
+    let p1_final = dir.join("payload.bin.001");
+    let p2_final = dir.join("payload.bin.002");
+    let p1_tmp = dir.join("p1.out.tmp");
+    let p2_tmp = dir.join("p2.out.tmp");
+    let piece1: Vec<u8> = (0..128 * 1024).map(|i| (i % 251) as u8).collect();
+    let piece2: Vec<u8> = (0..64 * 1024).map(|i| ((i * 3) % 251) as u8).collect();
+    {
+        let mut f = File::create(&p1_tmp).unwrap();
+        f.set_len(piece1.len() as u64).unwrap();
+        f.write_all(&piece1).unwrap();
+        let mut f2 = File::create(&p2_tmp).unwrap();
+        f2.set_len(piece2.len() as u64).unwrap();
+        f2.write_all(&piece2).unwrap();
+    }
+    crate::livewrite::register(
+        id,
+        1,
+        p1_final.to_string_lossy().as_bytes(),
+        p1_tmp.to_string_lossy().as_bytes(),
+        piece1.len() as u64,
+        true,
+    );
+    crate::livewrite::register(
+        id,
+        2,
+        p2_final.to_string_lossy().as_bytes(),
+        p2_tmp.to_string_lossy().as_bytes(),
+        piece2.len() as u64,
+        true,
+    );
+    // Write piece 1's first half right away (triggers progressive live copy before rename).
+    crate::livewrite::written(id, 1, 0, 64 * 1024);
+
+    let finished = Arc::new(AtomicBool::new(false));
+    let finished_bg = finished.clone();
+    let dir_bg = dir.clone();
+    let p2_len = piece2.len() as u64;
+    let producer = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        crate::livewrite::written(id, 1, 64 * 1024, 64 * 1024);
+        std::fs::rename(dir_bg.join("p1.out.tmp"), dir_bg.join("payload.bin.001")).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        crate::livewrite::written(id, 2, 0, p2_len);
+        std::fs::rename(dir_bg.join("p2.out.tmp"), dir_bg.join("payload.bin.002")).unwrap();
+        finished_bg.store(true, Ordering::Release);
+        crate::livewrite::forget(id);
+    });
+
+    let progress = Arc::new(AtomicU64::new(0));
+    let progress_cb = progress.clone();
+    let req = Request {
+        dir: &dir,
+        set: &LiveSet {
+            kind: SetKind::Split,
+            volumes: vec![b"payload.bin.001".to_vec(), b"payload.bin.002".to_vec()],
+        },
+        password: "",
+        on_progress: Some(&move |n| {
+            progress_cb.fetch_add(n, Ordering::Relaxed);
+        }),
+        on_total: None,
+        on_encrypted: None,
+    };
+    let mut feed = GrowingSplitFeed {
+        nzb_id: id,
+        finished,
+    };
+    let outcome = extract(
+        &req,
+        &mut feed,
+        &mut || Some((dest.clone(), None)),
+        &mut |_, _| {},
+        &mut || false,
+        &|_| {},
+        &|| {},
+    );
+    producer.join().unwrap();
+    let expected_size = (piece1.len() + piece2.len()) as u64;
+    assert_eq!(
+        outcome,
+        Outcome::Done {
+            files: 1,
+            dirs: 0,
+            bytes: expected_size,
+        }
+    );
+    assert_eq!(progress.load(Ordering::Relaxed), expected_size);
+    let mut expected_bytes = piece1;
+    expected_bytes.extend_from_slice(&piece2);
+    assert_eq!(std::fs::read(dest.join("payload.bin")).unwrap(), expected_bytes);
+    crate::livewrite::forget_nzb_writes(id);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn multi_member_background_closer_publishes_all_files_cleanly() {
+    let dir = std::env::temp_dir().join(format!("rg_closer_multi_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let payload: Vec<u8> = (0..128 * 1024).map(|i| (i % 199) as u8).collect();
+    let names_list: Vec<String> = (0..6).map(|i| format!("part_{i}.bin")).collect();
+    let entries: Vec<(&str, &[u8])> = names_list
+        .iter()
+        .map(|n| (n.as_str(), payload.as_slice()))
+        .collect();
+    let archive_bytes = stored_zip(&entries);
+    let vol_path = dir.join("multi.zip.001");
+    std::fs::write(&vol_path, &archive_bytes).unwrap();
+
+    let dest = dir.join("out");
+    let req = Request {
+        dir: &dir,
+        set: &LiveSet {
+            kind: SetKind::ZipBytes,
+            volumes: vec![b"multi.zip.001".to_vec()],
+        },
+        password: "",
+        on_progress: None,
+        on_total: None,
+        on_encrypted: None,
+    };
+    let mut feed = DiskFeed {
+        finished: Arc::new(AtomicBool::new(true)),
+        damaged: Vec::new(),
+    };
+    let outcome = extract(
+        &req,
+        &mut feed,
+        &mut || Some((dest.clone(), None)),
+        &mut |_, _| {},
+        &mut || false,
+        &|_| {},
+        &|| {},
+    );
+    assert_eq!(
+        outcome,
+        Outcome::Done {
+            files: 6,
+            dirs: 0,
+            bytes: (payload.len() * 6) as u64,
+        }
+    );
+    for name in &names_list {
+        assert_eq!(std::fs::read(dest.join(name)).unwrap(), payload);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

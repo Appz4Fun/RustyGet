@@ -7,7 +7,7 @@
 //! after its inner record, as the C++ destructors did.
 
 use std::ffi::{c_char, c_int, CStr};
-use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex};
 
 use crate::qdup::{Dup, DupEdit};
@@ -56,103 +56,80 @@ unsafe extern "C" fn hist_drop_fn(p: usize) {
 /// A lock that is taken and released in separate calls (the C++ guard).
 ///
 /// An uncontended take or release is one atomic operation. A contended take
-/// spins briefly (the queue lock is mostly held for microseconds) and only
-/// then parks on a condvar. The old `Mutex<bool>` + `Condvar` lock put every
-/// contended take to sleep and paid a thread wake on every hand-off, which
-/// capped a fast line at about 924 MB/s.
+/// spins briefly (the queue lock is mostly held for microseconds), trying to
+/// take the lock each time it sees it free, and only then parks on a condvar.
+/// The old `Mutex<bool>` + `Condvar` lock put every contended take to sleep and
+/// paid a thread wake on every hand-off, which capped a fast line at about
+/// 924 MB/s.
 ///
-/// `state` is `UNLOCKED`, `LOCKED` (no thread parked) or `CONTENDED` (held, and
-/// a thread may be parked). A thread only parks after setting `CONTENDED` and
-/// re-checking it under `park`; `unlock` clears `state` before it takes `park`
-/// to notify, so a waiter either sees the release or is already waiting when
-/// the notification comes: no wakeup is lost. Nothing panics while `park` is
-/// held, and a poisoned `park` is taken over as before.
+/// No wakeup is lost: a parking thread counts itself in `waiters` and then
+/// retries the take, both under `park`; `unlock` clears `locked` and then reads
+/// `waiters` (all `SeqCst`, so one of the two sees the other's write). If
+/// `unlock` reads 0, the waiter's retry sees the lock free; otherwise `unlock`
+/// takes `park` to notify, so the waiter has either retried or is waiting.
+/// Spinning threads keep trying even while others are parked, as the measured
+/// prototype did. Nothing panics while `park` is held, and a poisoned `park`
+/// is taken over as before.
 #[derive(Default)]
 struct RawLock {
-    state: AtomicU8,
+    locked: AtomicBool,
+    waiters: AtomicUsize,
     park: Mutex<()>,
     cv: Condvar,
 }
 
-const UNLOCKED: u8 = 0;
-const LOCKED: u8 = 1;
-const CONTENDED: u8 = 2;
-/// Spins before a contended take parks (the same bound as std's futex mutex).
-const RAW_LOCK_SPINS: u32 = 100;
+/// Tries before a contended take parks.
+const RAW_LOCK_SPINS: u32 = 200;
 
 impl RawLock {
     #[inline]
+    fn try_take(&self) -> bool {
+        self.locked
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::Relaxed)
+            .is_ok()
+    }
+
+    #[inline]
     fn lock(&self) {
-        if self
-            .state
-            .compare_exchange(UNLOCKED, LOCKED, Ordering::Acquire, Ordering::Relaxed)
-            .is_err()
-        {
+        if !self.try_take() {
             self.lock_contended();
         }
     }
 
     #[cold]
     fn lock_contended(&self) {
-        // Spin while the holder has no parked waiters; once a thread is parked,
-        // queue up behind it instead of spinning.
-        let mut state = self.spin();
-        if state == UNLOCKED {
-            match self.state.compare_exchange(
-                UNLOCKED,
-                LOCKED,
-                Ordering::Acquire,
-                Ordering::Relaxed,
-            ) {
-                Ok(_) => return,
-                Err(s) => state = s,
-            }
-        }
-        loop {
-            // Taking it as CONTENDED is conservative: another thread may still be
-            // parked, so this thread's unlock must notify.
-            if state != CONTENDED && self.state.swap(CONTENDED, Ordering::Acquire) == UNLOCKED {
+        for _ in 0..RAW_LOCK_SPINS {
+            if !self.locked.load(Ordering::Relaxed) && self.try_take() {
                 return;
             }
-            {
-                let mut g = self.park.lock().unwrap_or_else(|e| e.into_inner());
-                while self.state.load(Ordering::Relaxed) == CONTENDED {
-                    g = self.cv.wait(g).unwrap_or_else(|e| e.into_inner());
-                }
-            }
-            state = self.spin();
-        }
-    }
-
-    fn spin(&self) -> u8 {
-        let mut spins = RAW_LOCK_SPINS;
-        loop {
-            let state = self.state.load(Ordering::Relaxed);
-            if state != LOCKED || spins == 0 {
-                return state;
-            }
             std::hint::spin_loop();
-            spins -= 1;
         }
+        let mut g = self.park.lock().unwrap_or_else(|e| e.into_inner());
+        self.waiters.fetch_add(1, Ordering::SeqCst);
+        while !self.try_take() {
+            g = self.cv.wait(g).unwrap_or_else(|e| e.into_inner());
+        }
+        self.waiters.fetch_sub(1, Ordering::SeqCst);
     }
 
     #[inline]
     fn unlock(&self) {
-        if self.state.swap(UNLOCKED, Ordering::Release) == CONTENDED {
+        self.locked.store(false, Ordering::SeqCst);
+        if self.waiters.load(Ordering::SeqCst) > 0 {
             self.wake_one();
         }
     }
 
     #[cold]
     fn wake_one(&self) {
-        // Taking `park` orders this notify after a waiter's re-check (see above).
+        // Taking `park` orders this notify after a waiter's count-and-retry.
         let _g = self.park.lock().unwrap_or_else(|e| e.into_inner());
         self.cv.notify_one();
     }
 
     #[cfg(test)]
     fn is_locked(&self) -> bool {
-        self.state.load(Ordering::SeqCst) != UNLOCKED
+        self.locked.load(Ordering::SeqCst)
     }
 }
 

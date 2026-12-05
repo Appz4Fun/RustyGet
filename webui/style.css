@@ -1000,6 +1000,11 @@ ul.dropdown-menu > li > a > i {
     text-transform: uppercase;
 }
 
+/* "paced to unpack (45.0 MB/s)": a rate, kept in its own case */
+.label-status.dl-unpack-paced {
+    text-transform: none;
+}
+
 .label-inline {
     display: inline-block;
     margin-bottom: -4px;

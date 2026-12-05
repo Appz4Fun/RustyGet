@@ -25,7 +25,7 @@
 //! is saved with the queue.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
@@ -119,11 +119,76 @@ impl Urgent {
     }
 }
 
+/// Default lead (option `UnpackPacingLag`, 1536 MB) past which a download is paced to its
+/// direct unpack.
 const UNPACK_LAG_SOFT: u64 = 1536 << 20;
-const UNPACK_LAG_HARD: u64 = 3072 << 20;
-/// Maximum lead allowed for far-ahead `Bulk` volumes while direct unpack is waiting on a
-/// slow front volume, keeping lookahead volumes hot in page cache without multi-GB cold spills.
-const UNPACK_WAIT_LAG_CAP: u64 = 2048 << 20;
+/// Default hard lead: twice the soft one.
+#[cfg(test)]
+const UNPACK_LAG_HARD: u64 = 2 * UNPACK_LAG_SOFT;
+/// Default lead allowed for far-ahead `Bulk` volumes while direct unpack is waiting on a
+/// slow front volume (soft lead + 512 MB), keeping lookahead volumes hot in page cache
+/// without multi-GB cold spills.
+#[cfg(test)]
+const UNPACK_WAIT_LAG_CAP: u64 = UNPACK_LAG_SOFT + UNPACK_WAIT_EXTRA;
+const UNPACK_WAIT_EXTRA: u64 = 512 << 20;
+/// Bounds of option `UnpackPacingLag`, in MB.
+pub const UNPACK_PACING_LAG_MIN_MB: i64 = 256;
+pub const UNPACK_PACING_LAG_MAX_MB: i64 = 1 << 20;
+/// How long a paced download stays unpaced after the queue last gave its connections to
+/// another download (`note_unpack_yield`): its articles in flight finish at line rate and
+/// free their slots instead of sleeping in them.
+const UNPACK_YIELD_HOLD: Duration = Duration::from_secs(2);
+
+/// Option `UnpackPacing` (yes: pace a download to its direct unpack once it leads by more
+/// than `UnpackPacingLag`; no: never pace).
+static PACING_ENABLED: AtomicBool = AtomicBool::new(true);
+/// Option `UnpackPacingLag` in bytes.
+static PACING_LAG_SOFT: AtomicU64 = AtomicU64::new(UNPACK_LAG_SOFT);
+
+/// Applies options `UnpackPacing` and `UnpackPacingLag` (MB, clamped to
+/// `UNPACK_PACING_LAG_MIN_MB..=UNPACK_PACING_LAG_MAX_MB`); called on boot and on every
+/// hot reload.
+pub fn configure_unpack_pacing(enabled: bool, lag_mb: i64) {
+    PACING_ENABLED.store(enabled, Ordering::Release);
+    PACING_LAG_SOFT.store(pacing_lag_bytes(lag_mb), Ordering::Release);
+    let map = lock(&ORDERS);
+    sync_pacing_active(&map);
+}
+
+/// `UnpackPacingLag` (MB) in bytes, clamped to its bounds.
+pub fn pacing_lag_bytes(lag_mb: i64) -> u64 {
+    (lag_mb.clamp(UNPACK_PACING_LAG_MIN_MB, UNPACK_PACING_LAG_MAX_MB) as u64) << 20
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Per-test-thread `UnpackPacing=no`, so a test of the off switch leaves the others alone.
+    static TEST_PACING_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether pacing is switched on (`UnpackPacing`).
+fn pacing_enabled() -> bool {
+    #[cfg(test)]
+    if TEST_PACING_OFF.with(std::cell::Cell::get) {
+        return false;
+    }
+    PACING_ENABLED.load(Ordering::Acquire)
+}
+
+/// The soft lead (`UnpackPacingLag`).
+fn lag_soft() -> u64 {
+    PACING_LAG_SOFT.load(Ordering::Acquire)
+}
+
+/// The hard lead: twice the soft one.
+fn lag_hard() -> u64 {
+    lag_soft().saturating_mul(2)
+}
+
+/// The waiting bulk cap: the soft lead plus 512 MB.
+fn wait_lag_cap() -> u64 {
+    lag_soft().saturating_add(UNPACK_WAIT_EXTRA)
+}
 const UNPACK_STALE_PROGRESS: Duration = Duration::from_secs(2);
 const UNPACK_MIN_SAMPLE_BYTES: u64 = 32 << 20;
 const UNPACK_UPDATE_SAMPLE_BYTES: u64 = 8 << 20;
@@ -145,13 +210,14 @@ const UNPACK_DEBT_MAX_ACTIVE: i32 = 8;
 /// tapers smoothly from `1.0` at `UNPACK_LAG_SOFT` down to `0.50` at `UNPACK_LAG_HARD`,
 /// then brakes to `0.25` beyond `UNPACK_LAG_HARD` so backlog drains reliably.
 fn pace_scale_for_lag(lag: u64) -> f64 {
-    if lag <= UNPACK_LAG_SOFT {
+    let (soft, hard) = (lag_soft(), lag_hard());
+    if lag <= soft {
         return 1.0;
     }
-    if lag > UNPACK_LAG_HARD {
+    if lag > hard {
         return 0.25;
     }
-    let frac = (lag - UNPACK_LAG_SOFT) as f64 / (UNPACK_LAG_HARD - UNPACK_LAG_SOFT) as f64;
+    let frac = (lag - soft) as f64 / (hard - soft).max(1) as f64;
     1.0 - 0.50 * frac
 }
 
@@ -166,6 +232,8 @@ struct UnpackPace {
     sample_bytes: u64,
     sample_start: Instant,
     bucket_until: Option<Instant>,
+    /// Until when the queue hands this download's connections to another download.
+    yield_until: Option<Instant>,
 }
 
 impl UnpackPace {
@@ -181,6 +249,7 @@ impl UnpackPace {
             sample_bytes: 0,
             sample_start: Instant::now(),
             bucket_until: None,
+            yield_until: None,
         }
     }
 
@@ -209,13 +278,19 @@ impl UnpackPace {
     }
 
     fn is_active(&self) -> bool {
-        if self.has_holds {
+        if self.has_holds || !pacing_enabled() {
             return false;
         }
         if self.waiting {
-            return self.lag() > UNPACK_WAIT_LAG_CAP;
+            return self.lag() > wait_lag_cap();
         }
-        self.lag() > UNPACK_LAG_SOFT && (self.unpack_bps > 0.0 || self.is_stalled())
+        self.lag() > lag_soft() && (self.unpack_bps > 0.0 || self.is_stalled())
+    }
+
+    /// True while the queue gives this download's connections to another one
+    /// (`note_unpack_yield`): its articles are not slept on then.
+    fn is_yielding(&self) -> bool {
+        self.yield_until.is_some_and(|t| t > Instant::now())
     }
 
     fn target_bps(&self) -> Option<f64> {
@@ -239,7 +314,7 @@ impl UnpackPace {
         if self.is_stalled() {
             return Some(UNPACK_STALL_MAX_ACTIVE);
         }
-        if self.lag() > UNPACK_LAG_HARD {
+        if self.lag() > lag_hard() {
             return Some(UNPACK_HARD_MAX_ACTIVE);
         }
         if self
@@ -341,13 +416,15 @@ static PACING_ACTIVE: AtomicBool = AtomicBool::new(false);
 static ANY_HEDGES: AtomicBool = AtomicBool::new(false);
 
 fn sync_pacing_active(map: &HashMap<i32, Order>) {
-    let active = map.values().any(|o| {
-        !o.has_holds
-            && o.pace.as_ref().is_some_and(|p| {
-                (!p.waiting && p.lag() > UNPACK_LAG_SOFT)
-                    || (p.waiting && p.lag() > UNPACK_WAIT_LAG_CAP)
-            })
-    });
+    // The global switch only (not a test thread's override): this is a shared fast-path hint.
+    let (soft, cap) = (lag_soft(), wait_lag_cap());
+    let active = PACING_ENABLED.load(Ordering::Acquire)
+        && map.values().any(|o| {
+            !o.has_holds
+                && o.pace.as_ref().is_some_and(|p| {
+                    (!p.waiting && p.lag() > soft) || (p.waiting && p.lag() > cap)
+                })
+        });
     PACING_ACTIVE.store(active, Ordering::Release);
 }
 
@@ -555,7 +632,7 @@ pub fn set_unpack_waiting(nzb_id: i32, waiting: bool) {
         pace.bucket_until = None;
     }
     pace.waiting = waiting;
-    if waiting && pace.lag() <= UNPACK_WAIT_LAG_CAP {
+    if waiting && pace.lag() <= wait_lag_cap() {
         pace.bucket_until = None;
     }
     sync_pacing_active(&map);
@@ -575,7 +652,7 @@ pub fn note_unpacked(nzb_id: i32, bytes: u64) {
         return;
     };
     pace.unpacked = pace.unpacked.saturating_add(bytes);
-    if pace.lag() <= UNPACK_LAG_SOFT {
+    if pace.lag() <= lag_soft() {
         pace.bucket_until = None;
     }
     pace.last_progress = Some(now);
@@ -614,7 +691,7 @@ pub fn note_adopted(nzb_id: i32, bytes: u64) {
     };
     if let Some(pace) = order.pace.as_mut() {
         pace.unpacked = pace.unpacked.saturating_add(bytes);
-        if pace.lag() <= UNPACK_LAG_SOFT {
+        if pace.lag() <= lag_soft() {
             pace.bucket_until = None;
         }
     }
@@ -638,7 +715,7 @@ pub fn note_packed_read(nzb_id: i32, bytes: u64) {
     };
     pace.packed_read = pace.packed_read.saturating_add(bytes);
     pace.last_progress = Some(now);
-    if pace.lag() <= UNPACK_LAG_SOFT {
+    if pace.lag() <= lag_soft() {
         pace.bucket_until = None;
     }
     order.sync_unpack_rank_from_bytes();
@@ -697,6 +774,89 @@ pub fn is_unpack_pacing(nzb_id: i32) -> bool {
         .is_some_and(UnpackPace::is_active)
 }
 
+/// The queue handed a connection to another download while `nzb_id` is paced to its direct
+/// unpack: for `UNPACK_YIELD_HOLD` its articles in flight are not slept on, so their slots go
+/// to the other download instead of idling at unpack speed. Without another download to
+/// serve the queue stops calling this and pacing resumes.
+pub fn note_unpack_yield(nzb_id: i32) {
+    if !PACING_ACTIVE.load(Ordering::Acquire) {
+        return;
+    }
+    if let Some(pace) = lock(&ORDERS).get_mut(&nzb_id).and_then(|o| o.pace.as_mut()) {
+        pace.yield_until = Some(Instant::now() + UNPACK_YIELD_HOLD);
+        pace.bucket_until = None;
+    }
+}
+
+/// Nothing else in the queue can use the connections: `nzb_id` is paced again at once
+/// rather than when its yield hold lapses.
+pub fn clear_unpack_yield(nzb_id: i32) {
+    if !PACING_ACTIVE.load(Ordering::Acquire) {
+        return;
+    }
+    if let Some(pace) = lock(&ORDERS).get_mut(&nzb_id).and_then(|o| o.pace.as_mut()) {
+        pace.yield_until = None;
+    }
+}
+
+/// Whether `nzb_id` currently yields its connections to another download.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn is_unpack_yielding(nzb_id: i32) -> bool {
+    if !PACING_ACTIVE.load(Ordering::Acquire) {
+        return false;
+    }
+    lock(&ORDERS)
+        .get(&nzb_id)
+        .and_then(|o| o.pace.as_ref())
+        .is_some_and(|p| p.is_active() && p.is_yielding())
+}
+
+/// Tests: `nzb_id` paced to an unpack running at `unpack_bps` with the download `lag` ahead.
+#[cfg(test)]
+pub fn test_force_paced(nzb_id: i32, unpack_bps: f64, lag: u64) {
+    let mut map = lock(&ORDERS);
+    let order = map.entry(nzb_id).or_default();
+    let mut pace = UnpackPace::new(lag, order.has_holds);
+    pace.unpack_bps = unpack_bps;
+    pace.last_progress = Some(Instant::now());
+    order.pace = Some(pace);
+    ANY.store(true, Ordering::Release);
+    sync_pacing_active(&map);
+}
+
+/// Tests: `UnpackPacing=no` (`true`) for the calling thread only.
+#[cfg(test)]
+pub fn test_set_pacing_off(off: bool) {
+    TEST_PACING_OFF.with(|c| c.set(off));
+}
+
+/// What the status shows for a download paced to its direct unpack.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct UnpackPaceStatus {
+    /// The rate its download is held to (bytes per second).
+    pub rate_bps: f64,
+    /// The queue gives its connections to another download meanwhile.
+    pub yielding: bool,
+}
+
+/// `Some` while `nzb_id`'s download is paced to its direct unpack (not while unpack only
+/// waits for network data): the RPC status and the WebUI show "paced to unpack (X MB/s)"
+/// so a lower speed is not read as a slow downloader.
+pub fn unpack_pace_status(nzb_id: i32) -> Option<UnpackPaceStatus> {
+    if !PACING_ACTIVE.load(Ordering::Acquire) {
+        return None;
+    }
+    let map = lock(&ORDERS);
+    let pace = map.get(&nzb_id)?.pace.as_ref()?;
+    if pace.waiting {
+        return None;
+    }
+    Some(UnpackPaceStatus {
+        rate_bps: pace.target_bps()?,
+        yielding: pace.is_yielding(),
+    })
+}
+
 /// Caps concurrent non-urgent ahead-of-unpack archive article dispatches when unpack pacing is
 /// heavily engaged (disk stall, lag past `UNPACK_LAG_HARD`, or shared bucket debt backed up),
 /// preventing 50–100 concurrent connections from bursting past `target_bps` at each wait quantum.
@@ -724,8 +884,14 @@ pub fn unpack_pace_delay(nzb_id: i32, filename: &[u8], wire_bytes: usize) -> Dur
     let (target_bps, waiting) = match order.pace.as_mut() {
         Some(pace) => {
             let bps = pace.target_bps();
-            if bps.is_none() && (pace.waiting || pace.lag() <= UNPACK_LAG_SOFT) {
+            if bps.is_none() && (pace.waiting || pace.lag() <= lag_soft()) {
                 pace.bucket_until = None;
+            }
+            // Another download has the connections: finish this one's articles in flight at
+            // line rate so their slots free up, rather than sleeping in them.
+            if bps.is_some() && pace.is_yielding() {
+                pace.bucket_until = None;
+                return Duration::ZERO;
             }
             let Some(bps) = bps else {
                 return Duration::ZERO;
@@ -773,6 +939,9 @@ pub struct QueueOrderSnapshot {
     pub has_urgent: bool,
     pub is_unpack_pacing: bool,
     pub unpack_waiting: bool,
+    /// Pacing holds some of this download's volumes back (paced, or waiting with bulk past
+    /// the cap): the queue gives other downloads those connections first.
+    pub pace_active: bool,
 }
 
 /// Reads `nzb_id`'s live extraction order and pacing state in a single `ORDERS` lock without
@@ -787,13 +956,14 @@ pub fn queue_snapshot(nzb_id: i32) -> Option<QueueOrderSnapshot> {
         return None;
     }
     let unpack_waiting = order.pace.as_ref().is_some_and(|p| p.waiting);
-    let (is_unpack_pacing, unpack_pace_cap) = if PACING_ACTIVE.load(Ordering::Acquire) {
+    let (is_unpack_pacing, unpack_pace_cap, pace_active) = if PACING_ACTIVE.load(Ordering::Acquire)
+    {
         match order.pace.as_ref() {
-            Some(pace) if pace.is_active() => (!pace.waiting, pace.max_active()),
-            _ => (false, None),
+            Some(pace) if pace.is_active() => (!pace.waiting, pace.max_active(), true),
+            _ => (false, None, false),
         }
     } else {
-        (false, None)
+        (false, None, false)
     };
     Some(QueueOrderSnapshot {
         ranks: order.ranks.clone(),
@@ -804,6 +974,7 @@ pub fn queue_snapshot(nzb_id: i32) -> Option<QueueOrderSnapshot> {
         has_urgent: !order.urgent.is_empty(),
         is_unpack_pacing,
         unpack_waiting,
+        pace_active,
     })
 }
 
@@ -1873,5 +2044,92 @@ mod tests {
         set_unpack_has_holds(id, false);
         assert!(PACING_ACTIVE.load(Ordering::Acquire));
         clear(id);
+    }
+
+    /// Sets up `id` paced to an unpack running at ~48 MiB/s with the download 1.7 GB ahead.
+    fn paced_download(id: i32) {
+        set_order(id, &[b"Q.part01.rar".to_vec(), b"Q.part02.rar".to_vec()]);
+        begin_unpack_pacing(id, 0);
+        note_unpacked(id, 1);
+        {
+            let mut map = lock(&ORDERS);
+            let pace = map.get_mut(&id).unwrap().pace.as_mut().unwrap();
+            pace.sample_start = Instant::now() - Duration::from_secs(1);
+        }
+        note_unpacked(id, 48 << 20);
+        note_downloaded(id, b"/dl/Q.part01.rar", (48 << 20) + (1700 << 20));
+        set_unpack_rank(id, Some(0));
+    }
+
+    #[test]
+    fn single_paced_download_still_sleeps_and_reports_its_rate() {
+        let _guard = lock(&PACING_TEST_LOCK);
+        let id = -7_320_201;
+        paced_download(id);
+        assert!(is_unpack_pacing(id));
+        // Nothing else in the queue: the volume ahead of unpack is slept on as before.
+        assert!(unpack_pace_delay(id, b"/dl/Q.part02.rar", 8 << 20) > Duration::from_millis(50));
+        let st = unpack_pace_status(id).expect("paced download reports its status");
+        assert!(!st.yielding);
+        // ~48 MiB/s scaled for the lead (between half and all of it).
+        assert!(
+            st.rate_bps > 20.0 * 1048576.0 && st.rate_bps <= 49.0 * 1048576.0,
+            "rate {}",
+            st.rate_bps
+        );
+        clear(id);
+        assert_eq!(unpack_pace_status(id), None);
+    }
+
+    #[test]
+    fn yielding_download_frees_its_slots_instead_of_sleeping() {
+        let _guard = lock(&PACING_TEST_LOCK);
+        let id = -7_320_202;
+        paced_download(id);
+        note_unpack_yield(id);
+        assert!(is_unpack_yielding(id));
+        assert_eq!(
+            unpack_pace_delay(id, b"/dl/Q.part02.rar", 8 << 20),
+            Duration::ZERO,
+            "another download has the connections: no sleep while holding a slot"
+        );
+        assert!(unpack_pace_status(id).is_some_and(|s| s.yielding));
+        // The hold runs out when the queue stops passing it over: pacing resumes.
+        {
+            let mut map = lock(&ORDERS);
+            let pace = map.get_mut(&id).unwrap().pace.as_mut().unwrap();
+            pace.yield_until = Some(Instant::now() - Duration::from_millis(1));
+        }
+        assert!(!is_unpack_yielding(id));
+        assert!(unpack_pace_delay(id, b"/dl/Q.part02.rar", 8 << 20) > Duration::from_millis(50));
+        clear(id);
+    }
+
+    #[test]
+    fn unpack_pacing_off_never_paces() {
+        let _guard = lock(&PACING_TEST_LOCK);
+        let id = -7_320_203;
+        paced_download(id);
+        TEST_PACING_OFF.with(|c| c.set(true));
+        let off = (
+            is_unpack_pacing(id),
+            unpack_pace_delay(id, b"/dl/Q.part02.rar", 8 << 20),
+            unpack_pace_max_active(id),
+            unpack_pace_status(id),
+            queue_snapshot(id).map(|s| (s.pace_active, s.unpack_pace_cap)),
+        );
+        TEST_PACING_OFF.with(|c| c.set(false));
+        assert_eq!(off, (false, Duration::ZERO, None, None, Some((false, None))));
+        assert!(is_unpack_pacing(id), "back on: paced again");
+        clear(id);
+    }
+
+    #[test]
+    fn unpack_pacing_lag_option_is_clamped_megabytes() {
+        assert_eq!(pacing_lag_bytes(1536), UNPACK_LAG_SOFT);
+        assert_eq!(pacing_lag_bytes(0), 256 << 20);
+        assert_eq!(pacing_lag_bytes(-5), 256 << 20);
+        assert_eq!(pacing_lag_bytes(i64::MAX), (1u64 << 20) << 20);
+        assert_eq!(pacing_lag_bytes(8192), 8192 << 20);
     }
 }

@@ -60,7 +60,9 @@ function dualProgressQueue(groups) {
       ...splitBytes('FileSize', 4800), ...splitBytes('RemainingSize', 1536), ...splitBytes('PausedSize', 0),
       ...splitBytes('DownloadedSize', 3264),
       DirectUnpackStatus: 'RUNNING', UnpackState: 'RUNNING', UnpackProgress: 620,
-      ...splitUnpack('UnpackDone', 2976), ...splitUnpack('UnpackTotal', 4800)
+      ...splitUnpack('UnpackDone', 2976), ...splitUnpack('UnpackTotal', 4800),
+      // held to its direct unpack's speed (UnpackPacing) while the next download gets the connections
+      UnpackPaced: true, UnpackPaceRate: 45 * MB, UnpackPaceYield: true
     }),
     // (b) Download at 100% while extraction finishes (UNPACKING)
     makeGroup(base, 102, 'Coastal.Chronicles.S03E04.1080p.BluRay.x264-EXMPL', {
@@ -270,6 +272,18 @@ async function checkProgressContrast(page, selector) {
           assert.equal(await ex.locator('.progress-track').getAttribute('aria-valuenow'), '62');
           assert.equal(await ex.locator('.progress-fill').evaluate(e => e.style.width), '62%');
           assert(await ex.evaluate(e => e.classList.contains('is-extract-active')));
+        });
+
+        await check('state (a): paced to unpack badge, bar note and tooltip (UnpackPacing)', async () => {
+          const r = rowFor(101);
+          const badge = r.locator('.dl-unpack-paced');
+          assert.equal(await badge.count(), 1);
+          assert.equal((await badge.innerText()).trim(), 'paced to unpack (45.0 MB/s)');
+          assert.match(await badge.getAttribute('title'), /next download in the queue gets the connections.*not slow/);
+          const dl = r.locator('.progress-lane-download');
+          assert.match(await dl.innerText(), /paced to unpack \(45\.0 MB\/s\)/);
+          // nothing else is paced
+          assert.equal(await page.locator('#DownloadsTable .dl-unpack-paced').count(), 1);
         });
 
         await check('state (b): download 100% while UNPACKING catches up', async () => {

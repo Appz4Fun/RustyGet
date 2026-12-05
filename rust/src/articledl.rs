@@ -1011,29 +1011,33 @@ fn daemon_article_cache_check_flush(allocated: usize, flush_everything: bool) ->
         .collect();
 
     let mut shapes = flush_shapes(&items);
-    // Items counted without being written (live PAR certified their target): not reported to
-    // live extraction as written; the finished file is read for them.
-    let dropped = std::cell::RefCell::new(Vec::new());
-    // Items whose write failed: their bytes are gone, the articles are downloaded again.
-    let lost = std::cell::RefCell::new(Vec::new());
     let hand_off = (live.is_some() || recovery.is_some() || early.is_some()) && !skip_disk_write;
-    let (flushed_articles, flushed_size) = flush_cache_then_hand_off(
+    // Stream non-recovery flushes in 32-article (~22 MiB) batches so `ArticleCache` frees
+    // memory incrementally instead of pinning up to 500 MiB across an entire slow disk flush,
+    // and `direct-unpack` wakes as soon as each chunk hits disk. Recovery volumes flush in one
+    // batch so their `complete` check covers the full file.
+    let batch_size = if recovery.is_some() {
+        items.len().max(1)
+    } else {
+        FLUSH_STREAM_BATCH
+    };
+    let (flushed_articles, flushed_size, lost_indices) = flush_cache_streamed(
         &items,
+        &mut shapes,
+        batch_size,
         hand_off,
-        |discard, not_written| {
+        direct_write && !skip_disk_write,
+        |chunk, discard, not_written, on_lost| {
             article_writer_flush_cache_guarded(
-                &items,
+                chunk,
                 direct_write,
                 skip_disk_write,
                 &output_filename,
                 &write_context,
                 || qh.file_cache_is_deleted_unparked(file_ptr),
                 discard,
-                |index| {
-                    dropped.borrow_mut().push(index);
-                    not_written(index);
-                },
-                |index| lost.borrow_mut().push(index),
+                not_written,
+                on_lost,
                 |msg| {
                     if nzb_ptr.is_some() {
                         qh.nzb_print_message(nzb_ptr, MK_ERROR, msg);
@@ -1080,32 +1084,13 @@ fn daemon_article_cache_check_flush(allocated: usize, flush_everything: bool) ->
                 }
             }
         },
+        |offset, len| crate::livewrite::written(nzb_id, file_id, offset, len),
+        |offset, len| crate::livewrite::uncached(nzb_id, file_id, offset, len),
     );
-    if direct_write && !skip_disk_write {
-        // In their places in the volume: live extraction may read them now (see `livewrite`).
-        for &index in dropped.borrow().iter() {
-            if let Some(shape) = shapes.get_mut(index) {
-                shape.2 = false;
-            }
-        }
-        for (offset, len) in flushed_ranges(&shapes, flushed_articles, flushed_size) {
-            crate::livewrite::written(nzb_id, file_id, offset, len);
-        }
-    }
-    // Remove only the exact ranges processed from `metas` in this flush pass (written
-    // ranges were already removed by `livewrite::written`; this cleans any skipped,
-    // certified-dropped, or failed items without erasing concurrently-arrived articles).
-    let processed = usize::try_from(flushed_articles)
-        .unwrap_or(0)
-        .min(shapes.len());
-    for &(offset, size, _) in &shapes[..processed] {
-        if let (Ok(offset), Ok(len)) = (u64::try_from(offset), u64::try_from(size)) {
-            if len > 0 {
-                crate::livewrite::uncached(nzb_id, file_id, offset, len);
-            }
-        }
-    }
-    let lost: Vec<usize> = lost.borrow().iter().filter_map(|&i| metas.get(i).map(|m| m.0)).collect();
+    let lost: Vec<usize> = lost_indices
+        .into_iter()
+        .filter_map(|i| metas.get(i).map(|m| m.0))
+        .collect();
     // The lost articles stay in the file's cached count until they are handed back: a
     // completion of the file that starts meanwhile then waits for the flush lock instead of
     // reading them as finished (`articles_uncommitted`).
@@ -1203,6 +1188,117 @@ fn live_written_items<'a>(
         .filter(|item| item.segment_content.len() as i64 == i64::from(item.segment_size))
         .filter_map(|item| Some((u64::try_from(item.segment_offset).ok()?, item.segment_content)))
         .collect()
+}
+
+const FLUSH_STREAM_BATCH: usize = 32;
+
+/// Commits `items` in bounded `batch_size` chunks, freeing each batch's cache memory and
+/// publishing written byte ranges immediately after its live PAR hand-off. Preserves
+/// `article_writer_flush_cache_guarded` post-failure semantics by marking remaining items in
+/// subsequent batches as lost and discarding them without further disk or live PAR work.
+#[allow(clippy::too_many_arguments)]
+fn flush_cache_streamed<'a>(
+    items: &[ArticleWriterFlushItem<'a>],
+    shapes: &mut [(i64, i32, bool)],
+    batch_size: usize,
+    hand_off: bool,
+    notify_written: bool,
+    mut flush_chunk: impl FnMut(
+        &[ArticleWriterFlushItem<'a>],
+        &mut dyn FnMut(usize),
+        &mut dyn FnMut(usize),
+        &mut dyn FnMut(usize),
+    ) -> (i32, i64),
+    mut discard_abs: impl FnMut(usize),
+    mut live: impl FnMut(&[(u64, &'a [u8])], bool),
+    mut on_written_range: impl FnMut(u64, u64),
+    mut on_uncached_range: impl FnMut(u64, u64),
+) -> (i32, i64, Vec<usize>) {
+    let step = batch_size.max(1);
+    let mut base = 0usize;
+    let mut total_flushed = 0i32;
+    let mut total_bytes = 0i64;
+    let mut lost_abs = Vec::new();
+    let mut had_write_failure = false;
+
+    while base < items.len() {
+        let end = (base + step).min(items.len());
+        if had_write_failure {
+            for idx in base..end {
+                total_flushed = total_flushed.saturating_add(1);
+                lost_abs.push(idx);
+                discard_abs(idx);
+                if let (Ok(offset), Ok(len)) =
+                    (u64::try_from(shapes[idx].0), u64::try_from(shapes[idx].1))
+                {
+                    if len > 0 {
+                        on_uncached_range(offset, len);
+                    }
+                }
+            }
+            base = end;
+            continue;
+        }
+
+        let chunk = &items[base..end];
+        let dropped = std::cell::RefCell::new(Vec::new());
+        let chunk_lost = std::cell::RefCell::new(Vec::new());
+        let (chunk_flushed, chunk_bytes) = flush_cache_then_hand_off(
+            chunk,
+            hand_off,
+            |discard, not_written| {
+                flush_chunk(
+                    chunk,
+                    discard,
+                    &mut |idx| {
+                        dropped.borrow_mut().push(idx);
+                        not_written(idx);
+                    },
+                    &mut |idx| chunk_lost.borrow_mut().push(idx),
+                )
+            },
+            |idx| discard_abs(base + idx),
+            |written, complete| live(written, complete),
+        );
+        total_flushed = total_flushed.saturating_add(chunk_flushed);
+        total_bytes += chunk_bytes;
+
+        let chunk_shapes = &mut shapes[base..end];
+        if notify_written {
+            for &idx in dropped.borrow().iter() {
+                if let Some(shape) = chunk_shapes.get_mut(idx) {
+                    shape.2 = false;
+                }
+            }
+            for (offset, len) in flushed_ranges(chunk_shapes, chunk_flushed, chunk_bytes) {
+                on_written_range(offset, len);
+            }
+        }
+        let processed = usize::try_from(chunk_flushed)
+            .unwrap_or(0)
+            .min(chunk_shapes.len());
+        for &(offset, size, _) in &chunk_shapes[..processed] {
+            if let (Ok(offset), Ok(len)) = (u64::try_from(offset), u64::try_from(size)) {
+                if len > 0 {
+                    on_uncached_range(offset, len);
+                }
+            }
+        }
+
+        let lost_ref = chunk_lost.borrow();
+        if !lost_ref.is_empty() {
+            had_write_failure = true;
+            lost_abs.extend(lost_ref.iter().map(|&i| base + i));
+        }
+        drop(lost_ref);
+
+        if processed < chunk.len() {
+            break;
+        }
+        base = end;
+    }
+
+    (total_flushed, total_bytes, lost_abs)
 }
 
 /// Commits a cache flush (`flush`, which calls the `discard` it is given for each item it
@@ -6424,6 +6520,141 @@ mod tests {
         assert_eq!(written.iter().map(|w| w.0).collect::<Vec<_>>(), [0, 100]);
         assert!(super::live_written_items(&items, 0, 0, &[]).is_empty());
         assert_eq!(super::live_written_items(&items, 3, 300, &[]).len(), 3);
+    }
+
+    #[test]
+    fn streamed_cache_flush_frees_and_publishes_each_batch_incrementally_and_preserves_failure_tail() {
+        use std::cell::RefCell;
+
+        const N: usize = 70;
+        const SZ: usize = 64;
+        let raw: Vec<*mut u8> = (0..N)
+            .map(|i| Box::into_raw(vec![i as u8 + 1; SZ].into_boxed_slice()).cast::<u8>())
+            .collect();
+        let make_items = || -> Vec<ArticleWriterFlushItem<'_>> {
+            raw.iter()
+                .enumerate()
+                .map(|(i, &p)| ArticleWriterFlushItem {
+                    segment_offset: (i * SZ) as i64,
+                    segment_size: SZ as i32,
+                    segment_content: unsafe { std::slice::from_raw_parts(p, SZ) },
+                    result_filename: None,
+                })
+                .collect()
+        };
+
+        // Case 1: 70 items with batch=32 (32, 32, 6): batch 0's 32 items are freed and written
+        // before batch 1 runs, batch 1 before batch 2 runs, and certified item 5 is excluded from
+        // live PAR and written ranges while still uncached.
+        let freed = RefCell::new([false; N]);
+        let events = RefCell::new(Vec::<String>::new());
+        let written_offsets = RefCell::new(Vec::<u64>::new());
+        let uncached_offsets = RefCell::new(Vec::<u64>::new());
+        let live_offsets = RefCell::new(Vec::<u64>::new());
+        {
+            let items = make_items();
+            let mut shapes = super::flush_shapes(&items);
+            let batch_no = RefCell::new(0usize);
+            let res = super::flush_cache_streamed(
+                &items,
+                &mut shapes,
+                32,
+                true,
+                true,
+                |chunk, discard, not_written, _on_lost| {
+                    let b = *batch_no.borrow();
+                    *batch_no.borrow_mut() += 1;
+                    events.borrow_mut().push(format!("flush:{b}:{}", chunk.len()));
+                    if b > 0 {
+                        // Prior batch must already be discarded and published before this batch runs.
+                        assert!(freed.borrow()[b * 32 - 1], "prior batch not freed before batch {b}");
+                        assert!(
+                            written_offsets.borrow().contains(&(((b * 32 - 1) * SZ) as u64)),
+                            "prior batch written ranges not published before batch {b}"
+                        );
+                    }
+                    for rel in 0..chunk.len() {
+                        if b == 0 && rel == 5 {
+                            not_written(rel);
+                        }
+                        discard(rel);
+                    }
+                    (chunk.len() as i32, (chunk.len() * SZ) as i64)
+                },
+                |abs_idx| {
+                    assert!(!freed.borrow()[abs_idx], "double free at {abs_idx}");
+                    freed.borrow_mut()[abs_idx] = true;
+                },
+                |written, _complete| {
+                    for &(off, bytes) in written {
+                        let idx = off as usize / SZ;
+                        assert!(!freed.borrow()[idx], "live PAR read freed segment {idx}");
+                        assert_eq!(bytes[0], (idx as u8) + 1);
+                        live_offsets.borrow_mut().push(off);
+                    }
+                },
+                |off, _| written_offsets.borrow_mut().push(off),
+                |off, _| uncached_offsets.borrow_mut().push(off),
+            );
+            assert_eq!(res.0, N as i32);
+            assert_eq!(res.1, (N * SZ) as i64);
+            assert!(res.2.is_empty());
+        }
+        assert_eq!(*events.borrow(), ["flush:0:32", "flush:1:32", "flush:2:6"]);
+        assert_eq!(*freed.borrow(), [true; N]);
+        assert!(!live_offsets.borrow().contains(&(5 * SZ as u64)));
+        assert!(!written_offsets.borrow().contains(&(5 * SZ as u64)));
+        assert_eq!(live_offsets.borrow().len(), N - 1);
+        assert_eq!(written_offsets.borrow().len(), N - 1);
+        assert_eq!(uncached_offsets.borrow().len(), N);
+
+        // Case 2: Write failure at item 10 of batch 0 commits 0..10 and marks 10..70 lost +
+        // discarded without calling flush_chunk or live PAR on batches 1..2.
+        let freed2 = RefCell::new([false; N]);
+        let live2 = RefCell::new(Vec::<u64>::new());
+        let written2 = RefCell::new(Vec::<u64>::new());
+        let uncached2 = RefCell::new(Vec::<u64>::new());
+        let chunk_calls = RefCell::new(0usize);
+        {
+            let items = make_items();
+            let mut shapes = super::flush_shapes(&items);
+            let res = super::flush_cache_streamed(
+                &items,
+                &mut shapes,
+                32,
+                true,
+                true,
+                |chunk, discard, _not_written, on_lost| {
+                    *chunk_calls.borrow_mut() += 1;
+                    for rel in 0..chunk.len() {
+                        if rel >= 10 {
+                            on_lost(rel);
+                        }
+                        discard(rel);
+                    }
+                    (chunk.len() as i32, (10 * SZ) as i64)
+                },
+                |abs_idx| {
+                    assert!(!freed2.borrow()[abs_idx]);
+                    freed2.borrow_mut()[abs_idx] = true;
+                },
+                |written, _| live2.borrow_mut().extend(written.iter().map(|w| w.0)),
+                |off, _| written2.borrow_mut().push(off),
+                |off, _| uncached2.borrow_mut().push(off),
+            );
+            assert_eq!(res.0, N as i32);
+            assert_eq!(res.1, (10 * SZ) as i64);
+            assert_eq!(res.2, (10..N).collect::<Vec<_>>());
+        }
+        assert_eq!(*chunk_calls.borrow(), 1);
+        assert_eq!(*freed2.borrow(), [true; N]);
+        assert_eq!(live2.borrow().len(), 10);
+        assert_eq!(written2.borrow().len(), 10);
+        assert_eq!(uncached2.borrow().len(), N);
+
+        for p in raw {
+            drop(unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(p, SZ)) });
+        }
     }
 
     #[test]

@@ -119,7 +119,7 @@ The result:
 
 | Field | Meaning |
 |---|---|
-| `UnpackPaced` | `true` while the download is held to its direct unpack's speed (option `UnpackPacing`). The web interface shows "paced to unpack (X MB/s)". |
+| `UnpackPaced` | `true` while the download is held to its direct unpack's speed (option `UnpackPacing`). The web interface shows `paced to unpack (X MB/s)`. |
 | `UnpackPaceRate` | The speed it is held to, in bytes per second (0 when not paced). |
 | `UnpackPaceYield` | `true` while the held download's connections go to another download in the queue. |
 
@@ -144,7 +144,7 @@ RustyGet also stores its findings as NZB parameters, which the API returns in `P
 | `DupeEase` | How easy the copy is to borrow into: `0` bare or split files, `1` stored archive, `2` compressed, `3` encrypted. |
 | `DupeCopyKind` | The copy's kind as the fleet classified it: `twin`, `borrowable`, `borrowable-encrypted`, `unknown`, or `unborrowable`. |
 | `DupeLocked` | `yes` on a copy whose archive headers are encrypted; it is locked while no password is at hand. |
-| `DupeEncrypted7z` | `yes` on a copy the probe found to be an encrypted 7-Zip (password in the nzb), by its signature or its name. Failover never judges such a copy unrepairable. |
+| `DupeEncrypted7z` | `yes` on a copy the probe found to be an encrypted 7-Zip (password in the nzb) via its signature or its name. Failover never judges such a copy unrepairable. |
 
 The `Health` field keeps NZBGet's meaning, so existing clients keep working:
 it counts every article not tried yet as good, which is why a held copy of a

@@ -299,6 +299,34 @@ def parse_synthetic_controls(config_js: Path) -> dict[str, list[dict]]:
     }
 
 
+def extract_config_js_option_refs(config_js: Path) -> list[str]:
+    """Extract option names referenced by LAYOUT cards and OPTION_REQUIRES in webui/config.js."""
+    text = config_js.read_text(encoding="utf-8")
+    names: list[str] = []
+    layout_m = re.search(r"var\s+LAYOUT\s*=\s*\{(.*?)\n\t\};", text, re.S)
+    if layout_m:
+        for arr_m in re.finditer(r"\b(?:options|advanced)\s*:\s*\[(.*?)\]", layout_m.group(1), re.S):
+            names.extend(re.findall(r"'([A-Za-z0-9_.]+)'", arr_m.group(1)))
+    req_m = re.search(r"var\s+OPTION_REQUIRES\s*=\s*\[(.*?)\n\t\];", text, re.S)
+    if req_m:
+        names.extend(re.findall(r"\b(?:option|name)\s*:\s*'([A-Za-z0-9_.]+)'", req_m.group(1)))
+    return names
+
+
+def validate_config_js_options(config_js: Path, known: set[str]) -> None:
+    """Fail the build if webui/config.js exposes or wires an option missing from options.html."""
+    missing: list[str] = []
+    for raw_name in extract_config_js_option_refs(config_js):
+        generic = re.sub(r"(\D)\d+\.", r"\1N.", raw_name)
+        if generic not in known and raw_name not in missing:
+            missing.append(raw_name)
+    if missing:
+        raise SystemExit(
+            "webui/config.js references undocumented option(s) missing from rustyget.conf: "
+            + ", ".join(missing)
+        )
+
+
 def parse_conf(path: Path, upstream: dict[str, str], index_js: Path | None = None, config_js: Path | None = None) -> list[dict]:
     """Parse rustyget.conf (plus WebUI preferences and synthetic controls) into documented option sections.
 
@@ -359,7 +387,10 @@ def parse_conf(path: Path, upstream: dict[str, str], index_js: Path | None = Non
     if index_js is not None:
         webui_opts = [o for o in parse_webui_prefs(index_js) if o["name"] not in seen]
         if webui_opts:
+            seen.update(o["name"] for o in webui_opts)
             sections.insert(0, {"title": "Web interface", "options": webui_opts})
+    if config_js is not None:
+        validate_config_js_options(config_js, seen)
     return sections
 
 

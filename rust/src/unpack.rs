@@ -3,6 +3,7 @@
 
 pub use crate::postrepair::NzbgetRsUnpackMessageInfo;
 use crate::status::{NzbParStatus, UnpackStatus};
+use zipfast::zipview;
 
 #[inline]
 fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {

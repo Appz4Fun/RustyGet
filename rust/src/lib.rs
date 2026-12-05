@@ -98,6 +98,7 @@ pub mod systemhealth;
 pub(crate) mod backbones;
 pub(crate) mod addrpick;
 pub(crate) mod hostlookup;
+pub(crate) mod hosttrace;
 pub(crate) mod idgen;
 pub mod sysmetrics;
 pub mod text;

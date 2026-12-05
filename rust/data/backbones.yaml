@@ -1,0 +1,146 @@
+# RustyGet subdomain, domain, and TLD -> NNTP backbone configuration.
+#
+# Most-specific match wins across sections:
+#   1. exact_hosts     (exact lowercase hostname, e.g. viper.newsgroupdirect.com)
+#   2. subdomain_rules (wildcard subdomain rules, e.g. *.viper.newsgroupdirect.com or *-eu.domain.tld)
+#   3. domain_defaults (apex domain and any unmatched subdomain of it)
+#   4. tld_defaults    (optional TLD / multi-label suffix fallback rules)
+#
+# Optional user overrides can be placed in <config_dir>/backbones.yaml (next to
+# rustyget.conf) or in the file pointed to by RUSTYGET_BACKBONES_FILE.
+
+exact_hosts:
+  # NewsgroupDirect multi-backbone endpoints (deterministic per-subdomain mapping)
+  viper.newsgroupdirect.com: Uzo Reto
+  farm.newsgroupdirect.com: Its Hosted
+  giga.newsgroupdirect.com: Giganews
+  super.newsgroupdirect.com: Giganews
+  news.newsgroupdirect.com: UsenetExpress
+  us.newsgroupdirect.com: UsenetExpress
+  eu.newsgroupdirect.com: UsenetExpress
+  de.newsgroupdirect.com: UsenetExpress
+  nl.newsgroupdirect.com: UsenetExpress
+
+  # Frugal Usenet endpoints (US/main/bonus -> NetNews, EU -> Abavia)
+  eunews.frugalusenet.com: Abavia
+  eu.frugalusenet.com: Abavia
+  bonus.frugalusenet.com: NetNews
+  bonusnews.frugalusenet.com: NetNews
+  news.frugalusenet.com: NetNews
+  usnews.frugalusenet.com: NetNews
+  us.frugalusenet.com: NetNews
+
+  # Newshosting endpoints (Tweak subdomain -> Base IP, standard -> Omicron)
+  tweak.newshosting.com: Base IP
+  news.newshosting.com: Omicron
+  news-us.newshosting.com: Omicron
+  news-eu.newshosting.com: Omicron
+  news-nl.newshosting.com: Omicron
+  news-de.newshosting.com: Omicron
+  unlimited.newshosting.com: Omicron
+
+  # UsenetNews endpoints
+  viper.usenetnews.net: Uzo Reto
+  farm.usenetnews.net: Its Hosted
+  news.usenetnews.net: UsenetExpress
+  us.usenetnews.net: UsenetExpress
+  eu.usenetnews.net: UsenetExpress
+
+  # UsenetPrime endpoints
+  eu.usenetprime.com: Abavia
+  abavia.usenetprime.com: Abavia
+  news.usenetprime.com: UsenetExpress
+  us.usenetprime.com: UsenetExpress
+
+  # Single-backbone well-known endpoints
+  news.eweka.nl: Eweka Internet Services
+  news.giganews.com: Giganews
+  news.supernews.com: Giganews
+  news.usenetexpress.com: UsenetExpress
+  news.newsdemon.com: UsenetExpress
+  news.easynews.com: Omicron
+  news.usenetserver.com: Omicron
+  news.tweaknews.eu: Base IP
+
+subdomain_rules:
+  "*.viper.newsgroupdirect.com": Uzo Reto
+  "*.farm.newsgroupdirect.com": Its Hosted
+  "*.giga.newsgroupdirect.com": Giganews
+  "*.eu.frugalusenet.com": Abavia
+  "*.tweak.newshosting.com": Base IP
+  "*.viper.usenetnews.net": Uzo Reto
+  "*.farm.usenetnews.net": Its Hosted
+  "*.eu.usenetprime.com": Abavia
+
+domain_defaults:
+  # Multi-backbone reseller defaults (primary backbone for other subdomains)
+  newsgroupdirect.com: UsenetExpress
+  frugalusenet.com: NetNews
+  newshosting.com: Omicron
+  usenetnews.net: UsenetExpress
+  usenetprime.com: UsenetExpress
+
+  # Single-backbone providers
+  anonynews.com: Omicron
+  astraweb.com: Omicron
+  bintube.com: Omicron
+  binaryboy.com: UsenetExpress
+  blocknews.net: NetNews
+  bulknews.eu: Abavia
+  cheapnews.eu: Abavia
+  easynews.com: Omicron
+  easyusenet.com: Abavia
+  eweka.nl: Eweka Internet Services
+  extremeusenet.nl: Omicron
+  fastusenet.org: Omicron
+  firstload.com: Omicron
+  freediscussions.com: Abavia
+  gebruikhet.net: Abavia
+  giganews.com: Giganews
+  hitnews.com: Abavia
+  i-telligent.nl: Abavia
+  iload-usenet.com: Omicron
+  ixinews.com: Omicron
+  latinusenet.com: Abavia
+  maximumusenet.com: UsenetExpress
+  newsdemon.com: UsenetExpress
+  newsgrabber.nl: Abavia
+  newsgroup.ninja: Omicron
+  newsleecher.com: Omicron
+  newsxs.nl: Abavia
+  ngroups.net: Omicron
+  premium-news.com: Elbracht
+  prepaid-usenet.de: Omicron
+  pureusenet.nl: Omicron
+  shemes.com: Omicron
+  simonews.com: Omicron
+  snelnl.com: Omicron
+  spotnews.nl: Abavia
+  stingyusenet.com: Abavia
+  sunnyusenet.com: Omicron
+  supernews.com: Giganews
+  thecubenet.com: UsenetExpress
+  thundernews.com: UsenetExpress
+  turbousenet.com: Abavia
+  tweaknews.eu: Base IP
+  united-newsserver.de: Elbracht
+  usenet-news.net: Omicron
+  usenet.agency: Abavia
+  usenet.farm: Its Hosted
+  usenet.se: Omicron
+  usenet4u.nl: Omicron
+  usenetbucket.com: Omicron
+  usenetdeal.com: Abavia
+  usenetdiscounter.com: Abavia
+  usenetexpress.com: UsenetExpress
+  usenetnow.net: NetNews
+  usenetserver.com: Omicron
+  usenetstorm.com: Omicron
+  usenext.com: Abavia
+  usenight.com: Abavia
+  vipernews.com: Uzo Reto
+  xlned.com: Omicron
+  xsnews.com: Abavia
+  xsnews.nl: Abavia
+
+tld_defaults: {}

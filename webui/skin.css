@@ -3287,12 +3287,18 @@ td:hover span.none-category {
 .config-list-status,
 .config-list-connections { font-size: 12px; color: var(--label-secondary); }
 .config-list-health { color: var(--yellow-text); font-size: 12px; }
+#ConfigContent .config-list-route { margin: 0 0 0 auto; flex: 0 0 auto; }
+#ConfigContent .config-list-route[hidden] { display: none !important; }
+#ConfigContent .config-list-route:not([hidden]) + .config-list-edit { margin-left: 0; }
+#ConfigContent.server-page-open .config-list-route { display: none !important; }
+#ConfigContent.server-page-open .config-list-route + .config-list-edit { margin-left: auto; }
 #ConfigContent .config-list-edit { margin: 0 0 0 auto; flex: 0 0 auto; }
 #ConfigContent:not(.search) .config-list-detail.list-closed { display: none !important; }
 .phone #ConfigContent .config-list-row { gap: 6px 12px; }
 .phone #ConfigContent .config-list-name { flex-basis: calc(100% - 90px); }
 .phone #ConfigContent .config-list-host { flex-basis: 100%; }
 .phone #ConfigContent .config-list-backbone { max-width: 100%; }
+.phone #ConfigContent .config-list-route,
 .phone #ConfigContent .config-list-edit { min-height: 40px; }
 .phone #ConfigContent .config-help-toggle { width: 36px; height: 40px; top: 0; }
 .phone #ConfigContent .control-group.config-has-help > .controls { padding-right: 40px; }
@@ -3874,6 +3880,245 @@ body.phone,
 @media (max-width: 767px) {
   #TlsCipherDialog { position: fixed; top: 12px; right: auto; transform: translateX(-50%); }
   #TlsCipherDialog .modal-body { padding: 12px; }
+}
+
+/* Split Route Atlas (#HostRouteDialog) & Server Cipher Mini-Window (#ServerCipherDialog) */
+#HostRouteDialog, #ServerCipherDialog {
+  width: min(1120px, calc(100vw - 24px));
+  max-width: calc(100vw - 24px);
+  left: 50%;
+  top: 50%;
+  margin: 0;
+  transform: translate(-50%, -50%);
+  max-height: calc(100vh - 24px);
+  max-height: calc(100dvh - 24px);
+  overflow: hidden;
+  flex-direction: column;
+}
+#ServerCipherDialog { width: min(980px, calc(100vw - 24px)); }
+#HostRouteDialog.in, #ServerCipherDialog.in { display: flex !important; }
+#HostRouteDialog .modal-header, #HostRouteDialog .modal-footer,
+#ServerCipherDialog .modal-header, #ServerCipherDialog .modal-footer { flex: 0 0 auto; }
+#HostRouteDialog .modal-body, #ServerCipherDialog .modal-body { flex: 1 1 auto; min-height: 0; max-height: none; overflow-y: auto; }
+#HostRouteDialog .modal-footer, #ServerCipherDialog .modal-footer { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; }
+#HostRouteDialog .modal-footer .btn, #ServerCipherDialog .modal-footer .btn { margin-left: 0; }
+#HostRouteDialog .mono, #ServerCipherDialog .mono { font-family: var(--font-mono, monospace); font-variant-numeric: tabular-nums; }
+
+.host-route__dot {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  background: var(--label-secondary, #8e8e93);
+}
+.host-route__dot.is-live { background: var(--green, #2e7d32); }
+.host-route__dot.is-pinned { background: var(--accent, #2563eb); }
+.host-route__dot.is-warn { background: var(--amber, #d97706); }
+.host-route__dot.is-bad { background: var(--red, #c0392b); }
+.host-route__dot.is-pulse { animation: hostRoutePulse 1.6s ease-out infinite; }
+@keyframes hostRoutePulse {
+  0% { opacity: 1; transform: scale(1); }
+  70% { opacity: 0.45; transform: scale(1.25); }
+  100% { opacity: 1; transform: scale(1); }
+}
+
+.host-route__header, .cipher-inspect__header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+}
+.host-route__header-left, .cipher-inspect__header-left {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.host-route__header-left h3, .cipher-inspect__header-left h3 {
+  margin: 0;
+  font-size: 16px;
+  line-height: 1.3;
+  overflow-wrap: anywhere;
+}
+.host-route__header-actions, .cipher-inspect__header-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.host-route__meta { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.host-route__pill {
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  background: var(--fill-quaternary, rgba(128,128,128,0.12));
+  border: 1px solid var(--separator);
+  color: var(--label-secondary);
+}
+
+.host-route__body { padding: 0 !important; }
+.host-route__grid {
+  display: grid;
+  grid-template-columns: minmax(250px, 34%) minmax(0, 1fr);
+  min-height: 320px;
+}
+.host-route__rail-col {
+  padding: 12px;
+  border-right: 1px solid var(--separator);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+.host-route__rail-title { font-size: 12px; font-weight: 600; color: var(--label-secondary); padding: 0 2px; }
+.host-route__rail { display: flex; flex-direction: column; gap: 6px; }
+.host-route__ep {
+  width: 100%;
+  text-align: left;
+  padding: 9px 10px;
+  border-radius: var(--radius-md, 6px);
+  border: 1px solid var(--separator);
+  background: var(--bg-content);
+  color: var(--label-primary);
+  cursor: pointer;
+}
+.host-route__ep:hover { background: var(--fill-quaternary); }
+.host-route__ep.is-selected {
+  border-color: var(--accent, #2563eb);
+  background: var(--accent-soft, rgba(37, 99, 235, 0.1));
+}
+.host-route__ep-row, .host-route__ep-sub {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.host-route__ep-sub { margin-top: 4px; font-size: 11.5px; color: var(--label-secondary); }
+.host-route__ep-ip { display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; font-weight: 600; min-width: 0; overflow-wrap: anywhere; }
+.host-route__ep-ms { font-size: 12px; font-weight: 600; flex-shrink: 0; }
+.host-route__ep-loc, .host-route__ep-asn { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.host-route__ep-hops { flex-shrink: 0; }
+.host-route__badge, .host-route__login-pill, .cipher-inspect__badge {
+  padding: 1px 6px;
+  border-radius: 4px;
+  font-size: 11px;
+  font-weight: 600;
+  flex-shrink: 0;
+  background: var(--accent, #2563eb);
+  color: #fff;
+}
+.host-route__login-pill { background: var(--fill-quaternary); color: var(--label-secondary); }
+.host-route__login-pill.is-ok { background: var(--green-soft); color: var(--green-text); }
+.host-route__login-pill.is-err { background: var(--red-soft); color: var(--red-text); }
+
+.host-route__detail-col { padding: 14px 16px; min-width: 0; display: flex; flex-direction: column; gap: 12px; }
+.host-route__detail-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--separator);
+}
+.host-route__detail-ip { font-size: 14px; font-weight: 600; overflow-wrap: anywhere; }
+.host-route__detail-ptr { font-size: 12px; font-weight: 400; color: var(--label-secondary); }
+.host-route__detail-sub { font-size: 12px; color: var(--label-secondary); margin-top: 2px; overflow-wrap: anywhere; }
+.host-route__detail-kpi { text-align: right; }
+.host-route__detail-ms { font-size: 14px; font-weight: 600; }
+.host-route__detail-hops { font-size: 12px; color: var(--label-secondary); }
+
+.host-route__trace-card {
+  border: 1px solid var(--separator);
+  border-radius: var(--radius-md, 6px);
+  overflow: hidden;
+  background: var(--bg-content);
+}
+.host-route__trace-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--separator);
+  background: var(--fill-quaternary);
+  font-size: 12.5px;
+}
+.host-route__trace-title { display: inline-flex; align-items: center; gap: 6px; font-weight: 600; }
+.host-route__trace-count { font-weight: 400; color: var(--label-secondary); }
+.host-route__trace-wait, .host-route__trace-err, .host-route__empty { padding: 14px; margin: 0; font-size: 12.5px; color: var(--label-secondary); }
+.host-route__trace-err { color: var(--red-text); }
+.host-route__table-wrap { overflow-x: auto; max-width: 100%; }
+.host-route__table { width: 100%; margin-bottom: 0; font-size: 12px; }
+.host-route__table th, .host-route__table td { text-align: left; vertical-align: middle; padding: 6px 10px; }
+.host-route__td-hop { color: var(--label-secondary); width: 40px; }
+.host-route__sub { font-size: 11px; color: var(--label-secondary); max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.host-route__asn-row { display: flex; align-items: center; gap: 6px; }
+.host-route__handoff {
+  padding: 1px 5px;
+  border-radius: 4px;
+  font-size: 10.5px;
+  border: 1px solid var(--separator);
+  background: var(--fill-quaternary);
+  color: var(--label-primary);
+}
+.host-route__td-lat { width: 120px; }
+.host-route__bar, .cipher-inspect__bar { height: 5px; margin-top: 4px; border-radius: 999px; background: var(--fill-quaternary); overflow: hidden; }
+.host-route__bar-fill, .cipher-inspect__bar-fill { height: 100%; border-radius: 999px; background: var(--green, #2e7d32); }
+.host-route__bar-fill.is-warn { background: var(--amber, #d97706); }
+.host-route__bar-fill.is-bad { background: var(--red, #c0392b); }
+.cipher-inspect__bar-fill { background: var(--accent, #2563eb); }
+.cipher-inspect__bar-fill.is-dim { background: var(--label-secondary); opacity: 0.45; }
+.host-route__foot { font-size: 11.5px; color: var(--label-secondary); }
+
+#HostRouteDialog .is-good, #ServerCipherDialog .is-good { color: var(--green-text, #2e7d32); font-weight: 600; }
+#HostRouteDialog .is-warn, #ServerCipherDialog .is-warn { color: var(--amber, #d97706); font-weight: 600; }
+#HostRouteDialog .is-bad, #ServerCipherDialog .is-bad { color: var(--red-text, #c0392b); font-weight: 600; }
+
+/* Option A Cipher Mini-Window */
+.cipher-inspect__cpu { font-size: 12px; color: var(--label-secondary); }
+.cipher-inspect__body { display: flex; flex-direction: column; gap: 12px; }
+.cipher-inspect__message { margin: 0; font-size: 12.5px; color: var(--label-secondary); overflow-wrap: anywhere; }
+.cipher-inspect__selector { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 10px; }
+.cipher-inspect__selector label { margin: 0; font-size: 12.5px; font-weight: 600; color: var(--label-secondary); }
+.cipher-inspect__selector select { flex: 1 1 260px; min-width: 0; margin: 0; font-size: 12px; }
+.cipher-inspect__kpis {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+}
+.cipher-inspect__kpi {
+  padding: 10px 12px;
+  border: 1px solid var(--separator);
+  border-radius: var(--radius-md, 6px);
+  background: var(--fill-quaternary);
+  min-width: 0;
+}
+.cipher-inspect__kpi-label { font-size: 11.5px; color: var(--label-secondary); }
+.cipher-inspect__kpi-val { font-size: 15px; font-weight: 600; margin-top: 2px; overflow-wrap: anywhere; }
+.cipher-inspect__kpi-val--sm { font-size: 13px; }
+.cipher-inspect__kpi-sub { font-size: 11.5px; color: var(--label-secondary); margin-top: 2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cipher-inspect__table-wrap { overflow-x: auto; border: 1px solid var(--separator); border-radius: var(--radius-md, 6px); }
+.cipher-inspect__table { width: 100%; margin-bottom: 0; font-size: 12px; }
+.cipher-inspect__table th, .cipher-inspect__table td { text-align: left; white-space: nowrap; vertical-align: middle; padding: 8px 10px; }
+.cipher-inspect__table tbody tr { cursor: pointer; }
+.cipher-inspect__table tbody tr.is-selected { background: var(--accent-soft, rgba(37, 99, 235, 0.1)); }
+.cipher-inspect__table tbody tr.is-rejected { opacity: 0.72; }
+.cipher-inspect__name-row { display: flex; align-items: center; gap: 6px; font-weight: 600; }
+.cipher-inspect__sub { font-size: 11px; color: var(--label-secondary); margin-top: 2px; }
+.cipher-inspect__td-rate { min-width: 130px; }
+
+@media (max-width: 899px) {
+  .host-route__grid { grid-template-columns: minmax(0, 1fr); }
+  .host-route__rail-col { border-right: 0; border-bottom: 1px solid var(--separator); }
+  .cipher-inspect__kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (max-width: 767px) {
+  #HostRouteDialog, #ServerCipherDialog { position: fixed; top: 12px; right: auto; transform: translateX(-50%); }
+  #HostRouteDialog .modal-body, #ServerCipherDialog .modal-body { padding: 12px; }
 }
 
 /* ---------------------------------------------------------------------------

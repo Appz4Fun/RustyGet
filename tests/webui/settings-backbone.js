@@ -17,11 +17,12 @@ const LIST = [
   { Name: 'Eweka Internet Services', Providers: ['Eweka'] }
 ];
 const HOSTS = {
-  'news.eweka.nl': { Match: 'confirmed', Provider: 'Eweka', Matches: ['Eweka Internet Services'] },
-  'news.easynews.com': { Match: 'confirmed', Provider: 'EasyNews', Matches: ['Omicron'] },
-  'news.newsgroupdirect.com': { Match: 'suggested', Provider: 'NewsgroupDirect', Matches: ['UsenetExpress', 'Giganews'] },
-  'news.example.org': { Match: 'unknown', Provider: null, Matches: [] },
-  '127.0.0.1': { Match: 'skipped', Provider: null, Matches: [] }
+  'news.eweka.nl': { Match: 'confirmed', Provider: 'Eweka', Matches: ['Eweka Internet Services'], Rule: 'exact host: news.eweka.nl \u2192 Eweka Internet Services' },
+  'news.easynews.com': { Match: 'confirmed', Provider: 'EasyNews', Matches: ['Omicron'], Rule: 'exact host: news.easynews.com \u2192 Omicron' },
+  'news.newsgroupdirect.com': { Match: 'confirmed', Provider: 'NewsgroupDirect', Matches: ['UsenetExpress'], Rule: 'exact host: news.newsgroupdirect.com \u2192 UsenetExpress' },
+  'viper.newsgroupdirect.com': { Match: 'confirmed', Provider: 'NewsgroupDirect', Matches: ['Uzo Reto'], Rule: 'exact host: viper.newsgroupdirect.com \u2192 Uzo Reto' },
+  'news.example.org': { Match: 'unknown', Provider: null, Matches: [], Rule: null },
+  '127.0.0.1': { Match: 'skipped', Provider: null, Matches: [], Rule: null }
 };
 
 (async () => {
@@ -159,15 +160,16 @@ const HOSTS = {
         assert.equal(await value(), '');
       });
 
-      await check('a reseller of several backbones is only suggested', async () => {
+      await check('multi-backbone reseller subdomains resolve deterministically with zero pick prompt', async () => {
         await menu.selectOption('');
+        await host.fill('viper.newsgroupdirect.com');
+        await page.waitForFunction(() => Config.getOptionValue(Config.findOptionByName('Server1.Backbone')) === 'Uzo Reto', null, { timeout: 5000 });
+        assert.doesNotMatch(await hint.textContent(), /sells access to several backbones|Pick the one your plan uses/);
         await host.fill('news.newsgroupdirect.com');
-        await page.waitForFunction(() => /sells access to several backbones/.test($('#S_Server1_Backbone').siblings('.config-backbone__hint').text()), null, { timeout: 5000 });
-        assert.equal(await value(), '', 'a suggestion is not filled in');
-        assert.match(await hint.textContent(), /UsenetExpress, Giganews\. Pick the one your plan uses\./);
-        await hint.locator('button', { hasText: 'Use Giganews' }).click();
+        await page.waitForFunction(() => Config.getOptionValue(Config.findOptionByName('Server1.Backbone')) === 'UsenetExpress', null, { timeout: 5000 });
+        assert.doesNotMatch(await hint.textContent(), /sells access to several backbones|Pick the one your plan uses/);
+        await menu.selectOption({ label: 'Giganews' });
         assert.equal(await value(), 'Giganews');
-        assert.equal(await hint.isVisible(), false);
       });
 
       await check('an unknown host warns, and Other takes a name of your own', async () => {

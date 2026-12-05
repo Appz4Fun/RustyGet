@@ -1,34 +1,58 @@
 //! `hostlookup` RPC: the addresses a news server name resolves to, where each
-//! address is (country and network, from the bundled DB-IP Lite databases) and
-//! how long a TCP connect to it takes. Nothing leaves the machine except the DNS
-//! query and the connect itself; the location data is read from local files.
+//! address is (city, state, country and network, from the local DB-IP Lite
+//! databases read via zero-RSS `pread`), reverse DNS PTR, connect time, and the
+//! actively pinned / auto-selected endpoint. Nothing leaves the machine except
+//! the DNS/PTR queries and the connect probe itself.
 
+use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// File names of the free DB-IP Lite databases (CC BY 4.0, https://db-ip.com).
+pub const CITY_DB: &str = "dbip-city-lite.mmdb";
 pub const COUNTRY_DB: &str = "dbip-country-lite.mmdb";
 pub const ASN_DB: &str = "dbip-asn-lite.mmdb";
-const MAX_ADDRESSES: usize = 8;
+const MAX_ADDRESSES: usize = 24;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 /// Connect-timing threads all lookups may use at once.
 const LOOKUP_THREADS: usize = 32;
 static LOOKUP_THREADS_IN_USE: AtomicUsize = AtomicUsize::new(0);
+const PTR_CACHE_CAP: usize = 512;
+const PTR_CACHE_TTL: Duration = Duration::from_secs(10 * 60);
 
 /// One resolved address and what is known about it.
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct Address {
     pub ip: String,
     pub family: u8,
+    pub city: String,
+    pub state: String,
+    pub state_name: String,
     pub country: String,
     pub country_name: String,
     pub asn: u32,
     pub org: String,
+    pub ptr: String,
+    pub hops: Option<u32>,
     pub latency_ms: Option<f64>,
+    pub active: bool,
+}
+
+/// Reusable GeoIP + ASN + PTR metadata for an IP (shared with `hosttrace`).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct IpMeta {
+    pub city: String,
+    pub state: String,
+    pub state_name: String,
+    pub country: String,
+    pub country_name: String,
+    pub asn: u32,
+    pub org: String,
+    pub ptr: String,
 }
 
 /// Folders searched for the databases, first match wins.
@@ -58,26 +82,202 @@ fn open_db(name: &str) -> Option<mmdb::Reader> {
 
 fn databases() -> &'static (Option<mmdb::Reader>, Option<mmdb::Reader>) {
     static DBS: OnceLock<(Option<mmdb::Reader>, Option<mmdb::Reader>)> = OnceLock::new();
-    DBS.get_or_init(|| (open_db(COUNTRY_DB), open_db(ASN_DB)))
+    DBS.get_or_init(|| (open_db(CITY_DB).or_else(|| open_db(COUNTRY_DB)), open_db(ASN_DB)))
 }
 
-/// Fills country and network fields from the databases that are present.
-pub fn locate(address: &mut Address, country: Option<&mmdb::Reader>, asn: Option<&mmdb::Reader>) {
-    let Ok(ip) = address.ip.parse::<IpAddr>() else {
-        return;
+fn ptr_cache() -> &'static Mutex<HashMap<IpAddr, (String, Instant)>> {
+    static CACHE: OnceLock<Mutex<HashMap<IpAddr, (String, Instant)>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Performs reverse DNS (`PTR` via `getnameinfo`) with a bounded 10-minute cache.
+pub fn reverse_dns(ip: IpAddr) -> String {
+    if let Ok(mut guard) = ptr_cache().lock() {
+        let now = Instant::now();
+        if let Some((ptr, ts)) = guard.get(&ip) {
+            if now.duration_since(*ts) < PTR_CACHE_TTL {
+                return ptr.clone();
+            }
+        }
+        guard.retain(|_, (_, ts)| now.duration_since(*ts) < PTR_CACHE_TTL);
+    }
+
+    let resolved = reverse_dns_uncached(ip);
+
+    if let Ok(mut guard) = ptr_cache().lock() {
+        if guard.len() >= PTR_CACHE_CAP {
+            if let Some(oldest_key) = guard
+                .iter()
+                .min_by_key(|(_, (_, ts))| *ts)
+                .map(|(k, _)| *k)
+            {
+                guard.remove(&oldest_key);
+            }
+        }
+        guard.insert(ip, (resolved.clone(), Instant::now()));
+    }
+    resolved
+}
+
+#[cfg(unix)]
+fn reverse_dns_uncached(ip: IpAddr) -> String {
+    let mut buf = [0 as libc::c_char; 256];
+    let rc = match ip {
+        IpAddr::V4(v4) => {
+            let mut sin: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+            #[cfg(any(
+                target_os = "macos",
+                target_os = "ios",
+                target_os = "freebsd",
+                target_os = "openbsd",
+                target_os = "netbsd",
+                target_os = "dragonfly"
+            ))]
+            {
+                sin.sin_len = std::mem::size_of::<libc::sockaddr_in>() as u8;
+            }
+            sin.sin_family = libc::AF_INET as libc::sa_family_t;
+            sin.sin_addr = libc::in_addr {
+                s_addr: u32::from_ne_bytes(v4.octets()),
+            };
+            unsafe {
+                libc::getnameinfo(
+                    (&sin as *const libc::sockaddr_in).cast(),
+                    std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+                    buf.as_mut_ptr(),
+                    buf.len() as libc::socklen_t,
+                    std::ptr::null_mut(),
+                    0,
+                    libc::NI_NAMEREQD,
+                )
+            }
+        }
+        IpAddr::V6(v6) => {
+            let mut sin6: libc::sockaddr_in6 = unsafe { std::mem::zeroed() };
+            #[cfg(any(
+                target_os = "macos",
+                target_os = "ios",
+                target_os = "freebsd",
+                target_os = "openbsd",
+                target_os = "netbsd",
+                target_os = "dragonfly"
+            ))]
+            {
+                sin6.sin6_len = std::mem::size_of::<libc::sockaddr_in6>() as u8;
+            }
+            sin6.sin6_family = libc::AF_INET6 as libc::sa_family_t;
+            sin6.sin6_addr = libc::in6_addr {
+                s6_addr: v6.octets(),
+            };
+            unsafe {
+                libc::getnameinfo(
+                    (&sin6 as *const libc::sockaddr_in6).cast(),
+                    std::mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t,
+                    buf.as_mut_ptr(),
+                    buf.len() as libc::socklen_t,
+                    std::ptr::null_mut(),
+                    0,
+                    libc::NI_NAMEREQD,
+                )
+            }
+        }
     };
-    if let Some(Some(record)) = country.map(|db| db.lookup(ip)) {
+    if rc != 0 {
+        return String::new();
+    }
+    let name = unsafe { std::ffi::CStr::from_ptr(buf.as_ptr()) }
+        .to_string_lossy()
+        .trim_end_matches('.')
+        .to_owned();
+    if name.parse::<IpAddr>().is_ok() {
+        String::new()
+    } else {
+        name
+    }
+}
+
+#[cfg(not(unix))]
+fn reverse_dns_uncached(_ip: IpAddr) -> String {
+    String::new()
+}
+
+fn is_cgnat(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let [a, b, _, _] = v4.octets();
+            a == 100 && (64..=127).contains(&b)
+        }
+        IpAddr::V6(_) => false,
+    }
+}
+
+fn is_local_or_private(ip: IpAddr) -> Option<&'static str> {
+    if ip.is_loopback() {
+        return Some("Loopback");
+    }
+    match ip {
+        IpAddr::V4(v4) => {
+            if v4.is_private() {
+                Some("Private LAN")
+            } else if is_cgnat(ip) {
+                Some("Carrier-Grade NAT")
+            } else if v4.is_link_local() {
+                Some("Link-Local")
+            } else {
+                None
+            }
+        }
+        IpAddr::V6(v6) => {
+            if (v6.segments()[0] & 0xfe00) == 0xfc00 {
+                Some("Private LAN")
+            } else if (v6.segments()[0] & 0xffc0) == 0xfe80 {
+                Some("Link-Local")
+            } else {
+                None
+            }
+        }
+    }
+}
+
+fn lookup_geo_asn_fields(
+    ip: IpAddr,
+    geo: Option<&mmdb::Reader>,
+    asn: Option<&mmdb::Reader>,
+    meta: &mut IpMeta,
+) {
+    if let Some(Some(record)) = geo.map(|db| db.lookup(ip)) {
+        if let Some(city) = record
+            .path(&["city", "names", "en"])
+            .and_then(mmdb::Value::as_str)
+        {
+            meta.city = city.to_owned();
+        }
+        if let Some(mmdb::Value::Array(subs)) = record.get("subdivisions") {
+            if let Some(first) = subs.first() {
+                if let Some(name) = first
+                    .path(&["names", "en"])
+                    .and_then(mmdb::Value::as_str)
+                {
+                    meta.state_name = name.to_owned();
+                }
+                if let Some(iso) = first.get("iso_code").and_then(mmdb::Value::as_str) {
+                    meta.state = iso.to_owned();
+                } else if !meta.state_name.is_empty() {
+                    meta.state = meta.state_name.clone();
+                }
+            }
+        }
         if let Some(code) = record
             .path(&["country", "iso_code"])
             .and_then(mmdb::Value::as_str)
         {
-            address.country = code.to_owned();
+            meta.country = code.to_owned();
         }
         if let Some(name) = record
             .path(&["country", "names", "en"])
             .and_then(mmdb::Value::as_str)
         {
-            address.country_name = name.to_owned();
+            meta.country_name = name.to_owned();
         }
     }
     if let Some(Some(record)) = asn.map(|db| db.lookup(ip)) {
@@ -85,15 +285,55 @@ pub fn locate(address: &mut Address, country: Option<&mmdb::Reader>, asn: Option
             .path(&["autonomous_system_number"])
             .and_then(mmdb::Value::as_u64)
         {
-            address.asn = u32::try_from(number).unwrap_or(0);
+            meta.asn = u32::try_from(number).unwrap_or(0);
         }
         if let Some(org) = record
             .path(&["autonomous_system_organization"])
             .and_then(mmdb::Value::as_str)
         {
-            address.org = org.to_owned();
+            meta.org = org.to_owned();
         }
     }
+    if let Some(local_label) = is_local_or_private(ip) {
+        if meta.asn == 0 && meta.org.is_empty() {
+            meta.org = local_label.to_owned();
+        }
+        if meta.city.is_empty() && meta.country.is_empty() {
+            meta.city = "Local".to_owned();
+        }
+    }
+}
+
+/// Enriches any IP string (or `ip%iface`) with DB-IP City/Country + ASN and optional PTR.
+pub fn enrich_ip(ip_str: &str, do_ptr: bool) -> IpMeta {
+    let bare = ip_str.split('%').next().unwrap_or(ip_str).trim();
+    let Ok(ip) = bare.parse::<IpAddr>() else {
+        return IpMeta::default();
+    };
+    let (geo, asn) = databases();
+    let mut meta = IpMeta::default();
+    lookup_geo_asn_fields(ip, geo.as_ref(), asn.as_ref(), &mut meta);
+    if do_ptr {
+        meta.ptr = reverse_dns(ip);
+    }
+    meta
+}
+
+/// Fills city, state, country, and network fields from the provided databases.
+pub fn locate(address: &mut Address, geo: Option<&mmdb::Reader>, asn: Option<&mmdb::Reader>) {
+    let bare = address.ip.split('%').next().unwrap_or(&address.ip).trim();
+    let Ok(ip) = bare.parse::<IpAddr>() else {
+        return;
+    };
+    let mut meta = IpMeta::default();
+    lookup_geo_asn_fields(ip, geo, asn, &mut meta);
+    address.city = meta.city;
+    address.state = meta.state;
+    address.state_name = meta.state_name;
+    address.country = meta.country;
+    address.country_name = meta.country_name;
+    address.asn = meta.asn;
+    address.org = meta.org;
 }
 
 /// Resolves `host` (a name or a literal address), at most `MAX_ADDRESSES`, IPv4 first.
@@ -174,72 +414,124 @@ fn quote(out: &mut String, value: &str) {
     out.push('"');
 }
 
-/// JSON reply: `{Host, Port, Error, GeoIP, Addresses: [...]}`.
-pub fn to_json(host: &str, port: u16, error: &str, geoip: bool, addresses: &[Address]) -> String {
+/// JSON reply: `{Host, Port, Error, GeoIP, ActiveIP, ActiveMode, FastestIP, Addresses: [...]}`.
+#[allow(clippy::too_many_arguments)]
+pub fn to_json_with_active(
+    host: &str,
+    port: u16,
+    error: &str,
+    geoip: bool,
+    active_ip: &str,
+    active_mode: &str,
+    fastest_ip: &str,
+    addresses: &[Address],
+) -> String {
     let mut out = String::from("{\"Host\":");
     quote(&mut out, host);
     let _ = write!(out, ",\"Port\":{port},\"Error\":");
     quote(&mut out, error);
-    let _ = write!(out, ",\"GeoIP\":{geoip},\"Addresses\":[");
+    let _ = write!(out, ",\"GeoIP\":{geoip},\"ActiveIP\":");
+    quote(&mut out, active_ip);
+    out.push_str(",\"ActiveMode\":");
+    quote(&mut out, active_mode);
+    out.push_str(",\"FastestIP\":");
+    quote(&mut out, fastest_ip);
+    out.push_str(",\"Addresses\":[");
     for (i, a) in addresses.iter().enumerate() {
         if i > 0 {
             out.push(',');
         }
         out.push_str("{\"IP\":");
         quote(&mut out, &a.ip);
-        let _ = write!(out, ",\"Family\":{},\"Country\":", a.family);
+        let _ = write!(out, ",\"Family\":{},\"City\":", a.family);
+        quote(&mut out, &a.city);
+        out.push_str(",\"State\":");
+        quote(&mut out, &a.state);
+        out.push_str(",\"StateName\":");
+        quote(&mut out, &a.state_name);
+        out.push_str(",\"Country\":");
         quote(&mut out, &a.country);
         out.push_str(",\"CountryName\":");
         quote(&mut out, &a.country_name);
         let _ = write!(out, ",\"ASN\":{},\"Org\":", a.asn);
         quote(&mut out, &a.org);
+        out.push_str(",\"PTR\":");
+        quote(&mut out, &a.ptr);
+        match a.hops {
+            Some(hops) => {
+                let _ = write!(out, ",\"Hops\":{hops}");
+            }
+            None => out.push_str(",\"Hops\":null"),
+        }
         match a.latency_ms {
             Some(ms) => {
-                let _ = write!(out, ",\"LatencyMs\":{ms}}}");
+                let _ = write!(out, ",\"LatencyMs\":{ms}");
             }
-            None => out.push_str(",\"LatencyMs\":null}"),
+            None => out.push_str(",\"LatencyMs\":null"),
         }
+        let _ = write!(out, ",\"Active\":{}}}", a.active);
     }
     out.push_str("]}");
     out
 }
 
-/// Looks the host up: resolve, locate, and time a connect to each address in parallel.
-pub fn lookup(host: &str, port: i32) -> String {
+#[cfg(test)]
+pub fn to_json(host: &str, port: u16, error: &str, geoip: bool, addresses: &[Address]) -> String {
+    let fastest = addresses
+        .iter()
+        .filter_map(|a| a.latency_ms.map(|ms| (ms, a.ip.as_str())))
+        .min_by(|a, b| a.0.total_cmp(&b.0))
+        .map(|(_, ip)| ip)
+        .unwrap_or("");
+    let active = addresses
+        .iter()
+        .find(|a| a.active)
+        .map(|a| a.ip.as_str())
+        .unwrap_or(fastest);
+    to_json_with_active(host, port, error, geoip, active, "auto", fastest, addresses)
+}
+
+/// Looks the host up for optional `server_id`: resolve, locate, reverse-DNS PTR,
+/// connect-time in parallel, and identify the actively pinned or auto-selected IP.
+pub fn lookup_for_server(host: &str, port: i32, server_id: i32) -> String {
     let port = u16::try_from(port).ok().filter(|p| *p > 0).unwrap_or(563);
-    let (country, asn) = databases();
-    let geoip = country.is_some() || asn.is_some();
+    let (geo, asn) = databases();
+    let geoip = geo.is_some() || asn.is_some();
     let ips = match resolve(host, port) {
         Ok(ips) => ips,
-        Err(error) => return to_json(host, port, &error, geoip, &[]),
+        Err(error) => return to_json_with_active(host, port, &error, geoip, "", "auto", "", &[]),
     };
     let measure = |ip: SocketAddr| {
         let mut address = Address {
             ip: shown_address(&ip),
             family: if ip.is_ipv6() { 6 } else { 4 },
             latency_ms: connect_ms(ip, CONNECT_TIMEOUT),
+            ptr: reverse_dns(ip.ip()),
+            hops: None,
+            active: false,
             ..Address::default()
         };
-        locate(&mut address, country.as_ref(), asn.as_ref());
+        address.hops = crate::hosttrace::cached_hops(&address.ip);
+        locate(&mut address, geo.as_ref(), asn.as_ref());
         address
     };
     let measure = &measure;
-    // Each address is timed on its own thread, up to LOOKUP_THREADS across all lookups at
-    // once; past that, or if a thread can't be made, it is timed here instead, so a busy
-    // daemon answers slower rather than aborting.
-    let addresses: Vec<Address> = std::thread::scope(|scope| {
-        let mut slots: Vec<Result<std::thread::ScopedJoinHandle<'_, Address>, SocketAddr>> = Vec::new();
+    let mut addresses: Vec<Address> = std::thread::scope(|scope| {
+        let mut slots: Vec<Result<std::thread::ScopedJoinHandle<'_, Address>, SocketAddr>> =
+            Vec::new();
         for ip in ips.iter().copied() {
             if LOOKUP_THREADS_IN_USE.fetch_add(1, Ordering::SeqCst) >= LOOKUP_THREADS {
                 LOOKUP_THREADS_IN_USE.fetch_sub(1, Ordering::SeqCst);
                 slots.push(Err(ip));
                 continue;
             }
-            let spawned = std::thread::Builder::new().name("hostlookup".into()).spawn_scoped(scope, move || {
-                let address = measure(ip);
-                LOOKUP_THREADS_IN_USE.fetch_sub(1, Ordering::SeqCst);
-                address
-            });
+            let spawned = std::thread::Builder::new()
+                .name("hostlookup".into())
+                .spawn_scoped(scope, move || {
+                    let address = measure(ip);
+                    LOOKUP_THREADS_IN_USE.fetch_sub(1, Ordering::SeqCst);
+                    address
+                });
             match spawned {
                 Ok(handle) => slots.push(Ok(handle)),
                 Err(_) => {
@@ -256,11 +548,47 @@ pub fn lookup(host: &str, port: i32) -> String {
             })
             .collect()
     });
-    to_json(host, port, "", geoip, &addresses)
+
+    let fastest_ip = addresses
+        .iter()
+        .filter_map(|a| a.latency_ms.map(|ms| (ms, a.ip.as_str())))
+        .min_by(|a, b| a.0.total_cmp(&b.0))
+        .map(|(_, ip)| ip.to_owned())
+        .unwrap_or_default();
+
+    let live_pick = crate::addrpick::active_for_server(server_id, host.trim(), port);
+    let (active_ip, active_mode) = match live_pick {
+        Some(pick) if pick.mode == "pinned" => (pick.ip, "pinned"),
+        Some(pick) if addresses.iter().any(|a| a.ip == pick.ip) => (pick.ip, "auto"),
+        _ if !fastest_ip.is_empty() => (fastest_ip.clone(), "auto"),
+        _ => (
+            addresses.first().map(|a| a.ip.clone()).unwrap_or_default(),
+            "auto",
+        ),
+    };
+    for a in &mut addresses {
+        a.active = !active_ip.is_empty() && a.ip == active_ip;
+    }
+
+    to_json_with_active(
+        host,
+        port,
+        "",
+        geoip,
+        &active_ip,
+        active_mode,
+        &fastest_ip,
+        &addresses,
+    )
 }
 
-pub fn rpc_reply(is_json: bool, host: &[u8], port: i32) -> Vec<u8> {
-    let json = lookup(&String::from_utf8_lossy(host), port);
+#[cfg(test)]
+pub fn lookup(host: &str, port: i32) -> String {
+    lookup_for_server(host, port, 0)
+}
+
+pub fn rpc_reply(is_json: bool, host: &[u8], port: i32, server_id: i32) -> Vec<u8> {
+    let json = lookup_for_server(&String::from_utf8_lossy(host), port, server_id);
     if is_json {
         json.into_bytes()
     } else {
@@ -268,13 +596,15 @@ pub fn rpc_reply(is_json: bool, host: &[u8], port: i32) -> Vec<u8> {
     }
 }
 
-/// A small reader for MaxMind DB files (the format DB-IP Lite ships in).
+/// Zero-RSS reader for MaxMind DB files (reads tree nodes and records via `pread`,
+/// keeping only metadata on open instead of buffering a ~130 MB city database in RAM).
 pub mod mmdb {
     use std::collections::BTreeMap;
     use std::net::IpAddr;
     use std::path::Path;
 
     const METADATA_MARKER: &[u8] = b"\xAB\xCD\xEFMaxMind.com";
+    const MAX_VALUE_BYTES: usize = 1024 * 1024;
 
     #[derive(Debug, Clone, PartialEq)]
     pub enum Value {
@@ -313,8 +643,68 @@ pub mod mmdb {
         }
     }
 
+    enum Backing {
+        #[cfg(test)]
+        Memory(Vec<u8>),
+        File(std::fs::File, usize),
+    }
+
+    impl Backing {
+        fn len(&self) -> usize {
+            match self {
+                #[cfg(test)]
+                Backing::Memory(data) => data.len(),
+                Backing::File(_, len) => *len,
+            }
+        }
+
+        fn read_exact_at(&self, offset: usize, buf: &mut [u8]) -> Result<(), ()> {
+            let end = offset.checked_add(buf.len()).ok_or(())?;
+            if end > self.len() {
+                return Err(());
+            }
+            match self {
+                #[cfg(test)]
+                Backing::Memory(data) => {
+                    buf.copy_from_slice(&data[offset..end]);
+                    Ok(())
+                }
+                #[cfg(unix)]
+                Backing::File(file, _) => {
+                    use std::os::unix::fs::FileExt;
+                    let mut filled = 0usize;
+                    while filled < buf.len() {
+                        let n = file
+                            .read_at(&mut buf[filled..], (offset + filled) as u64)
+                            .map_err(|_| ())?;
+                        if n == 0 {
+                            return Err(());
+                        }
+                        filled += n;
+                    }
+                    Ok(())
+                }
+                #[cfg(windows)]
+                Backing::File(file, _) => {
+                    use std::os::windows::fs::FileExt;
+                    let mut filled = 0usize;
+                    while filled < buf.len() {
+                        let n = file
+                            .seek_read(&mut buf[filled..], (offset + filled) as u64)
+                            .map_err(|_| ())?;
+                        if n == 0 {
+                            return Err(());
+                        }
+                        filled += n;
+                    }
+                    Ok(())
+                }
+            }
+        }
+    }
+
     pub struct Reader {
-        data: Vec<u8>,
+        backing: Backing,
         node_count: usize,
         record_size: usize,
         ip_version: u64,
@@ -322,23 +712,43 @@ pub mod mmdb {
     }
 
     struct Decoder<'a> {
-        data: &'a [u8],
+        backing: &'a Backing,
+        base: usize,
         depth: usize,
     }
 
     impl Decoder<'_> {
         fn byte(&self, at: usize) -> Result<u8, ()> {
-            self.data.get(at).copied().ok_or(())
+            let mut b = [0u8; 1];
+            let abs = self.base.checked_add(at).ok_or(())?;
+            self.backing.read_exact_at(abs, &mut b)?;
+            Ok(b[0])
         }
-        fn uint(&self, at: usize, len: usize) -> Result<u64, ()> {
-            if len > 8 || at + len > self.data.len() {
+        fn bytes(&self, at: usize, len: usize) -> Result<Vec<u8>, ()> {
+            if len > MAX_VALUE_BYTES {
                 return Err(());
             }
-            Ok(self.data[at..at + len]
+            let abs = self.base.checked_add(at).ok_or(())?;
+            let mut buf = vec![0u8; len];
+            if len > 0 {
+                self.backing.read_exact_at(abs, &mut buf)?;
+            }
+            Ok(buf)
+        }
+        fn uint(&self, at: usize, len: usize) -> Result<u64, ()> {
+            if len > 8 {
+                return Err(());
+            }
+            let abs = self.base.checked_add(at).ok_or(())?;
+            let mut buf = [0u8; 8];
+            if len > 0 {
+                self.backing.read_exact_at(abs, &mut buf[..len])?;
+            }
+            Ok(buf[..len]
                 .iter()
                 .fold(0u64, |acc, b| (acc << 8) | u64::from(*b)))
         }
-        /// Decodes the value at `at`, returning it and the offset after it.
+        /// Decodes the value at `at` (relative to `self.base`), returning it and the next offset.
         fn decode(&mut self, at: usize) -> Result<(Value, usize), ()> {
             self.depth += 1;
             if self.depth > 64 {
@@ -382,20 +792,19 @@ pub mod mmdb {
             let end = at.checked_add(size).ok_or(())?;
             match kind {
                 2 => {
-                    let bytes = self.data.get(at..end).ok_or(())?;
-                    Ok((Value::Str(String::from_utf8_lossy(bytes).into_owned()), end))
+                    let bytes = self.bytes(at, size)?;
+                    Ok((Value::Str(String::from_utf8_lossy(&bytes).into_owned()), end))
                 }
                 3 => {
+                    if size != 8 {
+                        return Err(());
+                    }
                     let bits = self.uint(at, 8)?;
-                    Ok((Value::Double(f64::from_bits(bits)), at + 8))
+                    Ok((Value::Double(f64::from_bits(bits)), end))
                 }
-                4 => Ok((
-                    Value::Bytes(self.data.get(at..end).ok_or(())?.to_vec()),
-                    end,
-                )),
+                4 => Ok((Value::Bytes(self.bytes(at, size)?), end)),
                 5 | 6 | 9 => Ok((Value::Uint(self.uint(at, size)?), end)),
                 10 => {
-                    // uint128: keep the low 64 bits, enough for every field read here
                     let len = size.min(16);
                     let skip = len.saturating_sub(8);
                     Ok((Value::Uint(self.uint(at + skip, len - skip)?), end))
@@ -430,8 +839,11 @@ pub mod mmdb {
                 }
                 14 => Ok((Value::Bool(size != 0), at)),
                 15 => {
+                    if size != 4 {
+                        return Err(());
+                    }
                     let bits = u32::try_from(self.uint(at, 4)?).map_err(|_| ())?;
-                    Ok((Value::Double(f64::from(f32::from_bits(bits))), at + 4))
+                    Ok((Value::Double(f64::from(f32::from_bits(bits))), end))
                 }
                 _ => Err(()),
             }
@@ -440,20 +852,35 @@ pub mod mmdb {
 
     impl Reader {
         pub fn open(path: &Path) -> Result<Reader, String> {
-            let data = std::fs::read(path).map_err(|e| e.to_string())?;
-            Reader::from_bytes(data)
+            let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+            let len_u64 = file.metadata().map_err(|e| e.to_string())?.len();
+            let len = usize::try_from(len_u64).map_err(|_| "database too large")?;
+            Reader::from_backing(Backing::File(file, len))
         }
 
+        #[cfg(test)]
         pub fn from_bytes(data: Vec<u8>) -> Result<Reader, String> {
-            let window = data.len().saturating_sub(128 * 1024);
-            let marker = data[window..]
+            Reader::from_backing(Backing::Memory(data))
+        }
+
+        fn from_backing(backing: Backing) -> Result<Reader, String> {
+            let len = backing.len();
+            let window = len.saturating_sub(128 * 1024);
+            let mut tail = vec![0u8; len - window];
+            backing
+                .read_exact_at(window, &mut tail)
+                .map_err(|_| "could not read metadata")?;
+            let marker = tail
                 .windows(METADATA_MARKER.len())
                 .rposition(|w| w == METADATA_MARKER)
                 .ok_or("not a MaxMind DB file")?
                 + window;
+            drop(tail);
+
             let meta_start = marker + METADATA_MARKER.len();
             let (meta, _) = Decoder {
-                data: &data[meta_start..],
+                backing: &backing,
+                base: meta_start,
                 depth: 0,
             }
             .decode(0)
@@ -475,7 +902,7 @@ pub mod mmdb {
                 return Err("search tree is larger than the file".into());
             }
             Ok(Reader {
-                data,
+                backing,
                 node_count,
                 record_size,
                 ip_version,
@@ -485,14 +912,17 @@ pub mod mmdb {
 
         fn record(&self, node: usize, right: bool) -> Option<usize> {
             let base = node * self.record_size / 4;
-            let b = |i: usize| self.data.get(base + i).map(|v| usize::from(*v));
+            let nbytes = self.record_size / 4;
+            let mut raw = [0u8; 8];
+            self.backing.read_exact_at(base, &mut raw[..nbytes]).ok()?;
+            let b = |i: usize| usize::from(raw[i]);
             Some(match (self.record_size, right) {
-                (24, false) => (b(0)? << 16) | (b(1)? << 8) | b(2)?,
-                (24, true) => (b(3)? << 16) | (b(4)? << 8) | b(5)?,
-                (28, false) => ((b(3)? & 0xf0) << 20) | (b(0)? << 16) | (b(1)? << 8) | b(2)?,
-                (28, true) => ((b(3)? & 0x0f) << 24) | (b(4)? << 16) | (b(5)? << 8) | b(6)?,
-                (32, false) => (b(0)? << 24) | (b(1)? << 16) | (b(2)? << 8) | b(3)?,
-                _ => (b(4)? << 24) | (b(5)? << 16) | (b(6)? << 8) | b(7)?,
+                (24, false) => (b(0) << 16) | (b(1) << 8) | b(2),
+                (24, true) => (b(3) << 16) | (b(4) << 8) | b(5),
+                (28, false) => ((b(3) & 0xf0) << 20) | (b(0) << 16) | (b(1) << 8) | b(2),
+                (28, true) => ((b(3) & 0x0f) << 24) | (b(4) << 16) | (b(5) << 8) | b(6),
+                (32, false) => (b(0) << 24) | (b(1) << 16) | (b(2) << 8) | b(3),
+                _ => (b(4) << 24) | (b(5) << 16) | (b(6) << 8) | b(7),
             })
         }
 
@@ -524,11 +954,18 @@ pub mod mmdb {
                 return None;
             }
             let offset = node - self.node_count - 16;
-            let data = self.data.get(self.tree_size + 16..)?;
-            Decoder { data, depth: 0 }
-                .decode(offset)
-                .ok()
-                .map(|(v, _)| v)
+            let data_base = self.tree_size + 16;
+            if data_base >= self.backing.len() {
+                return None;
+            }
+            Decoder {
+                backing: &self.backing,
+                base: data_base,
+                depth: 0,
+            }
+            .decode(offset)
+            .ok()
+            .map(|(v, _)| v)
         }
     }
 }
@@ -579,6 +1016,12 @@ mod tests {
                     encode(v, out);
                 }
             }
+            mmdb::Value::Array(items) => {
+                head(11, items.len(), out);
+                for item in items {
+                    encode(item, out);
+                }
+            }
             _ => unreachable!(),
         }
     }
@@ -626,21 +1069,51 @@ mod tests {
     }
 
     #[test]
-    fn reads_country_and_network_from_maxmind_files() {
-        let country = mmdb::Reader::from_bytes(database(
+    fn reads_city_state_country_and_network_via_file_backed_mmdb() {
+        let city_bytes = database(
             [192, 0, 2],
-            &map(vec![(
-                "country",
-                map(vec![
-                    ("iso_code", mmdb::Value::Str("NL".into())),
-                    (
+            &map(vec![
+                (
+                    "city",
+                    map(vec![(
                         "names",
-                        map(vec![("en", mmdb::Value::Str("Netherlands".into()))]),
-                    ),
-                ]),
-            )]),
-        ))
-        .unwrap();
+                        map(vec![("en", mmdb::Value::Str("Dallas".into()))]),
+                    )]),
+                ),
+                (
+                    "subdivisions",
+                    mmdb::Value::Array(vec![map(vec![
+                        ("iso_code", mmdb::Value::Str("TX".into())),
+                        (
+                            "names",
+                            map(vec![("en", mmdb::Value::Str("Texas".into()))]),
+                        ),
+                    ])]),
+                ),
+                (
+                    "country",
+                    map(vec![
+                        ("iso_code", mmdb::Value::Str("US".into())),
+                        (
+                            "names",
+                            map(vec![("en", mmdb::Value::Str("United States".into()))]),
+                        ),
+                    ]),
+                ),
+            ]),
+        );
+        let tmp = std::env::temp_dir().join(format!(
+            "rg_city_mmdb_{}_{}.mmdb",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::write(&tmp, &city_bytes).unwrap();
+        let city_db = mmdb::Reader::open(&tmp).unwrap();
+        let _ = std::fs::remove_file(&tmp);
+
         let asn = mmdb::Reader::from_bytes(database(
             [192, 0, 2],
             &map(vec![
@@ -657,21 +1130,24 @@ mod tests {
             family: 4,
             ..Address::default()
         };
-        locate(&mut address, Some(&country), Some(&asn));
+        locate(&mut address, Some(&city_db), Some(&asn));
         assert_eq!(
             (
+                address.city.as_str(),
+                address.state.as_str(),
+                address.state_name.as_str(),
                 address.country.as_str(),
                 address.country_name.as_str(),
                 address.asn,
                 address.org.as_str()
             ),
-            ("NL", "Netherlands", 64_500, "Example Net")
+            ("Dallas", "TX", "Texas", "US", "United States", 64_500, "Example Net")
         );
         let mut other = Address {
             ip: "198.51.100.1".into(),
             ..Address::default()
         };
-        locate(&mut other, Some(&country), Some(&asn));
+        locate(&mut other, Some(&city_db), Some(&asn));
         assert_eq!(
             other,
             Address {
@@ -692,7 +1168,11 @@ mod tests {
         assert!(resolve("bad host", 563).is_err());
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
-        assert!(connect_ms(SocketAddr::new("127.0.0.1".parse().unwrap(), port), Duration::from_secs(2)).is_some());
+        assert!(connect_ms(
+            SocketAddr::new("127.0.0.1".parse().unwrap(), port),
+            Duration::from_secs(2)
+        )
+        .is_some());
         drop(listener);
         let json = to_json(
             "news.example",
@@ -702,14 +1182,23 @@ mod tests {
             &[Address {
                 ip: "192.0.2.7".into(),
                 family: 4,
+                city: "Amsterdam".into(),
+                state: "NH".into(),
+                state_name: "North Holland".into(),
                 country: "NL".into(),
                 country_name: "Netherlands".into(),
                 asn: 64_500,
                 org: "Example \"Net\"".into(),
+                ptr: "edge1.example.nl".into(),
+                hops: Some(9),
                 latency_ms: Some(12.5),
+                active: true,
             }],
         );
-        assert_eq!(json, "{\"Host\":\"news.example\",\"Port\":563,\"Error\":\"\",\"GeoIP\":true,\"Addresses\":[{\"IP\":\"192.0.2.7\",\"Family\":4,\"Country\":\"NL\",\"CountryName\":\"Netherlands\",\"ASN\":64500,\"Org\":\"Example \\\"Net\\\"\",\"LatencyMs\":12.5}]}");
+        assert_eq!(
+            json,
+            "{\"Host\":\"news.example\",\"Port\":563,\"Error\":\"\",\"GeoIP\":true,\"ActiveIP\":\"192.0.2.7\",\"ActiveMode\":\"auto\",\"FastestIP\":\"192.0.2.7\",\"Addresses\":[{\"IP\":\"192.0.2.7\",\"Family\":4,\"City\":\"Amsterdam\",\"State\":\"NH\",\"StateName\":\"North Holland\",\"Country\":\"NL\",\"CountryName\":\"Netherlands\",\"ASN\":64500,\"Org\":\"Example \\\"Net\\\"\",\"PTR\":\"edge1.example.nl\",\"Hops\":9,\"LatencyMs\":12.5,\"Active\":true}]}"
+        );
     }
 
     #[test]
@@ -720,27 +1209,51 @@ mod tests {
         if index == 0 {
             return;
         }
-        let scoped = SocketAddr::V6(std::net::SocketAddrV6::new("fe80::1".parse().unwrap(), 563, 0, index));
+        let scoped = SocketAddr::V6(std::net::SocketAddrV6::new(
+            "fe80::1".parse().unwrap(),
+            563,
+            0,
+            index,
+        ));
         assert_eq!(shown_address(&scoped), "fe80::1%lo");
         let found = resolve("fe80::1%lo", 563).unwrap();
-        assert_eq!(found.iter().map(shown_address).collect::<Vec<_>>(), vec!["fe80::1%lo".to_string()]);
-        assert_eq!(shown_address(&"[2001:db8::1]:563".parse().unwrap()), "2001:db8::1");
+        assert_eq!(
+            found.iter().map(shown_address).collect::<Vec<_>>(),
+            vec!["fe80::1%lo".to_string()]
+        );
+        assert_eq!(
+            shown_address(&"[2001:db8::1]:563".parse().unwrap()),
+            "2001:db8::1"
+        );
     }
 
     #[test]
     fn many_ipv4_addresses_leave_room_for_ipv6() {
         let v4 = |n: u8| SocketAddr::new(IpAddr::from([192, 0, 2, n]), 563);
         let v6 = |n: u16| SocketAddr::new(IpAddr::from([0x2001, 0xdb8, 0, 0, 0, 0, 0, n]), 563);
-        let mixed: Vec<SocketAddr> = (1..=10).map(v4).chain((1..=2).map(v6)).collect();
+        let mixed: Vec<SocketAddr> = (1..=30).map(v4).chain((1..=2).map(v6)).collect();
         let picked = pick_addresses(mixed);
         assert_eq!(picked.len(), MAX_ADDRESSES);
-        assert_eq!(picked.iter().filter(|ip| ip.is_ipv6()).count(), 2, "{picked:?}");
+        assert_eq!(
+            picked.iter().filter(|ip| ip.is_ipv6()).count(),
+            2,
+            "{picked:?}"
+        );
         assert!(picked[0].is_ipv4(), "IPv4 first");
-        let many_v6: Vec<SocketAddr> = (1..=3).map(v4).chain((1..=10).map(v6)).collect();
+        let many_v6: Vec<SocketAddr> = (1..=3).map(v4).chain((1..=30).map(v6)).collect();
         let picked = pick_addresses(many_v6);
-        assert_eq!((picked.iter().filter(|ip| ip.is_ipv4()).count(), picked.len()), (3, MAX_ADDRESSES));
-        assert_eq!(pick_addresses((1..=12).map(v4).collect()).len(), MAX_ADDRESSES);
-        assert_eq!(pick_addresses((1..=12).map(v6).collect()).len(), MAX_ADDRESSES);
+        assert_eq!(
+            (picked.iter().filter(|ip| ip.is_ipv4()).count(), picked.len()),
+            (3, MAX_ADDRESSES)
+        );
+        assert_eq!(
+            pick_addresses((1..=30).map(v4).collect()).len(),
+            MAX_ADDRESSES
+        );
+        assert_eq!(
+            pick_addresses((1..=30).map(v6).collect()).len(),
+            MAX_ADDRESSES
+        );
     }
 
     #[test]
@@ -748,11 +1261,23 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = i32::from(listener.local_addr().unwrap().port());
         let spawned = lookup("127.0.0.1", port);
-        assert!(spawned.contains("\"IP\":\"127.0.0.1\"") && !spawned.contains("null"), "{spawned}");
+        assert!(
+            spawned.contains("\"IP\":\"127.0.0.1\"")
+                && spawned.contains("\"ActiveIP\":\"127.0.0.1\"")
+                && !spawned.contains("\"LatencyMs\":null"),
+            "{spawned}"
+        );
         LOOKUP_THREADS_IN_USE.fetch_add(LOOKUP_THREADS, Ordering::SeqCst);
         let inline = lookup("127.0.0.1", port);
         LOOKUP_THREADS_IN_USE.fetch_sub(LOOKUP_THREADS, Ordering::SeqCst);
-        assert!(inline.contains("\"IP\":\"127.0.0.1\"") && !inline.contains("null"), "{inline}");
-        assert_eq!(LOOKUP_THREADS_IN_USE.load(Ordering::SeqCst), 0, "every thread gave its slot back");
+        assert!(
+            inline.contains("\"IP\":\"127.0.0.1\"") && !inline.contains("\"LatencyMs\":null"),
+            "{inline}"
+        );
+        assert_eq!(
+            LOOKUP_THREADS_IN_USE.load(Ordering::SeqCst),
+            0,
+            "every thread gave its slot back"
+        );
     }
 }

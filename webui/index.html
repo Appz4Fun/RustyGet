@@ -71,6 +71,8 @@
 	<script language="javascript" type="text/javascript" src="upload.js"></script>
 	<script language="javascript" type="text/javascript" src="config.js"></script>
 	<script language="javascript" type="text/javascript" src="tlscipher.js"></script>
+	<script language="javascript" type="text/javascript" src="hostroute.js"></script>
+	<script language="javascript" type="text/javascript" src="cipherinspect.js"></script>
 	<script language="javascript" type="text/javascript" src="feed.js"></script>
 	<script language="javascript" type="text/javascript" src="system-info.js"></script>
 	<script language="javascript" type="text/javascript" src="statistics.js"></script>
@@ -84,7 +86,7 @@
 
 	<!-- Loading all javascript files from libraries and RustyGet in one request -->
 	<!-- %if-not-debug% -->
-	<script language="javascript" type="text/javascript" src="combined.js?lib/jquery.min.js+lib/bootstrap.min.js+lib/raphael.min.js+lib/elycharts.min.js+i18n.js+datetime.js+fasttable.js+index.js+util.js+downloads.js+edit.js+status.js+messages.js+history.js+dupegroup.js+upload.js+config.js+tlscipher.js+feed.js+system-info.js+statistics.js+system-health.js+libraries.js+sysmetrics.js+releasename.js+easteregg.js+setup.js"></script>
+	<script language="javascript" type="text/javascript" src="combined.js?lib/jquery.min.js+lib/bootstrap.min.js+lib/raphael.min.js+lib/elycharts.min.js+i18n.js+datetime.js+fasttable.js+index.js+util.js+downloads.js+edit.js+status.js+messages.js+history.js+dupegroup.js+upload.js+config.js+tlscipher.js+hostroute.js+cipherinspect.js+feed.js+system-info.js+statistics.js+system-health.js+libraries.js+sysmetrics.js+releasename.js+easteregg.js+setup.js"></script>
 	<!-- %end% -->
 
 	<style>.hide{display:none;}</style>
@@ -3324,6 +3326,97 @@
     <button type="button" class="btn hide" id="TlsCipherAgain" data-i18n="tls_cipher_again">Run again</button>
     <button type="button" class="btn" id="TlsCipherCancel" data-i18n="btn_cancel" disabled>Cancel</button>
     <button type="button" class="btn btn-primary" id="TlsCipherClose" data-dismiss="modal" data-i18n="btn_close">Close</button>
+  </div>
+</div>
+
+<div class="modal modal-padded hide" id="HostRouteDialog" role="dialog" aria-modal="true" aria-labelledby="HostRouteTitle">
+  <div class="modal-header host-route__header">
+    <div class="host-route__header-left">
+      <h3 id="HostRouteTitle">Route Atlas</h3>
+      <div id="HostRouteMeta" class="host-route__meta"></div>
+    </div>
+    <div class="host-route__header-actions">
+      <button type="button" class="btn btn-small" id="HostRouteAutoBtn">Auto</button>
+      <button type="button" class="btn btn-small" id="HostRoutePinBtn">Pin Selected</button>
+      <button type="button" class="btn btn-small" id="HostRouteLoginBtn">Check Logins</button>
+    </div>
+  </div>
+  <div class="modal-body host-route__body">
+    <div class="host-route__grid">
+      <div class="host-route__rail-col">
+        <div id="HostRouteRailTitle" class="host-route__rail-title">Resolved Endpoints</div>
+        <div id="HostRouteRail" class="host-route__rail"></div>
+      </div>
+      <div class="host-route__detail-col">
+        <div id="HostRouteDetailHead" class="host-route__detail-head"></div>
+        <div id="HostRouteTrace" class="host-route__trace"></div>
+        <div id="HostRouteFoot" class="host-route__foot"></div>
+      </div>
+    </div>
+  </div>
+  <div class="modal-footer">
+    <button type="button" class="btn btn-primary" id="HostRouteClose" data-dismiss="modal" data-i18n="btn_close">Close</button>
+  </div>
+</div>
+
+<div class="modal modal-padded hide" id="ServerCipherDialog" role="dialog" aria-modal="true" aria-labelledby="ServerCipherTitle">
+  <div class="modal-header cipher-inspect__header">
+    <div class="cipher-inspect__header-left">
+      <span id="ServerCipherDot" class="host-route__dot is-live"></span>
+      <h3 id="ServerCipherTitle">TLS Cipher Inspector</h3>
+      <span id="ServerCipherCpu" class="cipher-inspect__cpu"></span>
+    </div>
+    <div class="cipher-inspect__header-actions">
+      <button type="button" class="btn btn-small" id="ServerCipherReprobeBtn">Re-run Optimize</button>
+      <button type="button" class="btn btn-small" id="ServerCipherAutoBtn">Auto Fastest</button>
+      <button type="button" class="btn btn-small" id="ServerCipherPinBtn">Pin Selected</button>
+    </div>
+  </div>
+  <div class="modal-body cipher-inspect__body">
+    <p id="ServerCipherMessage" class="cipher-inspect__message" role="status" aria-live="polite"></p>
+    <div class="cipher-inspect__selector">
+      <label for="ServerCipherDropdown">Inspect Suite:</label>
+      <select id="ServerCipherDropdown" class="mono"></select>
+    </div>
+    <div class="cipher-inspect__kpis">
+      <div class="cipher-inspect__kpi">
+        <div class="cipher-inspect__kpi-label">Local Crypto Speed</div>
+        <div id="ServerCipherKpiSpeed" class="cipher-inspect__kpi-val mono is-good">&mdash;</div>
+        <div id="ServerCipherKpiAccel" class="cipher-inspect__kpi-sub">&mdash;</div>
+      </div>
+      <div class="cipher-inspect__kpi">
+        <div class="cipher-inspect__kpi-label">TLS Handshake</div>
+        <div id="ServerCipherKpiHs" class="cipher-inspect__kpi-val mono">&mdash;</div>
+        <div id="ServerCipherKpiKex" class="cipher-inspect__kpi-sub">&mdash;</div>
+      </div>
+      <div class="cipher-inspect__kpi">
+        <div class="cipher-inspect__kpi-label">Est. CPU @ 1 Gbps</div>
+        <div id="ServerCipherKpiCpu" class="cipher-inspect__kpi-val mono">&mdash;</div>
+        <div id="ServerCipherKpiGrade" class="cipher-inspect__kpi-sub">&mdash;</div>
+      </div>
+      <div class="cipher-inspect__kpi">
+        <div class="cipher-inspect__kpi-label">Target &amp; Certificate</div>
+        <div id="ServerCipherKpiTarget" class="cipher-inspect__kpi-val mono cipher-inspect__kpi-val--sm">&mdash;</div>
+        <div id="ServerCipherKpiCert" class="cipher-inspect__kpi-sub">&mdash;</div>
+      </div>
+    </div>
+    <div id="ServerCipherTable" class="cipher-inspect__table-wrap">
+      <table class="table table-striped cipher-inspect__table">
+        <thead>
+          <tr>
+            <th>Cipher Suite</th>
+            <th>Server Probe</th>
+            <th>Local Throughput</th>
+            <th>Handshake</th>
+            <th>CPU @ 1 Gbps</th>
+          </tr>
+        </thead>
+        <tbody></tbody>
+      </table>
+    </div>
+  </div>
+  <div class="modal-footer">
+    <button type="button" class="btn btn-primary" id="ServerCipherClose" data-dismiss="modal" data-i18n="btn_close">Close</button>
   </div>
 </div>
 </body>

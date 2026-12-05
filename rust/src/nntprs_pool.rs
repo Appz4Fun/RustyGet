@@ -271,6 +271,7 @@ pub fn identified_groups_detailed(
         {
             let target = groups[cfg_idx];
             let target_name = name_of(target);
+            let mut store_taken: Vec<i32> = Vec::new();
             for &i in &members {
                 out[i] = target;
                 if groups[i] == 0 {
@@ -280,7 +281,15 @@ pub fn identified_groups_detailed(
                                 crate::backbones::normalize(&own) != crate::backbones::normalize(t)
                             }) =>
                         {
-                            Some(own)
+                            let id = intern(&own);
+                            if id > 0 && !taken.contains(&id) {
+                                if !store_taken.contains(&id) {
+                                    store_taken.push(id);
+                                }
+                                Some(own)
+                            } else {
+                                None
+                            }
                         }
                         _ => target_name.as_ref().and_then(|t| {
                             let host = hosts.get(i).map(String::as_str).unwrap_or("");
@@ -292,6 +301,11 @@ pub fn identified_groups_detailed(
                             if incompatible { None } else { Some(t.clone()) }
                         }),
                     };
+                }
+            }
+            for id in store_taken {
+                if !taken.contains(&id) {
+                    taken.push(id);
                 }
             }
             continue;
@@ -322,15 +336,29 @@ pub fn identified_groups_detailed(
         let Some((target, fresh_name)) = fresh(members[0], &mut taken, &mut intern) else {
             continue;
         };
+        let mut store_taken: Vec<i32> = Vec::new();
         let mut remaining = Vec::new();
         for &i in &members {
             out[i] = target;
             if groups[i] == 0 {
                 if let Some(own) = direct_backbone(i) {
-                    persist[i] = Some(own);
+                    let id = intern(&own);
+                    if id > 0 && !taken.contains(&id) {
+                        if !store_taken.contains(&id) {
+                            store_taken.push(id);
+                        }
+                        persist[i] = Some(own);
+                    } else {
+                        remaining.push(i);
+                    }
                 } else {
                     remaining.push(i);
                 }
+            }
+        }
+        for id in store_taken {
+            if !taken.contains(&id) {
+                taken.push(id);
             }
         }
         if remaining.len() >= 2 {
@@ -2521,8 +2549,9 @@ mod tests {
             );
         }
 
-        // 2. {newshosting, newshosting-2, eweka}: all share store in memory, eweka persists its
-        //    real backbone and the 2 newshosting servers persist Store of newshosting.
+        // 2. {newshosting, newshosting-2, eweka}: all share store in memory, and each
+        //    deterministically mapped host persists its own backbone; unknown multi-member
+        //    hosts fall back to Store of <first unknown>.
         {
             let mut tbl = Table(Vec::new());
             let out = identified_groups_detailed(
@@ -2546,15 +2575,40 @@ mod tests {
             assert_eq!(
                 out.persist,
                 vec![
-                    Some("Store of newshosting".into()),
-                    Some("Store of newshosting".into()),
+                    Some("Omicron".into()),
+                    Some("Omicron".into()),
                     Some("Eweka Internet Services".into()),
+                ]
+            );
+
+            let mut tbl2 = Table(Vec::new());
+            let out_unknown = identified_groups_detailed(
+                &["custom-a".into(), "custom-b".into(), "eweka".into(), "ue".into()],
+                &[
+                    "news.custom-a.invalid".into(),
+                    "news.custom-b.invalid".into(),
+                    "news.eweka.nl".into(),
+                    "news.usenetexpress.com".into(),
+                ],
+                &[0, 0, 0, 0],
+                &[verdict(0, Detected), verdict(0, Detected), verdict(0, Detected), verdict(0, Detected)],
+                &[None, None, Some("200 Welcome to Eweka"), None],
+                |n| tbl2.intern(n),
+                |_| None,
+            );
+            assert_eq!(
+                out_unknown.persist,
+                vec![
+                    Some("Store of custom-a".into()),
+                    Some("Store of custom-a".into()),
+                    Some("Eweka Internet Services".into()),
+                    Some("UsenetExpress".into()),
                 ]
             );
         }
 
-        // 3. {eweka, newshosting, newshosting-2}: eweka persists Eweka Internet Services; the 2
-        //    remaining newshosting servers persist Store of newshosting (not Store of eweka).
+        // 3. {eweka, newshosting, newshosting-2}: deterministic persistence; unknown remainder
+        //    names after Store of custom-a (not Store of eweka).
         {
             let mut tbl = Table(Vec::new());
             let out = identified_groups_detailed(
@@ -2578,15 +2632,40 @@ mod tests {
                 out.persist,
                 vec![
                     Some("Eweka Internet Services".into()),
-                    Some("Store of newshosting".into()),
-                    Some("Store of newshosting".into()),
+                    Some("Omicron".into()),
+                    Some("Omicron".into()),
+                ]
+            );
+
+            let mut tbl2 = Table(Vec::new());
+            let out_rem = identified_groups_detailed(
+                &["eweka".into(), "ue".into(), "custom-a".into(), "custom-b".into()],
+                &[
+                    "news.eweka.nl".into(),
+                    "news.usenetexpress.com".into(),
+                    "news.custom-a.invalid".into(),
+                    "news.custom-b.invalid".into(),
+                ],
+                &[0, 0, 0, 0],
+                &[verdict(0, Detected), verdict(0, Detected), verdict(0, Detected), verdict(0, Detected)],
+                &[Some("200 Welcome to Eweka"), None, None, None],
+                |n| tbl2.intern(n),
+                |_| None,
+            );
+            assert_eq!(
+                out_rem.persist,
+                vec![
+                    Some("Eweka Internet Services".into()),
+                    Some("UsenetExpress".into()),
+                    Some("Store of custom-a".into()),
+                    Some("Store of custom-a".into()),
                 ]
             );
         }
 
-        // 4. {newshosting, eweka}: eweka persists Eweka Internet Services; singleton remaining
-        //    newshosting does NOT persist "Store of ...". And on a second reload (when eweka is
-        //    already configured), newshosting must STILL stay None rather than persisting Eweka.
+        // 4. {newshosting, eweka}: news.newshosting.com persists Omicron deterministically,
+        //    even on reload when eweka is already configured. Meanwhile a singleton remaining
+        //    unknown host does NOT persist "Store of ...".
         {
             let mut tbl = Table(Vec::new());
             let out = identified_groups_detailed(
@@ -2599,7 +2678,7 @@ mod tests {
                 |_| None,
             );
             assert!(out.in_memory[0] > 0 && out.in_memory[0] == out.in_memory[1]);
-            assert_eq!(out.persist, vec![None, Some("Eweka Internet Services".into())]);
+            assert_eq!(out.persist, vec![Some("Omicron".into()), Some("Eweka Internet Services".into())]);
 
             let eweka_id = tbl.intern("Eweka Internet Services");
             let snap = tbl.0.clone();
@@ -2614,7 +2693,30 @@ mod tests {
                 |id| names_tbl.name_of(id),
             );
             assert_eq!(out2.in_memory, vec![eweka_id, eweka_id]);
-            assert_eq!(out2.persist, vec![None, None]);
+            assert_eq!(out2.persist, vec![Some("Omicron".into()), None]);
+
+            let mut tbl3 = Table(Vec::new());
+            let out3 = identified_groups_detailed(
+                &["unknown-solo".into(), "eweka".into(), "ue".into()],
+                &[
+                    "news.unknown.invalid".into(),
+                    "news.eweka.nl".into(),
+                    "news.usenetexpress.com".into(),
+                ],
+                &[0, 0, 0],
+                &[verdict(0, Detected), verdict(0, Detected), verdict(0, Detected)],
+                &[None, Some("200 Welcome to Eweka"), None],
+                |n| tbl3.intern(n),
+                |_| None,
+            );
+            assert_eq!(
+                out3.persist,
+                vec![
+                    None,
+                    Some("Eweka Internet Services".into()),
+                    Some("UsenetExpress".into()),
+                ]
+            );
         }
 
         // 5. Secondary intersection pushes to taken so a subsequent separate store cannot collide.
@@ -2661,18 +2763,18 @@ mod tests {
             assert_eq!(out.persist[3], None);
         }
 
-        // 5. Standalone server with greeting -> Giganews, ambiguous -> None, collision -> no merge.
+        // 5b. Standalone server with greeting -> Giganews, unknown -> None, collision -> no merge.
         {
             let mut tbl = Table(Vec::new());
             let pre_gid = tbl.intern("Giganews");
             let snap = tbl.0.clone();
             let names_tbl = Table(snap);
             let out = identified_groups_detailed(
-                &["already-giga".into(), "standalone-ngd-super".into(), "frugal".into(), "colliding-giga".into()],
+                &["already-giga".into(), "standalone-ngd-super".into(), "unknown-srv".into(), "colliding-giga".into()],
                 &[
                     "news.giganews.com".into(),
                     "super.newsgroupdirect.com".into(),
-                    "news.frugalusenet.com".into(),
+                    "news.unknown-host.invalid".into(),
                     "news.supernews.com".into(),
                 ],
                 &[pre_gid, 0, 0, 0],
@@ -2680,7 +2782,7 @@ mod tests {
                 &[
                     None,
                     Some("200 News.GigaNews.Com"),
-                    Some("200 news.frugalusenet.com Service Ready"),
+                    Some("200 news.unknown-host.invalid Service Ready"),
                     Some("200 News.GigaNews.Com"),
                 ],
                 |n| tbl.intern(n),
@@ -2695,20 +2797,38 @@ mod tests {
             assert_eq!(out.persist[3], None);
         }
 
-        // 6. Standalone without collision persists cleanly
+        // 6. Standalone without collision persists deterministically; unknown stays None
         {
             let mut tbl = Table(Vec::new());
             let out_solo = identified_groups_detailed(
-                &["ngd-super".into(), "frugal".into()],
-                &["super.newsgroupdirect.com".into(), "news.frugalusenet.com".into()],
-                &[0, 0],
-                &[verdict(0, Alone), verdict(1, Alone)],
-                &[Some("200 News.GigaNews.Com"), Some("200 news.frugalusenet.com Ready")],
+                &["ngd-super".into(), "frugal-us".into(), "frugal-eu".into(), "unknown-srv".into()],
+                &[
+                    "super.newsgroupdirect.com".into(),
+                    "news.frugalusenet.com".into(),
+                    "eunews.frugalusenet.com".into(),
+                    "news.unknown-host.invalid".into(),
+                ],
+                &[0, 0, 0, 0],
+                &[verdict(0, Alone), verdict(1, Alone), verdict(2, Alone), verdict(3, Alone)],
+                &[
+                    Some("200 News.GigaNews.Com"),
+                    Some("200 news.frugalusenet.com Ready"),
+                    None,
+                    None,
+                ],
                 |n| tbl.intern(n),
                 |_| None,
             );
             assert_ne!(out_solo.in_memory[0], 0);
-            assert_eq!(out_solo.persist, vec![Some("Giganews".into()), None]);
+            assert_eq!(
+                out_solo.persist,
+                vec![
+                    Some("Giganews".into()),
+                    Some("NetNews".into()),
+                    Some("Abavia".into()),
+                    None,
+                ]
+            );
         }
     }
 

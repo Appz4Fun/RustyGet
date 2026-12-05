@@ -25,7 +25,13 @@ async function installOfflineModel(page, base) {
         // Settings checks folders as they are typed: every fixture folder is usable
         checkpath: { Path: String((rpc.params || [])[0] || ''), State: 'ok', Message: 'This folder exists and RustyGet can write to it.' },
         // a saved example host is looked up when its server editor opens: no addresses offline
-        hostlookup: { Host: String((rpc.params || [])[0] || ''), Port: 563, Error: '', GeoIP: false, Addresses: [] },
+        hostlookup: { Host: String((rpc.params || [])[0] || ''), Port: 563, Error: '', GeoIP: false, ActiveIP: '', ActiveMode: 'auto', FastestIP: '', Addresses: [] },
+        hosttracestart: { JobID: 'trace-1', TargetIP: String((rpc.params || [])[0] || ''), Family: 4, State: 'completed', Tool: 'mtr', Error: '', Reached: true, HopCount: 0, Hops: [] },
+        hosttracestatus: { JobID: String((rpc.params || [])[0] || 'trace-1'), TargetIP: '', Family: 4, State: 'completed', Tool: 'mtr', Error: '', Reached: true, HopCount: 0, Hops: [] },
+        hosttracecancel: { JobID: String((rpc.params || [])[0] || 'trace-1'), TargetIP: '', Family: 4, State: 'cancelled', Tool: 'mtr', Error: '', Reached: false, HopCount: 0, Hops: [] },
+        tlscipherinspectstart: { Available: true, JobID: 'inspect-1', State: 'completed', Message: 'Done', Host: String((rpc.params || [])[0] || ''), Port: 563, CpuLabel: 'x86-64 (AES-NI)', EndpointIP: '', CertSubject: '', CertIssuer: '', CertValidDays: null, SniOk: false, RecommendedCipher: '', CompletedProbes: 0, TotalProbes: 0, Suites: [] },
+        tlscipherinspectstatus: { Available: true, JobID: String((rpc.params || [])[0] || 'inspect-1'), State: 'completed', Message: 'Done', Host: '', Port: 563, CpuLabel: 'x86-64 (AES-NI)', EndpointIP: '', CertSubject: '', CertIssuer: '', CertValidDays: null, SniOk: false, RecommendedCipher: '', CompletedProbes: 0, TotalProbes: 0, Suites: [] },
+        tlscipherinspectcancel: { Available: true, JobID: String((rpc.params || [])[0] || 'inspect-1'), State: 'cancelled', Message: 'Cancelled', Suites: [] },
         status: { RestartRequired: [], ConfigGeneration: 1 },
         checkconfig: [] }[rpc.method];
       assert.notEqual(result, undefined, 'Offline fixture must account for every read RPC: ' + rpc.method);
@@ -46,7 +52,7 @@ async function installOfflineModel(page, base) {
     const last = index.indexOf('/*** FRONTEND MAIN PAGE', first);
     assert(first > 0 && last > first);
     await page.addScriptTag({ content: index.slice(0, first) + index.slice(last) });
-    for (const file of ['util.js', 'fasttable.js', 'config.js', 'tlscipher.js', 'system-health.js']) await page.addScriptTag({ path: path.join(root, file) });
+    for (const file of ['util.js', 'fasttable.js', 'config.js', 'tlscipher.js', 'hostroute.js', 'cipherinspect.js', 'system-health.js']) await page.addScriptTag({ path: path.join(root, file) });
     await page.evaluate(({ options, theme, width }) => {
       document.documentElement.setAttribute('data-theme', theme);
       document.body.classList.toggle('phone', width < 768);

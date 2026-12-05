@@ -486,7 +486,9 @@ fn phase4_shutdown(reload: bool) {
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         if !crate::ffi::build_tls_disabled() {
             crate::ffi::tls_cipher_native::service().shutdown();
+            crate::tlscipher::inspect::service().shutdown();
         }
+        crate::hosttrace::service().shutdown();
         if !get_reloading() && !crate::ffi::build_tls_disabled() {
             crate::tlssock::final_cleanup();
         }

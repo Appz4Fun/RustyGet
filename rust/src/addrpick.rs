@@ -112,6 +112,62 @@ pub fn pinned_ip(id: i32) -> Option<IpAddr> {
     pinned(id).and_then(|s| s.parse::<IpAddr>().ok())
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct ActivePick {
+    pub ip: String,
+    pub mode: &'static str,
+    pub latency_ms: Option<f64>,
+}
+
+/// Returns the IP address currently pinned or auto-selected for `(server_id, host, port)`
+/// from live `addrpick` state, if known.
+pub fn active_for_server(server_id: i32, host: &str, port: u16) -> Option<ActivePick> {
+    let mut map = entries().lock().unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    if let Some(pin) = (server_id > 0).then(|| pinned(server_id)).flatten() {
+        let latency_ms = map
+            .get(&server_id)
+            .and_then(|e| e.latency.get(&pin).copied().flatten());
+        return Some(ActivePick {
+            ip: pin,
+            mode: "pinned",
+            latency_ms,
+        });
+    }
+    let norm_host = host.trim().trim_end_matches('.');
+    let found = if server_id > 0 {
+        map.get(&server_id)
+            .filter(|e| !e.ranked.is_empty() && (norm_host.is_empty() || e.host.eq_ignore_ascii_case(norm_host)))
+            .map(|_| server_id)
+    } else {
+        None
+    }
+    .or_else(|| {
+        map.iter()
+            .find(|(_, e)| {
+                !e.ranked.is_empty()
+                    && !norm_host.is_empty()
+                    && e.host.eq_ignore_ascii_case(norm_host)
+                    && (port == 0 || e.port == port)
+            })
+            .map(|(id, _)| *id)
+    })?;
+    let entry = map.get_mut(&found)?;
+    entry.dead.retain(|_, t| now.duration_since(*t) < DEAD_FOR);
+    let ip = entry
+        .ranked
+        .iter()
+        .find(|a| !entry.dead.contains_key(*a))
+        .or_else(|| entry.ranked.first())?
+        .clone();
+    let latency_ms = entry.latency.get(&ip).copied().flatten();
+    Some(ActivePick {
+        ip,
+        mode: "auto",
+        latency_ms,
+    })
+}
+
 /// Whether `host` gets an address plan: a name other than localhost.
 pub fn wants_plan(host: &str) -> bool {
     let h = host.trim();
@@ -594,5 +650,36 @@ mod tests {
         assert_eq!(pinned(-777).as_deref(), Some("2001:db8::5"));
         configure(-777, "");
         assert_eq!(pinned(-777), None);
+    }
+
+    #[test]
+    fn active_for_server_prefers_pin_or_fastest_live_ranked() {
+        let id = 9876;
+        configure(id, "");
+        entries().lock().unwrap().insert(
+            id,
+            Entry {
+                host: "active.example.invalid".into(),
+                port: 563,
+                ranked: s(&["192.0.2.2", "192.0.2.1"]),
+                latency: [("192.0.2.2".into(), Some(9.5)), ("192.0.2.1".into(), Some(22.0))]
+                    .into_iter()
+                    .collect(),
+                ..Entry::default()
+            },
+        );
+        let auto_pick = active_for_server(id, "active.example.invalid", 563).unwrap();
+        assert_eq!(auto_pick.ip, "192.0.2.2");
+        assert_eq!(auto_pick.mode, "auto");
+        assert_eq!(auto_pick.latency_ms, Some(9.5));
+
+        configure(id, "192.0.2.1");
+        let pin_pick = active_for_server(id, "active.example.invalid", 563).unwrap();
+        assert_eq!(pin_pick.ip, "192.0.2.1");
+        assert_eq!(pin_pick.mode, "pinned");
+        assert_eq!(pin_pick.latency_ms, Some(22.0));
+
+        configure(id, "");
+        entries().lock().unwrap().remove(&id);
     }
 }

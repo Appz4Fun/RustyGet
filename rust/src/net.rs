@@ -144,6 +144,14 @@ pub trait ConnHostOps: Send + Sync {
         (0, c"")
     }
 
+    /// Extended TLS metadata for the Cipher Inspector (handshake RTT, KEX group, certificate).
+    ///
+    /// # Safety
+    /// `sock` came from this host's `tls_start` and was not closed.
+    unsafe fn tls_probe_meta(&self, _sock: &TlsHandle) -> TlsProbeMeta {
+        TlsProbeMeta::default()
+    }
+
     /// Lets OpenSSL drop this thread's state.
     fn stop_ssl_thread(&self) {}
 }
@@ -265,6 +273,13 @@ impl ConnHost {
         self.0
             .as_ref()
             .map_or((0, c""), |ops| unsafe { ops.tls_info(sock) })
+    }
+
+    /// Extended TLS metadata (handshake RTT, KEX group, leaf certificate).
+    pub fn tls_probe_meta(&self, sock: &TlsHandle) -> TlsProbeMeta {
+        self.0
+            .as_ref()
+            .map_or_else(TlsProbeMeta::default, |ops| unsafe { ops.tls_probe_meta(sock) })
     }
 
     /// Lets OpenSSL drop this thread's state.
@@ -503,6 +518,13 @@ impl ConnCore {
     fn tls_info(&self) -> Option<(c_int, &'static CStr)> {
         let sock = self.tls_box.as_ref()?;
         Some(self.slot.host.tls_info(sock))
+    }
+
+    /// Extended TLS metadata, when TLS is up.
+    fn tls_probe_meta(&self) -> TlsProbeMeta {
+        self.tls_box
+            .as_ref()
+            .map_or_else(TlsProbeMeta::default, |sock| self.slot.host.tls_probe_meta(sock))
     }
 
     fn do_disconnect(&mut self) {
@@ -4560,6 +4582,10 @@ impl ConnHostOps for ErrorTrapHost {
         self.inner.tls_info(sock)
     }
 
+    unsafe fn tls_probe_meta(&self, sock: &TlsHandle) -> TlsProbeMeta {
+        self.inner.tls_probe_meta(sock)
+    }
+
     fn stop_ssl_thread(&self) {
         self.inner.stop_ssl_thread();
     }
@@ -4677,15 +4703,56 @@ pub struct NzbgetTlsServer {
     pub password: *const c_char,
 }
 
-pub unsafe extern "C" fn nzbget_rs_serverpool_probe_tls(
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TlsProbeMeta {
+    pub endpoint_ip: String,
+    pub handshake_ms: Option<f64>,
+    pub kex: String,
+    pub cert_subject: String,
+    pub cert_issuer: String,
+    pub cert_valid_days: Option<i64>,
+    pub sni_ok: bool,
+}
+
+#[cfg(unix)]
+fn peer_ip_for_fd(fd: c_int) -> String {
+    if fd < 0 {
+        return String::new();
+    }
+    let mut storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+    let mut len = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+    if unsafe { libc::getpeername(fd, (&mut storage as *mut libc::sockaddr_storage).cast(), &mut len) }
+        != 0
+    {
+        return String::new();
+    }
+    let family = storage.ss_family as c_int;
+    if family == libc::AF_INET {
+        let sin = unsafe { &*((&storage as *const libc::sockaddr_storage).cast::<libc::sockaddr_in>()) };
+        std::net::Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr)).to_string()
+    } else if family == libc::AF_INET6 {
+        let sin6 = unsafe { &*((&storage as *const libc::sockaddr_storage).cast::<libc::sockaddr_in6>()) };
+        std::net::Ipv6Addr::from(sin6.sin6_addr.s6_addr).to_string()
+    } else {
+        String::new()
+    }
+}
+
+#[cfg(not(unix))]
+fn peer_ip_for_fd(_fd: c_int) -> String {
+    String::new()
+}
+
+pub unsafe fn probe_tls_detailed(
     server: *const NzbgetTlsServer,
     cipher: *const c_char,
     expected_ver: c_int,
     numeric: *const c_char,
     deadline_ptr: usize,
-) -> c_int {
+) -> (c_int, TlsProbeMeta) {
+    let mut meta = TlsProbeMeta::default();
     let Some(srv_in) = server.as_ref() else {
-        return -1;
+        return (-1, meta);
     };
     let num_bytes = opt_bytes(numeric);
     let mut addrs: Vec<Vec<u8>> = Vec::new();
@@ -4702,7 +4769,7 @@ pub unsafe extern "C" fn nzbget_rs_serverpool_probe_tls(
         pos = end + 1;
     }
     if addrs.is_empty() || addrs.len() > 16 {
-        return -2;
+        return (-2, meta);
     }
 
     let srv = RsNewsServer::new(
@@ -4752,6 +4819,13 @@ pub unsafe extern "C" fn nzbget_rs_serverpool_probe_tls(
             .get_mut()
             .nntp_connect(&srv.user, &srv.password, &srv.name, &srv.host);
 
+    meta = conn.session.get_mut().core.tls_probe_meta();
+    let fd = conn.slot.socket.load(Ordering::SeqCst);
+    let peer = peer_ip_for_fd(fd);
+    if !peer.is_empty() {
+        meta.endpoint_ip = peer;
+    }
+
     // The connection's host forwards `tls_info` to the real host.
     let (neg_ver, neg_cipher) = conn.session.get_mut().core.tls_info().unwrap_or((0, c""));
     let want_cipher = opt_bytes(cipher);
@@ -4767,7 +4841,17 @@ pub unsafe extern "C" fn nzbget_rs_serverpool_probe_tls(
     conn.session
         .get_mut()
         .nntp_disconnect(&srv.user, &srv.password, &srv.name, &srv.host);
-    result
+    (result, meta)
+}
+
+pub unsafe extern "C" fn nzbget_rs_serverpool_probe_tls(
+    server: *const NzbgetTlsServer,
+    cipher: *const c_char,
+    expected_ver: c_int,
+    numeric: *const c_char,
+    deadline_ptr: usize,
+) -> c_int {
+    probe_tls_detailed(server, cipher, expected_ver, numeric, deadline_ptr).0
 }
 
 /// Executes RPC `readurl` (creating a unique `readurl-N.tmp` file in `temp_dir`,

@@ -1,16 +1,295 @@
 //! Usenet backbones: which servers read from the same article store.
 //!
-//! Static catalog lookups, greeting-banner identification, and name
-//! normalization live in `nntp_rs::backend::catalog`. This module adds
-//! RustyGet-specific runtime id interning, `rustyget.conf` persistence
+//! Subdomain, domain, and TLD rules live in `rust/data/backbones.yaml` (and
+//! an optional `<config_dir>/backbones.yaml` or `RUSTYGET_BACKBONES_FILE`
+//! override), layered ahead of `nntp_rs::backend::catalog` so resellers like
+//! NewsgroupDirect and Frugal Usenet resolve deterministically by subdomain.
+//! This module also provides runtime id interning, `rustyget.conf` persistence
 //! (`ServerN.Backbone` / legacy `ServerN.Group`), and Settings RPC formatting.
 
 use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 pub use nntp_rs::backend::catalog::{
-    catalog, display_name, identify_from_greeting, lookup, normalize, MatchKind,
+    catalog, display_name, identify_from_greeting, normalize, Lookup, MatchKind,
 };
+
+const BUNDLED_RULES_YAML: &str = include_str!("../data/backbones.yaml");
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct RuleSet {
+    exact_hosts: Vec<(String, String)>,
+    subdomain_rules: Vec<(String, String)>,
+    domain_defaults: Vec<(String, String)>,
+    tld_defaults: Vec<(String, String)>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RuleSection {
+    None,
+    ExactHosts,
+    SubdomainRules,
+    DomainDefaults,
+    TldDefaults,
+}
+
+fn strip_yaml_comment(line: &str) -> &str {
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    for (idx, ch) in line.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' if in_double => escaped = true,
+            '"' if !in_single => in_double = !in_double,
+            '\'' if !in_double => in_single = !in_single,
+            '#' if !in_single && !in_double => return &line[..idx],
+            _ => {}
+        }
+    }
+    line
+}
+
+fn unquote_yaml(raw: &str) -> String {
+    let s = raw.trim();
+    if s.len() >= 2
+        && ((s.starts_with('"') && s.ends_with('"'))
+            || (s.starts_with('\'') && s.ends_with('\'')))
+    {
+        s[1..s.len() - 1].trim().to_owned()
+    } else {
+        s.to_owned()
+    }
+}
+
+fn parse_rules_yaml(text: &str) -> RuleSet {
+    let mut rules = RuleSet::default();
+    let mut section = RuleSection::None;
+
+    for raw_line in text.lines() {
+        let line = strip_yaml_comment(raw_line).trim_end();
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed == "---" {
+            continue;
+        }
+        let indent = line.len() - line.trim_start().len();
+        if indent == 0 {
+            if let Some((head, tail)) = trimmed.split_once(':') {
+                let tail = tail.trim();
+                section = match head.trim() {
+                    "exact_hosts" => RuleSection::ExactHosts,
+                    "subdomain_rules" => RuleSection::SubdomainRules,
+                    "domain_defaults" => RuleSection::DomainDefaults,
+                    "tld_defaults" => RuleSection::TldDefaults,
+                    _ => RuleSection::None,
+                };
+                if tail == "{}" {
+                    section = RuleSection::None;
+                }
+            }
+            continue;
+        }
+        if section == RuleSection::None {
+            continue;
+        }
+        let Some((raw_k, raw_v)) = trimmed.split_once(':') else {
+            continue;
+        };
+        let key = unquote_yaml(raw_k).trim_end_matches('.').to_ascii_lowercase();
+        let val = display_name(&unquote_yaml(raw_v));
+        if key.is_empty() || val.is_empty() {
+            continue;
+        }
+        match section {
+            RuleSection::ExactHosts => rules.exact_hosts.push((key, val)),
+            RuleSection::SubdomainRules => rules.subdomain_rules.push((key, val)),
+            RuleSection::DomainDefaults => rules.domain_defaults.push((key, val)),
+            RuleSection::TldDefaults => {
+                let tld = key.trim_start_matches('.').to_owned();
+                if !tld.is_empty() {
+                    rules.tld_defaults.push((tld, val));
+                }
+            }
+            RuleSection::None => {}
+        }
+    }
+    rules
+}
+
+fn bundled_rules() -> &'static RuleSet {
+    static RULES: OnceLock<RuleSet> = OnceLock::new();
+    RULES.get_or_init(|| parse_rules_yaml(BUNDLED_RULES_YAML))
+}
+
+#[derive(Default)]
+struct OverrideCache {
+    key: Option<(PathBuf, SystemTime, u64)>,
+    rules: RuleSet,
+}
+
+fn override_path() -> Option<PathBuf> {
+    if let Some(p) = std::env::var_os("RUSTYGET_BACKBONES_FILE").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(p));
+    }
+    let opts = crate::options::active_options()?;
+    let cfg = opts.str_bytes(crate::options::OptStr::ConfigFile);
+    if cfg.is_empty() {
+        return None;
+    }
+    #[cfg(unix)]
+    let cfg_path = {
+        use std::os::unix::ffi::OsStrExt;
+        Path::new(std::ffi::OsStr::from_bytes(cfg)).to_path_buf()
+    };
+    #[cfg(not(unix))]
+    let cfg_path = PathBuf::from(String::from_utf8_lossy(cfg).as_ref());
+    cfg_path.parent().map(|dir| dir.join("backbones.yaml"))
+}
+
+fn override_rules() -> Option<RuleSet> {
+    static CACHE: OnceLock<Mutex<OverrideCache>> = OnceLock::new();
+    let path = override_path()?;
+    let meta = std::fs::metadata(&path).ok()?;
+    if !meta.is_file() || meta.len() > 1024 * 1024 {
+        return None;
+    }
+    let stamp = (
+        path.clone(),
+        meta.modified().unwrap_or(UNIX_EPOCH),
+        meta.len(),
+    );
+    let cache = CACHE.get_or_init(|| Mutex::new(OverrideCache::default()));
+    {
+        let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.key.as_ref() == Some(&stamp) {
+            return Some(guard.rules.clone());
+        }
+    }
+    let text = std::fs::read_to_string(&path).ok()?;
+    let parsed = parse_rules_yaml(&text);
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    guard.key = Some(stamp);
+    guard.rules = parsed.clone();
+    Some(parsed)
+}
+
+fn match_wildcard(host: &str, pattern: &str) -> bool {
+    let Some((prefix, suffix)) = pattern.split_once('*') else {
+        return host == pattern;
+    };
+    if suffix.contains('*') {
+        return false;
+    }
+    if prefix.is_empty() && suffix.starts_with('.') {
+        return host.len() > suffix.len() && host.ends_with(suffix);
+    }
+    host.len() >= prefix.len() + suffix.len()
+        && host.starts_with(prefix)
+        && host.ends_with(suffix)
+}
+
+fn match_domain(host: &str, domain: &str) -> bool {
+    if host == domain {
+        return true;
+    }
+    host.len() > domain.len() + 1
+        && host.ends_with(domain)
+        && host.as_bytes()[host.len() - domain.len() - 1] == b'.'
+}
+
+fn match_ruleset(rules: &RuleSet, host: &str) -> Option<(String, String)> {
+    if let Some((_, bb)) = rules.exact_hosts.iter().rev().find(|(h, _)| h == host) {
+        return Some((bb.clone(), format!("exact host: {host} \u{2192} {bb}")));
+    }
+    if let Some((pat, bb)) = rules
+        .subdomain_rules
+        .iter()
+        .filter(|(pat, _)| match_wildcard(host, pat))
+        .max_by_key(|(pat, _)| pat.len())
+    {
+        return Some((bb.clone(), format!("subdomain rule: {pat} \u{2192} {bb}")));
+    }
+    if let Some((dom, bb)) = rules
+        .domain_defaults
+        .iter()
+        .filter(|(dom, _)| match_domain(host, dom))
+        .max_by_key(|(dom, _)| dom.len())
+    {
+        return Some((bb.clone(), format!("domain rule: {dom} \u{2192} {bb}")));
+    }
+    if let Some((tld, bb)) = rules
+        .tld_defaults
+        .iter()
+        .filter(|(tld, _)| match_domain(host, tld) && host != tld)
+        .max_by_key(|(tld, _)| tld.len())
+    {
+        return Some((bb.clone(), format!("TLD rule: .{tld} \u{2192} {bb}")));
+    }
+    None
+}
+
+/// Resolves `host` against user overrides, bundled subdomain/domain/TLD rules,
+/// and `nntp_rs::backend::catalog`, returning `(Lookup, rule_description)`.
+pub fn lookup_with_rule(host: &str) -> (Lookup, Option<String>) {
+    let base = catalog().lookup(host);
+    if base.kind == MatchKind::Skipped {
+        return (base, None);
+    }
+    let norm = norm_host(host);
+    if let Some((bb, rule)) = override_rules()
+        .and_then(|r| match_ruleset(&r, &norm))
+        .or_else(|| match_ruleset(bundled_rules(), &norm))
+    {
+        return (
+            Lookup {
+                kind: MatchKind::Confirmed,
+                provider: base.provider,
+                backbones: vec![bb],
+            },
+            Some(rule),
+        );
+    }
+    match base.kind {
+        MatchKind::Confirmed => {
+            let rule = base
+                .backbones
+                .first()
+                .map(|bb| format!("catalog host: {norm} \u{2192} {bb}"));
+            (base, rule)
+        }
+        MatchKind::Suggested if base.backbones.len() == 1 => {
+            let bb = base.backbones[0].clone();
+            let rule = Some(format!("provider default: \u{2192} {bb}"));
+            (
+                Lookup {
+                    kind: MatchKind::Confirmed,
+                    provider: base.provider,
+                    backbones: vec![bb],
+                },
+                rule,
+            )
+        }
+        MatchKind::Suggested => (
+            Lookup {
+                kind: MatchKind::Unknown,
+                provider: base.provider,
+                backbones: Vec::new(),
+            },
+            None,
+        ),
+        _ => (base, None),
+    }
+}
+
+/// Resolves `host` deterministically via RustyGet's subdomain/domain/TLD config.
+pub fn lookup(host: &str) -> Lookup {
+    lookup_with_rule(host).0
+}
 
 fn interned() -> &'static Mutex<Vec<String>> {
     static NAMES: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
@@ -136,7 +415,6 @@ pub fn detected_for_host(host: &str) -> Option<String> {
 
 /// Finds the unique backbone common to a store's members using their greetings and host catalog.
 pub fn common_store_backbone(hosts: &[&str], greetings: &[Option<&str>]) -> Option<String> {
-    let catalog = catalog();
     let mut sets: Vec<Vec<String>> = Vec::new();
     for (i, host) in hosts.iter().enumerate() {
         if let Some(bb) = greetings
@@ -147,7 +425,7 @@ pub fn common_store_backbone(hosts: &[&str], greetings: &[Option<&str>]) -> Opti
             sets.push(vec![bb]);
             continue;
         }
-        let found = catalog.lookup(host);
+        let found = lookup(host);
         if !found.backbones.is_empty() {
             sets.push(found.backbones);
         }
@@ -213,7 +491,12 @@ pub fn rpc_json_with_live(
         Some(bb) => json_str(&mut out, bb),
         None => out.push_str("null"),
     }
-    let found = catalog.lookup(host);
+    let (found, rule) = lookup_with_rule(host);
+    out.push_str(",\"Rule\":");
+    match &rule {
+        Some(r) => json_str(&mut out, r),
+        None => out.push_str("null"),
+    }
     out.push_str(",\"Host\":");
     json_str(&mut out, host.trim());
     let _ = write!(out, ",\"Match\":\"{}\",\"Provider\":", found.kind.as_str());
@@ -315,7 +598,79 @@ mod tests {
         assert!(j.contains("\"Identifying\":true"));
         assert!(j.contains("\"Servers\":[{\"Id\":2,\"Host\":\"viper.newsgroupdirect.com\",\"Port\":563,\"Backbone\":\"Uzo Reto\",\"Persisted\":true}]"));
         assert!(j.contains("\"DetectedBackbone\":\"Uzo Reto\""));
-        assert!(j.contains("\"Match\":\"suggested\""));
+        assert!(j.contains("\"Match\":\"confirmed\""));
+        assert!(j.contains("\"Matches\":[\"Uzo Reto\"]"));
+        assert!(j.contains("\"Rule\":\"exact host: viper.newsgroupdirect.com"));
+    }
+
+    #[test]
+    fn subdomain_and_domain_defaults_resolve_deterministically() {
+        let cases = [
+            ("viper.newsgroupdirect.com", "Uzo Reto"),
+            ("ams.viper.newsgroupdirect.com", "Uzo Reto"),
+            ("farm.newsgroupdirect.com", "Its Hosted"),
+            ("giga.newsgroupdirect.com", "Giganews"),
+            ("news.newsgroupdirect.com", "UsenetExpress"),
+            ("random.newsgroupdirect.com", "UsenetExpress"),
+            ("eunews.frugalusenet.com", "Abavia"),
+            ("bonus.frugalusenet.com", "NetNews"),
+            ("news.frugalusenet.com", "NetNews"),
+            ("tweak.newshosting.com", "Base IP"),
+            ("news-eu.newshosting.com", "Omicron"),
+            ("viper.usenetnews.net", "Uzo Reto"),
+            ("farm.usenetnews.net", "Its Hosted"),
+            ("news.usenetnews.net", "UsenetExpress"),
+            ("eu.usenetprime.com", "Abavia"),
+            ("news.usenetprime.com", "UsenetExpress"),
+        ];
+        for (host, want) in cases {
+            let l = lookup(host);
+            assert_eq!(l.kind, MatchKind::Confirmed, "host {host} should confirm");
+            assert_eq!(l.backbones, vec![want.to_string()], "host {host}");
+        }
+        // Unknown host never returns a multi-backbone suggested prompt
+        let unk = lookup("unknown.example.invalid");
+        assert_eq!(unk.kind, MatchKind::Unknown);
+        assert!(unk.backbones.is_empty());
+    }
+
+    #[test]
+    fn wildcard_tld_and_override_precedence_work() {
+        let rules = parse_rules_yaml(
+            r#"
+exact_hosts:
+  exact.example.net: Alpha
+subdomain_rules:
+  "*.eu.example.net": Beta
+  "edge-*.eu.example.net": Gamma
+domain_defaults:
+  example.net: Delta
+tld_defaults:
+  nl: DutchBackbone
+"#,
+        );
+        assert_eq!(
+            match_ruleset(&rules, "exact.example.net").unwrap().0,
+            "Alpha"
+        );
+        // edge-*.eu.example.net is longer than *.eu.example.net
+        assert_eq!(
+            match_ruleset(&rules, "edge-1.eu.example.net").unwrap().0,
+            "Gamma"
+        );
+        assert_eq!(
+            match_ruleset(&rules, "other.eu.example.net").unwrap().0,
+            "Beta"
+        );
+        assert_eq!(
+            match_ruleset(&rules, "other.example.net").unwrap().0,
+            "Delta"
+        );
+        assert_eq!(
+            match_ruleset(&rules, "news.custom.nl").unwrap().0,
+            "DutchBackbone"
+        );
+        assert_eq!(match_ruleset(&rules, "nl"), None);
     }
 
     #[test]

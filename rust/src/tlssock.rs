@@ -15,11 +15,11 @@ use std::time::{Duration, Instant};
 
 use openssl_sys as ossl;
 
-use crate::net::{ConnHostOps, TlsHandle, TlsStarted};
+use crate::net::{ConnHostOps, TlsHandle, TlsProbeMeta, TlsStarted};
 
 mod sys {
-    use super::{c_char, c_int, c_ulong};
-    use openssl_sys::{SSL, SSL_CIPHER, SSL_CTX, X509_STORE};
+    use super::{c_char, c_int, c_long, c_ulong, c_void};
+    use openssl_sys::{ASN1_TIME, SSL, SSL_CIPHER, SSL_CTX, X509, X509_NAME, X509_STORE};
 
     #[allow(non_camel_case_types)]
     pub enum stack_st_SSL_CIPHER {}
@@ -27,6 +27,15 @@ mod sys {
     // Functions openssl-sys does not declare. All exist in OpenSSL 1.1.1 and 3.x.
     extern "C" {
         pub fn SSL_set_fd(ssl: *mut SSL, fd: c_int) -> c_int;
+        pub fn SSL_ctrl(ssl: *mut SSL, cmd: c_int, larg: c_long, parg: *mut c_void) -> c_long;
+        pub fn X509_get_issuer_name(x: *const X509) -> *mut X509_NAME;
+        pub fn X509_get0_notAfter(x: *const X509) -> *const ASN1_TIME;
+        pub fn ASN1_TIME_diff(
+            pday: *mut c_int,
+            psec: *mut c_int,
+            from: *const ASN1_TIME,
+            to: *const ASN1_TIME,
+        ) -> c_int;
         pub fn ERR_peek_error() -> c_ulong;
         pub fn ERR_error_string_n(e: c_ulong, buf: *mut c_char, len: usize);
         pub fn X509_STORE_load_locations(
@@ -40,9 +49,13 @@ mod sys {
         pub fn SSL_CIPHER_is_aead(c: *const SSL_CIPHER) -> c_int;
         pub fn SSL_get_ciphers(s: *const SSL) -> *mut stack_st_SSL_CIPHER;
         pub fn SSL_CTX_get_ciphers(c: *const SSL_CTX) -> *mut stack_st_SSL_CIPHER;
+        pub fn SSL_group_to_name(s: *mut SSL, id: c_int) -> *const c_char;
         pub fn OPENSSL_cleanse(ptr: *mut std::ffi::c_void, len: usize);
     }
 }
+
+const SSL_CTRL_GET_NEGOTIATED_GROUP: c_int = 134;
+const NID_ORGANIZATION_NAME: c_int = 17;
 
 const NID_KX_ECDHE: c_int = 1038;
 const NID_KX_DHE: c_int = 1039;
@@ -290,6 +303,7 @@ pub struct TlsSocket {
     ctx: *mut ossl::SSL_CTX,
     ssl: *mut ossl::SSL,
     deadline: usize,
+    handshake_ms: Option<f64>,
 }
 
 impl Drop for TlsSocket {
@@ -325,6 +339,7 @@ impl TlsSocket {
             ctx: ptr::null_mut(),
             ssl: ptr::null_mut(),
             deadline: 0,
+            handshake_ms: None,
         }
     }
 
@@ -427,6 +442,7 @@ impl TlsSocket {
             return false;
         }
 
+        let hs_start = Instant::now();
         let mut ec;
         loop {
             if self.deadline_stopped() {
@@ -444,6 +460,7 @@ impl TlsSocket {
                 break;
             }
         }
+        let hs_ms = (hs_start.elapsed().as_secs_f64() * 10000.0).round() / 10.0;
         let should_verify = has_store && self.cert_verif_level > CERT_VERIF_NONE;
         if ec < 1 {
             if self.deadline != 0 {
@@ -500,8 +517,99 @@ impl TlsSocket {
             log_debug(msg.as_bytes());
         }
 
+        self.handshake_ms = Some(hs_ms);
         self.connected = true;
         true
+    }
+
+    pub fn probe_meta(&self) -> TlsProbeMeta {
+        let mut meta = TlsProbeMeta {
+            handshake_ms: self.handshake_ms,
+            ..TlsProbeMeta::default()
+        };
+        if self.ssl.is_null() {
+            return meta;
+        }
+        let nid = unsafe { sys::SSL_ctrl(self.ssl, SSL_CTRL_GET_NEGOTIATED_GROUP, 0, ptr::null_mut()) };
+        if nid > 0 {
+            let group_name = unsafe { cstr_lossy(sys::SSL_group_to_name(self.ssl, nid as c_int)) };
+            let raw = if !group_name.is_empty() {
+                group_name
+            } else {
+                unsafe { cstr_lossy(ossl::OBJ_nid2sn(nid as c_int)) }
+            };
+            meta.kex = match raw.as_str() {
+                "prime256v1" | "secp256r1" => "P-256".into(),
+                "secp384r1" => "P-384".into(),
+                "secp521r1" => "P-521".into(),
+                "" => String::new(),
+                _ => raw,
+            };
+        }
+        if meta.kex.is_empty() {
+            let current = unsafe { ossl::SSL_get_current_cipher(self.ssl) };
+            if !current.is_null() {
+                let kx = unsafe { sys::SSL_CIPHER_get_kx_nid(current) };
+                meta.kex = if kx == NID_KX_ECDHE {
+                    "ECDHE".into()
+                } else if kx == NID_KX_DHE {
+                    "DHE".into()
+                } else {
+                    "ECDHE".into()
+                };
+            }
+        }
+        let cert = unsafe { ossl::SSL_get1_peer_certificate(self.ssl) };
+        if !cert.is_null() {
+            unsafe fn read_name_nid(name: *mut ossl::X509_NAME, nid: c_int) -> String {
+                if name.is_null() {
+                    return String::new();
+                }
+                let loc = ossl::X509_NAME_get_index_by_NID(name, nid, -1);
+                if loc < 0 {
+                    return String::new();
+                }
+                let entry = ossl::X509_NAME_get_entry(name, loc);
+                if entry.is_null() {
+                    return String::new();
+                }
+                let data = ossl::X509_NAME_ENTRY_get_data(entry);
+                if data.is_null() {
+                    return String::new();
+                }
+                let raw = ossl::ASN1_STRING_get0_data(data);
+                if raw.is_null() {
+                    return String::new();
+                }
+                cstr_lossy(raw.cast())
+            }
+            unsafe {
+                let cn = read_name_nid(ossl::X509_get_subject_name(cert), ossl::NID_commonName);
+                if !cn.is_empty() {
+                    meta.cert_subject = format!("CN={cn}");
+                }
+                let issuer = sys::X509_get_issuer_name(cert);
+                let org = read_name_nid(issuer, NID_ORGANIZATION_NAME);
+                meta.cert_issuer = if org.is_empty() {
+                    read_name_nid(issuer, ossl::NID_commonName)
+                } else {
+                    org
+                };
+                let not_after = sys::X509_get0_notAfter(cert);
+                if !not_after.is_null() {
+                    let (mut days, mut secs): (c_int, c_int) = (0, 0);
+                    if sys::ASN1_TIME_diff(&mut days, &mut secs, ptr::null(), not_after) == 1 {
+                        meta.cert_valid_days = Some(i64::from(days));
+                    }
+                }
+                let host = self.host.as_bytes();
+                meta.sni_ok = !host.is_empty()
+                    && ossl::X509_check_host(cert, self.host.as_ptr(), host.len(), 0, ptr::null_mut())
+                        == 1;
+                ossl::X509_free(cert);
+            }
+        }
+        meta
     }
 
     pub fn close(&mut self) {
@@ -840,6 +948,10 @@ impl ConnHostOps for TlsHost {
         (sock.negotiated_version(), cipher)
     }
 
+    unsafe fn tls_probe_meta(&self, sock: &TlsHandle) -> TlsProbeMeta {
+        unsafe { &*Self::socket(sock) }.probe_meta()
+    }
+
     fn stop_ssl_thread(&self) {
         if !crate::ffi::build_tls_disabled() {
             stop_ssl_thread();
@@ -851,6 +963,7 @@ impl ConnHostOps for TlsHost {
 /// `tlscipher/native.rs` drives (was C++ `TlsCipherBackend`).
 pub(crate) mod cipher {
     use super::*;
+    use std::sync::atomic::Ordering;
     use crate::ffi::tls_cipher_native::{Cancel, Emit, NativeServer};
 
     const RECORD_SIZE: usize = 16384;
@@ -1386,6 +1499,120 @@ pub(crate) mod cipher {
         }
     }
 
+    /// Opens a detailed TLS probe returning `(probe_code, TlsProbeMeta)`.
+    pub(crate) fn probe_detailed(
+        server: &crate::tlscipher::job::Server,
+        suite: &crate::tlscipher::Suite,
+        addresses: &[String],
+        cancel: &AtomicBool,
+        milliseconds: u64,
+    ) -> (c_int, TlsProbeMeta) {
+        if cancel.load(Ordering::Acquire) {
+            return (-6, TlsProbeMeta::default());
+        }
+        if milliseconds == 0 {
+            return (-3, TlsProbeMeta::default());
+        }
+        if server.verification != 0 && !has_certificate_store() {
+            return (-4, TlsProbeMeta::default());
+        }
+        let strings: Result<Vec<_>, _> = [
+            &server.host,
+            &server.username,
+            &server.password,
+            &suite.name,
+            &addresses.join("\n"),
+        ]
+        .into_iter()
+        .map(|s| CString::new(s.as_bytes()))
+        .collect();
+        let Ok(strings) = strings else {
+            return (-1, TlsProbeMeta::default());
+        };
+        let input = crate::net::NzbgetTlsServer {
+            id: server.id,
+            host: strings[0].as_ptr(),
+            port: server.port,
+            ip_version: server.ip_version,
+            verification: server.verification,
+            username: strings[1].as_ptr(),
+            password: strings[2].as_ptr(),
+        };
+        unsafe extern "C" fn check_cancel(ctx: *mut c_void) -> c_int {
+            i32::from(unsafe { &*ctx.cast::<AtomicBool>() }.load(Ordering::Acquire))
+        }
+        let deadline = Deadline::new(
+            Duration::from_millis(milliseconds.min(10_000)),
+            Some((check_cancel, (cancel as *const AtomicBool).cast_mut().cast())),
+        );
+        let expected = if suite.protocol == crate::tlscipher::Protocol::Tls13 {
+            ossl::TLS1_3_VERSION
+        } else {
+            ossl::TLS1_2_VERSION
+        };
+        let (mut result, meta) = unsafe {
+            crate::net::probe_tls_detailed(
+                &input,
+                strings[3].as_ptr(),
+                expected,
+                strings[4].as_ptr(),
+                &deadline as *const Deadline as usize,
+            )
+        };
+        if result != -2 {
+            if cancel.load(Ordering::Acquire) {
+                result = -6;
+            } else if deadline.expired() {
+                result = -3;
+            }
+        }
+        (result, meta)
+    }
+
+    /// Returns all eligible OpenSSL TLS 1.3 + TLS 1.2 cipher suites in policy order.
+    pub(crate) fn eligible_suites() -> Vec<crate::tlscipher::Suite> {
+        let mut all = Vec::new();
+        unsafe extern "C" fn collect(
+            ctx: *mut c_void,
+            name: *const c_char,
+            algorithm: *const c_char,
+            protocol: c_int,
+            bits: u32,
+            flags: u32,
+        ) -> c_int {
+            let out = unsafe { &mut *ctx.cast::<Vec<crate::tlscipher::Suite>>() };
+            if out.len() >= 128 || name.is_null() || algorithm.is_null() {
+                return 0;
+            }
+            let protocol = match protocol {
+                12 => crate::tlscipher::Protocol::Tls12,
+                13 => crate::tlscipher::Protocol::Tls13,
+                _ => return 0,
+            };
+            let suite = crate::tlscipher::Suite {
+                name: unsafe { CStr::from_ptr(name) }.to_string_lossy().into_owned(),
+                algorithm: unsafe { CStr::from_ptr(algorithm) }.to_string_lossy().into_owned(),
+                protocol,
+                security_bits: bits.min(u16::MAX.into()) as u16,
+                aead: flags & 1 != 0,
+                certificate: flags & 2 != 0,
+                ephemeral: flags & 4 != 0,
+            };
+            if crate::tlscipher::eligible(&suite) {
+                out.push(suite);
+            }
+            1
+        }
+        unsafe {
+            suites(
+                ptr::null_mut(),
+                collect,
+                (&mut all as *mut Vec<crate::tlscipher::Suite>).cast(),
+            );
+        }
+        all
+    }
+
     /// A fresh callback table; its context transfers to the cipher job at start.
     pub(crate) fn backend() -> crate::ffi::tls_cipher_native::Io {
         crate::ffi::tls_cipher_native::Io::new(
@@ -1485,6 +1712,11 @@ mod tests {
             cert.set_subject_name(&name).unwrap();
             cert.set_issuer_name(&name).unwrap();
             cert.set_pubkey(&key).unwrap();
+            let san = openssl::x509::extension::SubjectAlternativeName::new()
+                .dns("localhost")
+                .build(&cert.x509v3_context(None, None))
+                .unwrap();
+            cert.append_extension(san).unwrap();
             cert.sign(&key, MessageDigest::sha256()).unwrap();
             let cert = cert.build();
 
@@ -1950,6 +2182,50 @@ mod tests {
         init_options(b"");
         assert!(!has_certificate_store());
         final_cleanup();
+    }
+
+    #[test]
+    fn detailed_probe_captures_handshake_kex_and_certificate_meta() {
+        let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let _s = IgnoreSigpipe::new();
+        let f = Loopback::new(
+            ossl::TLS1_3_VERSION,
+            ossl::TLS1_3_VERSION,
+            LEGACY,
+            T13_128,
+            Mode::Normal,
+        );
+        let srv = crate::tlscipher::job::Server {
+            id: 1,
+            name: "test".into(),
+            host: "localhost".into(),
+            port: f.port,
+            saved_host: "localhost".into(),
+            saved_port: f.port.to_string(),
+            username: "example".into(),
+            password: "example".into(),
+            cipher: String::new(),
+            ip_version: 4,
+            verification: 0,
+        };
+        let suite = crate::tlscipher::Suite {
+            name: T13_128.into(),
+            algorithm: "AES-128-GCM".into(),
+            protocol: crate::tlscipher::Protocol::Tls13,
+            security_bits: 128,
+            aead: true,
+            ephemeral: true,
+            certificate: true,
+        };
+        let cancel = AtomicBool::new(false);
+        let (code, meta) = backend::probe_detailed(&srv, &suite, &["127.0.0.1".into()], &cancel, 2000);
+        assert_eq!(code, 1);
+        assert_eq!(meta.endpoint_ip, "127.0.0.1");
+        assert!(meta.handshake_ms.is_some());
+        assert!(!meta.kex.is_empty());
+        assert_eq!(meta.cert_subject, "CN=localhost");
+        assert!(meta.cert_valid_days.unwrap_or(-1) >= 0);
+        assert!(meta.sni_ok);
     }
 
     /// A CA file that does not contain the fixture's self-signed certificate.

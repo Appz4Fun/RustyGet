@@ -1,6 +1,8 @@
 //! Local TLS cipher policy. Native crypto and provider I/O are injected separately.
 use std::collections::BTreeMap;
 pub mod job;
+#[cfg(unix)]
+pub mod inspect;
 
 pub const RECORD_BYTES: u64 = 16_384;
 pub const SAMPLE_NS: u64 = 200_000_000;

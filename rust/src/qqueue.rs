@@ -8,7 +8,7 @@
 
 use std::ffi::{c_char, c_int, CStr};
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
-use std::sync::{Condvar, Mutex, MutexGuard};
+use std::sync::{Condvar, Mutex};
 
 use crate::qdup::{Dup, DupEdit};
 use crate::qhist::{
@@ -797,6 +797,7 @@ pub fn tls_cipher(action: i32, arg: &[u8]) -> Vec<u8> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use std::sync::MutexGuard;
 
     // tests share the global current queue and id generators
     static SERIAL: Mutex<()> = Mutex::new(());
@@ -976,6 +977,14 @@ pub(crate) mod tests {
             let sh = sh.clone();
             let done_tx = done_tx.clone();
             std::thread::spawn(move || {
+                // Reports on drop, so a failed assert ends the test at once.
+                struct Done(std::sync::mpsc::Sender<bool>);
+                impl Drop for Done {
+                    fn drop(&mut self) {
+                        let _ = self.0.send(std::thread::panicking());
+                    }
+                }
+                let _done = Done(done_tx);
                 for i in 0..ROUNDS {
                     sh.lock.lock();
                     assert!(!sh.inside.swap(true, Ordering::Relaxed), "two holders");
@@ -991,14 +1000,14 @@ pub(crate) mod tests {
                     sh.inside.store(false, Ordering::Relaxed);
                     sh.lock.unlock();
                 }
-                done_tx.send(()).unwrap();
             });
         }
         drop(done_tx);
         for _ in 0..THREADS {
-            done_rx
+            let panicked = done_rx
                 .recv_timeout(std::time::Duration::from_secs(120))
                 .expect("a thread never finished: deadlock or lost wakeup");
+            assert!(!panicked, "a locker thread failed");
         }
         assert!(!sh.lock.is_locked());
         assert_eq!(unsafe { *sh.count.get() }, THREADS as u64 * ROUNDS);

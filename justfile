@@ -7,7 +7,7 @@ version := "27.0"
 # Default recipe: build the release binary
 default: build
 
-# Build rustyget (`profile` = "release" or "debug", `jobs` = max parallel jobs, capped at 3 per AGENTS.md).
+# Build rustyget (`profile` = "release" or "debug", `jobs` = parallel cargo jobs; defaults to 3, keep <= 3 on shared remote workers per AGENTS.md).
 # Cargo builds the whole binary from Rust (rust/entry.rs is its `main`) into build/<profile>/rustyget.
 # `cpu` = the Rust target-cpu tier. Empty picks the supported floor for release builds
 # (x86-64-v3 on x86_64: Coffee Lake and newer; apple-m4 on Apple silicon) and the
@@ -23,7 +23,7 @@ build profile="release" jobs="3" cpu="":
 
     root = {{quote(root_dir)}}
     profile = {{quote(profile)}}
-    jobs = min(int({{quote(jobs)}}), 3)
+    jobs = max(1, int({{quote(jobs)}}))
     is_debug = (profile == "debug")
     cargo_profile = "dev" if is_debug else "release"
     cargo_profile_dir = "debug" if is_debug else "release"
@@ -134,12 +134,14 @@ test-rust jobs="3":
 # and a config whose paths do not work still starts the daemon (paused, with warnings)
 test-daemon jobs="3": (debug jobs)
     #!/usr/bin/env python3
+    import concurrent.futures
     import os
     import subprocess
     import sys
 
     root = {{quote(root_dir)}}
     rustyget_bin = os.path.join(root, "build", "debug", "rustyget")
+    harness = os.path.join(root, "tests", "functional", "dupefallback", "harness.py")
 
     print("Running ExitVersionTest...")
     subprocess.run([rustyget_bin, "--version"], check=True)
@@ -150,10 +152,36 @@ test-daemon jobs="3": (debug jobs)
         "parfailurenodirectunpack", "parfailuredirectunpackfailed", "badpaths",
         "noconfig", "garbageconfig",
     ]
-    for scenario in scenarios:
-        print(f"Running {scenario}...")
-        subprocess.run([sys.executable, "-B", os.path.join(root, "tests", "functional", "dupefallback", "harness.py"),
-                        "--nzbget", rustyget_bin, "--target", "local", "--scenario", scenario], check=True)
+    workers = max(1, min(int({{quote(jobs)}}), len(scenarios)))
+
+    def run_scenario(scenario):
+        proc = subprocess.run(
+            [sys.executable, "-B", harness, "--nzbget", rustyget_bin, "--target", "local", "--scenario", scenario],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+        return scenario, proc.returncode, proc.stdout
+
+    print(f"Running {len(scenarios)} daemon scenarios (workers={workers})...", flush=True)
+    failures = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = [pool.submit(run_scenario, s) for s in scenarios]
+        for fut in concurrent.futures.as_completed(futures):
+            scenario, rc, out = fut.result()
+            if rc == 0:
+                pass_lines = [line for line in out.splitlines() if line.startswith("[PASS]")]
+                summary = pass_lines[-1] if pass_lines else f"[PASS] {scenario}"
+                print(summary, flush=True)
+            else:
+                failures.append(scenario)
+                print(f"[FAIL] {scenario} (exit {rc})", flush=True)
+                if out:
+                    print(out, flush=True)
+
+    if failures:
+        print(f"Daemon checks failed: {', '.join(sorted(failures))}", file=sys.stderr, flush=True)
+        sys.exit(1)
     print(f"All {2 + len(scenarios)} daemon checks passed!")
 
 # Type-check the Rust crate

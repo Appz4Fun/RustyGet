@@ -1280,6 +1280,8 @@ impl NzbgetRsWorkState {
     pub(crate) fn set_speed_limit(&self, val: i32) {
         self.speed_limit
             .store(val, std::sync::atomic::Ordering::SeqCst);
+        #[cfg(unix)]
+        crate::nntprs_pool::sync_speed_limit();
         self.notify();
     }
 
@@ -1307,6 +1309,7 @@ impl NzbgetRsWorkState {
         self.notify();
     }
 
+    #[allow(dead_code)]
     pub(crate) fn hold_download_for_fleet(&self, hold: bool) {
         self.fleet_hold.fetch_add(
             if hold { 1 } else { -1 },
@@ -1317,7 +1320,7 @@ impl NzbgetRsWorkState {
 }
 
 impl NzbgetRsWorkState {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64};
         Self {
             resume_time: AtomicI64::new(0),
@@ -2476,6 +2479,22 @@ unsafe fn emit_rpc_nzb(
     );
     let clamp = |value: u64| c_int::try_from(value).unwrap_or(c_int::MAX);
 
+    let raw_params = qh.nzb_params(nzb_ptr);
+    let find_param = |key: &[u8]| -> Option<&[u8]> {
+        raw_params
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(key))
+            .map(|(_, v)| v.as_slice())
+    };
+    let encrypted = crate::donorkind::resolve_encrypted(
+        find_param(crate::donorkind::ARCHIVE_ENCRYPTED_PARAM),
+        n.unpack_status,
+        crate::unpack_progress::is_password_locked(n.id),
+        find_param(crate::donorkind::KIND_PARAM),
+        find_param(crate::donorkind::LOCKED_PARAM),
+        find_param(crate::donorkind::ENCRYPTED_7Z_PARAM),
+    );
+
     let f = crate::xmlrpc_format::NzbgetRsRpcNzbInfoInput {
         id: n.id,
         kind: n.kind,
@@ -2524,10 +2543,10 @@ unsafe fn emit_rpc_nzb(
         message_count: n.message_count,
         cached_message_count: n.cached_message_count,
         extra_par_blocks: n.extra_par_blocks,
+        encrypted,
     };
 
-    let prm_cvecs: Vec<_> = qh
-        .nzb_params(nzb_ptr)
+    let prm_cvecs: Vec<_> = raw_params
         .iter()
         .map(|(k, v)| (cstr::to_cstring(k), cstr::to_cstring(v)))
         .collect();
@@ -2913,6 +2932,7 @@ unsafe fn web_rpc_collect_bridge(
             let Some(qh) = queue_host() else {
                 return 0;
             };
+            let opt_unpack = qh.opts().unpack;
             qh.with_locked_queue(|dq_ptr| {
                 let qlen = qh.queue_len(dq_ptr);
                 for qi in 0..qlen {
@@ -2927,6 +2947,40 @@ unsafe fn web_rpc_collect_bridge(
                             post_ptr = n.post_info_ptr;
                             let has_post = post_ptr.is_some();
                             let post_stage = if has_post { i32::from(n.post_stage) } else { 0 };
+                            let unpack_param = prms
+                                .iter()
+                                .find(|p| p.name.to_bytes().eq_ignore_ascii_case(b"*Unpack:"))
+                                .map(|p| p.value.to_bytes());
+                            let unpack_disabled = match unpack_param {
+                                Some(v) => v.eq_ignore_ascii_case(b"no"),
+                                None => !opt_unpack,
+                            };
+                            let summary = if n.kind != 1
+                                && !unpack_disabled
+                                && n.unpack_status != crate::status::UnpackStatus::Skipped
+                            {
+                                qh.nzb_archive_summary(np)
+                            } else {
+                                crate::unpack_progress::NzbArchiveSummary::default()
+                            };
+                            let direct_awaiting_repair =
+                                n.direct_unpack_status == crate::status::DirectUnpackStatus::Running
+                                    && crate::postproc::direct_unpack_awaiting_repair(n.id);
+                            let up = crate::unpack_progress::resolve(
+                                crate::unpack_progress::ResolveInput {
+                                    nzb_id: n.id,
+                                    kind: n.kind,
+                                    unpack_disabled,
+                                    direct_unpack_status: n.direct_unpack_status,
+                                    unpack_status: n.unpack_status,
+                                    has_post_info: has_post,
+                                    post_stage: n.post_stage,
+                                    direct_awaiting_repair,
+                                    nzb_size: n.size,
+                                    nzb_par_size: n.par_size,
+                                    summary,
+                                },
+                            );
                             // The wire format keeps these 8 bits wide.
                             let group = crate::xmlrpc_format::RpcGroupItem {
                                 nzb_id: n.id,
@@ -2942,6 +2996,10 @@ unsafe fn web_rpc_collect_bridge(
                                 queue_script_active: false,
                                 direct_unpack_status: i32::from(n.direct_unpack_status) & 0xff,
                                 kind: n.kind & 0xff,
+                                unpack_state: up.state.as_code(),
+                                unpack_progress: up.progress,
+                                unpack_done: up.done,
+                                unpack_total: up.total,
                             };
                             out.group(
                                 &group,

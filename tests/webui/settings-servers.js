@@ -113,7 +113,7 @@ const { installDetailsFixture } = require('./details-fixture');
         assert.equal(other, 'AES128-SHA', 'a saved cipher outside the list is kept');
       });
 
-      await check('save writes only the servers, finds a cipher, then reloads', async () => {
+      await check('save writes only the servers, finds a cipher, then applies live', async () => {
         await page.evaluate(() => { $('#S_ArticleRetries').val('7').trigger('change'); });
         await page.evaluate(() => Config.addSet('Category', 'CATEGORIES'));
         await page.waitForTimeout(700);
@@ -122,7 +122,7 @@ const { installDetailsFixture } = require('./details-fixture');
         await page.locator('#S_Server1_Host').fill('news2.example.invalid');
         await page.locator('#S_Server1_Host').dispatchEvent('change');
         await page.locator('.config-server-save:visible').click();
-        await page.waitForFunction(() => /in use/.test($('.config-server-status:visible').text()), null, { timeout: 8000 });
+        await page.waitForFunction(() => /Saved and applied/i.test($('.config-server-status:visible').text()), null, { timeout: 8000 });
         const save = writes.filter(w => w.method === 'saveconfig').pop();
         const values = Object.fromEntries(save.params[0].map(o => [o.Name, o.Value]));
         assert.equal(values['Server1.Host'], 'news2.example.invalid');
@@ -130,11 +130,11 @@ const { installDetailsFixture } = require('./details-fixture');
         const categories = Object.keys(values).filter(n => /^Category\d+\.Name$/.test(n)).length;
         const saved = await page.evaluate(() => Config.config().values.filter(v => /^Category\d+\.Name$/.test(v.Name)).length);
         assert.equal(categories, saved, 'an unsaved new category is not written');
-        assert(configReads.length > readsBefore, 'the running configuration is read again after the reload');
+        assert(configReads.length > readsBefore, 'the running configuration is refreshed after hot reload');
+        assert.equal(calls.filter(c => c.method === 'reload').length, 0, 'no daemon restart RPC is sent on hot reload');
         assert(values._TlsCipherBaseline, 'the cipher baseline guards the write');
         const start = calls.find(c => c.method === 'tlscipherstart');
         assert.deepEqual(start && start.params, ['1'], 'the optimizer runs for this server only');
-        assert(calls.findIndex(c => c.method === 'reload') > calls.findIndex(c => c.method === 'tlscipherstart'), 'the reload comes after the cipher');
         assert.equal(await page.locator('#S_Server1_Cipher').inputValue(), 'TLS_AES_128_GCM_SHA256');
         assert.equal(await page.evaluate(() => $('#S_Server1_Cipher').siblings('select').val()), 'TLS_AES_128_GCM_SHA256',
           'the cipher menu shows the found cipher');
@@ -157,7 +157,7 @@ const { installDetailsFixture } = require('./details-fixture');
         await page.locator('#S_Server1_Connections').dispatchEvent('change');
         hold = null;
         release();
-        await page.waitForFunction(() => /in use/.test($('.config-server-status:visible').text()), null, { timeout: 8000 });
+        await page.waitForFunction(() => /Saved and applied/i.test($('.config-server-status:visible').text()), null, { timeout: 8000 });
         assert.match(await page.evaluate(() => $('#ConfigSaveBar .config-savebar__names').text()), /Connections/, 'the later value is still unsaved');
         assert.equal(await page.evaluate(() => Config.config().values.find(v => v.Name === 'Server1.Connections').Value), '11');
         await page.locator('#S_Server1_Connections').fill('11');
@@ -173,19 +173,19 @@ const { installDetailsFixture } = require('./details-fixture');
         await page.locator('#S_Server1_Host').dispatchEvent('change');
         const starts = calls.filter(c => c.method === 'tlscipherstart').length;
         await page.locator('.config-server-save:visible').click();
-        await page.waitForFunction(() => /in use|reload/i.test($('.config-server-status:visible').text()) &&
-          !/Putting it to use/.test($('.config-server-status:visible').text()), null, { timeout: 8000 });
+        await page.waitForFunction(() => /Saved and applied/i.test($('.config-server-status:visible').text()), null, { timeout: 8000 });
         const save = writes.filter(w => w.method === 'saveconfig').pop();
         return { values: Object.fromEntries(save.params[0].map(o => [o.Name, o.Value])),
           started: calls.filter(c => c.method === 'tlscipherstart').length - starts };
       };
       await check('a changed host tests the cipher again and applies it', async () => {
         assert.equal(await page.locator('#S_Server1_Cipher').inputValue(), 'TLS_AES_128_GCM_SHA256');
-        const reloads = calls.filter(c => c.method === 'reload').length;
+        const readsBefore = configReads.length;
         const { values, started } = await saveHost('news3.example.invalid');
         assert.equal(values['Server1.Cipher'], '', 'the old host\'s cipher is not carried over');
         assert.equal(started, 1, 'the optimizer runs again for the moved server');
-        assert.equal(calls.filter(c => c.method === 'reload').length, reloads + 1, 'and the result is put to use');
+        assert(configReads.length > readsBefore, 'and the result is refreshed live');
+        assert.equal(calls.filter(c => c.method === 'reload').length, 0);
         assert.equal(await page.locator('#S_Server1_Cipher').inputValue(), 'TLS_AES_128_GCM_SHA256');
       });
       await check('a failed automatic test is shown and keeps the system default', async () => {
@@ -208,7 +208,7 @@ const { installDetailsFixture } = require('./details-fixture');
         assert.equal(started, 0, 'a cipher picked by hand is not tested over');
       });
 
-      await check('Save and reload waits while a server is being saved', async () => {
+      await check('Save changes waits while a server is being saved', async () => {
         let release;
         hold = new Promise(resolve => { release = resolve; });
         upTime = 86400;
@@ -226,7 +226,7 @@ const { installDetailsFixture } = require('./details-fixture');
         assert.match(await page.locator('.config-server-status:visible').textContent(), /still being saved/);
         hold = null;
         release();
-        await page.waitForFunction(() => /in use/.test($('.config-server-status:visible').text()), null, { timeout: 8000 });
+        await page.waitForFunction(() => /Saved and applied/i.test($('.config-server-status:visible').text()), null, { timeout: 8000 });
         assert.equal(await page.evaluate(() => $('#ConfigSaveBar_Save').prop('disabled')), false, 'the page-wide save is back');
         assert.match(await page.evaluate(() => $('#ConfigSaveBar .config-savebar__names').text()), /retries/i, 'the other change is still waiting');
         await page.evaluate(() => { $('#S_ArticleRetries').val(Config.config().values.find(v => v.Name === 'ArticleRetries').Value).trigger('change'); });
@@ -239,7 +239,7 @@ const { installDetailsFixture } = require('./details-fixture');
         await page.locator('#S_Server1_Name').fill('Main');
         await page.locator('#S_Server1_Name').dispatchEvent('change');
         await page.locator('.config-server-save:visible').click();
-        await page.waitForFunction(() => /in use/.test($('.config-server-status:visible').text()), null, { timeout: 8000 });
+        await page.waitForFunction(() => /Saved and applied/i.test($('.config-server-status:visible').text()), null, { timeout: 8000 });
         assert.equal(calls.filter(c => c.method === 'tlscipherstart').length, before);
         if (wide) assert.equal((await pane.locator('.config-pane__title').textContent()).trim(), 'Main');
       });
@@ -248,16 +248,13 @@ const { installDetailsFixture } = require('./details-fixture');
         startBusy = 2;
         upTime = 86400;
         await page.evaluate(() => { Status.status.UpTimeSec = 86400; });
-        const reloads = calls.filter(c => c.method === 'reload').length;
         const starts = calls.filter(c => c.method === 'tlscipherstart').length;
         await page.locator('.config-cipher__optimize:visible').click();
         await page.waitForFunction(() => /Waiting for another cipher test/.test($('.config-server-status:visible').text()), null, { timeout: 5000 });
-        assert.equal(calls.filter(c => c.method === 'reload').length, reloads, 'no reload while the other test runs');
-        await page.waitForFunction(() => /in use/.test($('.config-server-status:visible').text()), null, { timeout: 12000 });
+        assert.equal(calls.filter(c => c.method === 'reload').length, 0);
+        await page.waitForFunction(() => /Saved and applied/i.test($('.config-server-status:visible').text()), null, { timeout: 12000 });
         assert.equal(calls.filter(c => c.method === 'tlscipherstart').length, starts + 3, 'it tries again until the other test ends');
-        const reload = calls.findIndex((c, i) => i > 0 && c.method === 'reload' && calls.slice(0, i).filter(x => x.method === 'reload').length === reloads);
-        const lastStart = calls.map(c => c.method).lastIndexOf('tlscipherstart');
-        assert(reload > lastStart, 'the reload comes after its own cipher test');
+        assert.equal(calls.filter(c => c.method === 'reload').length, 0, 'hot reload applies cipher without full restart');
       });
 
       if (wide) await check('a search link to a server option scrolls the pane', async () => {
@@ -312,7 +309,7 @@ const { installDetailsFixture } = require('./details-fixture');
         hold = new Promise(resolve => { release = resolve; });
         upTime = 86400;
         await page.evaluate(() => { Status.status.UpTimeSec = 86400; });
-        const reloads = calls.filter(c => c.method === 'reload').length;
+        const readsBefore = configReads.length;
         await page.locator('#S_Server1_Name').fill('Leaving');
         await page.locator('#S_Server1_Name').dispatchEvent('change');
         await page.locator('.config-server-save:visible').click();
@@ -320,8 +317,9 @@ const { installDetailsFixture } = require('./details-fixture');
         await page.evaluate(() => Config.hide());
         hold = null;
         release();
-        await page.waitForTimeout(1500);
-        assert.equal(calls.filter(c => c.method === 'reload').length, reloads + 1, 'the saved file is put to use');
+        await page.waitForTimeout(1000);
+        assert(configReads.length > readsBefore, 'the saved file is refreshed live');
+        assert.equal(calls.filter(c => c.method === 'reload').length, 0);
         await page.evaluate(() => { Config.show(); Config.shown(); });
         await page.waitForFunction(() => Config.config() && document.querySelector('.config-list-row.NEWS-SERVERS'), null, { timeout: 8000 });
         await page.evaluate(() => Config.showSection('NEWS-SERVERS', false));

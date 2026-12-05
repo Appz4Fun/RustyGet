@@ -2737,3 +2737,153 @@ fn on_range_replaced_reads_renamed_path_after_follow_rename() {
     );
     streaming_session_forget(id);
 }
+
+#[test]
+fn live_session_follows_par2_direct_rename_and_updates_par_name() {
+    let fx = Fixture::new();
+    let set = fx.set();
+    let id = -1909105;
+    let obf_par = fx.0.join("obfuscated.par2");
+    let canonical_par = fx.0.join("canonical.par2");
+    std::fs::copy(fx.0.join("testfile.par2"), &obf_par).unwrap();
+    streaming_session_start_bounded(id, &obf_par, &fx.0, 500 << 20).unwrap();
+    assert_eq!(
+        streaming_session_par_filename(id).as_deref(),
+        Some(&b"obfuscated.par2"[..])
+    );
+
+    let outcome = streaming_session_follow_par_rename(
+        id,
+        70,
+        b"obfuscated.par2",
+        b"canonical.par2",
+        &canonical_par,
+        std::time::Duration::from_millis(200),
+        || (std::fs::rename(&obf_par, &canonical_par).is_ok(), 0),
+    );
+    assert_eq!(outcome, FollowParRename::Done((true, 0)));
+    assert!(!obf_par.exists());
+    assert!(canonical_par.is_file());
+    assert_eq!(
+        streaming_session_par_filename(id).as_deref(),
+        Some(&b"canonical.par2"[..])
+    );
+    let entry = active_streaming_session(id).unwrap();
+    assert!(!entry.session.is_cancelled());
+    drop(entry);
+
+    let fid = set.main.as_ref().unwrap().recoverable_file_ids[0];
+    let desc = &set.file_descs[&fid];
+    let source = LiveCompletedFile {
+        nzb_id: id,
+        base_dir: fx.0.clone(),
+        path: fx.0.join(desc.local_name()),
+        name: desc.name.clone(),
+        hash16k: Vec::new(),
+        par_file: false,
+        successful: true,
+        accepted: Vec::new(),
+        queued_id: Some(78),
+    };
+    streaming_session_queue_completed_file(id, 4096, || Ok(source)).unwrap();
+    streaming_session_process_completed_file(id, |_| Ok(()))
+        .unwrap()
+        .unwrap();
+    assert!(streaming_session_status(id).unwrap().verified > 0);
+    streaming_session_forget(id);
+    crate::parlive::forget_download_writes(id);
+}
+
+#[test]
+fn live_session_refuses_par2_rename_when_recovery_slices_turned_away() {
+    use par_rs::create::{build_set, SetOptions, VolumeScheme};
+    use par_rs::streaming::SessionOptions;
+
+    let fx = Fixture::new();
+    let dir = &fx.0;
+    let id = -1909106;
+    let mut f0 = vec![0u8; 8 * 4096];
+    for (i, b) in f0.iter_mut().enumerate() {
+        *b = (i as u8).wrapping_mul(31).wrapping_add(7);
+    }
+    let built = build_set(
+        "turned_away",
+        &[("part01.rar", &f0)],
+        &SetOptions {
+            slice_size: 4096,
+            recovery_blocks: 6,
+            first_exponent: 0,
+            volumes: VolumeScheme::Single,
+            creator: "rustyget-test".to_string(),
+            unicode_names: false,
+            kernel: Kernel::detect(),
+        },
+    )
+    .unwrap();
+    let index_path = dir.join("obf_index.par2");
+    std::fs::write(&index_path, &built.index).unwrap();
+    streaming_session_start(
+        id,
+        &index_path,
+        dir,
+        SessionOptions {
+            preallocated_syndrome_slots: 1,
+            max_syndrome_slots: 1,
+            max_syndrome_bytes: 4096,
+            max_working_bytes: 4 << 20,
+            max_staging_bytes: 0,
+            solve_mem_limit_bytes: 16 << 20,
+            ..SessionOptions::default()
+        },
+    )
+    .unwrap();
+    let entry = active_streaming_session(id).unwrap();
+    let (vname, vbytes) = &built.volumes[0];
+    assert!(streaming_session_register_queued_volume(id, 7, 6, true));
+    let id0 = entry.session.file_id_by_name(b"part01.rar").unwrap();
+    let mut disk = f0.clone();
+    for s in [1usize, 4, 6] {
+        disk[s * 4096..(s + 1) * 4096].fill(0);
+    }
+    std::fs::write(dir.join("part01.rar"), &disk).unwrap();
+    for s in 0..6 {
+        let off = (s * 4096) as u64;
+        if matches!(s, 1 | 4 | 6) {
+            streaming_session_on_article_failed_permanently(id, &id0, off, 4096)
+                .unwrap()
+                .unwrap();
+        } else {
+            let chunk = &f0[s * 4096..(s + 1) * 4096];
+            entry
+                .session
+                .on_article_finished(&id0, off, 4096, par_rs::crc::crc32(chunk), Some(chunk))
+                .unwrap();
+        }
+    }
+    let vol_path = dir.join(vname);
+    std::fs::write(&vol_path, vbytes).unwrap();
+    streaming_session_on_recovery_volume_arrived(id, &vol_path, Some(7))
+        .unwrap()
+        .unwrap();
+    assert!(entry.session.turned_away_recovery_slices() > 0);
+    drop(entry);
+
+    let mut called = false;
+    let renamed_vol = dir.join("renamed.vol00+06.par2");
+    let outcome = streaming_session_follow_par_rename(
+        id,
+        7,
+        vname.as_bytes(),
+        b"renamed.vol00+06.par2",
+        &renamed_vol,
+        std::time::Duration::from_millis(200),
+        || {
+            called = true;
+            (true, 0)
+        },
+    );
+    assert_eq!(outcome, FollowParRename::CannotFollow);
+    assert!(!called, "rename closure must not run on CannotFollow");
+    streaming_session_forget(id);
+    crate::parlive::forget_download_writes(id);
+}

@@ -123,6 +123,7 @@ pub struct NzbgetRsRpcNzbInfoInput<'a> {
     pub message_count: c_int,
     pub cached_message_count: c_int,
     pub extra_par_blocks: c_int,
+    pub encrypted: bool,
 }
 
 pub struct NzbgetRsRpcParamItem<'a> {
@@ -278,6 +279,10 @@ pub struct RpcGroupItem {
     pub queue_script_active: bool,
     pub direct_unpack_status: c_int,
     pub kind: c_int,
+    pub unpack_state: c_int,
+    pub unpack_progress: c_int,
+    pub unpack_done: u64,
+    pub unpack_total: u64,
 }
 
 /// The NZB fields shared by group, post-queue and history entries.
@@ -385,6 +390,11 @@ fn split_i64(val: i64) -> (u32, u32) {
 }
 
 #[inline]
+fn split_u64(val: u64) -> (u32, u32) {
+    ((val >> 32) as u32, val as u32)
+}
+
+#[inline]
 fn safe_i64_to_i32(val: i64) -> i32 {
     i32::try_from(val).unwrap_or(0)
 }
@@ -422,6 +432,7 @@ const PAR_STATUS_NAMES: [&str; 6] = [
     "MANUAL",
 ];
 const UNPACK_STATUS_NAMES: [&str; 6] = ["NONE", "NONE", "FAILURE", "SUCCESS", "SPACE", "PASSWORD"];
+const DIRECT_UNPACK_STATUS_NAMES: [&str; 4] = ["NONE", "RUNNING", "FAILURE", "SUCCESS"];
 const MOVE_STATUS_NAMES: [&str; 3] = ["NONE", "FAILURE", "SUCCESS"];
 const SCRIPT_STATUS_NAMES: [&str; 3] = ["NONE", "FAILURE", "SUCCESS"];
 const DELETE_STATUS_NAMES: [&str; 8] = [
@@ -627,9 +638,18 @@ fn write_status(
     let dl_rate_i32 = safe_i64_to_i32(s.download_rate);
     let avg_rate_i32 = safe_i64_to_i32(avg_dl_rate);
     let thread_count_u32 = s.thread_count as u32;
+    let config_generation = crate::options::config_generation();
+    let restart_req = crate::options::restart_required_options();
 
     out.reserve(4096);
     if json {
+        let mut restart_json = String::new();
+        for (i, name) in restart_req.iter().enumerate() {
+            if i > 0 {
+                restart_json.push_str(", ");
+            }
+            crate::sysmetrics::json_str(&mut restart_json, name);
+        }
         let _ = write!(
             out,
             "{{\n\
@@ -690,6 +710,8 @@ fn write_status(
             \"ResumeTime\" : {},\n\
             \"FeedActive\" : {},\n\
             \"QueueScriptCount\" : {},\n\
+            \"ConfigGeneration\" : {},\n\
+            \"RestartRequired\" : [{}],\n\
             \"NewsServers\" : [\n",
             rem_lo,
             rem_hi,
@@ -748,8 +770,16 @@ fn write_status(
             s.resume_time,
             feed_active_str,
             s.queued_scripts,
+            config_generation,
+            restart_json,
         );
     } else {
+        let mut restart_xml = String::new();
+        for name in &restart_req {
+            restart_xml.push_str("<value><string>");
+            restart_xml.push_str(&encode_str(false, name.as_bytes()));
+            restart_xml.push_str("</string></value>");
+        }
         let _ = write!(
             out,
             "<struct>\n\
@@ -810,6 +840,8 @@ fn write_status(
             <member><name>ResumeTime</name><value><i4>{}</i4></value></member>\n\
             <member><name>FeedActive</name><value><boolean>{}</boolean></value></member>\n\
             <member><name>QueueScriptCount</name><value><i4>{}</i4></value></member>\n\
+            <member><name>ConfigGeneration</name><value><i4>{}</i4></value></member>\n\
+            <member><name>RestartRequired</name><value><array><data>{}</data></array></value></member>\n\
             <member><name>NewsServers</name><value><array><data>\n",
             rem_lo,
             rem_hi,
@@ -868,6 +900,8 @@ fn write_status(
             s.resume_time,
             feed_active_str,
             s.queued_scripts,
+            config_generation,
+            restart_xml,
         );
     }
 
@@ -1089,6 +1123,7 @@ fn write_nzb_info_fields(out: &mut Vec<u8>, json: bool, nzb: &RpcNzbInfo<'_>) {
     let live_repair_str = bool_str(json, n.live_repairing != 0);
     let live_repair_step_enc = encode_str(json, n.live_repair_step.to_bytes());
     let deleted_str = bool_str(json, n.delete_status != 0);
+    let encrypted_str = bool_str(json, n.encrypted);
 
     out.reserve(2048);
     if json {
@@ -1135,6 +1170,7 @@ fn write_nzb_info_fields(out: &mut Vec<u8>, json: bool, nzb: &RpcNzbInfo<'_>) {
             \"DupeScore\" : {},\n\
             \"DupeMode\" : \"{}\",\n\
             \"Deleted\" : {},\n\
+            \"Encrypted\" : {},\n\
             \"DownloadedSizeLo\" : {},\n\
             \"DownloadedSizeHi\" : {},\n\
             \"DownloadedSizeMB\" : {},\n\
@@ -1187,6 +1223,7 @@ fn write_nzb_info_fields(out: &mut Vec<u8>, json: bool, nzb: &RpcNzbInfo<'_>) {
             n.dupe_score,
             dupe_mode_str,
             deleted_str,
+            encrypted_str,
             dl_lo,
             dl_hi,
             dl_mb,
@@ -1242,6 +1279,7 @@ fn write_nzb_info_fields(out: &mut Vec<u8>, json: bool, nzb: &RpcNzbInfo<'_>) {
             <member><name>DupeScore</name><value><i4>{}</i4></value></member>\n\
             <member><name>DupeMode</name><value><string>{}</string></value></member>\n\
             <member><name>Deleted</name><value><boolean>{}</boolean></value></member>\n\
+            <member><name>Encrypted</name><value><boolean>{}</boolean></value></member>\n\
             <member><name>DownloadedSizeLo</name><value><i4>{}</i4></value></member>\n\
             <member><name>DownloadedSizeHi</name><value><i4>{}</i4></value></member>\n\
             <member><name>DownloadedSizeMB</name><value><i4>{}</i4></value></member>\n\
@@ -1294,6 +1332,7 @@ fn write_nzb_info_fields(out: &mut Vec<u8>, json: bool, nzb: &RpcNzbInfo<'_>) {
             n.dupe_score,
             dupe_mode_str,
             deleted_str,
+            encrypted_str,
             dl_lo,
             dl_hi,
             dl_mb,
@@ -1468,43 +1507,35 @@ fn write_group_item_start(
     out: &mut Vec<u8>,
     json: bool,
     index: usize,
-    nzb_id: c_int,
-    remaining_size: i64,
-    paused_size: i64,
-    remaining_file_count: c_int,
-    remaining_par_count: c_int,
-    priority: c_int,
-    active_downloads: c_int,
-    has_post_info: bool,
-    post_stage: c_int,
-    has_queue_script_job: bool,
-    queue_script_active: bool,
-    direct_unpack_status: c_int,
-    kind: c_int,
+    g: &RpcGroupItem,
 ) {
-    let (rem_hi, rem_lo) = split_i64(remaining_size);
-    let (pau_hi, pau_lo) = split_i64(paused_size);
+    let (rem_hi, rem_lo) = split_i64(g.remaining_size);
+    let (pau_hi, pau_lo) = split_i64(g.paused_size);
+    let (unpack_done_hi, unpack_done_lo) = split_u64(g.unpack_done);
+    let (unpack_total_hi, unpack_total_lo) = split_u64(g.unpack_total);
     let mut rem_mb = 0;
     let mut pau_mb = 0;
     // SAFETY: both out-pointers are live locals.
     unsafe {
-        roc_xmlrpc_list_groups_calc_mb(remaining_size, paused_size, &mut rem_mb, &mut pau_mb);
+        roc_xmlrpc_list_groups_calc_mb(g.remaining_size, g.paused_size, &mut rem_mb, &mut pau_mb);
     }
     let status_str = rpc_detect_group_status(
-        has_post_info,
-        post_stage,
-        has_queue_script_job,
-        queue_script_active,
-        direct_unpack_status,
-        active_downloads,
-        kind,
-        paused_size,
-        remaining_size,
+        g.has_post_info,
+        g.post_stage,
+        g.has_queue_script_job,
+        g.queue_script_active,
+        g.direct_unpack_status,
+        g.active_downloads,
+        g.kind,
+        g.paused_size,
+        g.remaining_size,
     )
     .to_str()
     .unwrap_or("QUEUED");
+    let direct_unpack_str = table_get(&DIRECT_UNPACK_STATUS_NAMES, g.direct_unpack_status, "NONE");
+    let unpack_state_str = crate::unpack_progress::UnpackState::from_code(g.unpack_state).as_str();
 
-    out.reserve(512);
+    out.reserve(768);
     if json {
         if index > 0 {
             out.extend_from_slice(b",\n");
@@ -1525,21 +1556,35 @@ fn write_group_item_start(
             \"MinPriority\" : {},\n\
             \"MaxPriority\" : {},\n\
             \"ActiveDownloads\" : {},\n\
-            \"Status\" : \"{}\",\n",
-            nzb_id,
-            nzb_id,
+            \"Status\" : \"{}\",\n\
+            \"DirectUnpackStatus\" : \"{}\",\n\
+            \"UnpackState\" : \"{}\",\n\
+            \"UnpackProgress\" : {},\n\
+            \"UnpackDoneLo\" : {},\n\
+            \"UnpackDoneHi\" : {},\n\
+            \"UnpackTotalLo\" : {},\n\
+            \"UnpackTotalHi\" : {},\n",
+            g.nzb_id,
+            g.nzb_id,
             rem_lo,
             rem_hi,
             rem_mb,
             pau_lo,
             pau_hi,
             pau_mb,
-            remaining_file_count,
-            remaining_par_count,
-            priority,
-            priority,
-            active_downloads,
-            status_str
+            g.remaining_file_count,
+            g.remaining_par_count,
+            g.priority,
+            g.priority,
+            g.active_downloads,
+            status_str,
+            direct_unpack_str,
+            unpack_state_str,
+            g.unpack_progress,
+            unpack_done_lo,
+            unpack_done_hi,
+            unpack_total_lo,
+            unpack_total_hi
         );
     } else {
         let _ = write!(
@@ -1558,21 +1603,35 @@ fn write_group_item_start(
             <member><name>MinPriority</name><value><i4>{}</i4></value></member>\n\
             <member><name>MaxPriority</name><value><i4>{}</i4></value></member>\n\
             <member><name>ActiveDownloads</name><value><i4>{}</i4></value></member>\n\
-            <member><name>Status</name><value><string>{}</string></value></member>\n",
-            nzb_id,
-            nzb_id,
+            <member><name>Status</name><value><string>{}</string></value></member>\n\
+            <member><name>DirectUnpackStatus</name><value><string>{}</string></value></member>\n\
+            <member><name>UnpackState</name><value><string>{}</string></value></member>\n\
+            <member><name>UnpackProgress</name><value><i4>{}</i4></value></member>\n\
+            <member><name>UnpackDoneLo</name><value><i4>{}</i4></value></member>\n\
+            <member><name>UnpackDoneHi</name><value><i4>{}</i4></value></member>\n\
+            <member><name>UnpackTotalLo</name><value><i4>{}</i4></value></member>\n\
+            <member><name>UnpackTotalHi</name><value><i4>{}</i4></value></member>\n",
+            g.nzb_id,
+            g.nzb_id,
             rem_lo,
             rem_hi,
             rem_mb,
             pau_lo,
             pau_hi,
             pau_mb,
-            remaining_file_count,
-            remaining_par_count,
-            priority,
-            priority,
-            active_downloads,
-            status_str
+            g.remaining_file_count,
+            g.remaining_par_count,
+            g.priority,
+            g.priority,
+            g.active_downloads,
+            status_str,
+            direct_unpack_str,
+            unpack_state_str,
+            g.unpack_progress,
+            unpack_done_lo,
+            unpack_done_hi,
+            unpack_total_lo,
+            unpack_total_hi
         );
     }
 }
@@ -3895,6 +3954,15 @@ fn save_config_cursor(
         // kind 1 = WARNING (log.rs MESSAGE_PREFIXES)
         crate::log::log_active_bytes(1, warning);
     }
+    if crate::daemon::has_instance() {
+        if let Some(fname) = config_filename.filter(|f| !f.is_empty()) {
+            if crate::options::active_options().is_some_and(|o| {
+                o.str_bytes(crate::options::OptStr::ConfigFile) == fname
+            }) {
+                crate::daemon::hot_reload_config();
+            }
+        }
+    }
     (cur_off, false, format_bool_bytes(is_json, true))
 }
 
@@ -4926,24 +4994,7 @@ impl RpcEmit for RpcEmitter {
 
     fn group(&mut self, g: &RpcGroupItem, info: &RpcNzbInfo<'_>) {
         let idx = self.next_index();
-        write_group_item_start(
-            &mut self.out,
-            self.is_json,
-            idx,
-            g.nzb_id,
-            g.remaining_size,
-            g.paused_size,
-            g.remaining_file_count,
-            g.remaining_par_count,
-            g.priority,
-            g.active_downloads,
-            g.has_post_info,
-            g.post_stage,
-            g.has_queue_script_job,
-            g.queue_script_active,
-            g.direct_unpack_status,
-            g.kind,
-        );
+        write_group_item_start(&mut self.out, self.is_json, idx, g);
         self.nzb_info(info);
         if self.is_json {
             self.out.extend_from_slice(b",\n");
@@ -7908,5 +7959,366 @@ mod remote_xmlrpc_tests {
         assert!(host_state.2);
         drop(g2);
         assert!(!host_state.2);
+    }
+
+    #[test]
+    fn write_status_emits_config_generation_and_restart_required() {
+        let _guard = crate::options::RELOAD_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::options::reset_reload_state();
+        crate::options::bump_config_generation();
+        crate::options::set_restart_required_options(vec![
+            "ControlPort".to_owned(),
+            "QueueDir".to_owned(),
+        ]);
+
+        let status = NzbgetRsRpcStatusInput {
+            remaining_size: 0,
+            forced_size: 0,
+            article_cache: 0,
+            memory_pressure: c"NORMAL",
+            effective_article_cache_mb: 0,
+            effective_par_buffer_mb: 0,
+            download_rate: 0,
+            download_limit: 0,
+            thread_count: 1,
+            post_job_count: 0,
+            url_count: 0,
+            up_time_sec: 5,
+            download_time_sec: 0,
+            all_bytes: 0,
+            month_bytes: 0,
+            day_bytes: 0,
+            download_paused: 0,
+            server_stand_by: 1,
+            post_paused: 0,
+            scan_paused: 0,
+            quota_reached: 0,
+            free_disk_space: 1024,
+            total_disk_space: 2048,
+            inter_dir_empty: 1,
+            free_inter_disk_space: 0,
+            total_inter_disk_space: 0,
+            server_time: 0,
+            resume_time: 0,
+            feed_active: 0,
+            queued_scripts: 0,
+        };
+
+        let mut json_out = Vec::new();
+        write_status(&mut json_out, true, &status, &[]);
+        let json_str = std::str::from_utf8(&json_out).unwrap();
+        assert!(json_str.contains("\"ConfigGeneration\" : 2"), "{json_str}");
+        assert!(
+            json_str.contains("\"RestartRequired\" : [\"ControlPort\", \"QueueDir\"]"),
+            "{json_str}"
+        );
+
+        let mut xml_out = Vec::new();
+        write_status(&mut xml_out, false, &status, &[]);
+        let xml_str = std::str::from_utf8(&xml_out).unwrap();
+        assert!(
+            xml_str.contains("<member><name>ConfigGeneration</name><value><i4>2</i4></value></member>"),
+            "{xml_str}"
+        );
+        assert!(
+            xml_str.contains("<member><name>RestartRequired</name><value><array><data><value><string>ControlPort</string></value><value><string>QueueDir</string></value></data></array></value></member>"),
+            "{xml_str}"
+        );
+
+        crate::options::reset_reload_state();
+    }
+
+    #[test]
+    fn write_group_and_history_serialize_unpack_progress_fields() {
+        // 50 GiB + 0x1234_5678 and 80 GiB + 0x9ABC_DEF0 verify 64-bit Lo/Hi splitting (>4 GiB).
+        let done: u64 = (50u64 << 30) + 0x1234_5678;
+        let total: u64 = (80u64 << 30) + 0x9ABC_DEF0;
+        let (done_hi, done_lo) = split_u64(done);
+        let (total_hi, total_lo) = split_u64(total);
+        assert!(done_hi > 0 && total_hi > done_hi);
+
+        let running_group = RpcGroupItem {
+            nzb_id: 42,
+            remaining_size: 10 << 30,
+            paused_size: 0,
+            remaining_file_count: 12,
+            remaining_par_count: 2,
+            priority: 0,
+            active_downloads: 4,
+            has_post_info: false,
+            post_stage: 0,
+            has_queue_script_job: false,
+            queue_script_active: false,
+            direct_unpack_status: 1, // RUNNING
+            kind: 0,
+            unpack_state: crate::unpack_progress::UnpackState::Running.as_code(),
+            unpack_progress: 625,
+            unpack_done: done,
+            unpack_total: total,
+        };
+
+        // JSON-RPC listgroups
+        let mut json_group = Vec::new();
+        write_group_item_start(&mut json_group, true, 0, &running_group);
+        let jg = std::str::from_utf8(&json_group).unwrap();
+        assert!(jg.contains("\"DirectUnpackStatus\" : \"RUNNING\""), "{jg}");
+        assert!(jg.contains("\"UnpackState\" : \"RUNNING\""), "{jg}");
+        assert!(jg.contains("\"UnpackProgress\" : 625"), "{jg}");
+        assert!(jg.contains(&format!("\"UnpackDoneLo\" : {done_lo}")), "{jg}");
+        assert!(jg.contains(&format!("\"UnpackDoneHi\" : {done_hi}")), "{jg}");
+        assert!(
+            jg.contains(&format!("\"UnpackTotalLo\" : {total_lo}")),
+            "{jg}"
+        );
+        assert!(
+            jg.contains(&format!("\"UnpackTotalHi\" : {total_hi}")),
+            "{jg}"
+        );
+
+        // XML-RPC listgroups
+        let mut xml_group = Vec::new();
+        write_group_item_start(&mut xml_group, false, 0, &running_group);
+        let xg = std::str::from_utf8(&xml_group).unwrap();
+        assert!(
+            xg.contains("<member><name>DirectUnpackStatus</name><value><string>RUNNING</string></value></member>"),
+            "{xg}"
+        );
+        assert!(
+            xg.contains("<member><name>UnpackState</name><value><string>RUNNING</string></value></member>"),
+            "{xg}"
+        );
+        assert!(
+            xg.contains("<member><name>UnpackProgress</name><value><i4>625</i4></value></member>"),
+            "{xg}"
+        );
+        assert!(
+            xg.contains(&format!(
+                "<member><name>UnpackDoneLo</name><value><i4>{done_lo}</i4></value></member>"
+            )),
+            "{xg}"
+        );
+        assert!(
+            xg.contains(&format!(
+                "<member><name>UnpackDoneHi</name><value><i4>{done_hi}</i4></value></member>"
+            )),
+            "{xg}"
+        );
+        assert!(
+            xg.contains(&format!(
+                "<member><name>UnpackTotalLo</name><value><i4>{total_lo}</i4></value></member>"
+            )),
+            "{xg}"
+        );
+        assert!(
+            xg.contains(&format!(
+                "<member><name>UnpackTotalHi</name><value><i4>{total_hi}</i4></value></member>"
+            )),
+            "{xg}"
+        );
+
+        // NONE (-1) and DONE (1000) serialization check
+        let none_group = RpcGroupItem {
+            direct_unpack_status: 0,
+            unpack_state: crate::unpack_progress::UnpackState::None.as_code(),
+            unpack_progress: -1,
+            unpack_done: 0,
+            unpack_total: 0,
+            ..running_group
+        };
+        let mut json_none = Vec::new();
+        write_group_item_start(&mut json_none, true, 0, &none_group);
+        let jn = std::str::from_utf8(&json_none).unwrap();
+        assert!(jn.contains("\"DirectUnpackStatus\" : \"NONE\""), "{jn}");
+        assert!(jn.contains("\"UnpackState\" : \"NONE\""), "{jn}");
+        assert!(jn.contains("\"UnpackProgress\" : -1"), "{jn}");
+
+        let done_group = RpcGroupItem {
+            direct_unpack_status: 3, // SUCCESS
+            unpack_state: crate::unpack_progress::UnpackState::Done.as_code(),
+            unpack_progress: 1000,
+            unpack_done: done,
+            unpack_total: done,
+            ..running_group
+        };
+        let mut json_done = Vec::new();
+        write_group_item_start(&mut json_done, true, 0, &done_group);
+        let jd = std::str::from_utf8(&json_done).unwrap();
+        assert!(jd.contains("\"DirectUnpackStatus\" : \"SUCCESS\""), "{jd}");
+        assert!(jd.contains("\"UnpackState\" : \"DONE\""), "{jd}");
+        assert!(jd.contains("\"UnpackProgress\" : 1000"), "{jd}");
+
+        // History serialization (JSON & XML) MUST NOT emit any of the 7 listgroups-only fields.
+        let mut json_hist = Vec::new();
+        write_history_nzb_start(
+            &mut json_hist,
+            true,
+            0,
+            42,
+            c"Movie",
+            0,
+            false,
+            1_700_000_000,
+            c"SUCCESS/ALL",
+        );
+        let mut xml_hist = Vec::new();
+        write_history_nzb_start(
+            &mut xml_hist,
+            false,
+            0,
+            42,
+            c"Movie",
+            0,
+            false,
+            1_700_000_000,
+            c"SUCCESS/ALL",
+        );
+        let jh = std::str::from_utf8(&json_hist).unwrap();
+        let xh = std::str::from_utf8(&xml_hist).unwrap();
+        for forbidden in [
+            "DirectUnpackStatus",
+            "UnpackState",
+            "UnpackProgress",
+            "UnpackDoneLo",
+            "UnpackDoneHi",
+            "UnpackTotalLo",
+            "UnpackTotalHi",
+        ] {
+            assert!(!jh.contains(forbidden), "history JSON leaked {forbidden}: {jh}");
+            assert!(!xh.contains(forbidden), "history XML leaked {forbidden}: {xh}");
+        }
+    }
+
+    #[test]
+    fn nzb_info_emits_encrypted_bool_and_indexer_password_params_in_json_and_xml() {
+        let base_info = |encrypted: bool| NzbgetRsRpcNzbInfoInput {
+            id: 145,
+            kind: 0,
+            name: c"Top.Gun.Maverick.2022.UHD [NZBDAV copy 01]",
+            url: c"",
+            filename: c"Top.Gun.Maverick.2022.UHD [NZBDAV copy 01].nzb",
+            dest_dir: c"/inter/maverick",
+            final_dir: c"",
+            category: c"Movies",
+            par_status: 0,
+            unpack_status: 0,
+            move_status: 0,
+            script_status: 0,
+            delete_status: 0,
+            mark_status: 0,
+            url_status: 0,
+            size: 70_000_000_000,
+            file_count: 2,
+            min_time: 1_700_000_000,
+            max_time: 1_700_000_001,
+            total_articles: 100,
+            current_success_articles: 10,
+            current_failed_articles: 0,
+            dupe_recovered_articles: 0,
+            dupe_recovered_bytes: 0,
+            dupe_recovered_holes: 0,
+            live_repairing: 0,
+            live_repair_progress: -1,
+            live_repair_step: c"",
+            live_repair_done: 0,
+            live_repair_total: 0,
+            health: 1000,
+            critical_health: 1000,
+            dupe_key: c"imdb=1745960",
+            dupe_score: 100,
+            dupe_mode: 0,
+            downloaded_size: 1_000_000,
+            download_sec: 1,
+            post_total_sec: 0,
+            has_post_start_time: 0,
+            cur_time: 0,
+            post_start_time: 0,
+            par_sec: 0,
+            repair_sec: 0,
+            unpack_sec: 0,
+            message_count: 0,
+            cached_message_count: 0,
+            extra_par_blocks: 0,
+            encrypted,
+        };
+
+        // Case 1: unencrypted MKV carrying *Unpack:Password + Indexer=NZBgeek + DupeCopyKind=borrowable
+        let enc_mkv = crate::donorkind::resolve_encrypted(
+            None,
+            crate::status::UnpackStatus::None,
+            false,
+            Some(b"borrowable"),
+            None,
+            None,
+        );
+        assert!(!enc_mkv);
+        let mkv_info = base_info(enc_mkv);
+        let mkv_params = [
+            NzbgetRsRpcParamItem {
+                name: c"*Unpack:Password",
+                value: c"32char-unused-password-value-000",
+            },
+            NzbgetRsRpcParamItem {
+                name: c"Indexer",
+                value: c"NZBgeek",
+            },
+            NzbgetRsRpcParamItem {
+                name: c"DupeCopyKind",
+                value: c"borrowable",
+            },
+        ];
+        let mkv_rpc = RpcNzbInfo {
+            info: &mkv_info,
+            params: &mkv_params,
+            scripts: &[],
+            stats: &[],
+        };
+
+        let mut json_mkv = Vec::new();
+        write_nzb_info_fields(&mut json_mkv, true, &mkv_rpc);
+        let jm = std::str::from_utf8(&json_mkv).unwrap();
+        assert!(jm.contains("\"Encrypted\" : false,"), "{jm}");
+        assert!(jm.contains("\"Name\" : \"*Unpack:Password\",\n\"Value\" : \"32char-unused-password-value-000\""), "{jm}");
+        assert!(jm.contains("\"Name\" : \"Indexer\",\n\"Value\" : \"NZBgeek\""), "{jm}");
+
+        let mut xml_mkv = Vec::new();
+        write_nzb_info_fields(&mut xml_mkv, false, &mkv_rpc);
+        let xm = std::str::from_utf8(&xml_mkv).unwrap();
+        assert!(
+            xm.contains("<member><name>Encrypted</name><value><boolean>0</boolean></value></member>"),
+            "{xm}"
+        );
+        assert!(xm.contains("<value><string>NZBgeek</string></value>"), "{xm}");
+
+        // Case 2: actually encrypted archive
+        let enc_rar = crate::donorkind::resolve_encrypted(
+            Some(b"yes"),
+            crate::status::UnpackStatus::None,
+            false,
+            Some(b"borrowable-encrypted"),
+            None,
+            None,
+        );
+        assert!(enc_rar);
+        let rar_info = base_info(enc_rar);
+        let rar_rpc = RpcNzbInfo {
+            info: &rar_info,
+            params: &[],
+            scripts: &[],
+            stats: &[],
+        };
+        let mut json_rar = Vec::new();
+        write_nzb_info_fields(&mut json_rar, true, &rar_rpc);
+        let jr = std::str::from_utf8(&json_rar).unwrap();
+        assert!(jr.contains("\"Encrypted\" : true,"), "{jr}");
+
+        let mut xml_rar = Vec::new();
+        write_nzb_info_fields(&mut xml_rar, false, &rar_rpc);
+        let xr = std::str::from_utf8(&xml_rar).unwrap();
+        assert!(
+            xr.contains("<member><name>Encrypted</name><value><boolean>1</boolean></value></member>"),
+            "{xr}"
+        );
     }
 }

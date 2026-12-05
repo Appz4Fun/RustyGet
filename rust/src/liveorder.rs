@@ -27,14 +27,28 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// Volumes past the lowest unfinished one that are taken in extraction order before the rest.
 pub const WINDOW: usize = 3;
 /// An article of the window is restarted after running at least this long ...
 pub const HEDGE_MIN_MS: u64 = 3_000;
+/// Minimum wait time in `AD_WAITING` before hedging a stalled connect or slot-wait request,
+/// giving normal TCP/TLS handshakes room while rescuing 60–120 s connect hangs or slot starvation.
+pub const WAITING_HEDGE_MIN_MS: u64 = 5_000;
 /// ... and this many times the median time articles took lately.
 pub const HEDGE_FACTOR: u64 = 3;
+/// A tail straggler (no other files waiting behind this file) is hedged after at least this long ...
+pub const TAIL_HEDGE_MIN_MS: u64 = 5_000;
+/// ... and this many times the recent median article time.
+pub const TAIL_HEDGE_FACTOR: u64 = 5;
+/// Extreme per-article stall threshold across any download regardless of file position ...
+pub const EXTREME_STALL_MIN_MS: u64 = 20_000;
+/// ... and this many times the recent median article time.
+pub const EXTREME_STALL_FACTOR: u64 = 15;
+/// Maximum time a non-critical side file (`.nfo`/`.sfv`/...) may stall at the tail of an
+/// already-completed download before being aborted instead of blocking post-processing.
+pub const SIDE_FILE_TAIL_MAX_MS: u64 = 5_000;
 /// Restarts of one article at most (a slow server stays slow for it).
 pub const MAX_RESTARTS: u32 = 2;
 /// Article times needed before anything is restarted: without them a slow line (where every
@@ -66,13 +80,25 @@ pub struct Ranks(HashMap<Vec<u8>, usize>);
 impl Ranks {
     /// The place of the file named `filename` (a path or a bare name), if it is a volume.
     pub fn of(&self, filename: &[u8]) -> Option<usize> {
-        self.0
-            .get(&basename(filename).to_ascii_lowercase())
-            .copied()
+        let base = basename(filename);
+        if base.len() <= 256 {
+            let mut buf = [0u8; 256];
+            for (dst, &src) in buf[..base.len()].iter_mut().zip(base) {
+                *dst = src.to_ascii_lowercase();
+            }
+            self.0.get(&buf[..base.len()]).copied()
+        } else {
+            let lower = base.to_ascii_lowercase();
+            self.0.get(lower.as_slice()).copied()
+        }
     }
 
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
     }
 }
 
@@ -93,17 +119,175 @@ impl Urgent {
     }
 }
 
+const UNPACK_LAG_SOFT: u64 = 1536 << 20;
+const UNPACK_LAG_HARD: u64 = 3072 << 20;
+const UNPACK_STALE_PROGRESS: Duration = Duration::from_secs(2);
+const UNPACK_MIN_SAMPLE_BYTES: u64 = 32 << 20;
+const UNPACK_UPDATE_SAMPLE_BYTES: u64 = 8 << 20;
+const UNPACK_SAMPLE_WINDOW: Duration = Duration::from_millis(500);
+const UNPACK_MIN_PACE_BPS: f64 = 2.0 * 1024.0 * 1024.0;
+/// Cap on a single connection's sleep so it remains responsive to cancellations and
+/// `waiting=true` flips while cumulative byte debt stays tracked in `bucket_until`.
+const UNPACK_MAX_PACE_WAIT: Duration = Duration::from_secs(2);
+/// Upper bound on accumulated shared token-bucket debt so rate transitions recover quickly.
+const UNPACK_MAX_BUCKET_DEBT: Duration = Duration::from_secs(8);
+/// Concurrent non-urgent archive download cap while lag is past `UNPACK_LAG_HARD`.
+const UNPACK_HARD_MAX_ACTIVE: i32 = 4;
+/// Concurrent non-urgent archive download cap while unpack is disk-stalled past `UNPACK_LAG_SOFT`.
+const UNPACK_STALL_MAX_ACTIVE: i32 = 2;
+/// Concurrent non-urgent archive download cap when shared bucket debt exceeds one wait quantum.
+const UNPACK_DEBT_MAX_ACTIVE: i32 = 8;
+
+/// Target download-to-unpack rate multiplier for a given lead `lag`:
+/// tapers smoothly from `1.0` at `UNPACK_LAG_SOFT` down to `0.50` at `UNPACK_LAG_HARD`,
+/// then brakes to `0.25` beyond `UNPACK_LAG_HARD` so backlog drains reliably.
+fn pace_scale_for_lag(lag: u64) -> f64 {
+    if lag <= UNPACK_LAG_SOFT {
+        return 1.0;
+    }
+    if lag > UNPACK_LAG_HARD {
+        return 0.25;
+    }
+    let frac = (lag - UNPACK_LAG_SOFT) as f64 / (UNPACK_LAG_HARD - UNPACK_LAG_SOFT) as f64;
+    1.0 - 0.50 * frac
+}
+
+struct UnpackPace {
+    downloaded: u64,
+    unpacked: u64,
+    waiting: bool,
+    last_progress: Option<Instant>,
+    unpack_bps: f64,
+    sample_bytes: u64,
+    sample_start: Instant,
+    bucket_until: Option<Instant>,
+}
+
+impl UnpackPace {
+    fn new(initial_downloaded: u64) -> Self {
+        Self {
+            downloaded: initial_downloaded,
+            unpacked: 0,
+            waiting: false,
+            last_progress: None,
+            unpack_bps: 0.0,
+            sample_bytes: 0,
+            sample_start: Instant::now(),
+            bucket_until: None,
+        }
+    }
+
+    fn lag(&self) -> u64 {
+        self.downloaded.saturating_sub(self.unpacked)
+    }
+
+    /// True when unpack is not waiting for network data yet has made no progress for longer
+    /// than `UNPACK_STALE_PROGRESS` (e.g., blocked in `fsync` or dirty-page writeback).
+    fn is_stalled(&self) -> bool {
+        match self.last_progress {
+            Some(t) => t.elapsed() > UNPACK_STALE_PROGRESS,
+            None => self.sample_start.elapsed() > UNPACK_STALE_PROGRESS,
+        }
+    }
+
+    fn is_active(&self) -> bool {
+        !self.waiting
+            && self.lag() > UNPACK_LAG_SOFT
+            && (self.unpack_bps > 0.0 || self.is_stalled())
+    }
+
+    fn target_bps(&self) -> Option<f64> {
+        if !self.is_active() {
+            return None;
+        }
+        if self.is_stalled() || self.unpack_bps <= 0.0 {
+            return Some(UNPACK_MIN_PACE_BPS);
+        }
+        let scale = pace_scale_for_lag(self.lag());
+        Some((self.unpack_bps * scale).max(UNPACK_MIN_PACE_BPS))
+    }
+
+    fn max_active(&self) -> Option<i32> {
+        if !self.is_active() {
+            return None;
+        }
+        if self.is_stalled() {
+            return Some(UNPACK_STALL_MAX_ACTIVE);
+        }
+        if self.lag() > UNPACK_LAG_HARD {
+            return Some(UNPACK_HARD_MAX_ACTIVE);
+        }
+        if self
+            .bucket_until
+            .is_some_and(|t| t > Instant::now() + UNPACK_MAX_PACE_WAIT)
+        {
+            return Some(UNPACK_DEBT_MAX_ACTIVE);
+        }
+        None
+    }
+}
+
 #[derive(Default)]
 struct Order {
     ranks: Arc<Ranks>,
+    /// Volume rank direct unpack is currently reading (the only archive rank exempt from
+    /// unpack-lag pacing and straggler suppression, aside from explicit `urgent` entries).
+    unpack_rank: Option<usize>,
+    /// Cumulative byte endpoints of ranked volumes (`0..ranks.len()`), used to map
+    /// `pace.unpacked` to `unpack_rank` when unpack reads already-completed volumes.
+    volume_cum_sizes: Vec<u64>,
     urgent: Vec<Urgent>,
-    /// Restarts so far, by article.
+    /// Restarts so far, by article (retained for legacy `note_restart` callers/tests).
+    #[cfg_attr(not(test), allow(dead_code))]
     restarts: HashMap<usize, u32>,
+    pace: Option<UnpackPace>,
+}
+
+impl Order {
+    fn sync_unpack_rank_from_bytes(&mut self) {
+        if self.volume_cum_sizes.is_empty() {
+            return;
+        }
+        let Some(pace) = self.pace.as_ref() else {
+            return;
+        };
+        let idx = self
+            .volume_cum_sizes
+            .partition_point(|&end| end <= pace.unpacked);
+        // Keep `unpack_rank` monotonic so yEnc wire-size bloat (~2-3% larger than decoded
+        // output) cannot pull an exact `note_unpack_volume` pin backwards on `note_unpacked`.
+        self.unpack_rank = if idx >= self.volume_cum_sizes.len() {
+            None
+        } else {
+            Some(self.unpack_rank.map_or(idx, |cur| cur.max(idx)))
+        };
+    }
+}
+
+#[derive(Default)]
+struct StragglerHedge {
+    restarts: u32,
+    slow_servers: Vec<usize>,
 }
 
 static ORDERS: LazyLock<Mutex<HashMap<i32, Order>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+static TAIL_HEDGES: LazyLock<Mutex<HashMap<i32, HashMap<usize, StragglerHedge>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 /// Whether any download has an order: the queue's hot path looks only at this otherwise.
 static ANY: AtomicBool = AtomicBool::new(false);
+/// True whenever any order has `!pace.waiting && pace.lag() > UNPACK_LAG_SOFT`.
+/// Deliberately independent of `unpack_bps` / `is_stalled()` so time-based stalls are never missed
+/// while the common case (`lag <= 1.5 GiB` or `waiting == true`) exits in a single atomic load.
+static PACING_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// Whether any article currently has straggler-hedge state in `TAIL_HEDGES`.
+static ANY_HEDGES: AtomicBool = AtomicBool::new(false);
+
+fn sync_pacing_active(map: &HashMap<i32, Order>) {
+    let active = map
+        .values()
+        .any(|o| o.pace.as_ref().is_some_and(|p| !p.waiting && p.lag() > UNPACK_LAG_SOFT));
+    PACING_ACTIVE.store(active, Ordering::Release);
+}
 
 /// Download `nzb_id` extracts the set `volumes` (names, in extraction order) while it downloads.
 pub fn set_order(nzb_id: i32, volumes: &[Vec<u8>]) {
@@ -115,15 +299,356 @@ pub fn set_order(nzb_id: i32, volumes: &[Vec<u8>]) {
             .collect(),
     );
     let mut map = lock(&ORDERS);
-    map.entry(nzb_id).or_default().ranks = Arc::new(ranks);
+    let order = map.entry(nzb_id).or_default();
+    order.ranks = Arc::new(ranks);
+    order.unpack_rank = None;
+    order.volume_cum_sizes.clear();
     ANY.store(true, Ordering::Release);
+}
+
+/// Updates the volume rank direct unpack is currently reading for `nzb_id` (exempt from unpack
+/// pacing). Only the volume unpack is actually reading is exempted — never the lead download
+/// volume ahead of unpack.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn set_unpack_rank(nzb_id: i32, unpack_rank: Option<usize>) {
+    if !any() {
+        return;
+    }
+    if let Some(order) = lock(&ORDERS).get_mut(&nzb_id) {
+        order.unpack_rank = unpack_rank;
+    }
+}
+
+/// Returns the volume rank direct unpack is currently reading for `nzb_id`, if known.
+pub fn unpack_rank(nzb_id: i32) -> Option<usize> {
+    if !any() {
+        return None;
+    }
+    lock(&ORDERS).get(&nzb_id).and_then(|o| o.unpack_rank)
+}
+
+/// Records that direct unpack is actively reading or waiting on `filename` of `nzb_id`.
+pub fn note_unpack_volume(nzb_id: i32, filename: &[u8]) {
+    if !any() {
+        return;
+    }
+    let mut map = lock(&ORDERS);
+    let Some(order) = map.get_mut(&nzb_id) else {
+        return;
+    };
+    if let Some(rank) = order.ranks.of(filename) {
+        order.unpack_rank = Some(rank);
+    }
+}
+
+/// Whether `nzb_id` already has cumulative volume sizes recorded for `unpack_rank` tracking.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn has_volume_sizes(nzb_id: i32) -> bool {
+    if !any() {
+        return false;
+    }
+    lock(&ORDERS)
+        .get(&nzb_id)
+        .is_some_and(|o| !o.volume_cum_sizes.is_empty())
+}
+
+/// Records the byte size of each ranked volume (`0..ranks.len()`) so `note_unpacked` and
+/// `note_adopted` keep `unpack_rank` aligned with the volume unpack is currently reading.
+pub fn set_volume_sizes(nzb_id: i32, sizes: &[u64]) {
+    if !any() || sizes.is_empty() {
+        return;
+    }
+    let mut map = lock(&ORDERS);
+    let Some(order) = map.get_mut(&nzb_id) else {
+        return;
+    };
+    let mut cum = Vec::with_capacity(sizes.len());
+    let mut total = 0u64;
+    for &sz in sizes {
+        total = total.saturating_add(sz);
+        cum.push(total);
+    }
+    if total == 0 {
+        return;
+    }
+    order.volume_cum_sizes = cum;
+    order.sync_unpack_rank_from_bytes();
 }
 
 /// Download `nzb_id` is no longer extracted live (done, declined, finished or deleted).
 pub fn clear(nzb_id: i32) {
+    if any() {
+        let mut map = lock(&ORDERS);
+        map.remove(&nzb_id);
+        ANY.store(!map.is_empty(), Ordering::Release);
+        sync_pacing_active(&map);
+    }
+    if ANY_HEDGES.load(Ordering::Acquire) {
+        let mut hedges = lock(&TAIL_HEDGES);
+        hedges.remove(&nzb_id);
+        ANY_HEDGES.store(!hedges.is_empty(), Ordering::Release);
+    }
+}
+
+/// Starts tracking direct-unpack throughput and download lead for `nzb_id`.
+pub fn begin_unpack_pacing(nzb_id: i32, initial_downloaded: u64) {
     let mut map = lock(&ORDERS);
-    map.remove(&nzb_id);
-    ANY.store(!map.is_empty(), Ordering::Release);
+    let order = map.entry(nzb_id).or_default();
+    order.pace = Some(UnpackPace::new(initial_downloaded));
+    order.sync_unpack_rank_from_bytes();
+    ANY.store(true, Ordering::Release);
+    sync_pacing_active(&map);
+}
+
+/// Stops direct-unpack download pacing for `nzb_id`.
+pub fn end_unpack_pacing(nzb_id: i32) {
+    if !any() {
+        return;
+    }
+    let mut map = lock(&ORDERS);
+    if let Some(order) = map.get_mut(&nzb_id) {
+        order.pace = None;
+    }
+    sync_pacing_active(&map);
+}
+
+/// Marks whether `nzb_id`'s direct unpack is waiting on an incoming volume or repair.
+/// While waiting, any download throttle clears immediately so the waited volume arrives fast.
+pub fn set_unpack_waiting(nzb_id: i32, waiting: bool) {
+    if !any() {
+        return;
+    }
+    let mut map = lock(&ORDERS);
+    let Some(pace) = map.get_mut(&nzb_id).and_then(|o| o.pace.as_mut()) else {
+        return;
+    };
+    if pace.waiting && !waiting {
+        let now = Instant::now();
+        if pace.sample_bytes == 0 {
+            pace.sample_start = now;
+        }
+        // Reset the disk-stall clock when resuming from a network wait so a long
+        // network wait does not immediately trip `is_stalled()` on resume.
+        if pace.last_progress.is_some() {
+            pace.last_progress = Some(now);
+        }
+    }
+    pace.waiting = waiting;
+    if waiting {
+        pace.bucket_until = None;
+    }
+    sync_pacing_active(&map);
+}
+
+/// Records `bytes` written to unpacked output by direct unpack and updates its EWMA rate.
+pub fn note_unpacked(nzb_id: i32, bytes: u64) {
+    if !any() || bytes == 0 {
+        return;
+    }
+    let now = Instant::now();
+    let mut map = lock(&ORDERS);
+    let Some(order) = map.get_mut(&nzb_id) else {
+        return;
+    };
+    let Some(pace) = order.pace.as_mut() else {
+        return;
+    };
+    pace.unpacked = pace.unpacked.saturating_add(bytes);
+    if pace.lag() <= UNPACK_LAG_SOFT {
+        pace.bucket_until = None;
+    }
+    pace.last_progress = Some(now);
+    if pace.sample_bytes == 0 && pace.unpack_bps == 0.0 {
+        pace.sample_start = now;
+    }
+    pace.sample_bytes = pace.sample_bytes.saturating_add(bytes);
+    let threshold = if pace.unpack_bps == 0.0 {
+        UNPACK_MIN_SAMPLE_BYTES
+    } else {
+        UNPACK_UPDATE_SAMPLE_BYTES
+    };
+    let elapsed = now.saturating_duration_since(pace.sample_start);
+    if elapsed >= UNPACK_SAMPLE_WINDOW && pace.sample_bytes >= threshold {
+        let rate = pace.sample_bytes as f64 / elapsed.as_secs_f64();
+        pace.unpack_bps = if pace.unpack_bps == 0.0 {
+            rate
+        } else {
+            0.65 * pace.unpack_bps + 0.35 * rate
+        };
+        pace.sample_bytes = 0;
+        pace.sample_start = now;
+    }
+    order.sync_unpack_rank_from_bytes();
+    sync_pacing_active(&map);
+}
+
+/// Counts pre-existing resumed persistent output without skewing the unpack rate EWMA.
+pub fn note_adopted(nzb_id: i32, bytes: u64) {
+    if !any() || bytes == 0 {
+        return;
+    }
+    let mut map = lock(&ORDERS);
+    let Some(order) = map.get_mut(&nzb_id) else {
+        return;
+    };
+    if let Some(pace) = order.pace.as_mut() {
+        pace.unpacked = pace.unpacked.saturating_add(bytes);
+        if pace.lag() <= UNPACK_LAG_SOFT {
+            pace.bucket_until = None;
+        }
+    }
+    order.sync_unpack_rank_from_bytes();
+    sync_pacing_active(&map);
+}
+
+/// Resets unpack progress (e.g. on fallback from persistent partial extraction to copy path).
+pub fn reset_unpack_progress(nzb_id: i32) {
+    if !any() {
+        return;
+    }
+    let mut map = lock(&ORDERS);
+    let Some(order) = map.get_mut(&nzb_id) else {
+        return;
+    };
+    if let Some(pace) = order.pace.as_mut() {
+        pace.unpacked = 0;
+        pace.last_progress = None;
+        pace.unpack_bps = 0.0;
+        pace.sample_bytes = 0;
+        pace.sample_start = Instant::now();
+        pace.bucket_until = None;
+    }
+    order.unpack_rank = None;
+    order.sync_unpack_rank_from_bytes();
+    sync_pacing_active(&map);
+}
+
+/// Records `bytes` written for archive file `filename` of `nzb_id`.
+pub fn note_downloaded(nzb_id: i32, filename: &[u8], bytes: u64) {
+    if !any() || bytes == 0 {
+        return;
+    }
+    let mut map = lock(&ORDERS);
+    let Some(order) = map.get_mut(&nzb_id) else {
+        return;
+    };
+    if order.ranks.of(filename).is_some() {
+        if let Some(pace) = order.pace.as_mut() {
+            pace.downloaded = pace.downloaded.saturating_add(bytes);
+        }
+        sync_pacing_active(&map);
+    }
+}
+
+/// True while `nzb_id` is actively throttling archive downloads behind direct unpack.
+pub fn is_unpack_pacing(nzb_id: i32) -> bool {
+    if !PACING_ACTIVE.load(Ordering::Acquire) {
+        return false;
+    }
+    lock(&ORDERS)
+        .get(&nzb_id)
+        .and_then(|o| o.pace.as_ref())
+        .is_some_and(UnpackPace::is_active)
+}
+
+/// Caps concurrent non-urgent ahead-of-unpack archive article dispatches when unpack pacing is
+/// heavily engaged (disk stall, lag past `UNPACK_LAG_HARD`, or shared bucket debt backed up),
+/// preventing 50–100 concurrent connections from bursting past `target_bps` at each wait quantum.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn unpack_pace_max_active(nzb_id: i32) -> Option<i32> {
+    if !PACING_ACTIVE.load(Ordering::Acquire) {
+        return None;
+    }
+    let map = lock(&ORDERS);
+    let pace = map.get(&nzb_id)?.pace.as_ref()?;
+    pace.max_active()
+}
+
+/// Returns how long an archive article read for `filename` should yield so direct unpack can
+/// keep up in page cache without sharing disk bandwidth away from extraction.
+pub fn unpack_pace_delay(nzb_id: i32, filename: &[u8], wire_bytes: usize) -> Duration {
+    if wire_bytes == 0 || !PACING_ACTIVE.load(Ordering::Acquire) {
+        return Duration::ZERO;
+    }
+    let base = basename(filename);
+    let mut map = lock(&ORDERS);
+    let Some(order) = map.get_mut(&nzb_id) else {
+        return Duration::ZERO;
+    };
+    let Some(target_bps) = order.pace.as_mut().and_then(|pace| {
+        let bps = pace.target_bps();
+        if bps.is_none() && (pace.waiting || pace.lag() <= UNPACK_LAG_SOFT) {
+            pace.bucket_until = None;
+        }
+        bps
+    }) else {
+        return Duration::ZERO;
+    };
+    let rank = order.ranks.of(base);
+    if rank.is_none()
+        || rank.is_some_and(|r| order.unpack_rank == Some(r))
+        || order
+            .urgent
+            .iter()
+            .any(|u| basename(u.name()).eq_ignore_ascii_case(base))
+    {
+        return Duration::ZERO;
+    }
+    let Some(pace) = order.pace.as_mut() else {
+        return Duration::ZERO;
+    };
+    let now = Instant::now();
+    let cost = Duration::from_secs_f64(wire_bytes as f64 / target_bps);
+    let start = pace.bucket_until.filter(|&t| t > now).unwrap_or(now);
+    // Keep cumulative byte debt across concurrent connections instead of erasing overflow at
+    // UNPACK_MAX_PACE_WAIT, while capping any single sleep for responsiveness.
+    let bucket_deadline = (start + cost).min(now + UNPACK_MAX_BUCKET_DEBT);
+    pace.bucket_until = Some(bucket_deadline);
+    let wait = bucket_deadline.saturating_duration_since(now);
+    if wait <= Duration::from_millis(5) {
+        Duration::ZERO
+    } else {
+        wait.min(UNPACK_MAX_PACE_WAIT)
+    }
+}
+
+/// Single-lock snapshot of live-order and unpack-pacing state for `QueueCoordinator`.
+pub struct QueueOrderSnapshot {
+    pub ranks: Arc<Ranks>,
+    pub has_volume_sizes: bool,
+    pub unpack_pace_cap: Option<i32>,
+    pub unpack_rank: Option<usize>,
+    pub has_urgent: bool,
+    pub is_unpack_pacing: bool,
+}
+
+/// Reads `nzb_id`'s live extraction order and pacing state in a single `ORDERS` lock without
+/// cloning its `urgent` vector.
+pub fn queue_snapshot(nzb_id: i32) -> Option<QueueOrderSnapshot> {
+    if !any() {
+        return None;
+    }
+    let map = lock(&ORDERS);
+    let order = map.get(&nzb_id)?;
+    if order.ranks.is_empty() {
+        return None;
+    }
+    let (is_unpack_pacing, unpack_pace_cap) = if PACING_ACTIVE.load(Ordering::Acquire) {
+        match order.pace.as_ref() {
+            Some(pace) if pace.is_active() => (true, pace.max_active()),
+            _ => (false, None),
+        }
+    } else {
+        (false, None)
+    };
+    Some(QueueOrderSnapshot {
+        ranks: order.ranks.clone(),
+        has_volume_sizes: !order.volume_cum_sizes.is_empty(),
+        unpack_pace_cap,
+        unpack_rank: order.unpack_rank,
+        has_urgent: !order.urgent.is_empty(),
+        is_unpack_pacing,
+    })
 }
 
 /// Whether any download is extracted live in order.
@@ -200,6 +725,7 @@ pub fn done_urgent(nzb_id: i32, u: &Urgent) {
 
 /// Counts a restart of article `article` of download `nzb_id`; false when it was restarted
 /// [`MAX_RESTARTS`] times already (it is not restarted again).
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn note_restart(nzb_id: i32, article: usize) -> bool {
     let mut map = lock(&ORDERS);
     let Some(order) = map.get_mut(&nzb_id) else {
@@ -211,6 +737,159 @@ pub fn note_restart(nzb_id: i32, article: usize) -> bool {
     }
     *n += 1;
     true
+}
+
+/// Counts a universal straggler restart of `article` in download `nzb_id` (works for both live
+/// and plain downloads) and records `slow_server` so retries prefer another server at that level.
+pub fn note_straggler_restart(nzb_id: i32, article: usize, slow_server: Option<usize>) -> bool {
+    let mut map = lock(&TAIL_HEDGES);
+    let entry = map
+        .entry(nzb_id)
+        .or_default()
+        .entry(article)
+        .or_default();
+    if entry.restarts >= MAX_RESTARTS {
+        return false;
+    }
+    entry.restarts += 1;
+    if let Some(srv) = slow_server.filter(|&s| s != usize::MAX) {
+        if !entry.slow_servers.contains(&srv) {
+            entry.slow_servers.push(srv);
+        }
+    }
+    ANY_HEDGES.store(true, Ordering::Release);
+    true
+}
+
+/// Servers previously recorded as slow/stalled for `(nzb_id, article)`.
+pub fn hedged_skip_servers(nzb_id: i32, article: usize) -> Vec<usize> {
+    if !ANY_HEDGES.load(Ordering::Acquire) {
+        return Vec::new();
+    }
+    lock(&TAIL_HEDGES)
+        .get(&nzb_id)
+        .and_then(|articles| articles.get(&article))
+        .map(|h| h.slow_servers.clone())
+        .unwrap_or_default()
+}
+
+/// Whether `(nzb_id, article)` has been restarted as a straggler hedge at least once
+/// (including hedges triggered from `AD_WAITING`, where `slow_servers` is empty).
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn has_straggler_hedge(nzb_id: i32, article: usize) -> bool {
+    if !ANY_HEDGES.load(Ordering::Acquire) {
+        return false;
+    }
+    lock(&TAIL_HEDGES)
+        .get(&nzb_id)
+        .and_then(|articles| articles.get(&article))
+        .is_some_and(|h| h.restarts > 0)
+}
+
+/// Pool priority tier for an article fetch in `download_pooled`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(any(unix, test)), allow(dead_code))]
+pub enum FetchTier {
+    /// Active direct-unpack front volume, explicit `urgent` file, or straggler-hedged retry.
+    Urgent,
+    /// Lookahead volumes within [`WINDOW`] ahead of the active direct-unpack front.
+    Ahead,
+    /// Everything else (volumes past [`WINDOW`], non-archive files, non-live downloads).
+    Bulk,
+}
+
+#[cfg_attr(not(any(unix, test)), allow(dead_code))]
+fn fetch_tier_from_orders(nzb_id: i32, filename: &[u8]) -> FetchTier {
+    if !any() {
+        return FetchTier::Bulk;
+    }
+    let map = lock(&ORDERS);
+    let Some(order) = map.get(&nzb_id) else {
+        return FetchTier::Bulk;
+    };
+    let base = basename(filename);
+    if order
+        .urgent
+        .iter()
+        .any(|u| basename(u.name()).eq_ignore_ascii_case(base))
+    {
+        return FetchTier::Urgent;
+    }
+    if let Some(rank) = order.ranks.of(base) {
+        let front = if let Some(front) = order.unpack_rank {
+            Some(front)
+        } else if !order.volume_cum_sizes.is_empty()
+            && order
+                .pace
+                .as_ref()
+                .is_some_and(|p| p.unpacked >= *order.volume_cum_sizes.last().unwrap_or(&0))
+        {
+            None
+        } else {
+            Some(0)
+        };
+        if front == Some(rank) {
+            return FetchTier::Urgent;
+        }
+        if front.is_some_and(|f| in_window(rank, f)) {
+            return FetchTier::Ahead;
+        }
+    }
+    FetchTier::Bulk
+}
+
+/// Classifies the pool scheduling priority tier and returns any hedged slow servers for
+/// `(nzb_id, filename, article)` in at most one `TAIL_HEDGES` lock (zero when no hedges
+/// are active), never holding `TAIL_HEDGES` and `ORDERS` simultaneously.
+#[cfg_attr(not(any(unix, test)), allow(dead_code))]
+pub fn fetch_hint(nzb_id: i32, filename: &[u8], article: usize) -> (FetchTier, Vec<usize>) {
+    let (hedged, slow_servers) = if ANY_HEDGES.load(Ordering::Acquire) {
+        let map = lock(&TAIL_HEDGES);
+        match map.get(&nzb_id).and_then(|articles| articles.get(&article)) {
+            Some(h) => (h.restarts > 0, h.slow_servers.clone()),
+            None => (false, Vec::new()),
+        }
+    } else {
+        (false, Vec::new())
+    };
+    if hedged {
+        return (FetchTier::Urgent, slow_servers);
+    }
+    (fetch_tier_from_orders(nzb_id, filename), slow_servers)
+}
+
+/// Classifies the pool scheduling priority tier for an article of `filename` in `nzb_id`.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn fetch_tier(nzb_id: i32, filename: &[u8], article: usize) -> FetchTier {
+    if has_straggler_hedge(nzb_id, article) {
+        return FetchTier::Urgent;
+    }
+    fetch_tier_from_orders(nzb_id, filename)
+}
+
+/// Clears straggler hedge state for a single completed or permanently failed article.
+pub fn clear_article_hedge(nzb_id: i32, article: usize) {
+    if !ANY_HEDGES.load(Ordering::Acquire) {
+        return;
+    }
+    let mut map = lock(&TAIL_HEDGES);
+    if let Some(articles) = map.get_mut(&nzb_id) {
+        articles.remove(&article);
+        if articles.is_empty() {
+            map.remove(&nzb_id);
+        }
+    }
+    ANY_HEDGES.store(!map.is_empty(), Ordering::Release);
+}
+
+/// Clears all straggler hedge state for download `nzb_id`.
+pub fn clear_hedges(nzb_id: i32) {
+    if !ANY_HEDGES.load(Ordering::Acquire) {
+        return;
+    }
+    let mut map = lock(&TAIL_HEDGES);
+    map.remove(&nzb_id);
+    ANY_HEDGES.store(!map.is_empty(), Ordering::Release);
 }
 
 /// Whether the volume at `rank` is taken in extraction order, `lowest` being the lowest
@@ -258,6 +937,16 @@ pub fn hedge_threshold(median_ms: u64) -> u64 {
     HEDGE_MIN_MS.max(median_ms.saturating_mul(HEDGE_FACTOR))
 }
 
+/// How long a tail article (no other queued files waiting behind it) may run before hedging.
+pub fn tail_hedge_threshold(median_ms: u64) -> u64 {
+    TAIL_HEDGE_MIN_MS.max(median_ms.saturating_mul(TAIL_HEDGE_FACTOR))
+}
+
+/// Extreme stall threshold for any running article regardless of position.
+pub fn extreme_stall_threshold(median_ms: u64) -> u64 {
+    EXTREME_STALL_MIN_MS.max(median_ms.saturating_mul(EXTREME_STALL_FACTOR))
+}
+
 /// The article of a file of `count` articles and `total` bytes that holds byte `offset`.
 /// `known` are the (offset, size) of articles already decoded, by article index (`None`: not
 /// yet). yEnc posts cut a file into parts of one size, so one known part places them all.
@@ -296,6 +985,8 @@ pub fn article_for(offset: u64, known: &[Option<(u64, u64)>], count: usize, tota
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    static PACING_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn ranks_follow_the_extraction_order_by_name() {
@@ -409,5 +1100,512 @@ mod tests {
         tail[9] = Some((6_300_000, 200_000));
         assert_eq!(article_for(1_400_001, &tail, 10, 6_500_000), 2);
         assert_eq!(article_for(5, &[], 0, 0), 0);
+    }
+
+    #[test]
+    fn unpack_pacing_ramps_exempts_and_releases() {
+        let _guard = lock(&PACING_TEST_LOCK);
+        let id = -7_320_101;
+        set_order(id, &[b"Movie.part01.rar".to_vec(), b"Movie.part02.rar".to_vec()]);
+        begin_unpack_pacing(id, 400 << 20);
+        // Prime sample_bytes != 0, then backdate sample_start so a single call triggers EWMA.
+        note_unpacked(id, 1);
+        {
+            let mut map = lock(&ORDERS);
+            let pace = map.get_mut(&id).unwrap().pace.as_mut().unwrap();
+            pace.sample_start = Instant::now() - Duration::from_secs(1);
+        }
+        // 48 MiB unpacked in 1s -> unpack_bps ~ 48 MiB/s.
+        note_unpacked(id, 48 << 20);
+        assert!(
+            !is_unpack_pacing(id),
+            "lag below soft threshold must not pace"
+        );
+        assert_eq!(
+            unpack_pace_delay(id, b"/dl/Movie.part01.rar", 512 * 1024),
+            Duration::ZERO
+        );
+
+        // Non-archive, unpack-rank, and urgent files never pace even above soft lag.
+        note_downloaded(id, b"/dl/Movie.part01.rar", 1700 << 20);
+        assert!(is_unpack_pacing(id));
+        assert_eq!(
+            unpack_pace_delay(id, b"/dl/Movie.vol01+02.par2", 8 << 20),
+            Duration::ZERO
+        );
+        set_unpack_rank(id, Some(0));
+        assert_eq!(
+            unpack_pace_delay(id, b"/dl/Movie.part01.rar", 8 << 20),
+            Duration::ZERO
+        );
+        // A volume ahead of unpack_rank IS paced (not exempted as download front).
+        assert!(
+            unpack_pace_delay(id, b"/dl/Movie.part02.rar", 8 << 20) > Duration::from_millis(50)
+        );
+        set_unpack_rank(id, None);
+        urge(id, b"/dl/Movie.part02.rar", 0);
+        assert_eq!(
+            unpack_pace_delay(id, b"/dl/Movie.part02.rar", 8 << 20),
+            Duration::ZERO
+        );
+
+        // Normal archive file paces proportionally once lag exceeds soft threshold.
+        {
+            let mut map = lock(&ORDERS);
+            map.get_mut(&id).unwrap().pace.as_mut().unwrap().bucket_until = None;
+        }
+        let mid_delay = unpack_pace_delay(id, b"/dl/Movie.part01.rar", 8 << 20);
+        assert!(mid_delay > Duration::from_millis(50), "got {mid_delay:?}");
+
+        // Higher lag past HARD tightens target rate further.
+        end_unpack_pacing(id);
+        begin_unpack_pacing(id, 400 << 20);
+        note_unpacked(id, 1);
+        {
+            let mut map = lock(&ORDERS);
+            let pace = map.get_mut(&id).unwrap().pace.as_mut().unwrap();
+            pace.sample_start = Instant::now() - Duration::from_secs(1);
+        }
+        note_unpacked(id, 48 << 20);
+        note_downloaded(id, b"/dl/Movie.part01.rar", 3600 << 20);
+        let hard_delay = unpack_pace_delay(id, b"/dl/Movie.part01.rar", 8 << 20);
+        assert!(hard_delay > mid_delay, "hard={hard_delay:?} mid={mid_delay:?}");
+        assert_eq!(unpack_pace_max_active(id), Some(UNPACK_HARD_MAX_ACTIVE));
+
+        // Waiting releases throttle immediately.
+        set_unpack_waiting(id, true);
+        assert!(!is_unpack_pacing(id));
+        assert_eq!(unpack_pace_max_active(id), None);
+        assert_eq!(
+            unpack_pace_delay(id, b"/dl/Movie.part01.rar", 8 << 20),
+            Duration::ZERO
+        );
+        set_unpack_waiting(id, false);
+        assert!(is_unpack_pacing(id));
+
+        // Adopted bytes reduce lag without altering unpack_bps.
+        note_adopted(id, 3600 << 20);
+        assert!(!is_unpack_pacing(id));
+        assert_eq!(
+            unpack_pace_delay(id, b"/dl/Movie.part01.rar", 8 << 20),
+            Duration::ZERO
+        );
+
+        // Reset clears unpack progress & rate while keeping downloaded counter.
+        note_downloaded(id, b"/dl/Movie.part01.rar", 3600 << 20);
+        reset_unpack_progress(id);
+        assert!(!is_unpack_pacing(id));
+        {
+            let map = lock(&ORDERS);
+            let pace = map.get(&id).unwrap().pace.as_ref().unwrap();
+            assert_eq!(pace.unpacked, 0);
+            assert_eq!(pace.unpack_bps, 0.0);
+            assert!(pace.downloaded >= 4000 << 20);
+        }
+
+        // Stale unpack progress (>2s) while lag > SOFT and !waiting means unpack is disk-stalled:
+        // keep is_unpack_pacing=true (suppressing mass straggler hedges) and clamp to MIN_PACE_BPS.
+        {
+            let mut map = lock(&ORDERS);
+            let pace = map.get_mut(&id).unwrap().pace.as_mut().unwrap();
+            pace.unpack_bps = 48.0 * 1024.0 * 1024.0;
+            pace.last_progress = Some(Instant::now() - Duration::from_secs(5));
+            pace.bucket_until = None;
+        }
+        assert!(is_unpack_pacing(id));
+        assert_eq!(unpack_pace_max_active(id), Some(UNPACK_STALL_MAX_ACTIVE));
+        let stall_delay = unpack_pace_delay(id, b"/dl/Movie.part01.rar", 2 << 20);
+        assert!(
+            stall_delay >= Duration::from_millis(900),
+            "stalled unpack should clamp to MIN_PACE_BPS (~1s per 2 MiB), got {stall_delay:?}"
+        );
+        // Waiting still clears stall throttle immediately, and resuming refreshes the stall clock.
+        set_unpack_waiting(id, true);
+        assert!(!is_unpack_pacing(id));
+        assert_eq!(
+            unpack_pace_delay(id, b"/dl/Movie.part01.rar", 2 << 20),
+            Duration::ZERO
+        );
+        set_unpack_waiting(id, false);
+        assert!(is_unpack_pacing(id));
+        assert_eq!(
+            unpack_pace_max_active(id),
+            Some(UNPACK_HARD_MAX_ACTIVE),
+            "resuming from network wait should not stay in disk-stall mode"
+        );
+
+        clear(id);
+        assert!(!is_unpack_pacing(id));
+    }
+
+    #[test]
+    fn pace_scale_tapers_from_one_at_soft_to_half_at_hard_and_quarter_beyond() {
+        assert!((pace_scale_for_lag(UNPACK_LAG_SOFT) - 1.0).abs() < 1e-9);
+        let mid = UNPACK_LAG_SOFT + (UNPACK_LAG_HARD - UNPACK_LAG_SOFT) / 2;
+        assert!((pace_scale_for_lag(mid) - 0.75).abs() < 1e-9);
+        assert!((pace_scale_for_lag(UNPACK_LAG_HARD) - 0.50).abs() < 1e-9);
+        assert!((pace_scale_for_lag(UNPACK_LAG_HARD + 1) - 0.25).abs() < 1e-9);
+    }
+
+    #[test]
+    fn volume_sizes_track_unpack_rank_and_pace_lead_download_volume() {
+        let _guard = lock(&PACING_TEST_LOCK);
+        let id = -7_320_102;
+        let vols: Vec<Vec<u8>> = (1..=5)
+            .map(|i| format!("Show.part{i:02}.rar").into_bytes())
+            .collect();
+        set_order(id, &vols);
+        let vol_sz = 100u64 << 20;
+        set_volume_sizes(id, &[vol_sz; 5]);
+        assert!(has_volume_sizes(id));
+        begin_unpack_pacing(id, 0);
+        assert_eq!(unpack_rank(id), Some(0));
+
+        // Prime unpack EWMA and advance unpack into part02 (150 MiB unpacked).
+        note_unpacked(id, 1);
+        {
+            let mut map = lock(&ORDERS);
+            let pace = map.get_mut(&id).unwrap().pace.as_mut().unwrap();
+            pace.sample_start = Instant::now() - Duration::from_secs(1);
+        }
+        note_unpacked(id, 150 << 20);
+        assert_eq!(unpack_rank(id), Some(1));
+
+        // Push download 2 GiB ahead (lead download is part05, rank 4).
+        note_downloaded(id, b"Show.part05.rar", 2200 << 20);
+        assert!(is_unpack_pacing(id));
+        // Unpack's actual volume (part02, rank 1) is exempted; lead download (part05) is paced.
+        assert_eq!(
+            unpack_pace_delay(id, b"Show.part02.rar", 8 << 20),
+            Duration::ZERO
+        );
+        assert!(unpack_pace_delay(id, b"Show.part05.rar", 8 << 20) > Duration::from_millis(50));
+
+        // note_unpack_volume pins unpack_rank directly when livewrite waits on a volume.
+        note_unpack_volume(id, b"/dl/Show.part03.rar");
+        assert_eq!(unpack_rank(id), Some(2));
+        assert_eq!(
+            unpack_pace_delay(id, b"Show.part03.rar", 8 << 20),
+            Duration::ZERO
+        );
+        clear(id);
+    }
+
+    #[test]
+    fn bucket_debt_accumulates_across_concurrent_connections_without_leak() {
+        let _guard = lock(&PACING_TEST_LOCK);
+        let id = -7_320_103;
+        set_order(id, &[b"Big.part01.rar".to_vec(), b"Big.part02.rar".to_vec()]);
+        begin_unpack_pacing(id, UNPACK_LAG_HARD + (512 << 20));
+        {
+            let mut map = lock(&ORDERS);
+            let pace = map.get_mut(&id).unwrap().pace.as_mut().unwrap();
+            pace.unpack_bps = 32.0 * 1024.0 * 1024.0;
+            pace.last_progress = Some(Instant::now());
+        }
+        // target_bps = 32 * 0.25 = 8 MiB/s -> 64 chunks of 512 KiB = 32 MiB = 4.0 s debt.
+        let mut max_wait = Duration::ZERO;
+        for _ in 0..64 {
+            let w = unpack_pace_delay(id, b"Big.part02.rar", 512 * 1024);
+            assert!(w <= UNPACK_MAX_PACE_WAIT, "single wait exceeded cap: {w:?}");
+            max_wait = max_wait.max(w);
+        }
+        assert!(
+            max_wait >= UNPACK_MAX_PACE_WAIT - Duration::from_millis(20),
+            "expected wait to reach single-call cap, got {max_wait:?}"
+        );
+        let debt = {
+            let map = lock(&ORDERS);
+            let pace = map.get(&id).unwrap().pace.as_ref().unwrap();
+            pace.bucket_until
+                .unwrap()
+                .saturating_duration_since(Instant::now())
+        };
+        assert!(
+            debt > UNPACK_MAX_PACE_WAIT + Duration::from_secs(1),
+            "cumulative bucket debt should exceed single-call cap (no 500ms leak), got {debt:?}"
+        );
+        assert!(debt <= UNPACK_MAX_BUCKET_DEBT);
+        clear(id);
+    }
+
+    #[test]
+    fn unpack_rank_is_monotonic_against_wire_size_drift_and_resets_on_new_order() {
+        let _guard = lock(&PACING_TEST_LOCK);
+        let id = -7_320_104;
+        let vols: Vec<Vec<u8>> = (1..=10)
+            .map(|i| format!("Drift.part{i:02}.rar").into_bytes())
+            .collect();
+        set_order(id, &vols);
+        // Simulate ~3% yEnc wire-size bloat (103 MiB per volume vs 100 MiB decoded).
+        set_volume_sizes(id, &[103u64 << 20; 10]);
+        begin_unpack_pacing(id, 0);
+        assert_eq!(unpack_rank(id), Some(0));
+
+        // Direct unpack opens/waits on part06 (rank 5) while decoded output is 500 MiB.
+        note_unpack_volume(id, b"/dl/Drift.part06.rar");
+        assert_eq!(unpack_rank(id), Some(5));
+        // 500 MiB / 103 MiB = idx 4, which must NOT pull unpack_rank backwards to 4.
+        note_unpacked(id, 500 << 20);
+        assert_eq!(unpack_rank(id), Some(5));
+        // Advancing past 6 * 103 = 618 MiB advances unpack_rank monotonically to 6.
+        note_unpacked(id, 120 << 20);
+        assert_eq!(unpack_rank(id), Some(6));
+
+        // A second archive set in the same NZB clears stale unpack_rank in set_order.
+        set_order(id, &[b"Second.part01.rar".to_vec(), b"Second.part02.rar".to_vec()]);
+        assert_eq!(unpack_rank(id), None);
+        clear(id);
+    }
+
+    #[test]
+    fn universal_straggler_hedge_records_slow_servers_and_thresholds() {
+        assert_eq!(tail_hedge_threshold(100), TAIL_HEDGE_MIN_MS);
+        assert_eq!(tail_hedge_threshold(2_000), 10_000);
+        assert_eq!(extreme_stall_threshold(100), EXTREME_STALL_MIN_MS);
+        assert_eq!(extreme_stall_threshold(2_000), 30_000);
+
+        let nzb_id = -7_320_202;
+        let art = 99_usize;
+        clear_hedges(nzb_id);
+        assert!(note_straggler_restart(nzb_id, art, Some(2)));
+        assert_eq!(hedged_skip_servers(nzb_id, art), vec![2]);
+        assert!(note_straggler_restart(nzb_id, art, Some(5)));
+        assert_eq!(hedged_skip_servers(nzb_id, art), vec![2, 5]);
+        assert!(!note_straggler_restart(nzb_id, art, Some(7)));
+
+        clear_article_hedge(nzb_id, art);
+        assert!(hedged_skip_servers(nzb_id, art).is_empty());
+        assert!(note_straggler_restart(nzb_id, art, Some(1)));
+        clear_hedges(nzb_id);
+        assert!(hedged_skip_servers(nzb_id, art).is_empty());
+    }
+
+    #[test]
+    fn fetch_tier_prioritizes_hedged_urgent_front_window_and_done_unpack() {
+        let id = -7_320_301;
+        let art = 42_usize;
+        clear(id);
+
+        // No live order registered yet: Bulk, except straggler-hedged retries become Urgent
+        // even when slow_server is None (e.g. hedged from AD_WAITING).
+        assert_eq!(fetch_tier(id, b"Show.part01.rar", art), FetchTier::Bulk);
+        assert!(!has_straggler_hedge(id, art));
+        assert!(note_straggler_restart(id, art, None));
+        assert!(has_straggler_hedge(id, art));
+        assert!(hedged_skip_servers(id, art).is_empty());
+        assert_eq!(fetch_tier(id, b"Show.part01.rar", art), FetchTier::Urgent);
+        clear_article_hedge(id, art);
+        assert!(!has_straggler_hedge(id, art));
+        assert_eq!(fetch_tier(id, b"Show.part01.rar", art), FetchTier::Bulk);
+
+        // Live order registered with 6 volumes; before unpack_rank is pinned, front is rank 0.
+        let vols: Vec<Vec<u8>> = (1..=6)
+            .map(|i| format!("Show.part{i:02}.rar").into_bytes())
+            .collect();
+        set_order(id, &vols);
+        assert_eq!(
+            fetch_tier(id, b"/dl/SHOW.PART01.RAR", art),
+            FetchTier::Urgent,
+            "initial rank 0 must be Urgent before unpack_rank is pinned"
+        );
+        assert_eq!(fetch_tier(id, b"Show.part02.rar", art), FetchTier::Ahead);
+        assert_eq!(fetch_tier(id, b"Show.part03.rar", art), FetchTier::Ahead);
+        assert_eq!(
+            fetch_tier(id, b"Show.part04.rar", art),
+            FetchTier::Bulk,
+            "volumes past WINDOW must stay Bulk"
+        );
+        assert_eq!(
+            fetch_tier(id, b"Show.vol01+02.par2", art),
+            FetchTier::Bulk,
+            "non-archive files must stay Bulk"
+        );
+
+        // Explicit urgent files are Urgent regardless of rank or archive status.
+        urge(id, b"/dl/Show.part06.rar", 1234);
+        urge_whole(id, b"Show.nfo");
+        assert_eq!(fetch_tier(id, b"show.part06.rar", art), FetchTier::Urgent);
+        assert_eq!(fetch_tier(id, b"/dl/SHOW.NFO", art), FetchTier::Urgent);
+        for u in urgent(id) {
+            done_urgent(id, &u);
+        }
+        assert_eq!(fetch_tier(id, b"Show.part06.rar", art), FetchTier::Bulk);
+        assert_eq!(fetch_tier(id, b"Show.nfo", art), FetchTier::Bulk);
+
+        // Pinning unpack_rank to part03 (rank 2) shifts Urgent to rank 2 and Ahead to 3..=4.
+        note_unpack_volume(id, b"/dl/Show.part03.rar");
+        assert_eq!(fetch_tier(id, b"Show.part01.rar", art), FetchTier::Bulk);
+        assert_eq!(fetch_tier(id, b"Show.part02.rar", art), FetchTier::Bulk);
+        assert_eq!(fetch_tier(id, b"Show.part03.rar", art), FetchTier::Urgent);
+        assert_eq!(fetch_tier(id, b"Show.part04.rar", art), FetchTier::Ahead);
+        assert_eq!(fetch_tier(id, b"Show.part05.rar", art), FetchTier::Ahead);
+        assert_eq!(fetch_tier(id, b"Show.part06.rar", art), FetchTier::Bulk);
+
+        // A straggler hedge promotes only that specific article even on a Bulk volume.
+        assert!(note_straggler_restart(id, 77, None));
+        assert_eq!(fetch_tier(id, b"Show.part06.rar", 77), FetchTier::Urgent);
+        assert_eq!(fetch_tier(id, b"Show.part06.rar", 78), FetchTier::Bulk);
+        clear_article_hedge(id, 77);
+
+        // Once pace.unpacked reaches total volume_cum_sizes (unpack_rank == None),
+        // do not fall back to rank 0; all ranked volumes return Bulk.
+        set_volume_sizes(id, &[100 << 20; 6]);
+        begin_unpack_pacing(id, 0);
+        note_unpacked(id, 600 << 20);
+        assert_eq!(unpack_rank(id), None);
+        assert_eq!(fetch_tier(id, b"Show.part01.rar", art), FetchTier::Bulk);
+        assert_eq!(fetch_tier(id, b"Show.part02.rar", art), FetchTier::Bulk);
+        assert_eq!(fetch_tier(id, b"Show.part06.rar", art), FetchTier::Bulk);
+
+        clear(id);
+        assert_eq!(fetch_tier(id, b"Show.part01.rar", art), FetchTier::Bulk);
+    }
+
+    #[test]
+    fn pacing_active_tracks_lag_and_catches_zero_bps_time_stall() {
+        let _guard = lock(&PACING_TEST_LOCK);
+        let id = -7_320_401;
+        clear(id);
+        assert!(!PACING_ACTIVE.load(Ordering::Acquire));
+
+        set_order(id, &[b"Stall.part01.rar".to_vec(), b"Stall.part02.rar".to_vec()]);
+        begin_unpack_pacing(id, 0);
+        assert!(!PACING_ACTIVE.load(Ordering::Acquire));
+
+        // Push lag above UNPACK_LAG_SOFT while unpack_bps is still 0.0:
+        // PACING_ACTIVE must flip true immediately even before is_stalled() becomes true,
+        // so elapsed time flipping is_stalled() is never missed by the atomic fast path.
+        note_downloaded(id, b"Stall.part02.rar", UNPACK_LAG_SOFT + (64 << 20));
+        assert!(PACING_ACTIVE.load(Ordering::Acquire));
+        assert!(!is_unpack_pacing(id), "not stalled yet and unpack_bps == 0");
+
+        // Advance stall clock past UNPACK_STALE_PROGRESS without calling any setter.
+        {
+            let mut map = lock(&ORDERS);
+            let pace = map.get_mut(&id).unwrap().pace.as_mut().unwrap();
+            assert_eq!(pace.unpack_bps, 0.0);
+            pace.sample_start = Instant::now() - UNPACK_STALE_PROGRESS - Duration::from_secs(1);
+        }
+        assert!(is_unpack_pacing(id), "time-based stall must activate pacing");
+        assert_eq!(unpack_pace_max_active(id), Some(UNPACK_STALL_MAX_ACTIVE));
+        let delay = unpack_pace_delay(id, b"Stall.part02.rar", 2 << 20);
+        assert!(delay >= Duration::from_millis(900), "got {delay:?}");
+
+        let snap = queue_snapshot(id).expect("snapshot");
+        assert!(snap.is_unpack_pacing);
+        assert_eq!(snap.unpack_pace_cap, Some(UNPACK_STALL_MAX_ACTIVE));
+        assert!(!snap.has_urgent);
+
+        // Waiting clears PACING_ACTIVE immediately; resuming restores it.
+        set_unpack_waiting(id, true);
+        assert!(!PACING_ACTIVE.load(Ordering::Acquire));
+        assert!(!is_unpack_pacing(id));
+        assert_eq!(unpack_pace_max_active(id), None);
+        set_unpack_waiting(id, false);
+        assert!(PACING_ACTIVE.load(Ordering::Acquire));
+
+        // Reducing lag below SOFT via note_adopted clears PACING_ACTIVE and stale bucket_until.
+        note_adopted(id, 128 << 20);
+        assert!(!PACING_ACTIVE.load(Ordering::Acquire));
+        assert!(!is_unpack_pacing(id));
+
+        // reset_unpack_progress brings lag back above SOFT -> PACING_ACTIVE becomes true again.
+        reset_unpack_progress(id);
+        assert!(PACING_ACTIVE.load(Ordering::Acquire));
+
+        // end_unpack_pacing clears PACING_ACTIVE.
+        end_unpack_pacing(id);
+        assert!(!PACING_ACTIVE.load(Ordering::Acquire));
+
+        // begin_unpack_pacing with initial lag > SOFT sets PACING_ACTIVE, and clear resets it.
+        begin_unpack_pacing(id, UNPACK_LAG_SOFT + 1);
+        assert!(PACING_ACTIVE.load(Ordering::Acquire));
+        clear(id);
+        assert!(!PACING_ACTIVE.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn ranks_of_handles_stack_buffer_and_heap_fallback() {
+        let exact_256 = format!("{}.PART01.RAR", "A".repeat(256 - 11));
+        assert_eq!(exact_256.len(), 256);
+        let over_256 = format!("{}.PART02.RAR", "B".repeat(290));
+        assert!(over_256.len() > 256);
+
+        let id = -7_320_402;
+        set_order(
+            id,
+            &[
+                b"Short.part00.rar".to_vec(),
+                exact_256.as_bytes().to_vec(),
+                over_256.as_bytes().to_vec(),
+            ],
+        );
+        let r = ranks(id).unwrap();
+        assert_eq!(r.of(b""), None);
+        assert_eq!(r.of(b"/dl/SHORT.PART00.RAR"), Some(0));
+        let exact_256_path = format!("/dl/dir/{}", exact_256.to_ascii_lowercase());
+        assert_eq!(r.of(exact_256_path.as_bytes()), Some(1));
+        let over_256_path = format!("/dl/dir/{}", over_256.to_ascii_lowercase());
+        assert_eq!(r.of(over_256_path.as_bytes()), Some(2));
+        assert_eq!(r.of(b"/dl/missing.rar"), None);
+        clear(id);
+    }
+
+    #[test]
+    fn any_hedges_and_fetch_hint_track_hedges_and_tiers() {
+        let id = -7_320_403;
+        let art = 555_usize;
+        clear(id);
+
+        assert_eq!(fetch_hint(id, b"Show.part04.rar", art), (FetchTier::Bulk, Vec::new()));
+
+        set_order(
+            id,
+            &[
+                b"Show.part01.rar".to_vec(),
+                b"Show.part02.rar".to_vec(),
+                b"Show.part03.rar".to_vec(),
+                b"Show.part04.rar".to_vec(),
+            ],
+        );
+        assert_eq!(fetch_hint(id, b"/dl/show.part01.rar", art), (FetchTier::Urgent, Vec::new()));
+        assert_eq!(fetch_hint(id, b"Show.part02.rar", art), (FetchTier::Ahead, Vec::new()));
+        assert_eq!(fetch_hint(id, b"Show.part04.rar", art), (FetchTier::Bulk, Vec::new()));
+
+        // Recording a straggler hedge flips ANY_HEDGES and promotes Bulk -> Urgent with slow servers.
+        assert!(note_straggler_restart(id, art, Some(3)));
+        assert!(ANY_HEDGES.load(Ordering::Acquire));
+        assert_eq!(fetch_hint(id, b"Show.part04.rar", art), (FetchTier::Urgent, vec![3]));
+        assert!(note_straggler_restart(id, art, Some(7)));
+        assert_eq!(fetch_hint(id, b"Show.part04.rar", art), (FetchTier::Urgent, vec![3, 7]));
+
+        // Hedge with slow_server = None (AD_WAITING) still promotes to Urgent with empty skip list.
+        assert!(note_straggler_restart(id, art + 1, None));
+        assert_eq!(fetch_hint(id, b"Show.part04.rar", art + 1), (FetchTier::Urgent, Vec::new()));
+
+        // Clearing single article hedge keeps ANY_HEDGES true while art+1 remains.
+        clear_article_hedge(id, art);
+        assert_eq!(fetch_hint(id, b"Show.part04.rar", art), (FetchTier::Bulk, Vec::new()));
+        assert!(ANY_HEDGES.load(Ordering::Acquire));
+
+        // Clearing remaining hedges keeps ANY_HEDGES synchronized with TAIL_HEDGES emptiness.
+        clear_hedges(id);
+        assert_eq!(fetch_hint(id, b"Show.part04.rar", art + 1), (FetchTier::Bulk, Vec::new()));
+        {
+            let map = lock(&TAIL_HEDGES);
+            assert!(!map.contains_key(&id));
+            assert_eq!(ANY_HEDGES.load(Ordering::Acquire), !map.is_empty());
+        }
+
+        // clear() also removes TAIL_HEDGES and updates ANY_HEDGES.
+        assert!(note_straggler_restart(id, art, Some(2)));
+        assert!(ANY_HEDGES.load(Ordering::Acquire));
+        clear(id);
+        {
+            let map = lock(&TAIL_HEDGES);
+            assert!(!map.contains_key(&id));
+            assert_eq!(ANY_HEDGES.load(Ordering::Acquire), !map.is_empty());
+        }
     }
 }

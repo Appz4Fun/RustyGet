@@ -293,7 +293,9 @@ var ReleaseName = (new function()
 		var name = bestName(group);
 		var r = parse(name);
 		var headline = r.title + (r.episode ? ' ' + r.episode : r.date ? ' ' + r.date : '') + (r.year && !r.episode ? ' (' + r.year + ')' : '');
-		return { headline: headline, parsed: r.parsed, tags: r.tags, original: group.NZBName || '', from: name, release: r };
+		var shownFrom = typeof Util !== 'undefined' && Util.displayNZBName ? Util.displayNZBName(group, name) : name;
+		var shownOrig = typeof Util !== 'undefined' && Util.displayNZBName ? Util.displayNZBName(group, group.NZBName || '') : (group.NZBName || '');
+		return { headline: headline, parsed: r.parsed, tags: r.tags, original: shownOrig, from: shownFrom, release: r };
 	}
 
 	this.parse = parse;
@@ -310,7 +312,7 @@ var ReleaseName = (new function()
 		{
 			if (d.from === d.original)
 			{
-				return link + esc(Util.formatNZBName(group.NZBName)) + '</a>';
+				return link + esc(Util.formatNZBName(d.original)) + '</a>';
 			}
 			// a readable name from the API or file name, with the obfuscated NZB name under it
 			return link + esc(Util.formatNZBName(d.from)) + '</a>' +

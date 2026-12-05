@@ -2444,6 +2444,8 @@ pub struct RsNewsServer {
     pub io_ok: AtomicUsize,
     /// Connects and requests that failed or timed out (not cancelled ones).
     pub io_errors: AtomicUsize,
+    /// Monotonic stats epoch of the server pool that owns this server (`0` outside a pool).
+    pub pool_epoch: AtomicU64,
 }
 
 impl RsNewsServer {
@@ -2499,7 +2501,14 @@ impl RsNewsServer {
             io_ok: AtomicUsize::new(0),
             io_errors: AtomicUsize::new(0),
             cert_verif_level,
+            pool_epoch: AtomicU64::new(0),
         }
+    }
+
+    /// Monotonic stats epoch of the server pool this server belongs to (`0` outside a pool).
+    #[inline]
+    pub fn pool_epoch(&self) -> u64 {
+        self.pool_epoch.load(Ordering::SeqCst)
     }
 
     /// The backbone id: servers with the same id above 0 share one article
@@ -2942,7 +2951,11 @@ pub struct NzbgetRsServerPool {
     /// Retired by a config reload: no more checkouts; freed with its last lease.
     /// Changed only under the pool lock.
     retired: AtomicBool,
+    /// Unique monotonic epoch identifying this pool instance for stat reconciliation.
+    stats_epoch: u64,
 }
+
+static NEXT_POOL_EPOCH: AtomicU64 = AtomicU64::new(1);
 
 /// Generations retired by a config reload whose connections may still be out.
 static RETIRED_POOLS: Mutex<Vec<std::sync::Weak<NzbgetRsServerPool>>> = Mutex::new(Vec::new());
@@ -3021,6 +3034,7 @@ impl NzbgetRsServerPool {
             light_cap_override: AtomicI32::new(-1),
             self_ref: std::sync::OnceLock::new(),
             retired: AtomicBool::new(false),
+            stats_epoch: NEXT_POOL_EPOCH.fetch_add(1, Ordering::SeqCst),
         }
     }
 
@@ -3082,10 +3096,6 @@ impl NzbgetRsServerPool {
             0
         };
         let bandwidth_bound = crate::light_pool::bandwidth_bound(limit, speed);
-        #[cfg(unix)]
-        if let Some(shared) = crate::nntprs_pool::shared() {
-            shared.pool.pool().set_bandwidth_bound(bandwidth_bound);
-        }
         Some(LightInputs {
             cap,
             bandwidth_bound,
@@ -3282,12 +3292,24 @@ impl NzbgetRsServerPool {
 
     /// `(server id, light reserve, light connections busy)` per server, for RPC status.
     pub fn light_status(&self) -> Vec<(i32, i32, i32)> {
+        #[cfg(unix)]
+        let nntp_light = if active_server_pool().is_some_and(|p| std::ptr::eq(&*p, self)) {
+            crate::nntprs_pool::shared().map(|shared| shared.light_status())
+        } else {
+            None
+        };
         let Ok(g) = self.inner.lock() else {
             return Vec::new();
         };
         g.sorted_servers
             .iter()
             .map(|s| {
+                #[cfg(unix)]
+                if let Some(ref nl) = nntp_light {
+                    if let Some(&row) = nl.iter().find(|l| l.0 == s.id) {
+                        return row;
+                    }
+                }
                 let (_, busy) = server_busy(&g.connections, s);
                 (s.id, g.light.size_of(s.id), busy)
             })
@@ -3296,12 +3318,18 @@ impl NzbgetRsServerPool {
 
     pub fn add_server(&self, server: Arc<RsNewsServer>) {
         crate::log::log_active_bytes(3, b"Adding server to ServerPool");
+        server.pool_epoch.store(self.stats_epoch, Ordering::SeqCst);
         if let Ok(mut srvs) = self.servers.write() {
             srvs.push(Arc::clone(&server));
         }
         if let Ok(mut g) = self.inner.lock() {
             g.sorted_servers.push(server);
         }
+    }
+
+    #[inline]
+    pub fn stats_epoch(&self) -> u64 {
+        self.stats_epoch
     }
 
     #[inline]
@@ -3657,14 +3685,6 @@ impl NzbgetRsServerPool {
         }
     }
 
-    pub fn get_connection_by_server_id(&self, server_id: i32) -> *mut PooledNntpConn {
-        let Some(srv) = self.server_by_id(server_id) else {
-            return ptr::null_mut();
-        };
-        let nl = srv.norm_level.load(Ordering::SeqCst);
-        self.get_connection(nl, Some(&srv), &[])
-    }
-
     /// Return a connection handed out by `get_connection*` to the pool
     /// generation that handed it out: this one, or another still alive (a
     /// connection checked out before a config reload, returned through the
@@ -3752,61 +3772,69 @@ impl NzbgetRsServerPool {
 
     pub fn close_unused_connections(&self) {
         let cur_time = now_unix_sec();
-        let Ok(mut g) = self.inner.lock() else {
-            return;
-        };
-        g.connections.retain(|c| {
-            let in_use = c.in_use.load(Ordering::SeqCst);
-            let nl = c.server.norm_level.load(Ordering::SeqCst);
-            let active = c.server.active.load(Ordering::SeqCst);
-            if !in_use && (nl == -1 || !active) {
-                let msg = format!(
-                    "Closing (and deleting) unused connection to server{}",
-                    c.server.id
-                );
-                crate::log::log_active_bytes(3, msg.as_bytes());
-                if c.is_connected() {
-                    unsafe {
-                        c.disconnect();
-                    }
-                }
-                false
-            } else {
-                true
-            }
-        });
-
-        let max_norm = self.max_norm_level.load(Ordering::SeqCst);
-        for lvl in 0..=max_norm {
-            let mut in_use = Vec::new();
-            let mut connected = Vec::new();
-            let mut free_times = Vec::new();
-            for c in &g.connections {
-                if c.server.norm_level.load(Ordering::SeqCst) == lvl {
-                    in_use.push(u8::from(c.in_use.load(Ordering::SeqCst)));
-                    connected.push(u8::from(c.is_connected()));
-                    free_times.push(c.free_time.load(Ordering::SeqCst));
-                }
-            }
-            if crate::dupefallback::server_pool_level_should_close(
-                &in_use,
-                &connected,
-                &free_times,
-                cur_time,
-                POOL_HOLD_SECONDS,
-            ) {
-                for c in &g.connections {
-                    if c.server.norm_level.load(Ordering::SeqCst) == lvl && c.is_connected() {
-                        let msg = format!(
-                            "Closing (and keeping) unused connection to server{}",
-                            c.server.id
-                        );
-                        crate::log::log_active_bytes(3, msg.as_bytes());
+        {
+            let Ok(mut g) = self.inner.lock() else {
+                return;
+            };
+            g.connections.retain(|c| {
+                let in_use = c.in_use.load(Ordering::SeqCst);
+                let nl = c.server.norm_level.load(Ordering::SeqCst);
+                let active = c.server.active.load(Ordering::SeqCst);
+                if !in_use && (nl == -1 || !active) {
+                    let msg = format!(
+                        "Closing (and deleting) unused connection to server{}",
+                        c.server.id
+                    );
+                    crate::log::log_active_bytes(3, msg.as_bytes());
+                    if c.is_connected() {
                         unsafe {
                             c.disconnect();
                         }
                     }
+                    false
+                } else {
+                    true
                 }
+            });
+
+            let max_norm = self.max_norm_level.load(Ordering::SeqCst);
+            for lvl in 0..=max_norm {
+                let mut in_use = Vec::new();
+                let mut connected = Vec::new();
+                let mut free_times = Vec::new();
+                for c in &g.connections {
+                    if c.server.norm_level.load(Ordering::SeqCst) == lvl {
+                        in_use.push(u8::from(c.in_use.load(Ordering::SeqCst)));
+                        connected.push(u8::from(c.is_connected()));
+                        free_times.push(c.free_time.load(Ordering::SeqCst));
+                    }
+                }
+                if crate::dupefallback::server_pool_level_should_close(
+                    &in_use,
+                    &connected,
+                    &free_times,
+                    cur_time,
+                    POOL_HOLD_SECONDS,
+                ) {
+                    for c in &g.connections {
+                        if c.server.norm_level.load(Ordering::SeqCst) == lvl && c.is_connected() {
+                            let msg = format!(
+                                "Closing (and keeping) unused connection to server{}",
+                                c.server.id
+                            );
+                            crate::log::log_active_bytes(3, msg.as_bytes());
+                            unsafe {
+                                c.disconnect();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        #[cfg(unix)]
+        if active_server_pool().is_some_and(|p| std::ptr::eq(&*p, self)) {
+            if let Some(shared) = crate::nntprs_pool::shared() {
+                shared.close_idle(std::time::Duration::from_secs(POOL_HOLD_SECONDS as u64));
             }
         }
     }
@@ -3827,12 +3855,19 @@ impl NzbgetRsServerPool {
 
     /// News server connections checked out right now (downloads and checks).
     pub fn connections_in_use(&self) -> usize {
-        self.inner.lock().map_or(0, |g| {
+        let legacy = self.inner.lock().map_or(0, |g| {
             g.connections
                 .iter()
                 .filter(|c| c.in_use.load(Ordering::SeqCst))
                 .count()
-        })
+        });
+        #[cfg(unix)]
+        if active_server_pool().is_some_and(|p| std::ptr::eq(&*p, self)) {
+            if let Some(shared) = crate::nntprs_pool::shared() {
+                return legacy.max(shared.connections_in_use());
+            }
+        }
+        legacy
     }
 
     /// Connections the pool has, checked out or not (tests).
@@ -4008,15 +4043,160 @@ impl NzbgetRsServerPool {
 /// Creates a server pool and makes it the active one.
 pub(crate) fn install_server_pool() -> Arc<NzbgetRsServerPool> {
     let arc = NzbgetRsServerPool::new_shared(crate::ffi::tls_host());
+    install_existing_server_pool(&arc);
+    arc
+}
+
+/// Makes a pre-built `pool` the active server pool, invalidating stale missing-article caches
+/// and registering it with the logger's debug list.
+pub(crate) fn install_existing_server_pool(pool: &Arc<NzbgetRsServerPool>) {
     // A new pool (start-up or a config reload) may hold servers that have
     // articles the old one lacked.
     crate::articlefetcher::forget_missing_everywhere();
     crate::articlefetcher::forget_bad_bodies();
     if let Ok(mut g) = ACTIVE_SERVER_POOL.write() {
-        *g = Some(Arc::downgrade(&arc));
+        *g = Some(Arc::downgrade(pool));
     }
     if let Some(lg) = crate::log::active_log() {
         lg.register_debuggable(4);
+    }
+}
+
+fn server_matches_staged(srv: &RsNewsServer, st: &crate::options::StagedNewsServer, compare_active: bool) -> bool {
+    let default_name;
+    let expected_name: &[u8] = if st.name.is_empty() || st.name[0] == 0 {
+        default_name = format!("Server{}", st.id);
+        default_name.as_bytes()
+    } else {
+        &st.name
+    };
+    srv.id == st.id
+        && (!compare_active || srv.active.load(Ordering::SeqCst) == st.active)
+        && srv.name.to_bytes() == expected_name
+        && srv.host.to_bytes() == st.host.as_slice()
+        && srv.port == st.port
+        && srv.ip_version == st.ip_version
+        && srv.user.to_bytes() == st.user.as_slice()
+        && srv.password.to_bytes() == st.pass.as_slice()
+        && srv.join_group == st.join_group
+        && srv.tls == st.tls
+        && srv.cipher.to_bytes() == st.cipher.as_slice()
+        && srv.max_connections == st.max_connections
+        && srv.retention == st.retention
+        && srv.level == st.level
+        && srv.configured_group == st.group
+        && srv.optional == st.optional
+        && srv.cert_verif_level == st.cert_verif_level
+}
+
+/// True when `current` and `staged` have identical server definitions (including `Active`).
+pub(crate) fn server_configs_identical(
+    current: &[Arc<RsNewsServer>],
+    staged: &[crate::options::StagedNewsServer],
+) -> bool {
+    current.len() == staged.len()
+        && current
+            .iter()
+            .zip(staged.iter())
+            .all(|(s, st)| server_matches_staged(s, st, true))
+}
+
+/// True when only `Active` flags (or nothing) changed between `current` and `staged`.
+pub(crate) fn server_configs_match_except_active(
+    current: &[Arc<RsNewsServer>],
+    staged: &[crate::options::StagedNewsServer],
+) -> bool {
+    current.len() == staged.len()
+        && current
+            .iter()
+            .zip(staged.iter())
+            .all(|(s, st)| server_matches_staged(s, st, false))
+}
+
+/// Updates `Active` flags on `pool` in place from `staged` and notifies `pool.changed()`.
+pub(crate) fn update_active_flags_from_staged(
+    pool: &NzbgetRsServerPool,
+    staged: &[crate::options::StagedNewsServer],
+) {
+    let srvs = pool.servers_snapshot();
+    for (s, st) in srvs.iter().zip(staged.iter()) {
+        s.active.store(st.active, Ordering::SeqCst);
+    }
+    pool.changed();
+}
+
+/// Builds a fresh `NzbgetRsServerPool` from `staged`, preserving `generation` progression
+/// and `state_id`s from `prev` for matching server identities.
+pub(crate) fn build_server_pool_from_staged(
+    staged: &[crate::options::StagedNewsServer],
+    prev: Option<&NzbgetRsServerPool>,
+    timeout: i32,
+    retry_interval: i32,
+) -> Arc<NzbgetRsServerPool> {
+    let arc = NzbgetRsServerPool::new_shared(crate::ffi::tls_host());
+    if let Some(prev_pool) = prev {
+        arc.generation.store(prev_pool.generation(), Ordering::SeqCst);
+    }
+    arc.set_timeout(timeout);
+    arc.set_retry_interval(retry_interval);
+    let prev_srvs = prev.map_or_else(Vec::new, NzbgetRsServerPool::servers_snapshot);
+    let mut new_srvs = Vec::with_capacity(staged.len());
+    for st in staged {
+        new_srvs.push(Arc::new(RsNewsServer::new(
+            st.id,
+            st.active,
+            &st.name,
+            &st.host,
+            st.port,
+            st.ip_version,
+            &st.user,
+            &st.pass,
+            st.join_group,
+            st.tls,
+            &st.cipher,
+            st.max_connections,
+            st.retention,
+            st.level,
+            st.group,
+            st.optional,
+            st.cert_verif_level,
+        )));
+    }
+    if !prev_srvs.is_empty() && !new_srvs.is_empty() {
+        let inputs: Vec<crate::diskstate_format::ServerMatchInput<'_>> = new_srvs
+            .iter()
+            .map(|srv| crate::diskstate_format::ServerMatchInput {
+                name: srv.name.to_bytes(),
+                host: srv.host.to_bytes(),
+                port: srv.port,
+                user: srv.user.to_bytes(),
+            })
+            .collect();
+        let mut refs: Vec<crate::diskstate_format::ServerRefEntry<'_>> = prev_srvs
+            .iter()
+            .enumerate()
+            .map(|(idx, old)| crate::diskstate_format::ServerRefEntry {
+                state_id: (idx + 1) as i32,
+                name: old.name.to_bytes(),
+                host: old.host.to_bytes(),
+                port: old.port,
+                user: old.user.to_bytes(),
+                matched: false,
+                perfect: false,
+            })
+            .collect();
+        let mut matched_old_slots = vec![0i32; new_srvs.len()];
+        crate::diskstate_format::match_servers(&inputs, &mut refs, &mut matched_old_slots);
+        for (srv, &old_slot) in new_srvs.iter().zip(matched_old_slots.iter()) {
+            if old_slot > 0 {
+                let old = &prev_srvs[(old_slot - 1) as usize];
+                srv.state_id
+                    .store(old.state_id.load(Ordering::SeqCst), Ordering::SeqCst);
+            }
+        }
+    }
+    for srv in new_srvs {
+        arc.add_server(srv);
     }
     arc
 }
@@ -4452,13 +4632,18 @@ pub(crate) unsafe fn nzbget_rs_serverpool_test(
             .get_mut()
             .nntp_connect(&srv.user, &srv.password, &srv.name, &srv.host);
     if ok {
+        let session = conn.session.get_mut();
+        crate::backbones::remember_greeting(
+            &String::from_utf8_lossy(srv.host.to_bytes()),
+            &session.nntp_auth.greeting,
+        );
         let mut id = String::with_capacity(48);
         while id.len() < 30 {
             use std::fmt::Write as _;
             let _ = write!(id, "{}", libc::rand());
         }
         let req = bytes_to_cstring(format!("ARTICLE <{id}@nzbget.com>\r\n").as_bytes());
-        let resp = conn.session.get_mut().nntp_request(
+        let resp = session.nntp_request(
             req.as_ptr(),
             &srv.user,
             &srv.password,
@@ -5480,5 +5665,110 @@ mod tests {
             );
             nzbget_rs_conn_free(raw_conn);
         }
+    }
+
+    #[test]
+    fn staged_server_pool_matching_active_toggle_and_state_id_preservation() {
+        let _opt_s = crate::options::test_options_serial();
+        let s1 = crate::options::StagedNewsServer {
+            id: 1,
+            active: true,
+            name: b"Primary".to_vec(),
+            host: b"news.example.com".to_vec(),
+            port: 563,
+            ip_version: 0,
+            user: b"alice".to_vec(),
+            pass: b"pw".to_vec(),
+            join_group: true,
+            tls: true,
+            cipher: b"TLS_AES_128_GCM_SHA256".to_vec(),
+            max_connections: 10,
+            retention: 0,
+            level: 0,
+            group: 0,
+            optional: false,
+            cert_verif_level: 2,
+        };
+        let pool = build_server_pool_from_staged(&[s1.clone()], None, 60, 10);
+        let srvs = pool.servers_snapshot();
+        assert_eq!(srvs.len(), 1);
+        let orig_state_id = srvs[0].state_id.load(Ordering::SeqCst);
+        srvs[0].state_id.store(orig_state_id + 42, Ordering::SeqCst);
+
+        assert!(server_configs_identical(&srvs, &[s1.clone()]));
+        assert!(server_configs_match_except_active(&srvs, &[s1.clone()]));
+
+        let mut s1_off = s1.clone();
+        s1_off.active = false;
+        assert!(!server_configs_identical(&srvs, &[s1_off.clone()]));
+        assert!(server_configs_match_except_active(&srvs, &[s1_off.clone()]));
+        update_active_flags_from_staged(&pool, &[s1_off.clone()]);
+        assert!(!srvs[0].active.load(Ordering::SeqCst));
+
+        let mut s1_edited = s1.clone();
+        s1_edited.max_connections = 20;
+        assert!(!server_configs_match_except_active(
+            &pool.servers_snapshot(),
+            &[s1_edited.clone()]
+        ));
+
+        let rebuilt = build_server_pool_from_staged(&[s1_edited], Some(&pool), 60, 10);
+        let rebuilt_srvs = rebuilt.servers_snapshot();
+        assert_eq!(rebuilt_srvs.len(), 1);
+        assert_eq!(
+            rebuilt_srvs[0].state_id.load(Ordering::SeqCst),
+            orig_state_id + 42
+        );
+        assert_eq!(rebuilt_srvs[0].max_connections, 20);
+    }
+
+    #[test]
+    fn build_server_pool_from_staged_advances_generation_past_previous_pool() {
+        let _opt_s = crate::options::test_options_serial();
+        let mk_server = |id: i32, name: &[u8], host: &[u8], conns: i32| crate::options::StagedNewsServer {
+            id,
+            active: true,
+            name: name.to_vec(),
+            host: host.to_vec(),
+            port: 563,
+            ip_version: 0,
+            user: b"alice".to_vec(),
+            pass: b"pw".to_vec(),
+            join_group: true,
+            tls: true,
+            cipher: Vec::new(),
+            max_connections: conns,
+            retention: 0,
+            level: 0,
+            group: 0,
+            optional: false,
+            cert_verif_level: 2,
+        };
+        let s1 = mk_server(1, b"Primary", b"one.example.com", 4);
+        let s2 = mk_server(2, b"Secondary", b"two.example.com", 8);
+
+        let old_pool = build_server_pool_from_staged(&[s1.clone(), s2.clone()], None, 60, 10);
+        old_pool.init_connections();
+        assert_eq!(old_pool.generation(), 1);
+        let old_srvs = old_pool.servers_snapshot();
+        let s2_orig_state = old_srvs[1].state_id.load(Ordering::SeqCst) + 77;
+        old_srvs[1].state_id.store(s2_orig_state, Ordering::SeqCst);
+
+        // Delete Server1 and renumber Server2 -> Server1 with bumped connections.
+        let mut s2_renumbered = s2;
+        s2_renumbered.id = 1;
+        s2_renumbered.max_connections = 50;
+        let new_pool = build_server_pool_from_staged(&[s2_renumbered.clone()], Some(&old_pool), 60, 10);
+        new_pool.changed();
+        assert_eq!(new_pool.generation(), 2);
+        assert!(new_pool.generation() > old_pool.generation());
+        assert_eq!(
+            new_pool.servers_snapshot()[0].state_id.load(Ordering::SeqCst),
+            s2_orig_state
+        );
+
+        let third_pool = build_server_pool_from_staged(&[s2_renumbered], Some(&new_pool), 60, 10);
+        third_pool.changed();
+        assert_eq!(third_pool.generation(), 3);
     }
 }

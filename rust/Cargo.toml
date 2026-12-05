@@ -20,12 +20,12 @@ bench = false
 doctest = false
 
 [dependencies]
-par-rs = { git = "https://github.com/Appz4Fun/par-rs", rev = "d9a52b1ead669bf4f0f80371aab2ac96658b5549" }
+par-rs = { git = "https://github.com/Appz4Fun/par-rs", rev = "e471c49a29f9ee40af9bd0bf60b7dec63cf74a4b" }
 zipfast = { git = "https://github.com/Appz4Fun/zipfast", rev = "fa031ee751ee294d6fb589b6caa1e986de3fdf1b", features = ["persistent-partials"] }
-vidmatch = { git = "https://github.com/Appz4Fun/vidmatch", rev = "636facc1223d2a87e5ca7a43bc1d2e169c39deb6" }
+vidmatch = { git = "https://github.com/Appz4Fun/vidmatch", rev = "819206601b780f314081225d8156843787ea082d" }
 zipview = { git = "https://github.com/xbmc4lyfe/zipview", rev = "2c3d73a06b29987cea1510e903e437a482076745" }
 # nntp-rs v0.4.4+
-nntp-rs = { git = "https://github.com/Appz4Fun/nntp-rs", rev = "28aa6b054710668b50b0673767d94fb523df7028", default-features = false, features = ["blocking", "openssl"] }
+nntp-rs = { git = "https://github.com/Appz4Fun/nntp-rs", rev = "dd7fba03c5869a2a826ef865c305378f4aeb396c", default-features = false, features = ["blocking", "openssl"] }
 crc32fast = "1.5"
 flate2 = { version = "1.1", features = ["zlib-rs"] }
 bzip2 = "0.6"
@@ -35,7 +35,6 @@ quick-xml = { version = "0.41", features = ["encoding"] }
 md-5 = "0.11"
 openssl = "0.10"
 openssl-sys = "0.9"
-yaml-rust2 = { version = "0.10", default-features = false }
 
 [features]
 # Re-exports pub(crate) parsers for the cargo-fuzz targets in fuzz/. Off in every shipped build.
@@ -79,3 +78,8 @@ debug = 1
 [profile.dev]
 panic = "abort"
 debug = "line-tables-only"
+
+# Optimize dependency crates (par-rs, zipfast, flate2, zstd, bzip2, crc32fast, md-5,
+# vidmatch, etc.) in debug/test builds while keeping nzbget-rs itself fast to rebuild.
+[profile.dev.package."*"]
+opt-level = 2

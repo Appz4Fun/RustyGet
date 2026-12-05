@@ -162,6 +162,49 @@ pub fn names_need_no_rename<N: AsRef<[u8]>>(names: &[N]) -> bool {
     final_set(names).is_some()
 }
 
+/// Whether a download's posted names are already final for both direct unpack and live PAR:
+/// [`names_need_no_rename`] holds (one complete ordered archive set plus optional side files)
+/// AND every `.par2` file carries a standard parseable name (`blocks >= 0`) in one par2
+/// collection (with an index `.par2` whenever recovery volumes are present).
+///
+/// In this case DirectRename does not need to eagerly probe article 1 of every volume up front
+/// (which starves `part001`, creates hundreds of `.out.tmp` files, and overflows Live PAR's
+/// pre-session RAM buffer), and Live PAR does not need to wait 5 s for volume names.
+pub fn names_need_no_eager_probe<N: AsRef<[u8]>>(names: &[N]) -> bool {
+    if !names_need_no_rename(names) {
+        return false;
+    }
+    let mut first_par: Option<Vec<u8>> = None;
+    let mut has_index = false;
+    let mut has_recovery = false;
+    for name in names {
+        let base = crate::queuecoord::base_file_name(name.as_ref());
+        if !crate::util::ends_with(base, b".par2", false) {
+            continue;
+        }
+        let Some((_, blocks)) = crate::parparser::parse_par_filename(base, true) else {
+            return false;
+        };
+        if blocks < 0 {
+            // e.g. `.vol-02.par2`: recovery block count is unknown until probed.
+            return false;
+        }
+        if let Some(first) = first_par.as_ref() {
+            if !crate::parparser::same_par_collection(first, base, true) {
+                return false;
+            }
+        } else {
+            first_par = Some(base.to_vec());
+        }
+        if blocks == 0 {
+            has_index = true;
+        } else {
+            has_recovery = true;
+        }
+    }
+    !has_recovery || has_index
+}
+
 /// The archive set of a download whose names are final ([`names_need_no_rename`]): the names of
 /// its volumes as the download has them.
 fn final_set<N: AsRef<[u8]>>(names: &[N]) -> Option<Vec<Vec<u8>>> {
@@ -289,6 +332,26 @@ fn download_names(host: &crate::queuesubsys_host::QueueSubsysHost, nzb_ptr: NzbR
     names
 }
 
+/// Whether a download's archive file names are already final ([`names_need_no_rename`]).
+#[cfg(unix)]
+pub(crate) fn names_need_no_rename_host(
+    host: &crate::queuesubsys_host::QueueSubsysHost,
+    nzb_ptr: NzbRef,
+) -> bool {
+    names_need_no_rename(&download_names(host, nzb_ptr))
+}
+
+/// Whether a download's archive and par2 names are both already final
+/// ([`names_need_no_eager_probe`]), so DirectRename need not eagerly probe every file's first
+/// article up front.
+#[cfg(unix)]
+pub(crate) fn names_need_no_eager_probe_host(
+    host: &crate::queuesubsys_host::QueueSubsysHost,
+    nzb_ptr: NzbRef,
+) -> bool {
+    names_need_no_eager_probe(&download_names(host, nzb_ptr))
+}
+
 /// Whether direct rename still holds direct unpack of download `nzb` back: no direct unpack
 /// has started yet, direct rename runs, and the download's names are not already final
 /// ([`names_need_no_rename`]). The names are read only in that case, so a started direct
@@ -303,8 +366,7 @@ pub(crate) fn holds_direct_unpack_host(
     {
         return false;
     }
-    let names = download_names(host, nzb.ptr);
-    !names_need_no_rename(&names)
+    !names_need_no_rename_host(host, nzb.ptr)
 }
 
 #[repr(C)]
@@ -806,14 +868,29 @@ pub(crate) fn run_par_loader(
 const DEFERRED_RENAME_ROUNDS: u32 = 5;
 const DEFERRED_RENAME_IDLE_WAIT_MS: u64 = 2000;
 
+/// How a direct-rename of a completed file interacts with an active live PAR session.
+#[cfg(unix)]
+#[derive(Clone, Copy)]
+enum FollowRename<'a> {
+    Data {
+        file_id: i32,
+        new_name: &'a [u8],
+    },
+    Par {
+        file_id: i32,
+        old_name: &'a [u8],
+        new_name: &'a [u8],
+    },
+}
+
 /// A direct-rename pass's completed files live PAR could not follow yet.
 #[cfg(unix)]
 struct RenamePass {
     /// A follow already waited this round: the rest of it only tries, so the queue lock is
     /// held for at most one bounded wait.
     busy: bool,
-    /// (queue file id, name when deferred, new name).
-    deferred: Vec<(i32, Vec<u8>, Vec<u8>)>,
+    /// (queue file id, name when deferred, new name, par_file).
+    deferred: Vec<(i32, Vec<u8>, Vec<u8>, bool)>,
     renamed: i32,
     kept: Vec<Vec<u8>>,
 }
@@ -839,7 +916,7 @@ fn retry_deferred_renames_host(
     let nzb = host.nzb_snap(nzb_ptr, false);
     let completed = host.nzb_completed_files(nzb_ptr);
     let mut renamed = 0;
-    for (id, old_name, new_name) in std::mem::take(&mut pass.deferred) {
+    for (id, old_name, new_name, par_file) in std::mem::take(&mut pass.deferred) {
         // Gone, or renamed by something else meanwhile: nothing left to do for it.
         let Some((idx, cf)) = completed
             .iter()
@@ -850,12 +927,24 @@ fn retry_deferred_renames_host(
         };
         let old_output_filename = resolve_old_output_path(b"", &nzb.dest_dir, b'/', &cf.filename);
         let output_filename = resolve_old_output_path(b"", &nzb.dest_dir, b'/', &new_name);
+        let follow = if par_file {
+            FollowRename::Par {
+                file_id: cf.id,
+                old_name: &cf.filename,
+                new_name: new_name.as_slice(),
+            }
+        } else {
+            FollowRename::Data {
+                file_id: cf.id,
+                new_name: new_name.as_slice(),
+            }
+        };
         match rename_file_on_disk(
             host,
             nzb_ptr,
             &old_output_filename,
             &output_filename,
-            Some((cf.id, new_name.as_slice())),
+            Some(follow),
             pass.follow_wait(),
             last_resort,
         ) {
@@ -867,7 +956,7 @@ fn retry_deferred_renames_host(
             RenameOutcome::Failed => {}
             RenameOutcome::Busy => {
                 pass.busy = true;
-                pass.deferred.push((id, old_name, new_name));
+                pass.deferred.push((id, old_name, new_name, par_file));
             }
         }
     }
@@ -946,7 +1035,11 @@ fn rename_files_host(
             pass.deferred.len()
         )
         .into_bytes();
-        let names: Vec<&[u8]> = pass.deferred.iter().map(|(_, old, _)| old.as_slice()).collect();
+        let names: Vec<&[u8]> = pass
+            .deferred
+            .iter()
+            .map(|(_, old, _, _)| old.as_slice())
+            .collect();
         msg.extend_from_slice(&names.join(&b", "[..]));
         host.nzb_print_message(nzb_ptr, MK_DETAIL, &msg);
         return Some(pass);
@@ -1263,17 +1356,29 @@ fn rename_completed_files_host(
             );
         }
 
-        // A data file's rename within its folder keeps live PAR running: the session
-        // follows it (`streaming_session_follow_rename`), or, while it is busy, the file is
-        // retried once it is idle (`run_par_loader`). A par2 file's rename, or a move into
-        // another folder, still stops it first.
-        let follow = (!cf.par_file).then_some((cf.id, new_name.as_slice()));
+        // Both data files and `.par2` files keep live PAR running across in-folder renames:
+        // data files follow via `streaming_session_follow_rename`, `.par2` files via
+        // `streaming_session_follow_par_rename` (updating `par_name`), or, while the session is
+        // busy, the file is retried once it is idle. A move into another folder, overwriting an
+        // existing file, or a `.par2` with turned-away recovery slices still stops live PAR first.
+        let follow = if cf.par_file {
+            FollowRename::Par {
+                file_id: cf.id,
+                old_name: &cf.filename,
+                new_name: new_name.as_slice(),
+            }
+        } else {
+            FollowRename::Data {
+                file_id: cf.id,
+                new_name: new_name.as_slice(),
+            }
+        };
         match rename_file_on_disk(
             host,
             nzb_ptr,
             &old_output_filename,
             &output_filename,
-            follow,
+            Some(follow),
             pass.follow_wait(),
             false,
         ) {
@@ -1289,7 +1394,8 @@ fn rename_completed_files_host(
             RenameOutcome::Failed => {}
             RenameOutcome::Busy => {
                 pass.busy = true;
-                pass.deferred.push((cf.id, cf.filename.clone(), new_name.clone()));
+                pass.deferred
+                    .push((cf.id, cf.filename.clone(), new_name.clone(), cf.par_file));
             }
         }
     }
@@ -1313,7 +1419,7 @@ fn rename_file_on_disk(
     nzb_ptr: NzbRef,
     old_full: &[u8],
     new_full: &[u8],
-    follow: Option<(i32, &[u8])>,
+    follow: Option<FollowRename<'_>>,
     wait: std::time::Duration,
     last_resort: bool,
 ) -> RenameOutcome {
@@ -1322,9 +1428,8 @@ fn rename_file_on_disk(
     let nzb_id = host.nzb_snap(nzb_ptr, false).id;
     let (old_path, old_name) = crate::paths::split_path_and_filename(old_full);
     let (new_path, new_name) = crate::paths::split_path_and_filename(new_full);
-    // Live PAR follows a data file renamed in place (same folder, nothing under the new
-    // name). Any other path change invalidates the old accumulator before any filesystem
-    // mutation.
+    // Live PAR follows a file renamed in place (same folder, nothing under the new name).
+    // Any other path change invalidates the old accumulator before any filesystem mutation.
     let follow = follow.filter(|_| old_path == new_path);
     if follow.is_none() {
         crate::postproc::direct_unpack_join_live_par_repair(nzb_id);
@@ -1355,7 +1460,7 @@ fn rename_file_on_disk(
     // `Some(None)`: live PAR cannot follow right now (a repair holds its targets, or a
     // session operation stayed busy): nothing changes, and the caller retries the file
     // once the session is idle, rather than live PAR being stopped for a name.
-    let followed = follow.and_then(|(file_id, queue_name)| {
+    let followed = follow.and_then(|spec| {
         crate::parlive::with_target_naming(nzb_id, || {
             // Something already under the new name (a file live repair created for a
             // target it did not know was this one): the move would replace it, so live
@@ -1365,14 +1470,37 @@ fn rename_file_on_disk(
             if std::fs::symlink_metadata(crate::fsops::path(new_full)).is_ok() {
                 return None;
             }
-            Some(crate::parchecker::streaming_session_follow_rename(
-                nzb_id,
-                file_id,
-                queue_name,
-                crate::fsops::path(new_full),
-                wait,
-                rename,
-            ))
+            match spec {
+                FollowRename::Data { file_id, new_name } => Some(
+                    crate::parchecker::streaming_session_follow_rename(
+                        nzb_id,
+                        file_id,
+                        new_name,
+                        crate::fsops::path(new_full),
+                        wait,
+                        rename,
+                    ),
+                ),
+                FollowRename::Par {
+                    file_id,
+                    old_name,
+                    new_name,
+                } => {
+                    match crate::parchecker::streaming_session_follow_par_rename(
+                        nzb_id,
+                        file_id,
+                        old_name,
+                        new_name,
+                        crate::fsops::path(new_full),
+                        wait,
+                        rename,
+                    ) {
+                        crate::parchecker::FollowParRename::Done(result) => Some(Some(result)),
+                        crate::parchecker::FollowParRename::Busy => Some(None),
+                        crate::parchecker::FollowParRename::CannotFollow => None,
+                    }
+                }
+            }
         })
     });
     let (moved, move_errno) = match followed {
@@ -1567,5 +1695,41 @@ mod tests {
         assert!(need(&[(Some(c"a.par2"), c"S"), (None, c"S")]));
         assert!(need(&[(Some(c".par2"), c"S"), (Some(c".par2"), c"S")]));
         assert!(!need(&[(Some(c".par2"), c"S"), (Some(c".par2"), c"T")]));
+    }
+
+    #[test]
+    fn names_need_no_eager_probe_requires_clean_archive_and_standard_par2() {
+        use super::names_need_no_eager_probe as skip;
+        let mut names: Vec<String> = (1..=5).map(|i| format!("Show.part{i:03}.rar")).collect();
+        names.push("Show.par2".into());
+        names.push("Show.vol00+01.par2".into());
+        names.push("Show.vol01+02.par2".into());
+        names.push("Show.nfo".into());
+        assert!(skip(&names));
+        // Clean archive set without par2 files needs no eager probe either.
+        assert!(skip(&["Show.part01.rar", "Show.part02.rar"]));
+        // Non-standard recovery volume naming (blocks == -1) still needs eager probing for Live PAR.
+        assert!(!skip(&[
+            "Show.part01.rar",
+            "Show.part02.rar",
+            "Show.par2",
+            "Show.vol-02.par2"
+        ]));
+        // Mismatched par2 collection stems still need eager probing.
+        assert!(!skip(&[
+            "Show.part01.rar",
+            "Show.part02.rar",
+            "Show.par2",
+            "Other.vol00+01.par2"
+        ]));
+        // Recovery par2 without an index par2 still needs probing.
+        assert!(!skip(&[
+            "Show.part01.rar",
+            "Show.part02.rar",
+            "Show.vol00+01.par2"
+        ]));
+        // Non-archive or obfuscated files always keep eager probing.
+        assert!(!skip(&["Probe.part0.bin", "Probe.par2", "Probe.vol00+01.par2"]));
+        assert!(!skip(&["a8f7d6e5", "b9e8c7d6", "Show.par2"]));
     }
 }

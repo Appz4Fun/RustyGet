@@ -1,30 +1,6 @@
-//! Pure-Rust byte searches.
+//! Pure-Rust byte searches (delegated to `nntp_rs::bytes`).
 
-/// The first occurrence of `needle` in `hay` (an empty needle is at 0).
-pub fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
-    let Some((&first, rest)) = needle.split_first() else {
-        return Some(0);
-    };
-    if needle.len() > hay.len() {
-        return None;
-    }
-    let end = hay.len() - rest.len();
-    let mut pos = 0;
-    while pos < end {
-        let off = find_byte(&hay[pos..end], first)?;
-        let idx = pos + off;
-        if &hay[idx + 1..idx + 1 + rest.len()] == rest {
-            return Some(idx);
-        }
-        pos = idx + 1;
-    }
-    None
-}
-
-/// The first `byte` in `hay`.
-pub fn find_byte(hay: &[u8], byte: u8) -> Option<usize> {
-    hay.iter().position(|&b| b == byte)
-}
+pub use nntp_rs::bytes::{find, find_byte};
 
 #[cfg(test)]
 mod tests {

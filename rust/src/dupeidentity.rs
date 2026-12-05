@@ -26,6 +26,7 @@ pub fn is_media(name: &[u8]) -> bool {
         b"m2ts",
         b"wmv",
         b"mov",
+        b"webm",
     ]
     .contains(&ext.as_slice())
     {
@@ -223,26 +224,37 @@ fn compatible_sets(a: &Attrs, b: &Attrs) -> bool {
     .all(|(a, b)| a.is_empty() || b.is_empty() || a.is_subset(b) || b.is_subset(a))
 }
 pub fn conflicts(primary: &[u8], candidate: &[u8]) -> bool {
-    let a = releasename::parse(primary);
-    let b = releasename::parse(basename(candidate));
-    (a.year != 0 && b.year != 0 && a.year != b.year)
+    let (a, a_year_from_date) = releasename::parse_internal(primary);
+    let (b, b_year_from_date) = releasename::parse_internal(basename(candidate));
+    let same_date = a.air_date.is_some() && a.air_date == b.air_date;
+    let matched_by_ep = !a.seasons.is_empty()
+        && !a.episodes.is_empty()
+        && a.seasons == b.seasons
+        && a.episodes == b.episodes;
+    let date_conflict =
+        b.air_date.is_some() && a.air_date != b.air_date && !(a.air_date.is_none() && matched_by_ep);
+    let season_conflict =
+        !b.seasons.is_empty() && a.seasons != b.seasons && !(same_date && a.seasons.is_empty());
+    let episode_conflict =
+        !b.episodes.is_empty() && a.episodes != b.episodes && !(same_date && a.episodes.is_empty());
+    !releasename::years_compatible(&a, a_year_from_date, &b, b_year_from_date)
         || (b.repack && !a.repack)
         || (b.proper && !a.proper)
         || !compatible_sets(&a, &b)
         || (!b.group.is_empty() && a.group != b.group)
         || (!b.resolution.is_empty() && a.resolution != b.resolution)
-        || (!b.seasons.is_empty() && a.seasons != b.seasons)
-        || (!b.episodes.is_empty() && a.episodes != b.episodes)
+        || date_conflict
+        || season_conflict
+        || episode_conflict
         || (!b.hdr.is_empty() && a.hdr != b.hdr)
 }
 pub fn consistent(primary: &[u8], candidate: &[u8]) -> bool {
-    let a = releasename::parse(primary);
-    let b = releasename::parse(candidate);
+    let (a, a_year_from_date) = releasename::parse_internal(primary);
+    let (b, b_year_from_date) = releasename::parse_internal(candidate);
     !a.title.is_empty()
         && a.title == b.title
-        && a.seasons == b.seasons
-        && a.episodes == b.episodes
-        && !(a.year != 0 && b.year != 0 && a.year != b.year)
+        && releasename::episode_identity_matches(&a, &b)
+        && releasename::years_compatible(&a, a_year_from_date, &b, b_year_from_date)
         && (b.group.is_empty() || a.group == b.group)
         && (b.resolution.is_empty() || a.resolution == b.resolution)
         && (b.hdr.is_empty() || a.hdr == b.hdr)
@@ -255,6 +267,7 @@ pub fn other_title(primary: &[u8], candidate: &[u8]) -> bool {
         && b.title != a.title
         && (!b.seasons.is_empty()
             || !b.episodes.is_empty()
+            || b.air_date.is_some()
             || b.year != 0
             || releasename::readable(candidate))
 }
@@ -285,7 +298,7 @@ pub fn hashlike(name: &[u8]) -> bool {
         return false;
     }
     let a = releasename::parse(rest);
-    if !a.seasons.is_empty() || !a.episodes.is_empty() || a.year != 0 {
+    if !a.seasons.is_empty() || !a.episodes.is_empty() || a.air_date.is_some() || a.year != 0 {
         return false;
     }
     a.title.is_empty()
@@ -462,6 +475,82 @@ mod tests {
             assert!(inner_entry(&data[..n], b"archive.rar", 8888, 0).is_none());
         }
     }
+    #[test]
+    fn dated_episodes_are_not_offered_as_copies_or_donors() {
+        let ep_a = b"The.Daily.Show.2026.11.16.Adam.Ad-Rock.Horovitz.1080p.WEB.h264-EDITH";
+        let ep_b = b"The.Daily.Show.2026.11.19.Gemma.Chan.1080p.WEB.h264-EDITH";
+        let ep_a_copy = b"The Daily Show 2026-11-16 Adam Ad-Rock Horovitz 1080p WEB h264-EDITH (1)";
+        let ep_a_mixed =
+            b"The.Daily.Show.S31E134.2026.11.16.Adam.Ad-Rock.Horovitz.1080p.WEB.h264-EDITH";
+        let ep_b_bare = b"The.Daily.Show.2026-11-19";
+
+        // Strict and lenient listing admission reject B as a candidate for A (and vice versa)
+        assert!(!candidate_ok(ep_a, 1_000_000, ep_b, 1_000_000, 0.15, false));
+        assert!(!candidate_ok(ep_a, 1_000_000, ep_b, 1_000_000, 0.15, true));
+        assert!(!candidate_ok(ep_b, 1_000_000, ep_a, 1_000_000, 0.15, false));
+        assert!(!candidate_ok(ep_b, 1_000_000, ep_a, 1_000_000, 0.15, true));
+        assert!(!candidate_ok(ep_a, 1_000_000, ep_b_bare, 1_000_000, 0.15, true));
+        assert!(!names_compatible(ep_a, ep_b));
+        assert!(!consistent(ep_a, ep_b));
+        assert!(conflicts(ep_a, ep_b));
+        assert!(conflicts(ep_a, ep_b_bare));
+
+        // Same dated episode (different separator/suffix, mixed SxxEyy+date, or premiere year) still matches
+        let ep_a_premiere = b"The.Daily.Show.1996.2026.11.16.1080p.WEB.h264-EDITH";
+        let ep_a_premiere_other = b"The.Daily.Show.2020.2026.11.16.1080p.WEB.h264-EDITH";
+        let ep_a_premiere_se = b"The.Daily.Show.1996.S31E134.1080p.WEB.h264-EDITH";
+        assert!(candidate_ok(ep_a, 1_000_000, ep_a_copy, 1_000_000, 0.15, false));
+        assert!(candidate_ok(ep_a, 1_000_000, ep_a_mixed, 1_000_000, 0.15, false));
+        assert!(names_compatible(ep_a, ep_a_mixed));
+        assert!(names_compatible(ep_a_mixed, ep_a));
+        assert!(names_compatible(ep_a_premiere, ep_a));
+        assert!(names_compatible(ep_a, ep_a_premiere));
+        assert!(names_compatible(ep_a_premiere_se, ep_a_mixed));
+        assert!(names_compatible(ep_a_mixed, ep_a_premiere_se));
+        // Differing explicit premiere years or undated wrong-year candidates still conflict
+        assert!(!names_compatible(ep_a_premiere, ep_a_premiere_other));
+        assert!(conflicts(ep_a_premiere, ep_a_premiere_other));
+        let explicit_same_year = b"Show.2026.2026.11.16.1080p.WEB.h264-GRP";
+        let explicit_diff_year = b"Show.2020.2026.11.16.1080p.WEB.h264-GRP";
+        let inferred_same_year = b"Show.2026.11.16.1080p.WEB.h264-GRP";
+        assert!(!names_compatible(explicit_same_year, explicit_diff_year));
+        assert!(!names_compatible(explicit_diff_year, explicit_same_year));
+        assert!(conflicts(explicit_same_year, explicit_diff_year));
+        assert!(conflicts(explicit_diff_year, explicit_same_year));
+        assert!(!consistent(explicit_same_year, explicit_diff_year));
+        assert!(names_compatible(explicit_same_year, inferred_same_year));
+        assert!(names_compatible(inferred_same_year, explicit_same_year));
+        assert!(conflicts(
+            b"Show.2026.11.16.1080p.WEB.h264-GRP",
+            b"Show.2025.mkv"
+        ));
+
+        // Even identical inner media byte size/ext does not accept B as a lenient donor for A
+        let mine = Identity {
+            name: b"The.Daily.Show.2026.11.16.Adam.Ad-Rock.Horovitz.1080p.WEB.h264-EDITH.mkv"
+                .to_vec(),
+            extension: b"mkv".to_vec(),
+            bytes: 1_500_000_000,
+        };
+        let theirs_b = Identity {
+            name: b"The.Daily.Show.2026.11.19.Gemma.Chan.1080p.WEB.h264-EDITH.mkv".to_vec(),
+            ..mine.clone()
+        };
+        let theirs_b_bare = Identity {
+            name: b"The.Daily.Show.2026-11-19.mkv".to_vec(),
+            ..mine.clone()
+        };
+        let theirs_hashed = Identity {
+            name: b"abcdef1234567890.mkv".to_vec(),
+            ..mine.clone()
+        };
+        assert!(!lenient_ok(ep_a, ep_b, Some(&mine), Some(&theirs_b)));
+        assert!(!lenient_ok(ep_a, ep_b, Some(&mine), Some(&theirs_b_bare)));
+        assert!(!lenient_ok(ep_a, ep_b, None, None));
+        assert!(lenient_ok(ep_a, ep_a_copy, Some(&mine), Some(&theirs_hashed)));
+        assert!(lenient_ok(ep_a, ep_a_mixed, None, None));
+    }
+
     #[test]
     fn rejects_unknown_size_and_skips_sidecars() {
         let mut data = rar4(b"notes.nfo", 3);

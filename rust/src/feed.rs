@@ -340,15 +340,6 @@ pub fn extract_size_from_description(description: &[u8]) -> i64 {
     size.round() as i64
 }
 
-/// Computes the length of `err_msg` after stripping trailing `'\n'`, `'\r'`, and `' '` bytes (`FeedFile::SAX_error`).
-pub fn trim_sax_error_len(err_msg: &[u8]) -> usize {
-    let mut end = err_msg.len();
-    while end > 0 && matches!(err_msg[end - 1], b'\n' | b'\r' | b' ') {
-        end -= 1;
-    }
-    end
-}
-
 /// A parsed RSS feed item produced by [`FeedFileParser`].
 #[derive(Default, Debug, Clone)]
 pub struct ParsedFeedItem {
@@ -1074,6 +1065,7 @@ struct RsFeedConfig {
 }
 
 struct RsFeedInfo {
+    runtime_key: u64,
     cfg: RsFeedConfig,
     output_filename: Vec<u8>,
     last_update: i64,
@@ -1093,7 +1085,7 @@ struct PreviewFeedSlot {
 
 #[derive(Clone)]
 enum ActiveFeedTarget {
-    Configured(usize),
+    Configured(u64),
     Preview(Arc<PreviewFeedSlot>),
 }
 
@@ -1395,11 +1387,28 @@ struct RsFeedCacheEntry {
 }
 
 struct FeedCoordInner {
+    next_feed_key: u64,
     feeds: Vec<RsFeedInfo>,
     active: Vec<ActiveFeedDownload>,
     history: Vec<RsFeedHistoryEntry>,
     cache: Vec<RsFeedCacheEntry>,
     save: bool,
+}
+
+impl FeedCoordInner {
+    fn alloc_feed_key(&mut self) -> u64 {
+        let k = self.next_feed_key.max(1);
+        self.next_feed_key = k.wrapping_add(1).max(1);
+        k
+    }
+
+    fn feed_by_key(&self, key: u64) -> Option<&RsFeedInfo> {
+        self.feeds.iter().find(|f| f.runtime_key == key)
+    }
+
+    fn feed_by_key_mut(&mut self, key: u64) -> Option<&mut RsFeedInfo> {
+        self.feeds.iter_mut().find(|f| f.runtime_key == key)
+    }
 }
 
 /// Stateful Rust engine backing `FeedCoordinator`, `FeedInfo`, `FeedItemInfo`, `FeedFilter`, and `FeedHistory`.
@@ -1608,6 +1617,7 @@ impl NzbgetRsFeedCoord {
     pub fn new() -> Self {
         Self {
             state: Mutex::new(FeedCoordInner {
+                next_feed_key: 1,
                 feeds: Vec::new(),
                 active: Vec::new(),
                 history: Vec::new(),
@@ -1656,7 +1666,9 @@ impl NzbgetRsFeedCoord {
             cert_verif_level,
         );
         if let Ok(mut st) = self.state.lock() {
+            let runtime_key = st.alloc_feed_key();
             st.feeds.push(RsFeedInfo {
+                runtime_key,
                 cfg,
                 output_filename: Vec::new(),
                 last_update: 0,
@@ -1666,6 +1678,105 @@ impl NzbgetRsFeedCoord {
                 fetch: false,
                 force: false,
             });
+        }
+    }
+
+    /// Replaces configured RSS feeds on hot reload while preserving runtime polling state
+    /// (`last_update`, `next_update`, `last_interval`), stable `runtime_key` identity, and
+    /// active-download bindings for matching feeds. Removed or URL-changed active downloads
+    /// are detached and stopped after releasing the coordinator lock.
+    pub(crate) fn replace_feeds(&self, staged: &[crate::options::StagedFeed]) {
+        #[cfg(unix)]
+        let mut orphaned_dls: Vec<Arc<crate::net::NzbgetRsWebDl>> = Vec::new();
+        {
+            let Ok(mut st) = self.state.lock() else {
+                return;
+            };
+            let old = std::mem::take(&mut st.feeds);
+            let mut used = vec![false; old.len()];
+            for f in staged {
+                let cfg = build_feed_config(
+                    f.id,
+                    &f.name,
+                    &f.url,
+                    f.backlog,
+                    f.interval,
+                    &f.filter,
+                    f.pause_nzb,
+                    &f.category,
+                    f.category_source,
+                    f.priority,
+                    f.cert_verif_level,
+                );
+                let matched_idx = old
+                    .iter()
+                    .enumerate()
+                    .position(|(i, o)| {
+                        !used[i] && o.cfg.url == cfg.url && o.cfg.filter_hash == cfg.filter_hash
+                    })
+                    .or_else(|| {
+                        old.iter()
+                            .enumerate()
+                            .position(|(i, o)| !used[i] && o.cfg.url == cfg.url)
+                    });
+                if let Some(i) = matched_idx {
+                    used[i] = true;
+                    let prev = &old[i];
+                    let is_active = st.active.iter().any(|a| {
+                        matches!(a.target, ActiveFeedTarget::Configured(k) if k == prev.runtime_key)
+                    });
+                    let status = if prev.status == FS_RUNNING && !is_active {
+                        FS_UNDEFINED
+                    } else {
+                        prev.status
+                    };
+                    st.feeds.push(RsFeedInfo {
+                        runtime_key: prev.runtime_key,
+                        cfg,
+                        output_filename: prev.output_filename.clone(),
+                        last_update: prev.last_update,
+                        next_update: prev.next_update,
+                        last_interval: prev.last_interval,
+                        status,
+                        fetch: prev.fetch,
+                        force: prev.force,
+                    });
+                } else {
+                    let runtime_key = st.alloc_feed_key();
+                    st.feeds.push(RsFeedInfo {
+                        runtime_key,
+                        cfg,
+                        output_filename: Vec::new(),
+                        last_update: 0,
+                        next_update: 0,
+                        last_interval: 0,
+                        status: FS_UNDEFINED,
+                        fetch: false,
+                        force: false,
+                    });
+                }
+            }
+            let mut kept_active = Vec::with_capacity(st.active.len());
+            for active in std::mem::take(&mut st.active) {
+                let keep = match &active.target {
+                    ActiveFeedTarget::Preview(_) => true,
+                    ActiveFeedTarget::Configured(key) => {
+                        st.feeds.iter().any(|f| f.runtime_key == *key)
+                    }
+                };
+                if keep {
+                    kept_active.push(active);
+                } else {
+                    #[cfg(unix)]
+                    orphaned_dls.push(active.dl);
+                }
+            }
+            st.active = kept_active;
+            st.save = true;
+        }
+        #[cfg(unix)]
+        for dl in orphaned_dls {
+            dl.stop();
         }
     }
 
@@ -1716,8 +1827,8 @@ impl NzbgetRsFeedCoord {
             ));
             let dl_key = Arc::as_ptr(&dl) as usize;
             match &target {
-                ActiveFeedTarget::Configured(idx) => {
-                    if let Some(fi) = st.feeds.get_mut(*idx) {
+                ActiveFeedTarget::Configured(key) => {
+                    if let Some(fi) = st.feed_by_key_mut(*key) {
                         fi.status = FS_RUNNING;
                         fi.force = force;
                         fi.fetch = false;
@@ -1927,7 +2038,7 @@ impl NzbgetRsFeedCoord {
                     if (st.active.len() as i32) < opts.url_connections {
                         self.force.store(false, Ordering::SeqCst);
                         let mut to_start = Vec::new();
-                        for (idx, fi) in st.feeds.iter().enumerate() {
+                        for fi in &st.feeds {
                             let (do_start, set_force) = should_start_feed(
                                 fi.cfg.interval,
                                 fi.next_update,
@@ -1937,15 +2048,15 @@ impl NzbgetRsFeedCoord {
                                 FS_RUNNING,
                             );
                             if do_start {
-                                to_start.push((idx, fi.fetch, fi.cfg.clone()));
+                                to_start.push((fi.runtime_key, fi.fetch, fi.cfg.clone()));
                             } else if set_force {
                                 self.force.store(true, Ordering::SeqCst);
                             }
                         }
-                        for (idx, force_flag, cfg_clone) in to_start {
+                        for (feed_key, force_flag, cfg_clone) in to_start {
                             let _ = self.spawn_downloader(
                                 &mut st,
-                                ActiveFeedTarget::Configured(idx),
+                                ActiveFeedTarget::Configured(feed_key),
                                 &cfg_clone,
                                 false,
                                 force_flag,
@@ -2045,25 +2156,26 @@ impl NzbgetRsFeedCoord {
             };
             let target = st.active.remove(pos).target;
             match &target {
-                ActiveFeedTarget::Configured(idx) => {
-                    if let Some(fi) = st.feeds.get_mut(*idx) {
-                        if status_ok {
-                            fi.output_filename = out_fn.clone();
-                        }
-                        let (interval, new_last) =
-                            calc_feed_next_interval(status_ok, fi.cfg.interval, fi.last_interval);
-                        fi.last_interval = new_last;
-                        fi.next_update = feed_now_sec().wrapping_add(i64::from(interval));
-                        let name_bytes = fi.cfg.name.as_bytes().to_vec();
-                        feed_emit_log(
-                            1,
-                            &[
-                                b"Scheduling update for feed ",
-                                &name_bytes,
-                                format!(" in {} minute(s)", interval / 60).as_bytes(),
-                            ],
-                        );
+                ActiveFeedTarget::Configured(key) => {
+                    let Some(fi) = st.feed_by_key_mut(*key) else {
+                        return;
+                    };
+                    if status_ok {
+                        fi.output_filename = out_fn.clone();
                     }
+                    let (interval, new_last) =
+                        calc_feed_next_interval(status_ok, fi.cfg.interval, fi.last_interval);
+                    fi.last_interval = new_last;
+                    fi.next_update = feed_now_sec().wrapping_add(i64::from(interval));
+                    let name_bytes = fi.cfg.name.as_bytes().to_vec();
+                    feed_emit_log(
+                        1,
+                        &[
+                            b"Scheduling update for feed ",
+                            &name_bytes,
+                            format!(" in {} minute(s)", interval / 60).as_bytes(),
+                        ],
+                    );
                 }
                 ActiveFeedTarget::Preview(slot) => {
                     if status_ok {
@@ -2095,10 +2207,10 @@ impl NzbgetRsFeedCoord {
                     Ordering::Release,
                 );
             }
-            ActiveFeedTarget::Configured(idx) => {
+            ActiveFeedTarget::Configured(key) => {
                 if !status_ok {
                     if let Ok(mut st) = self.state.lock() {
-                        if let Some(fi) = st.feeds.get_mut(idx) {
+                        if let Some(fi) = st.feed_by_key_mut(key) {
                             fi.status = FS_FAILED;
                         }
                     }
@@ -2109,7 +2221,7 @@ impl NzbgetRsFeedCoord {
                     let Ok(st) = self.state.lock() else {
                         return;
                     };
-                    let Some(fi) = st.feeds.get(idx) else {
+                    let Some(fi) = st.feed_by_key(key) else {
                         return;
                     };
                     (fi.cfg.clone(), fi.output_filename.clone())
@@ -2124,12 +2236,10 @@ impl NzbgetRsFeedCoord {
 
                 let mut added_nzbs = Vec::new();
                 if let Ok(mut st) = self.state.lock() {
+                    let Some(first_fetch) = st.feed_by_key(key).map(|f| f.last_update == 0) else {
+                        return;
+                    };
                     if let Some(items) = parsed_items {
-                        let first_fetch = st
-                            .feeds
-                            .get(idx)
-                            .map(|f| f.last_update == 0)
-                            .unwrap_or(true);
                         let feed_in = FeedCreationInput {
                             id: cfg.id,
                             category: &cfg.category,
@@ -2187,7 +2297,7 @@ impl NzbgetRsFeedCoord {
                         }
                     }
 
-                    if let Some(fi) = st.feeds.get_mut(idx) {
+                    if let Some(fi) = st.feed_by_key_mut(key) {
                         fi.last_update = feed_now_sec();
                         fi.force = false;
                     }
@@ -2214,7 +2324,7 @@ impl NzbgetRsFeedCoord {
                 }
 
                 if let Ok(mut st) = self.state.lock() {
-                    if let Some(fi) = st.feeds.get_mut(idx) {
+                    if let Some(fi) = st.feed_by_key_mut(key) {
                         fi.status = FS_FINISHED;
                     }
                 }
@@ -3086,5 +3196,180 @@ mod tests {
             b"A: *",
             0
         ));
+    }
+
+    #[test]
+    fn replace_feeds_preserves_polling_state_for_matching_feeds() {
+        let coord = NzbgetRsFeedCoord::new();
+        coord.add_feed_direct(
+            1,
+            b"Shows",
+            b"https://example.com/rss?t=1",
+            false,
+            15,
+            b"A: *",
+            false,
+            b"tv",
+            0,
+            0,
+            2,
+        );
+        if let Ok(mut st) = coord.state.lock() {
+            st.feeds[0].last_update = 1_700_000_100;
+            st.feeds[0].next_update = 1_700_001_000;
+            st.feeds[0].last_interval = 15;
+            st.feeds[0].status = HS_FETCHED;
+        }
+        coord.replace_feeds(&[
+            crate::options::StagedFeed {
+                id: 1,
+                name: b"Shows Renamed".to_vec(),
+                url: b"https://example.com/rss?t=1".to_vec(),
+                interval: 10,
+                filter: b"A: *".to_vec(),
+                backlog: true,
+                pause_nzb: false,
+                category: b"tv".to_vec(),
+                category_source: 0,
+                priority: 50,
+                cert_verif_level: 2,
+            },
+            crate::options::StagedFeed {
+                id: 2,
+                name: b"NewFeed".to_vec(),
+                url: b"https://example.com/rss?t=2".to_vec(),
+                interval: 30,
+                filter: Vec::new(),
+                backlog: false,
+                pause_nzb: false,
+                category: Vec::new(),
+                category_source: 0,
+                priority: 0,
+                cert_verif_level: 2,
+            },
+        ]);
+        let st = coord.state.lock().unwrap();
+        assert_eq!(st.feeds.len(), 2);
+        assert_eq!(st.feeds[0].last_update, 1_700_000_100);
+        assert_eq!(st.feeds[0].next_update, 1_700_001_000);
+        assert_eq!(st.feeds[0].status, HS_FETCHED);
+        assert_eq!(st.feeds[0].cfg.interval, 10);
+        assert_eq!(st.feeds[1].last_update, 0);
+        assert_eq!(st.feeds[1].status, FS_UNDEFINED);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replace_feeds_reconciles_active_targets_by_runtime_key() {
+        let coord = NzbgetRsFeedCoord::new();
+        coord.add_feed_direct(
+            1,
+            b"FeedOne",
+            b"https://example.com/rss?f=1",
+            false,
+            15,
+            b"1080p",
+            false,
+            b"tv",
+            0,
+            0,
+            2,
+        );
+        coord.add_feed_direct(
+            2,
+            b"FeedTwo",
+            b"https://example.com/rss?f=2",
+            false,
+            20,
+            b"2160p",
+            false,
+            b"movies",
+            0,
+            0,
+            2,
+        );
+        let (key0, key1) = {
+            let st = coord.state.lock().unwrap();
+            (st.feeds[0].runtime_key, st.feeds[1].runtime_key)
+        };
+        assert_ne!(key0, key1);
+
+        let dl0 = Arc::new(crate::net::NzbgetRsWebDl::new_configured(
+            b"https://example.com/rss?f=1",
+            b"FeedOne",
+            b"/tmp/feed-reconcile-0.tmp",
+            false,
+            true,
+            2,
+            None,
+            None,
+        ));
+        let dl1 = Arc::new(crate::net::NzbgetRsWebDl::new_configured(
+            b"https://example.com/rss?f=2",
+            b"FeedTwo",
+            b"/tmp/feed-reconcile-1.tmp",
+            false,
+            true,
+            2,
+            None,
+            None,
+        ));
+        {
+            let mut st = coord.state.lock().unwrap();
+            st.feeds[0].status = FS_RUNNING;
+            st.feeds[1].status = FS_RUNNING;
+            st.active.push(ActiveFeedDownload {
+                dl: Arc::clone(&dl0),
+                target: ActiveFeedTarget::Configured(key0),
+            });
+            st.active.push(ActiveFeedDownload {
+                dl: Arc::clone(&dl1),
+                target: ActiveFeedTarget::Configured(key1),
+            });
+        }
+
+        // Delete FeedOne while both are downloading: FeedTwo shifts from index 1 -> 0,
+        // keeps its runtime_key and active entry, while FeedOne's downloader is detached.
+        coord.replace_feeds(&[crate::options::StagedFeed {
+            id: 1,
+            name: b"FeedTwo".to_vec(),
+            url: b"https://example.com/rss?f=2".to_vec(),
+            interval: 25,
+            filter: b"2160p".to_vec(),
+            backlog: false,
+            pause_nzb: false,
+            category: b"movies".to_vec(),
+            category_source: 0,
+            priority: 0,
+            cert_verif_level: 2,
+        }]);
+
+        {
+            let st = coord.state.lock().unwrap();
+            assert_eq!(st.feeds.len(), 1);
+            assert_eq!(st.feeds[0].runtime_key, key1);
+            assert_eq!(st.feeds[0].status, FS_RUNNING);
+            assert_eq!(st.active.len(), 1);
+            assert!(matches!(
+                st.active[0].target,
+                ActiveFeedTarget::Configured(k) if k == key1
+            ));
+        }
+
+        // Detached FeedOne callback is ignored without touching FeedTwo.
+        coord.on_webdl_status(&dl0, AD_FAILED);
+        {
+            let st = coord.state.lock().unwrap();
+            assert_eq!(st.feeds[0].status, FS_RUNNING);
+            assert_eq!(st.feeds[0].last_interval, 0);
+        }
+
+        // Completing FeedTwo updates FeedTwo cleanly even though its Vec index shifted.
+        coord.on_webdl_status(&dl1, AD_FAILED);
+        {
+            let st = coord.state.lock().unwrap();
+            assert_eq!(st.feeds[0].status, FS_FAILED);
+            assert!(st.active.is_empty());
+        }
     }
 }

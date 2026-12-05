@@ -9,7 +9,8 @@
 
 use std::ffi::{c_char, c_int, c_long, c_ulong, c_void, CStr, CString};
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use openssl_sys as ossl;
@@ -147,7 +148,22 @@ unsafe fn deadline_ref<'a>(ptr: usize) -> Option<&'a Deadline> {
     }
 }
 
-static CERT_STORE: AtomicPtr<ossl::X509_STORE> = AtomicPtr::new(ptr::null_mut());
+struct OwnedCertStore(ptr::NonNull<ossl::X509_STORE>);
+
+// SAFETY: `OwnedCertStore` is populated via `X509_STORE_load_locations` before
+// publication into `CERT_STORE`, and readers clone the `Arc<OwnedCertStore>`
+// across `SSL_CTX_set1_cert_store` so OpenSSL retains an internal reference
+// before `X509_STORE_free` can run.
+unsafe impl Send for OwnedCertStore {}
+unsafe impl Sync for OwnedCertStore {}
+
+impl Drop for OwnedCertStore {
+    fn drop(&mut self) {
+        unsafe { ossl::X509_STORE_free(self.0.as_ptr()) };
+    }
+}
+
+static CERT_STORE: Mutex<Option<Arc<OwnedCertStore>>> = Mutex::new(None);
 
 /// Initialises the OpenSSL library (was `TlsSocket::Init`).
 pub fn init() {
@@ -159,35 +175,38 @@ pub fn init() {
 
 /// Loads the certificate store used to verify servers (was `TlsSocket::InitOptions`).
 pub fn init_options(cert_store: &[u8]) {
-    if cert_store.is_empty() {
-        return;
-    }
-    let store = unsafe { ossl::X509_STORE_new() };
-    if store.is_null() {
-        log_error(b"Could not create certificate store");
-        return;
-    }
-    if let Some(old) = ptr::NonNull::new(CERT_STORE.swap(store, Ordering::AcqRel)) {
-        unsafe { ossl::X509_STORE_free(old.as_ptr()) };
-    }
-    let path = to_cstring(cert_store);
-    if unsafe { sys::X509_STORE_load_locations(store, path.as_ptr(), ptr::null()) } == 0 {
-        let mut msg = b"Could not load certificate store location from ".to_vec();
-        msg.extend_from_slice(path.as_bytes());
-        log_error(&msg);
-    }
+    let replacement = if cert_store.is_empty() {
+        None
+    } else {
+        let Some(store) = ptr::NonNull::new(unsafe { ossl::X509_STORE_new() }) else {
+            log_error(b"Could not create certificate store");
+            return;
+        };
+        let owned = OwnedCertStore(store);
+        let path = to_cstring(cert_store);
+        if unsafe { sys::X509_STORE_load_locations(owned.0.as_ptr(), path.as_ptr(), ptr::null()) } == 0 {
+            let mut msg = b"Could not load certificate store location from ".to_vec();
+            msg.extend_from_slice(path.as_bytes());
+            log_error(&msg);
+        }
+        Some(Arc::new(owned))
+    };
+    let old = {
+        let mut g = CERT_STORE.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::replace(&mut *g, replacement)
+    };
+    drop(old);
 }
 
 /// Drops the certificate store (was `TlsSocket::Final`). OpenSSL cleans up its
 /// own global state at process exit.
 pub fn final_cleanup() {
-    if let Some(old) = ptr::NonNull::new(CERT_STORE.swap(ptr::null_mut(), Ordering::AcqRel)) {
-        unsafe { ossl::X509_STORE_free(old.as_ptr()) };
-    }
+    let old = CERT_STORE.lock().unwrap_or_else(|e| e.into_inner()).take();
+    drop(old);
 }
 
 pub fn has_certificate_store() -> bool {
-    !CERT_STORE.load(Ordering::Acquire).is_null()
+    CERT_STORE.lock().unwrap_or_else(|e| e.into_inner()).is_some()
 }
 
 /// Frees this thread's OpenSSL state (was `OpenSSL::StopSSLThread`). Looked up at
@@ -359,19 +378,23 @@ impl TlsSocket {
             }
         }
 
-        let store = CERT_STORE.load(Ordering::Acquire);
-        if self.is_client && !store.is_null() {
-            unsafe {
-                sys::SSL_CTX_set1_cert_store(self.ctx, store);
-                ossl::SSL_CTX_set_verify(
-                    self.ctx,
-                    if self.cert_verif_level > CERT_VERIF_NONE {
-                        ossl::SSL_VERIFY_PEER
-                    } else {
-                        ossl::SSL_VERIFY_NONE
-                    },
-                    None,
-                );
+        let store = CERT_STORE.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let has_store = store.is_some();
+        if self.is_client {
+            if let Some(store) = store {
+                unsafe {
+                    sys::SSL_CTX_set1_cert_store(self.ctx, store.0.as_ptr());
+                    ossl::SSL_CTX_set_verify(
+                        self.ctx,
+                        if self.cert_verif_level > CERT_VERIF_NONE {
+                            ossl::SSL_VERIFY_PEER
+                        } else {
+                            ossl::SSL_VERIFY_NONE
+                        },
+                        None,
+                    );
+                }
+                drop(store);
             }
         }
 
@@ -421,7 +444,7 @@ impl TlsSocket {
                 break;
             }
         }
-        let should_verify = !store.is_null() && self.cert_verif_level > CERT_VERIF_NONE;
+        let should_verify = has_store && self.cert_verif_level > CERT_VERIF_NONE;
         if ec < 1 {
             if self.deadline != 0 {
                 let code = unsafe { ossl::ERR_peek_last_error() };
@@ -1400,7 +1423,7 @@ mod tests {
     use std::collections::BTreeSet;
     use std::io::{Read, Write};
     use std::net::TcpListener;
-    use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize};
+    use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
     // Probes share process-wide OpenSSL and signal state; run them one at a time.
@@ -1886,6 +1909,47 @@ mod tests {
         assert!(!Deadline::new(Duration::from_secs(5), None).stopped());
         assert!(Deadline::new(Duration::ZERO, None).stopped());
         assert!(Deadline::new(Duration::from_secs(5), Some((yes, ptr::null_mut()))).stopped());
+    }
+
+    #[test]
+    fn cert_store_reload_is_synchronized_with_concurrent_readers() {
+        let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        init();
+        let store = openssl_probe_store();
+        init_options(store.as_bytes());
+        assert!(has_certificate_store());
+
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    for _ in 0..40 {
+                        let guard = CERT_STORE.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                        if let Some(s) = guard {
+                            unsafe {
+                                let ctx = ossl::SSL_CTX_new(ossl::TLS_client_method());
+                                assert!(!ctx.is_null());
+                                sys::SSL_CTX_set1_cert_store(ctx, s.0.as_ptr());
+                                ossl::SSL_CTX_free(ctx);
+                            }
+                            drop(s);
+                        }
+                        std::thread::yield_now();
+                    }
+                });
+            }
+            for i in 0..40 {
+                if i % 2 == 0 {
+                    init_options(b"");
+                } else {
+                    init_options(store.as_bytes());
+                }
+                std::thread::yield_now();
+            }
+        });
+
+        init_options(b"");
+        assert!(!has_certificate_store());
+        final_cleanup();
     }
 
     /// A CA file that does not contain the fixture's self-signed certificate.

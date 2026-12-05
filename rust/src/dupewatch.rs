@@ -264,7 +264,9 @@ pub fn lenient_queries(title: &[u8]) -> Vec<Vec<u8>> {
             detailed.extend_from_slice(format!(" e{episode:02}").as_bytes());
         }
     }
-    if attrs.year > 0 {
+    if let Some((y, m, d)) = attrs.air_date {
+        detailed.extend_from_slice(format!(" {y:04} {m:02} {d:02}").as_bytes());
+    } else if attrs.year > 0 {
         detailed.extend_from_slice(format!(" {}", attrs.year).as_bytes());
     }
     let mut queries = vec![bare];
@@ -805,6 +807,13 @@ mod tests {
         assert_eq!(
             lenient_queries(b"The.Show.S01E02E03.1080p-GRP"),
             vec![b"the show".to_vec(), b"the show s01e02e03".to_vec()]
+        );
+        assert_eq!(
+            lenient_queries(b"The.Daily.Show.2026.11.16.Adam.Ad-Rock.Horovitz.1080p.WEB.h264-EDITH"),
+            vec![
+                b"the daily show".to_vec(),
+                b"the daily show 2026 11 16".to_vec()
+            ]
         );
         assert_eq!(
             lenient_queries(b"Plain.Title"),

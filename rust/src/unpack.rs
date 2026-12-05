@@ -1014,6 +1014,10 @@ where
         failure,
         on_wait,
         on_boundary,
+        on_progress,
+        meta_parent,
+        progress_nzb_id,
+        on_stage_permille,
         ..
     } = rar;
     let feed = feed.unwrap_or_else(|| Box::new(pu::CompleteSet));
@@ -1027,6 +1031,42 @@ where
         }
         log_cb(kind, msg);
     };
+    let reported_encrypted = std::cell::Cell::new(None::<bool>);
+    let combined_progress = |p: pu::Progress| {
+        if let Some(cb) = on_progress {
+            cb(p);
+        }
+        if let Some(nzb_id) = progress_nzb_id {
+            let permille = match p {
+                pu::Progress::Written(n) => crate::unpack_progress::note_written(nzb_id, n),
+                pu::Progress::Adopted(n) => crate::unpack_progress::note_adopted(nzb_id, n),
+                pu::Progress::MemberSize(sz) => {
+                    crate::unpack_progress::note_member_size(nzb_id, sz);
+                    crate::unpack_progress::current_permille(nzb_id)
+                }
+                pu::Progress::Encrypted(enc) => {
+                    let should_record = match reported_encrypted.get() {
+                        Some(true) => false,
+                        Some(false) => enc,
+                        None => true,
+                    };
+                    if should_record {
+                        reported_encrypted.set(Some(enc));
+                        crate::postproc::record_archive_encrypted_active(nzb_id, enc);
+                    }
+                    None
+                }
+                pu::Progress::Reset => {
+                    crate::unpack_progress::reset_current_archive(nzb_id);
+                    crate::unpack_progress::current_permille(nzb_id)
+                }
+            };
+            if let (Some(stage_cb), Some(pm)) = (on_stage_permille, permille) {
+                stage_cb(pm);
+            }
+        }
+    };
+    let has_progress = on_progress.is_some() || progress_nzb_id.is_some();
     let req = pu::Request {
         first_volume: archive_path,
         dest: output_dir,
@@ -1038,6 +1078,8 @@ where
         },
         on_wait,
         on_boundary,
+        on_progress: has_progress.then_some(&combined_progress as &dyn Fn(pu::Progress)),
+        meta_parent,
     };
     let result = pu::extract(&req, feed, &mut cb, is_cancelled);
     match result {
@@ -1083,6 +1125,41 @@ where
         return Err(msg);
     }
 
+    let progress_nzb_id = rar.progress_nzb_id;
+    let on_stage_permille = rar.on_stage_permille;
+    let reported_native_encrypted = std::cell::Cell::new(None::<bool>);
+    let native_progress = |ev: crate::archive_native::ExtractProgress| {
+        if let Some(nzb_id) = progress_nzb_id {
+            let permille = match ev {
+                crate::archive_native::ExtractProgress::ExactTotal(t) => {
+                    crate::unpack_progress::set_archive_exact_total(nzb_id, t);
+                    crate::unpack_progress::current_permille(nzb_id)
+                }
+                crate::archive_native::ExtractProgress::Absolute(b) => {
+                    crate::unpack_progress::set_current_written(nzb_id, b)
+                }
+                crate::archive_native::ExtractProgress::Encrypted(enc) => {
+                    let should_record = match reported_native_encrypted.get() {
+                        Some(true) => false,
+                        Some(false) => enc,
+                        None => true,
+                    };
+                    if should_record {
+                        reported_native_encrypted.set(Some(enc));
+                        crate::postproc::record_archive_encrypted_active(nzb_id, enc);
+                    }
+                    None
+                }
+            };
+            if let (Some(stage_cb), Some(pm)) = (on_stage_permille, permille) {
+                stage_cb(pm);
+            }
+        }
+    };
+    let native_progress_cb: crate::archive_native::ProgressCb<'_> = progress_nzb_id
+        .is_some()
+        .then_some(&native_progress as &dyn Fn(crate::archive_native::ExtractProgress));
+
     // Check magic header on disk for native 7z or RAR 1.5–4.x. A first volume direct unpack
     // starts from while it downloads is read where it is being written.
     // (a first volume completing meanwhile is renamed from the download's output: read there)
@@ -1109,6 +1186,7 @@ where
                 &mut tracking_cb,
                 is_cancelled,
                 not_archive,
+                native_progress_cb,
             );
         }
         let rar4 = n >= 7 && &sig[..7] == b"Rar!\x1a\x07\x00";
@@ -1164,6 +1242,7 @@ where
             &mut tracking_cb,
             is_cancelled,
             not_archive,
+            native_progress_cb,
         );
     }
 
@@ -1190,6 +1269,11 @@ where
                         log_cb(1, "ERROR: Dangerous link path was ignored");
                         log_cb(0, "Stream repair: archive contains link");
                         return Err("archive contains link".to_string());
+                    }
+                    if let Some(cb) = native_progress_cb {
+                        cb(crate::archive_native::ExtractProgress::Encrypted(
+                            inspection.has_encrypted_entries,
+                        ));
                     }
                     if inspection.has_encrypted_entries {
                         if password.is_empty() {
@@ -1227,6 +1311,7 @@ where
         &mut tracking_cb,
         is_cancelled,
         not_archive,
+        native_progress_cb,
     )?;
 
     log_cb(
@@ -1551,11 +1636,21 @@ pub struct RarFeed<'a> {
     /// Called at each safe point between volumes or members (see
     /// `progressive_unpack::Request::on_boundary`).
     pub on_boundary: Option<&'a dyn Fn()>,
+    /// Output byte progress reported while extraction advances.
+    pub on_progress: Option<&'a dyn Fn(crate::progressive_unpack::Progress)>,
     /// The job's unpack limits (`unpacklimits`), shared by all its archives and passes. The
     /// caller makes the names ASCII once the job's unpack is done
     /// (`unpacklimits::finish_names`). `None` (an archive that is not a job's download) limits
     /// nothing.
     pub guard: Option<&'a crate::unpacklimits::SharedGuard>,
+    /// Optional parent directory for persistent partial metadata (`state/`, `anchors/`,
+    /// `pending-repair`) when placed on a faster local filesystem than `output_dir`.
+    pub meta_parent: Option<&'a std::path::Path>,
+    /// Optional NZB id to report live extraction progress into `crate::unpack_progress`.
+    pub progress_nzb_id: Option<i32>,
+    /// Optional callback invoked with the updated clamped permille (`0..=999`) so callers can
+    /// mirror extraction progress into `PostInfo.stage_progress`.
+    pub on_stage_permille: Option<&'a dyn Fn(i32)>,
 }
 
 /// [`extract_archive_with_zipfast_cancellable`] with a volume feed for the top-level RAR set.
@@ -1617,6 +1712,8 @@ where
             }
         };
 
+    let progress_nzb_id = rar.progress_nzb_id;
+    let on_stage_permille = rar.on_stage_permille;
     let mut extracted_paths = Vec::new();
     let first = extract_single_archive_in_process(
         archive_path,
@@ -1663,6 +1760,13 @@ where
                 ),
             );
             let volumes = collect_nested_archive_volumes(&nested_arch);
+            let nested_packed_bytes: u64 = volumes
+                .iter()
+                .filter_map(|v| std::fs::metadata(v).ok().map(|m| m.len()))
+                .fold(0u64, u64::saturating_add);
+            if let Some(nzb_id) = progress_nzb_id {
+                crate::unpack_progress::begin_nested_archive(nzb_id, nested_packed_bytes);
+            }
             let mut sub_extracted = Vec::new();
             // A member named like an archive that is none at all is output, kept as it is.
             let mut not_archive = None;
@@ -1674,13 +1778,23 @@ where
                 &mut log_cb,
                 is_cancelled,
                 &mut sub_extracted,
-                RarFeed::default(),
+                RarFeed {
+                    progress_nzb_id,
+                    on_stage_permille,
+                    ..RarFeed::default()
+                },
                 Some(&mut not_archive),
             );
             if let Some(why) = breached(&mut log_cb) {
+                if let Some(nzb_id) = progress_nzb_id {
+                    crate::unpack_progress::finish_nested_archive(nzb_id, false, None);
+                }
                 return Err(why);
             }
             if let (Err(_), Some(crate::archive_native::NotAnArchive(why))) = (&sub, not_archive) {
+                if let Some(nzb_id) = progress_nzb_id {
+                    crate::unpack_progress::finish_nested_archive(nzb_id, false, None);
+                }
                 log_cb(
                     4,
                     &format!(
@@ -1689,7 +1803,20 @@ where
                 );
                 continue;
             }
-            let sub_summary = sub?;
+            let sub_summary = match sub {
+                Ok(s) => {
+                    if let Some(nzb_id) = progress_nzb_id {
+                        crate::unpack_progress::finish_nested_archive(nzb_id, true, Some(s.bytes));
+                    }
+                    s
+                }
+                Err(e) => {
+                    if let Some(nzb_id) = progress_nzb_id {
+                        crate::unpack_progress::finish_nested_archive(nzb_id, false, None);
+                    }
+                    return Err(e);
+                }
+            };
             let consumed_count = (sub_summary.volumes.max(1) as usize).min(volumes.len());
             let consumed_volumes = &volumes[..consumed_count];
             for v in consumed_volumes {
@@ -1907,6 +2034,14 @@ pub fn discover_unpack_archives(
     archives
 }
 
+/// Sums on-disk byte lengths of `main_archive` and all sibling volumes in its set.
+pub(crate) fn archive_volumes_total_bytes(main_archive: &std::path::Path) -> u64 {
+    collect_nested_archive_volumes(main_archive)
+        .iter()
+        .filter_map(|v| std::fs::metadata(v).ok().map(|m| m.len()))
+        .fold(0u64, u64::saturating_add)
+}
+
 /// Discovers, sorts, and extracts all matching archives in `dest_dir` into `unpack_dir`
 /// for `UnpackController::ExecuteUnrar` / `UnpackController::ExecuteSevenZip`.
 #[allow(clippy::too_many_arguments)]
@@ -1921,6 +2056,8 @@ pub fn extract_discovered_archives(
     cleanup_disk: bool,
     downloaded_files: &[&[u8]],
     extracted: &[&[u8]],
+    progress_nzb_id: Option<i32>,
+    on_stage_permille: Option<&dyn Fn(i32)>,
     reset_all_ok: &mut dyn FnMut(),
     has_all_ok: &mut dyn FnMut() -> bool,
     log_cb: &mut dyn FnMut(i32, &str),
@@ -1944,9 +2081,14 @@ pub fn extract_discovered_archives(
             return false;
         }
         let full = [dest_dir, &[sep], &archive].concat();
+        let full_path = crate::fsops::path(&full);
+        if let Some(nzb_id) = progress_nzb_id {
+            let packed = archive_volumes_total_bytes(full_path);
+            crate::unpack_progress::begin_post_archive(nzb_id, packed);
+        }
         reset_all_ok();
         let res = extract_archive_with_feed(
-            crate::fsops::path(&full),
+            full_path,
             unpack_dir,
             password,
             1,
@@ -1955,10 +2097,17 @@ pub fn extract_discovered_archives(
             is_stopped,
             RarFeed {
                 guard: Some(guard),
+                progress_nzb_id,
+                on_stage_permille,
                 ..RarFeed::default()
             },
         );
-        if res.is_err() || !has_all_ok() {
+        let ok = res.is_ok() && has_all_ok();
+        if let Some(nzb_id) = progress_nzb_id {
+            let summary_bytes = res.as_ref().ok().map(|s| s.bytes);
+            crate::unpack_progress::finish_post_archive(nzb_id, ok, summary_bytes);
+        }
+        if !ok {
             return false;
         }
     }
@@ -2018,6 +2167,31 @@ pub fn join_file(
     par_success: bool,
     write_buffer_kb: i32,
     joined_files: &mut Vec<Vec<u8>>,
+    log_cb: &mut dyn FnMut(i32, &[u8]),
+    progress_cb: &mut dyn FnMut(Option<&[u8]>, i32),
+) -> bool {
+    join_file_with_progress(
+        dest_dir,
+        unpack_dir,
+        frag_base_name,
+        par_success,
+        write_buffer_kb,
+        joined_files,
+        None,
+        log_cb,
+        progress_cb,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn join_file_with_progress(
+    dest_dir: &[u8],
+    unpack_dir: &[u8],
+    frag_base_name: &[u8],
+    par_success: bool,
+    write_buffer_kb: i32,
+    joined_files: &mut Vec<Vec<u8>>,
+    progress_nzb_id: Option<i32>,
     log_cb: &mut dyn FnMut(i32, &[u8]),
     progress_cb: &mut dyn FnMut(Option<&[u8]>, i32),
 ) -> bool {
@@ -2118,6 +2292,11 @@ pub fn join_file(
         return false;
     }
 
+    if let Some(nzb_id) = progress_nzb_id {
+        crate::unpack_progress::begin_post_archive(nzb_id, total_size as u64);
+        crate::unpack_progress::set_archive_exact_total(nzb_id, total_size as u64);
+    }
+
     let buf_cap = if write_buffer_kb > 0 {
         (write_buffer_kb as usize).saturating_mul(1024)
     } else {
@@ -2125,6 +2304,7 @@ pub fn join_file(
     };
     let mut out_writer = std::io::BufWriter::with_capacity(buf_cap, out_file);
     let mut written = 0i64;
+    let mut last_tracked = 0i64;
     let mut buffer = vec![0u8; 1024 * 50];
     let mut ok = true;
 
@@ -2160,8 +2340,18 @@ pub fn join_file(
                             break;
                         }
                         written += cnt as i64;
+                        if written - last_tracked >= 256 * 1024 || written >= total_size {
+                            last_tracked = written;
+                            let stage_pm = if let Some(nzb_id) = progress_nzb_id {
+                                crate::unpack_progress::set_current_written(nzb_id, written as u64);
+                                crate::unpack_progress::current_permille(nzb_id)
+                                    .unwrap_or(((written * 1000) / total_size) as i32)
+                            } else {
+                                ((written * 1000) / total_size) as i32
+                            };
+                            progress_cb(None, stage_pm);
+                        }
                     }
-                    progress_cb(None, ((written * 1000) / total_size) as i32);
                 }
                 if !ok {
                     break;
@@ -2203,6 +2393,10 @@ pub fn join_file(
         ok = false;
     }
 
+    if let Some(nzb_id) = progress_nzb_id {
+        crate::unpack_progress::finish_post_archive(nzb_id, ok, ok.then_some(written as u64));
+    }
+
     ok
 }
 
@@ -2218,6 +2412,31 @@ pub fn join_splitted_files(
     log_cb: &mut dyn FnMut(i32, &[u8]),
     progress_cb: &mut dyn FnMut(Option<&[u8]>, i32),
 ) -> bool {
+    join_splitted_files_with_progress(
+        dest_dir,
+        unpack_dir,
+        par_success,
+        write_buffer_kb,
+        extracted,
+        joined_files,
+        None,
+        log_cb,
+        progress_cb,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn join_splitted_files_with_progress(
+    dest_dir: &[u8],
+    unpack_dir: &[u8],
+    par_success: bool,
+    write_buffer_kb: i32,
+    extracted: &[&[u8]],
+    joined_files: &mut Vec<Vec<u8>>,
+    progress_nzb_id: Option<i32>,
+    log_cb: &mut dyn FnMut(i32, &[u8]),
+    progress_cb: &mut dyn FnMut(Option<&[u8]>, i32),
+) -> bool {
     let sep = crate::paths::PATH_SEPARATOR;
     for filename in crate::fsops::list_dir_entries(dest_dir) {
         let full = [dest_dir, &[sep], &filename].concat();
@@ -2229,13 +2448,14 @@ pub fn join_splitted_files(
         if !crate::fsops::directory_exists(&full, &crate::fsops::posix_stat)
             && is_split_first_piece(&filename)
             && !file_has_rar_signature(crate::fsops::path(&full))
-            && !join_file(
+            && !join_file_with_progress(
                 dest_dir,
                 unpack_dir,
                 &filename,
                 par_success,
                 write_buffer_kb,
                 joined_files,
+                progress_nzb_id,
                 log_cb,
                 progress_cb,
             )
@@ -2429,6 +2649,74 @@ pub fn direct_unpack_find_archive_files(dest_dir: &[u8]) -> Vec<Vec<u8>> {
     archives
 }
 
+/// Returns `<QueueDir>/partial` when `queue_dir` is non-empty, for cleaning up matching split
+/// persistent metadata directories.
+pub fn queue_partial_meta_parent(queue_dir: &[u8]) -> Option<std::path::PathBuf> {
+    let nul = queue_dir
+        .iter()
+        .position(|&b| b == 0)
+        .unwrap_or(queue_dir.len());
+    let q = &queue_dir[..nul];
+    if q.is_empty() {
+        return None;
+    }
+    Some(crate::fsops::path(q).join("partial"))
+}
+
+/// Removes split persistent metadata (`<meta_parent>/<hash>`) for every set subdirectory
+/// present under `<unpack_dir>/.rustyget-partial`, plus `<meta_parent>` itself once empty.
+pub fn cleanup_split_persistent_meta(unpack_dir: &[u8], meta_parent: Option<&std::path::Path>) {
+    let Some(meta_parent) = meta_parent else {
+        return;
+    };
+    if unpack_dir.is_empty() {
+        return;
+    }
+    let stage_parent = crate::fsops::path(unpack_dir)
+        .join(crate::progressive_unpack::PERSISTENT_STATE_DIR);
+    let Ok(entries) = std::fs::read_dir(&stage_parent) else {
+        return;
+    };
+    let mut removed_any = false;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let mut comps = std::path::Path::new(&name).components();
+        let valid_single = matches!(
+            (comps.next(), comps.next()),
+            (Some(std::path::Component::Normal(_)), None)
+        );
+        if !valid_single {
+            continue;
+        }
+        let meta_root = meta_parent.join(&name);
+        if meta_root != entry.path() && meta_root.exists() {
+            let _ = std::fs::remove_dir_all(&meta_root);
+            removed_any = true;
+        }
+    }
+    if removed_any {
+        let _ = std::fs::remove_dir(meta_parent);
+    }
+}
+
+/// Removes split persistent metadata (`<meta_parent>/<hash>`) matching any set under
+/// `<dir>/.rustyget-partial` or `<dir>/_unpack/.rustyget-partial`, plus `<meta_parent>` itself
+/// once empty. Call before deleting `dir` via `delete_directory_with_content`.
+pub fn cleanup_split_persistent_meta_in_dir(
+    dir: &[u8],
+    meta_parent: Option<&std::path::Path>,
+) {
+    if dir.is_empty() || meta_parent.is_none() {
+        return;
+    }
+    cleanup_split_persistent_meta(dir, meta_parent);
+    let sep = crate::paths::PATH_SEPARATOR;
+    let mut unpack = dir.to_vec();
+    unpack.push(sep);
+    unpack.extend_from_slice(b"_unpack");
+    cleanup_split_persistent_meta(&unpack, meta_parent);
+}
+
 /// `DirectUnpack::Cleanup`:
 /// Removes `unpack_dir` (if `use_temp_unpack_dir` is enabled and `unpack_dir` exists) and
 /// `final_dir` (if `final_dir_created` is true).
@@ -2439,9 +2727,32 @@ pub fn direct_unpack_cleanup(
     final_dir: &[u8],
     log_cb: &mut dyn FnMut(i32, &[u8]),
 ) {
+    direct_unpack_cleanup_with_meta(
+        use_temp_unpack_dir,
+        unpack_dir,
+        final_dir_created,
+        final_dir,
+        None,
+        log_cb,
+    );
+}
+
+/// [`direct_unpack_cleanup`] that also removes any matching split persistent metadata under
+/// `meta_parent` (e.g. `<QueueDir>/partial/<hash>`) before deleting
+/// `<unpack_dir>/.rustyget-partial`.
+pub fn direct_unpack_cleanup_with_meta(
+    use_temp_unpack_dir: bool,
+    unpack_dir: &[u8],
+    final_dir_created: bool,
+    final_dir: &[u8],
+    meta_parent: Option<&std::path::Path>,
+    log_cb: &mut dyn FnMut(i32, &[u8]),
+) {
     let sep = crate::paths::PATH_SEPARATOR;
     // Persistent direct-unpack state is kept across a shutdown; a cancelled or failed direct
-    // unpack has no use for it.
+    // unpack has no use for it. Inspect `<unpack_dir>/.rustyget-partial/<hash>` first so
+    // matching split metadata under `meta_parent` is cleaned before the stage dir is removed.
+    cleanup_split_persistent_meta(unpack_dir, meta_parent);
     if !unpack_dir.is_empty() {
         let mut state = unpack_dir.to_vec();
         state.push(sep);
@@ -4403,5 +4714,213 @@ mod persistent_state_cleanup_tests {
             .exists());
         assert!(dir.join("kept.txt").exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn direct_unpack_cleanup_with_meta_removes_both_roots_and_preserves_siblings() {
+        let base = std::env::temp_dir().join(format!(
+            "rg-du-cleanup-split-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let unpack_dir = base.join("job_a/_unpack");
+        let unpack_dir_b = base.join("job_b/_unpack");
+        let meta_parent = base.join("queue/partial");
+
+        let hash_a = "deadbeef01234567";
+        let hash_b = "cafebabe89abcdef";
+
+        let stage_a = unpack_dir
+            .join(crate::progressive_unpack::PERSISTENT_STATE_DIR)
+            .join(hash_a)
+            .join("out");
+        let meta_a = meta_parent.join(hash_a).join("state");
+        let stage_b = unpack_dir_b
+            .join(crate::progressive_unpack::PERSISTENT_STATE_DIR)
+            .join(hash_b)
+            .join("out");
+        let meta_b = meta_parent.join(hash_b).join("state");
+
+        std::fs::create_dir_all(&stage_a).unwrap();
+        std::fs::create_dir_all(&meta_a).unwrap();
+        std::fs::create_dir_all(&stage_b).unwrap();
+        std::fs::create_dir_all(&meta_b).unwrap();
+        std::fs::write(stage_a.join("movie.mkv"), b"stage-a").unwrap();
+        std::fs::write(meta_a.join("bundle"), b"meta-a").unwrap();
+        std::fs::write(stage_b.join("other.mkv"), b"stage-b").unwrap();
+        std::fs::write(meta_b.join("bundle"), b"meta-b").unwrap();
+        std::fs::write(unpack_dir.join("kept.txt"), b"y").unwrap();
+
+        // Cleaning job A removes both job A's stage and split metadata while keeping job B intact.
+        let bytes_a = unpack_dir.as_os_str().as_encoded_bytes().to_vec();
+        super::direct_unpack_cleanup_with_meta(
+            false,
+            &bytes_a,
+            false,
+            b"",
+            Some(&meta_parent),
+            &mut |_, _| {},
+        );
+        assert!(!unpack_dir
+            .join(crate::progressive_unpack::PERSISTENT_STATE_DIR)
+            .exists());
+        assert!(!meta_parent.join(hash_a).exists());
+        assert!(unpack_dir.join("kept.txt").exists());
+        assert!(meta_b.join("bundle").exists());
+
+        // Cleaning job B removes job B's stage, job B's split metadata, and the now-empty parent.
+        let bytes_b = unpack_dir_b.as_os_str().as_encoded_bytes().to_vec();
+        super::direct_unpack_cleanup_with_meta(
+            true,
+            &bytes_b,
+            false,
+            b"",
+            Some(&meta_parent),
+            &mut |_, _| {},
+        );
+        assert!(!unpack_dir_b.exists());
+        assert!(!meta_parent.join(hash_b).exists());
+        assert!(!meta_parent.exists());
+        // QueueDir itself must never be removed.
+        assert!(base.join("queue").exists());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn cleanup_split_persistent_meta_in_dir_cleans_direct_and_unpack_subdirs() {
+        let base = std::env::temp_dir().join(format!(
+            "rg-cleanup-in-dir-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let dest_dir = base.join("job");
+        let meta_parent = base.join("queue/partial");
+        let h_direct = "1111222233334444";
+        let h_unpack = "5555666677778888";
+        let h_sibling = "9999aaaabbbbcccc";
+
+        std::fs::create_dir_all(
+            dest_dir
+                .join(crate::progressive_unpack::PERSISTENT_STATE_DIR)
+                .join(h_direct)
+                .join("out"),
+        )
+        .unwrap();
+        std::fs::create_dir_all(
+            dest_dir
+                .join("_unpack")
+                .join(crate::progressive_unpack::PERSISTENT_STATE_DIR)
+                .join(h_unpack)
+                .join("out"),
+        )
+        .unwrap();
+        std::fs::create_dir_all(meta_parent.join(h_direct).join("state")).unwrap();
+        std::fs::create_dir_all(meta_parent.join(h_unpack).join("state")).unwrap();
+        std::fs::create_dir_all(meta_parent.join(h_sibling).join("state")).unwrap();
+
+        let dest_bytes = dest_dir.as_os_str().as_encoded_bytes();
+        super::cleanup_split_persistent_meta_in_dir(dest_bytes, Some(&meta_parent));
+        assert!(!meta_parent.join(h_direct).exists());
+        assert!(!meta_parent.join(h_unpack).exists());
+        assert!(meta_parent.join(h_sibling).exists());
+
+        // Removing the sibling leaves `meta_parent` empty and removed too.
+        let dest_b = base.join("job_b");
+        std::fs::create_dir_all(
+            dest_b
+                .join("_unpack")
+                .join(crate::progressive_unpack::PERSISTENT_STATE_DIR)
+                .join(h_sibling)
+                .join("out"),
+        )
+        .unwrap();
+        super::cleanup_split_persistent_meta_in_dir(
+            dest_b.as_os_str().as_encoded_bytes(),
+            Some(&meta_parent),
+        );
+        assert!(!meta_parent.exists());
+        assert!(base.join("queue").exists());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn join_splitted_files_with_progress_updates_unpack_progress() {
+        let base = std::env::temp_dir().join(format!(
+            "rg-split-progress-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let dest_dir = base.join("dl");
+        let unpack_dir = base.join("out");
+        std::fs::create_dir_all(&dest_dir).unwrap();
+        std::fs::create_dir_all(&unpack_dir).unwrap();
+
+        let p1 = vec![0x11u8; 300 * 1024];
+        let p2 = vec![0x22u8; 300 * 1024];
+        let p3 = vec![0x33u8; 100 * 1024];
+        let total = (p1.len() + p2.len() + p3.len()) as u64;
+        std::fs::write(dest_dir.join("movie.mkv.001"), &p1).unwrap();
+        std::fs::write(dest_dir.join("movie.mkv.002"), &p2).unwrap();
+        std::fs::write(dest_dir.join("movie.mkv.003"), &p3).unwrap();
+
+        let nzb_id = 910_099;
+        crate::unpack_progress::clear(nzb_id);
+        crate::unpack_progress::begin_post_unpack(nzb_id, total, false);
+
+        let mut stage_updates = Vec::new();
+        let mut joined_files = Vec::new();
+        let ok = super::join_splitted_files_with_progress(
+            dest_dir.as_os_str().as_encoded_bytes(),
+            unpack_dir.as_os_str().as_encoded_bytes(),
+            true,
+            64,
+            &[],
+            &mut joined_files,
+            Some(nzb_id),
+            &mut |_, _| {},
+            &mut |_, pm| {
+                if pm >= 0 {
+                    stage_updates.push(pm);
+                }
+            },
+        );
+        assert!(ok);
+        assert_eq!(joined_files.len(), 3);
+        assert_eq!(std::fs::metadata(unpack_dir.join("movie.mkv")).unwrap().len(), total);
+        assert!(stage_updates.len() >= 2, "updates={stage_updates:?}");
+        assert!(stage_updates.windows(2).all(|w| w[0] <= w[1]), "updates={stage_updates:?}");
+
+        crate::unpack_progress::end_post_unpack(nzb_id, crate::status::UnpackStatus::Success);
+        let snap = crate::unpack_progress::resolve(crate::unpack_progress::ResolveInput {
+            nzb_id,
+            kind: 0,
+            unpack_disabled: false,
+            direct_unpack_status: crate::status::DirectUnpackStatus::None,
+            unpack_status: crate::status::UnpackStatus::Success,
+            has_post_info: true,
+            post_stage: crate::status::PostStage::Moving,
+            direct_awaiting_repair: false,
+            nzb_size: total as i64,
+            nzb_par_size: 0,
+            summary: crate::unpack_progress::NzbArchiveSummary::default(),
+        });
+        assert_eq!(snap.state, crate::unpack_progress::UnpackState::Done);
+        assert_eq!(snap.progress, 1000);
+        assert_eq!(snap.done, total);
+        assert_eq!(snap.total, total);
+
+        crate::unpack_progress::clear(nzb_id);
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

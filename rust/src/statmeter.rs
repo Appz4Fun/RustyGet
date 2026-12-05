@@ -636,6 +636,71 @@ mod runtime {
         }
     }
 
+    struct StatServerIdentity {
+        id: i32,
+        port: i32,
+        name: std::ffi::CString,
+        host: std::ffi::CString,
+        user: std::ffi::CString,
+    }
+
+    impl StatServerIdentity {
+        fn from_server(ns: &crate::net::RsNewsServer) -> Self {
+            Self {
+                id: ns.id,
+                port: ns.port,
+                name: ns.name.clone(),
+                host: ns.host.clone(),
+                user: ns.user.clone(),
+            }
+        }
+
+        fn as_match_item(&self) -> NzbgetRsServerMatchItem {
+            NzbgetRsServerMatchItem {
+                id: self.id,
+                port: self.port,
+                name: self.name.as_ptr(),
+                host: self.host.as_ptr(),
+                user: self.user.as_ptr(),
+            }
+        }
+    }
+
+    struct StatVolumes {
+        vols: Vec<RsServerVolume>,
+        current_epoch: u64,
+        servers: Option<Vec<StatServerIdentity>>,
+        retired_id_maps:
+            std::collections::HashMap<u64, std::collections::HashMap<i32, Option<i32>>>,
+    }
+
+    impl StatVolumes {
+        fn new() -> Self {
+            Self {
+                vols: Vec::new(),
+                current_epoch: 0,
+                servers: None,
+                retired_id_maps: std::collections::HashMap::new(),
+            }
+        }
+
+        fn resolve_server_slot(&self, server_id: i32, pool_epoch: u64) -> Option<usize> {
+            let mapped_id = if pool_epoch == 0
+                || self.current_epoch == 0
+                || pool_epoch == self.current_epoch
+            {
+                Some(server_id)
+            } else {
+                self.retired_id_maps
+                    .get(&pool_epoch)
+                    .and_then(|m| m.get(&server_id).copied().flatten())
+            }?;
+            usize::try_from(mapped_id)
+                .ok()
+                .filter(|&idx| idx >= 1 && idx < self.vols.len())
+        }
+    }
+
     pub struct NzbgetRsStatMeter {
         speed_bytes: [AtomicI32; SPEEDMETER_SLOTS],
         speed_time: [AtomicI32; SPEEDMETER_SLOTS],
@@ -656,7 +721,7 @@ mod runtime {
         last_time_offset: AtomicI64,
 
         stat_changed: AtomicBool,
-        volumes: Mutex<Vec<RsServerVolume>>,
+        volumes: Mutex<StatVolumes>,
     }
 
     impl NzbgetRsStatMeter {
@@ -682,7 +747,7 @@ mod runtime {
                 last_check: AtomicI64::new(0),
                 last_time_offset: AtomicI64::new(0),
                 stat_changed: AtomicBool::new(false),
-                volumes: Mutex::new(Vec::new()),
+                volumes: Mutex::new(StatVolumes::new()),
             };
             sm.reset_speed_stat();
             sm
@@ -802,11 +867,11 @@ mod runtime {
             log: Option<&NzbgetRsLog>,
         ) -> (i64, i64) {
             let (first_day, days_vec) = {
-                let vols = match self.volumes.lock() {
+                let state = match self.volumes.lock() {
                     Ok(g) => g,
                     Err(e) => e.into_inner(),
                 };
-                if let Some(v0) = vols.first() {
+                if let Some(v0) = state.vols.first() {
                     (v0.first_day, v0.bytes_per_days.clone())
                 } else {
                     (0, Vec::new())
@@ -851,28 +916,150 @@ mod runtime {
             self.calc_quota_usage_inner(local_time_offset, opts, log)
         }
 
-        pub(crate) fn add_server_stats(
+        pub(crate) fn set_current_pool_snapshot(
+            &self,
+            epoch: u64,
+            srvs: Option<&[std::sync::Arc<crate::net::RsNewsServer>]>,
+        ) {
+            let mut state = match self.volumes.lock() {
+                Ok(g) => g,
+                Err(e) => e.into_inner(),
+            };
+            state.current_epoch = epoch;
+            state.servers = srvs.map(|list| {
+                list.iter()
+                    .map(|ns| StatServerIdentity::from_server(ns))
+                    .collect()
+            });
+        }
+
+        pub(crate) fn add_server_stats_for_epoch(
             &self,
             bytes_read: i32,
             failed_articles: u32,
             success_articles: u32,
             server_id: i32,
+            pool_epoch: u64,
             local_time_offset: i32,
         ) {
             let b_u32 = bytes_read.max(0) as u32;
-            let mut vols = match self.volumes.lock() {
+            let mut state = match self.volumes.lock() {
                 Ok(g) => g,
                 Err(e) => e.into_inner(),
             };
-            if let Some(v0) = vols.get_mut(0) {
+            if let Some(v0) = state.vols.get_mut(0) {
                 v0.add_stats(b_u32, failed_articles, success_articles, local_time_offset);
             }
-            if let Some(vs) = usize::try_from(server_id)
-                .ok()
-                .and_then(|idx| vols.get_mut(idx))
-            {
-                vs.add_stats(b_u32, failed_articles, success_articles, local_time_offset);
+            if let Some(idx) = state.resolve_server_slot(server_id, pool_epoch) {
+                if let Some(vs) = state.vols.get_mut(idx) {
+                    vs.add_stats(b_u32, failed_articles, success_articles, local_time_offset);
+                }
             }
+            self.stat_changed.store(true, Ordering::SeqCst);
+        }
+
+        /// Resizes and remaps per-server volume counters across a live server-pool
+        /// replacement, preserving slot `0` (total) and surviving servers' counters by
+        /// identity while zero-initializing newly added servers and tracking retired-epoch
+        /// ID translations so in-flight requests finishing on retired pools still credit
+        /// the right server (or are dropped if their server was removed).
+        pub(crate) fn reconcile_server_volumes(
+            &self,
+            old_epoch: u64,
+            new_epoch: u64,
+            old_srvs: &[std::sync::Arc<crate::net::RsNewsServer>],
+            new_srvs: &[std::sync::Arc<crate::net::RsNewsServer>],
+        ) {
+            let max_id = new_srvs
+                .iter()
+                .filter_map(|s| usize::try_from(s.id).ok())
+                .max()
+                .unwrap_or(0);
+            let target_len = 1 + max_id.max(new_srvs.len());
+            let mut state = match self.volumes.lock() {
+                Ok(g) => g,
+                Err(e) => e.into_inner(),
+            };
+            let now = current_unix_time();
+            let mut new_vols = Vec::with_capacity(target_len);
+            new_vols.push(
+                state
+                    .vols
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| RsServerVolume::new(now)),
+            );
+            new_vols.resize_with(target_len, || RsServerVolume::new(now));
+
+            let mut step_map: std::collections::HashMap<i32, Option<i32>> =
+                std::collections::HashMap::with_capacity(old_srvs.len());
+            for old_srv in old_srvs {
+                step_map.insert(old_srv.id, None);
+            }
+
+            if !old_srvs.is_empty() && !new_srvs.is_empty() {
+                let inputs: Vec<crate::diskstate_format::ServerMatchInput<'_>> = new_srvs
+                    .iter()
+                    .map(|srv| crate::diskstate_format::ServerMatchInput {
+                        name: srv.name.to_bytes(),
+                        host: srv.host.to_bytes(),
+                        port: srv.port,
+                        user: srv.user.to_bytes(),
+                    })
+                    .collect();
+                let mut refs: Vec<crate::diskstate_format::ServerRefEntry<'_>> = old_srvs
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, old)| crate::diskstate_format::ServerRefEntry {
+                        state_id: (idx + 1) as i32,
+                        name: old.name.to_bytes(),
+                        host: old.host.to_bytes(),
+                        port: old.port,
+                        user: old.user.to_bytes(),
+                        matched: false,
+                        perfect: false,
+                    })
+                    .collect();
+                let mut matched_old_slots = vec![0i32; new_srvs.len()];
+                crate::diskstate_format::match_servers(&inputs, &mut refs, &mut matched_old_slots);
+                for (new_srv, &old_slot) in new_srvs.iter().zip(matched_old_slots.iter()) {
+                    if old_slot > 0 {
+                        let old_srv = &old_srvs[(old_slot - 1) as usize];
+                        step_map.insert(old_srv.id, Some(new_srv.id));
+                        if let (Ok(old_id), Ok(new_id)) =
+                            (usize::try_from(old_srv.id), usize::try_from(new_srv.id))
+                        {
+                            if old_id >= 1 && new_id >= 1 && new_id < new_vols.len() {
+                                if let Some(old_vol) = state.vols.get(old_id) {
+                                    new_vols[new_id] = old_vol.clone();
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            for old_map in state.retired_id_maps.values_mut() {
+                for dst in old_map.values_mut() {
+                    *dst = dst.and_then(|mid| step_map.get(&mid).copied().flatten());
+                }
+            }
+            if old_epoch != 0 {
+                state.retired_id_maps.insert(old_epoch, step_map);
+                if state.retired_id_maps.len() > 64 {
+                    if let Some(&oldest) = state.retired_id_maps.keys().min() {
+                        state.retired_id_maps.remove(&oldest);
+                    }
+                }
+            }
+            state.current_epoch = new_epoch;
+            state.vols = new_vols;
+            state.servers = Some(
+                new_srvs
+                    .iter()
+                    .map(|ns| StatServerIdentity::from_server(ns))
+                    .collect(),
+            );
             self.stat_changed.store(true, Ordering::SeqCst);
         }
     }
@@ -910,9 +1097,20 @@ mod runtime {
         };
         let opts = crate::options::active_options();
         let lg = crate::log::active_log();
-        let srv_cnt = crate::net::active_server_pool()
-            .map(|p| p.servers_snapshot().len() as c_int)
-            .unwrap_or(0);
+        let pool = crate::net::active_server_pool();
+        let (srv_cnt, pool_epoch, pool_srvs) = pool
+            .as_ref()
+            .map(|p| {
+                let snap = p.servers_snapshot();
+                let max_id = snap
+                    .iter()
+                    .filter_map(|s| usize::try_from(s.id).ok())
+                    .max()
+                    .unwrap_or(0);
+                (max_id.max(snap.len()) as c_int, p.stats_epoch(), Some(snap))
+            })
+            .unwrap_or((0, 0, None));
+        sm.set_current_pool_snapshot(pool_epoch, pool_srvs.as_deref());
         let mut total_offset: c_int = 0;
         unsafe {
             nzbget_rs_statmeter_ctl(
@@ -1116,6 +1314,17 @@ mod runtime {
         }
     }
 
+    pub(crate) fn reconcile_active_statmeter_servers(
+        old_epoch: u64,
+        new_epoch: u64,
+        old_srvs: &[std::sync::Arc<crate::net::RsNewsServer>],
+        new_srvs: &[std::sync::Arc<crate::net::RsNewsServer>],
+    ) {
+        if let Some(sm) = active_statmeter() {
+            sm.reconcile_server_volumes(old_epoch, new_epoch, old_srvs, new_srvs);
+        }
+    }
+
     #[cfg(test)]
     pub(crate) unsafe fn nzbget_rs_statmeter_new(
         log: *const NzbgetRsLog,
@@ -1192,23 +1401,28 @@ mod runtime {
                 if !out_ints.is_null() {
                     *out_ints = total_offset;
                 }
-                let mut vols = match s.volumes.lock() {
+                let mut state = match s.volumes.lock() {
                     Ok(g) => g,
                     Err(e) => e.into_inner(),
                 };
                 let target_len = 1usize.saturating_add(a1.max(0) as usize);
-                vols.resize_with(target_len, || RsServerVolume::new(current_unix_time()));
+                state
+                    .vols
+                    .resize_with(target_len, || RsServerVolume::new(current_unix_time()));
                 1
             }
             1 => {
-                let mut vols = match s.volumes.lock() {
+                let mut state = match s.volumes.lock() {
                     Ok(g) => g,
                     Err(e) => e.into_inner(),
                 };
-                if let Some(v0) = vols.get_mut(0) {
+                if let Some(v0) = state.vols.get_mut(0) {
                     v0.add_stats(u1, u2, u3, a2);
                 }
-                if let Some(vs) = usize::try_from(a1).ok().and_then(|idx| vols.get_mut(idx)) {
+                if let Some(vs) = usize::try_from(a1)
+                    .ok()
+                    .and_then(|idx| state.vols.get_mut(idx))
+                {
                     vs.add_stats(u1, u2, u3, a2);
                 }
                 s.stat_changed.store(true, Ordering::SeqCst);
@@ -1364,11 +1578,11 @@ mod runtime {
                         format!("      Bytes[{i}]: {b}, Time[{i}]: {t}").as_bytes(),
                     );
                 }
-                let vols = match s.volumes.lock() {
+                let state = match s.volumes.lock() {
                     Ok(g) => g,
                     Err(e) => e.into_inner(),
                 };
-                for (index, sv) in vols.iter().enumerate() {
+                for (index, sv) in state.vols.iter().enumerate() {
                     lg.emit_bytes(0, opt_ref, format!("      ServerVolume {index}").as_bytes());
                     sv.log_debug_info(lg, opt_ref);
                 }
@@ -1552,22 +1766,25 @@ mod runtime {
         let pool_srvs = pool
             .as_ref()
             .map_or_else(Vec::new, |p| p.servers_snapshot());
-        let srv_items: Vec<NzbgetRsServerMatchItem> = pool_srvs
-            .iter()
-            .map(|ns| NzbgetRsServerMatchItem {
-                id: ns.id,
-                port: ns.port,
-                name: ns.name.as_ptr(),
-                host: ns.host.as_ptr(),
-                user: ns.user.as_ptr(),
-            })
-            .collect();
-        let mut vols = match s.volumes.lock() {
+        let match_item_from_pool =
+            |ns: &std::sync::Arc<crate::net::RsNewsServer>| NzbgetRsServerMatchItem {
+            id: ns.id,
+            port: ns.port,
+            name: ns.name.as_ptr(),
+            host: ns.host.as_ptr(),
+            user: ns.user.as_ptr(),
+        };
+        let mut state_guard = match s.volumes.lock() {
             Ok(g) => g,
             Err(e) => e.into_inner(),
         };
+        let state = &mut *state_guard;
+        let srv_items: Vec<NzbgetRsServerMatchItem> = match (op, state.servers.as_ref()) {
+            (0, Some(tracked)) => tracked.iter().map(StatServerIdentity::as_match_item).collect(),
+            _ => pool_srvs.iter().map(match_item_from_pool).collect(),
+        };
         let mut bridge = StatDiskBridge {
-            vols: &mut vols,
+            vols: &mut state.vols,
             servers: &srv_items,
             state_ids: vec![-1; srv_items.len()],
             opts: opt_ref,
@@ -1612,9 +1829,18 @@ mod runtime {
                     *inout_perfect = pm;
                 }
                 let off = i64::from(local_time_offset);
-                for sv in vols.iter_mut() {
+                for sv in state.vols.iter_mut() {
                     let loc_t = sv.data_time.wrapping_add(off);
                     sv.calc_slots(loc_t);
+                }
+                if let Some(p) = pool.as_ref() {
+                    state.current_epoch = p.stats_epoch();
+                    state.servers = Some(
+                        pool_srvs
+                            .iter()
+                            .map(|ns| StatServerIdentity::from_server(ns))
+                            .collect(),
+                    );
                 }
                 ok
             }
@@ -1637,17 +1863,17 @@ mod runtime {
         let Some(s) = sm.as_ref() else {
             return 0;
         };
-        let mut vols = match s.volumes.lock() {
+        let mut state = match s.volumes.lock() {
             Ok(g) => g,
             Err(e) => e.into_inner(),
         };
-        for sv in vols.iter_mut() {
+        for sv in state.vols.iter_mut() {
             sv.add_stats(0, 0, 0, local_time_offset);
         }
         match op {
             0 => {
                 let mut ok = false;
-                for (idx, sv) in vols.iter_mut().enumerate() {
+                for (idx, sv) in state.vols.iter_mut().enumerate() {
                     if (idx as c_int) == a1 || a1 == -1 {
                         if a2 == 0 {
                             sv.reset();
@@ -1666,7 +1892,7 @@ mod runtime {
                 let Some(out) = out else {
                     return 0;
                 };
-                for (index, sv) in vols.iter().enumerate() {
+                for (index, sv) in state.vols.iter().enumerate() {
                     let articles: &[_] = if a5 != 0 { &sv.articles_per_days } else { &[] };
                     let vf = NzbgetRsRpcServerVolumeItem {
                         server_id: index as c_int,
@@ -1707,7 +1933,8 @@ pub(crate) use runtime::{
     active_statmeter, add_speed_reading_active_statmeter, create_daemon_statmeter,
     enter_leave_standby_active_statmeter, init_daemon_statmeter, interval_check_active_statmeter,
     load_active_statmeter, log_active_statmeter_debug_info, nzbget_rs_statmeter_rpc,
-    save_active_statmeter, save_active_statmeter_if_changed, shutdown_daemon_statmeter,
+    reconcile_active_statmeter_servers, save_active_statmeter, save_active_statmeter_if_changed,
+    shutdown_daemon_statmeter,
 };
 #[cfg(all(unix, test))]
 pub(crate) use runtime::{
@@ -1957,6 +2184,7 @@ mod tests {
         let _ = std::fs::create_dir_all(&qdir);
         let _ = std::fs::create_dir_all(&tdir);
 
+        let _opt_s = crate::options::test_options_serial();
         let q_opt = CString::new(format!("QueueDir={}", qdir.to_str().unwrap())).unwrap();
         let t_opt = CString::new(format!("TempDir={}", tdir.to_str().unwrap())).unwrap();
         let cmd = [
@@ -2135,6 +2363,308 @@ mod tests {
             nzbget_rs_statmeter_free(sm);
             crate::options::release_options(opts_arc);
             uninstall_log(log_arc);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reconcile_server_volumes_resizes_and_remaps_surviving_servers() {
+        use crate::xmlrpc_format::{NzbgetRsRpcServerVolumeItem, RpcEmit};
+        use std::ptr;
+
+        let mk_srv = |id: i32, name: &[u8], host: &[u8]| {
+            std::sync::Arc::new(crate::net::RsNewsServer::new(
+                id,
+                true,
+                name,
+                host,
+                563,
+                0,
+                b"user",
+                b"pass",
+                false,
+                true,
+                b"",
+                10,
+                0,
+                0,
+                0,
+                false,
+                2,
+            ))
+        };
+        unsafe {
+            let sm = nzbget_rs_statmeter_new(ptr::null(), ptr::null());
+            let mut init_off = 0i32;
+            nzbget_rs_statmeter_ctl(
+                sm,
+                0,
+                1,
+                0,
+                0,
+                0,
+                0,
+                ptr::null(),
+                ptr::null(),
+                &mut init_off,
+                ptr::null_mut(),
+            );
+            (*sm).add_server_stats_for_epoch(1000, 0, 1, 1, 10, init_off);
+
+            let s1 = mk_srv(1, b"S1", b"s1.example");
+            let s2 = mk_srv(2, b"S2", b"s2.example");
+            let s3 = mk_srv(2, b"S3", b"s3.example");
+            let s4 = mk_srv(1, b"S4", b"s4.example");
+
+            struct CaptureVols(Vec<(i32, i64)>);
+            impl RpcEmit for CaptureVols {
+                fn server_volume(&mut self, vf: &NzbgetRsRpcServerVolumeItem) {
+                    self.0.push((vf.server_id, vf.total_bytes));
+                }
+            }
+            let read_vols = |ptr| -> Vec<(i32, i64)> {
+                let mut cap = CaptureVols(Vec::new());
+                assert_eq!(
+                    nzbget_rs_statmeter_rpc(ptr, 1, init_off, 0, 0, 0, 0, 0, Some(&mut cap)),
+                    1
+                );
+                cap.0
+            };
+
+            // Add server 2 (epoch 10 -> epoch 20): new slot is allocated so subsequent traffic isn't dropped.
+            let srvs1 = vec![std::sync::Arc::clone(&s1)];
+            let srvs2 = vec![std::sync::Arc::clone(&s1), std::sync::Arc::clone(&s2)];
+            (*sm).reconcile_server_volumes(10, 20, &srvs1, &srvs2);
+            (*sm).add_server_stats_for_epoch(2500, 0, 1, 2, 20, init_off);
+            assert_eq!(read_vols(sm), vec![(0, 3500), (1, 1000), (2, 2500)]);
+
+            // Delete server 1, renumber s2 -> id 1, add s3 at id 2 (epoch 20 -> epoch 30).
+            let s2_renum = mk_srv(1, b"S2", b"s2.example");
+            let srvs3 = vec![std::sync::Arc::clone(&s2_renum), std::sync::Arc::clone(&s3)];
+            (*sm).reconcile_server_volumes(20, 30, &srvs2, &srvs3);
+            assert_eq!(read_vols(sm), vec![(0, 3500), (1, 2500), (2, 0)]);
+
+            // In-flight request from retired epoch 20 on removed server 1 (`s1`): must credit
+            // total (slot 0) ONLY, never renumbered survivor `s2` (now at slot 1).
+            (*sm).add_server_stats_for_epoch(100, 0, 1, 1, 20, init_off);
+            assert_eq!(read_vols(sm), vec![(0, 3600), (1, 2500), (2, 0)]);
+
+            // In-flight request from retired epoch 20 on old server 2 (`s2`): must remap to
+            // `s2`'s new slot (slot 1), NOT newly added `s3` at slot 2.
+            (*sm).add_server_stats_for_epoch(200, 0, 1, 2, 20, init_off);
+            assert_eq!(read_vols(sm), vec![(0, 3800), (1, 2700), (2, 0)]);
+
+            // Second reload (epoch 30 -> epoch 40): move `s2` from id 1 -> id 2, replace id 1 with `s4`.
+            let s2_moved = mk_srv(2, b"S2", b"s2.example");
+            let srvs4 = vec![s4, s2_moved];
+            (*sm).reconcile_server_volumes(30, 40, &srvs3, &srvs4);
+            assert_eq!(read_vols(sm), vec![(0, 3800), (1, 0), (2, 2700)]);
+
+            // Ultra-late request from epoch 20 on old id 2 (`s2`) composes through both reloads
+            // and credits slot 2 (`s2`), NOT slot 1 (`s4`).
+            (*sm).add_server_stats_for_epoch(50, 0, 1, 2, 20, init_off);
+            assert_eq!(read_vols(sm), vec![(0, 3850), (1, 0), (2, 2750)]);
+
+            nzbget_rs_statmeter_free(sm);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_stats_uses_reconciled_server_identities_even_with_stale_or_null_pool() {
+        use crate::xmlrpc_format::{NzbgetRsRpcServerVolumeItem, RpcEmit};
+        use std::ffi::CString;
+        use std::ptr;
+        use std::sync::atomic::Ordering;
+
+        let dir = std::env::temp_dir().join(format!(
+            "nzbget_statmeter_atomic_snap_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let qdir = dir.join("queue");
+        let tdir = dir.join("tmp");
+        let _ = std::fs::create_dir_all(&qdir);
+        let _ = std::fs::create_dir_all(&tdir);
+
+        let _opt_s = crate::options::test_options_serial();
+        let q_opt = CString::new(format!("QueueDir={}", qdir.to_str().unwrap())).unwrap();
+        let t_opt = CString::new(format!("TempDir={}", tdir.to_str().unwrap())).unwrap();
+        let cmd = [
+            q_opt.as_c_str(),
+            t_opt.as_c_str(),
+            c"WriteLog=none",
+            c"-s",
+        ];
+
+        let mk_srv = |id: i32, name: &[u8], host: &[u8]| {
+            std::sync::Arc::new(crate::net::RsNewsServer::new(
+                id,
+                true,
+                name,
+                host,
+                563,
+                0,
+                b"user",
+                b"pass",
+                false,
+                true,
+                b"",
+                10,
+                0,
+                0,
+                0,
+                false,
+                2,
+            ))
+        };
+
+        struct CaptureVols(Vec<(i32, i64)>);
+        impl RpcEmit for CaptureVols {
+            fn server_volume(&mut self, vf: &NzbgetRsRpcServerVolumeItem) {
+                self.0.push((vf.server_id, vf.total_bytes));
+            }
+        }
+
+        unsafe {
+            let log_arc = crate::log::install_log(false);
+            let log = std::sync::Arc::as_ptr(&log_arc);
+            let opts_arc = crate::options::test_options(&cmd);
+            let opts = std::sync::Arc::as_ptr(&opts_arc);
+
+            let old_pool = crate::net::NzbgetRsServerPool::new_shared(crate::ffi::tls_host());
+            old_pool.add_server(mk_srv(1, b"S1", b"s1.example"));
+            old_pool.add_server(mk_srv(2, b"S2", b"s2.example"));
+            let old_srvs = old_pool.servers_snapshot();
+
+            let new_pool = crate::net::NzbgetRsServerPool::new_shared(crate::ffi::tls_host());
+            new_pool.add_server(mk_srv(1, b"S2", b"s2.example"));
+            new_pool.add_server(mk_srv(2, b"S3", b"s3.example"));
+            let new_srvs = new_pool.servers_snapshot();
+
+            let sm = nzbget_rs_statmeter_new(log, opts);
+            let mut init_off = 0i32;
+            nzbget_rs_statmeter_ctl(
+                sm,
+                0,
+                2,
+                0,
+                0,
+                0,
+                0,
+                opts,
+                log,
+                &mut init_off,
+                ptr::null_mut(),
+            );
+            (*sm).set_current_pool_snapshot(old_pool.stats_epoch(), Some(&old_srvs));
+            (*sm).add_server_stats_for_epoch(1000, 0, 1, 1, old_pool.stats_epoch(), init_off);
+            (*sm).add_server_stats_for_epoch(2500, 0, 1, 2, old_pool.stats_epoch(), init_off);
+
+            (*sm).reconcile_server_volumes(
+                old_pool.stats_epoch(),
+                new_pool.stats_epoch(),
+                &old_srvs,
+                &new_srvs,
+            );
+
+            // Stale pool captured before reconcile must not corrupt saved server identities.
+            assert_eq!(
+                nzbget_rs_statmeter_disk(
+                    sm,
+                    0,
+                    1,
+                    init_off,
+                    opts,
+                    log,
+                    std::sync::Arc::as_ptr(&old_pool),
+                    ptr::null_mut(),
+                ),
+                1
+            );
+
+            let reload_and_read = |label: &str| {
+                let sm_chk = nzbget_rs_statmeter_new(log, opts);
+                let mut chk_off = 0i32;
+                nzbget_rs_statmeter_ctl(
+                    sm_chk,
+                    0,
+                    2,
+                    0,
+                    0,
+                    0,
+                    0,
+                    opts,
+                    log,
+                    &mut chk_off,
+                    ptr::null_mut(),
+                );
+                let mut perfect = 0i32;
+                assert_eq!(
+                    nzbget_rs_statmeter_disk(
+                        sm_chk,
+                        1,
+                        1,
+                        chk_off,
+                        opts,
+                        log,
+                        std::sync::Arc::as_ptr(&new_pool),
+                        &mut perfect,
+                    ),
+                    1,
+                    "{label}: load stats failed"
+                );
+                assert_eq!(perfect, 1, "{label}: expected perfect server match");
+                assert_eq!(new_srvs[0].state_id.load(Ordering::SeqCst), 1, "{label}");
+                assert_eq!(new_srvs[1].state_id.load(Ordering::SeqCst), 2, "{label}");
+                let mut cap = CaptureVols(Vec::new());
+                assert_eq!(
+                    nzbget_rs_statmeter_rpc(sm_chk, 1, chk_off, 0, 0, 0, 0, 0, Some(&mut cap)),
+                    1
+                );
+                nzbget_rs_statmeter_free(sm_chk);
+                cap.0
+            };
+
+            assert_eq!(
+                reload_and_read("stale_pool"),
+                vec![(0, 3500), (1, 2500), (2, 0)]
+            );
+
+            // Null pool (mid-swap window when ACTIVE_SERVER_POOL is temporarily None) still saves
+            // the reconciled server identities.
+            assert_eq!(
+                nzbget_rs_statmeter_disk(sm, 0, 1, init_off, opts, log, ptr::null(), ptr::null_mut()),
+                1
+            );
+            assert_eq!(
+                reload_and_read("null_pool"),
+                vec![(0, 3500), (1, 2500), (2, 0)]
+            );
+
+            // Reconciling to an empty server list must discard stats even if a stale pool pointer
+            // is passed.
+            let empty_srvs: Vec<std::sync::Arc<crate::net::RsNewsServer>> = Vec::new();
+            (*sm).reconcile_server_volumes(new_pool.stats_epoch(), 999_999, &new_srvs, &empty_srvs);
+            assert_eq!(
+                nzbget_rs_statmeter_disk(
+                    sm,
+                    0,
+                    1,
+                    init_off,
+                    opts,
+                    log,
+                    std::sync::Arc::as_ptr(&new_pool),
+                    ptr::null_mut(),
+                ),
+                1
+            );
+            assert!(!qdir.join("stats").exists());
+
+            nzbget_rs_statmeter_free(sm);
+            crate::options::release_options(opts_arc);
+            crate::log::uninstall_log(log_arc);
         }
         let _ = std::fs::remove_dir_all(&dir);
     }

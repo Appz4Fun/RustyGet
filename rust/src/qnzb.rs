@@ -1328,6 +1328,12 @@ pub unsafe extern "C" fn nzbget_rs_nzb_init(p: *mut NzbScalars) {
 /// `p` is null or from `nzbget_rs_nzb_scalars_new`, freed once.
 pub unsafe extern "C" fn nzbget_rs_nzb_scalars_free(p: *mut NzbScalars) {
     if !p.is_null() {
+        let id = unsafe { (*p).id };
+        if id > 0 {
+            crate::unpack_progress::clear(id);
+            crate::livewrite::forget(id);
+            crate::livewrite::forget_nzb_writes(id);
+        }
         drop(unsafe { Box::from_raw(p.cast::<NzbData>()) });
     }
 }
@@ -1857,6 +1863,32 @@ pub(crate) fn file_count(nzb: NzbRef) -> usize {
     ptr_list_op(file_list(scalars(nzb)), 0, 0, 0, std::ptr::null(), 0) as usize
 }
 
+/// Zero-allocation archive/obfuscated file summary across `nzb`'s queued and completed files.
+pub(crate) fn archive_summary(nzb: NzbRef) -> crate::unpack_progress::NzbArchiveSummary {
+    let mut summary = crate::unpack_progress::NzbArchiveSummary::default();
+    let Some(d) = nzb_data(nzb) else {
+        return summary;
+    };
+    let flen = file_count(nzb);
+    for idx in 0..flen {
+        let fp = file_at(nzb, idx);
+        if fp.is_some() {
+            // SAFETY: `fp` belongs to `nzb`'s live file list owned under the queue lock.
+            unsafe {
+                crate::qfile::record_archive_summary(
+                    fp.addr() as *const crate::qfile::File,
+                    &mut summary,
+                );
+            }
+        }
+    }
+    let files = d.files.lock().unwrap_or_else(|e| e.into_inner());
+    for cf in &files.completed {
+        summary.record_file(cf.filename.as_bytes(), cf.par, None);
+    }
+    summary
+}
+
 /// The `idx`-th queued file, or none.
 pub(crate) fn file_at(nzb: NzbRef, idx: usize) -> FileRef {
     if nzb.is_none() {
@@ -2241,6 +2273,30 @@ pub(crate) fn update_repair_job_holes(
             j.decoded_size = decoded_size;
         }
         j.holes = hole_pairs(holes);
+    }
+}
+
+pub(crate) fn credit_repair_job(
+    nzb: NzbRef,
+    idx: usize,
+    articles: i32,
+    failed_delta: i64,
+) {
+    let Some(d) = nzb_data(nzb) else {
+        return;
+    };
+    if let Some(j) = d.files().jobs.get_mut(idx) {
+        if articles > 0 {
+            j.failed_articles = j.failed_articles.saturating_sub(articles).max(0);
+        }
+        if failed_delta > 0 {
+            let from_failed = failed_delta.min(j.failed_size.max(0));
+            j.failed_size = (j.failed_size - from_failed).max(0);
+            let rem = failed_delta - from_failed;
+            if rem > 0 {
+                j.missed_size = (j.missed_size - rem).max(0);
+            }
+        }
     }
 }
 
@@ -2734,11 +2790,19 @@ pub(crate) enum TextStatus {
 }
 
 /// The fields the next-article pick reads first (priority, extra priority, paused file
-/// count), without a whole snapshot. `None` for a collection that is gone.
-pub(crate) fn nzb_pick_fields(nzb: NzbRef) -> Option<(i32, bool, i32)> {
+/// count, active downloads, has post job), without a whole snapshot. `None` for a collection that is gone.
+pub(crate) fn nzb_pick_fields(nzb: NzbRef) -> Option<(i32, bool, i32, i32, bool)> {
     nzb_data(nzb)?;
-    let s = unsafe { &*scalars(nzb).cast_const() };
-    Some((s.priority, s.extraPriority > 0, s.pausedFileCount))
+    let p = scalars(nzb).cast_const();
+    let s = unsafe { &*p };
+    let has_post = slot(p, Slot::Post) != 0;
+    Some((
+        s.priority,
+        s.extraPriority > 0,
+        s.pausedFileCount,
+        s.activeDownloads,
+        has_post,
+    ))
 }
 
 /// What the InterDir budget reads of a collection, without the rest of the snapshot:
@@ -3822,6 +3886,58 @@ mod tests {
             assert!(!s.is_download_completed && !s.is_download_completed_strict);
             act(r, NzbAction::LeavePostProcess);
             free_coll_with_list(n);
+        }
+    }
+
+    #[test]
+    fn archive_summary_classifies_queued_completed_and_free_clears_unpack_progress() {
+        use crate::qfile::{field, text};
+        unsafe {
+            // 1. Bare .mkv + .par2 + deleted .rar -> not an archive, no unknown files.
+            let n = coll_with_list();
+            let r = NzbRef::from_addr(n as usize);
+            (*n).id = 910_088;
+            let f_mkv = add_test_file(
+                n,
+                &[(field::SIZE, 10_000), (field::DECODED_FILE_SIZE, 9_800)],
+            );
+            crate::qfile::nzbget_rs_file_set_text(f_mkv, text::FILENAME, c"Movie.2160p.mkv".as_ptr());
+            let f_par = add_test_file(n, &[(field::SIZE, 2_000), (field::PAR_FILE, 1)]);
+            crate::qfile::nzbget_rs_file_set_text(f_par, text::FILENAME, c"Movie.par2".as_ptr());
+            let f_del = add_test_file(n, &[(field::SIZE, 5_000), (field::DELETED, 1)]);
+            crate::qfile::nzbget_rs_file_set_text(f_del, text::FILENAME, c"Ignored.part01.rar".as_ptr());
+
+            let bare = archive_summary(r);
+            assert!(!bare.has_archive);
+            assert!(!bare.has_unknown);
+            assert_eq!(bare.queued_archive_bytes, 0);
+            assert_eq!(bare.queued_non_par_bytes, 9_800);
+
+            // 2. Adding a queued .rar (decoded_file_size == 0 falls back to 97.5% of wire size)
+            //    and a completed obfuscated file updates the summary accurately.
+            let f_rar = add_test_file(n, &[(field::SIZE, 20_000)]);
+            crate::qfile::nzbget_rs_file_set_text(f_rar, text::FILENAME, c"Movie.part01.rar".as_ptr());
+            push_completed_file(
+                r,
+                &crate::queuesubsys_host::CompletedFileSnap {
+                    filename: b"a1b2c3d4e5f6".to_vec(),
+                    ..Default::default()
+                },
+            );
+
+            let arch = archive_summary(r);
+            assert!(arch.has_archive);
+            assert!(arch.has_unknown);
+            assert_eq!(arch.queued_archive_bytes, 19_500);
+
+            // 3. Freeing the NZB clears any live unpack_progress entry for its ID.
+            crate::unpack_progress::begin_direct_unpack(910_088, 19_500);
+            crate::unpack_progress::begin_direct_archive(910_088, 19_500);
+            crate::unpack_progress::note_written(910_088, 5_000);
+            assert!(crate::unpack_progress::current_permille(910_088).is_some());
+
+            free_coll_with_list(n);
+            assert_eq!(crate::unpack_progress::current_permille(910_088), None);
         }
     }
 }

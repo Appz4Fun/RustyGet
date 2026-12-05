@@ -10,6 +10,8 @@ const { installDetailsFixture, RELEASE } = require('./details-fixture');
 
 const PARSE_CASES = [
   ['The.Wheel.of.Time.S02E02.2160p.HDR10Plus.DV.WEBRip.6CH.x265.HEVC-PSA [NZBDAV copy 01]', 'The Wheel of Time', 'S02E02', '', '2160p WEBRip HDR10+ DV x265 PSA'],
+  ['The.Wheel.of.Time.S02E02.2160p.HDR10Plus.DV.WEBRip.6CH.x265.HEVC-PSA [NZBgeek copy 01]', 'The Wheel of Time', 'S02E02', '', '2160p WEBRip HDR10+ DV x265 PSA'],
+  ['Top.Gun.Maverick.2022.2160p.UHD.BluRay.REMUX.DV.HDR.HEVC.Atmos-FGT [NZB Finder copy 02]', 'Top Gun Maverick', '', '2022', '2160p Remux DV HDR HEVC FGT'],
   ['Blade.Runner.2049.2017.1080p.BluRay.x264-SPARKS', 'Blade Runner 2049', '', '2017', '1080p BluRay x264 SPARKS'],
   ['1917.2019.2160p.UHD.BluRay.REMUX.HDR.HEVC.Atmos-EPSiLON', '1917', '', '2019', '2160p Remux HDR HEVC EPSiLON'],
   ['The.Daily.Show.2024.03.14.720p.WEB.h264-EDITH', 'The Daily Show', '2024-03-14', '', '720p WEB H.264 EDITH'],
@@ -48,6 +50,8 @@ const PARSE_CASES = [
       page.on('pageerror', e => errors.push(e.message));
       await installDetailsFixture(page, base, [], { patchReply: (method, result) => {
         if (method === 'listgroups') {
+          // copy 01 has an Indexer param so [NZBDAV copy 01] renders as [NZBgeek copy 01]
+          result[0].Parameters.push({ Name: 'Indexer', Value: 'NZBgeek' });
           // an obfuscated NZB name whose file name carries the release
           result[3].NZBName = 'a3f91c02d4e8b711deadbeefcafe0011';
           result[3].NZBFilename = '/nzb/Example.Documentary.2023.2160p.WEB-DL.DV.H.265-NOGRP.nzb';
@@ -91,7 +95,18 @@ const PARSE_CASES = [
         assert.equal(link, 'The Wheel of Time S02E02');
         const tags = await first.locator('.release-tag').allTextContents();
         for (const want of ['2160p', 'WEBRip', 'HDR10+', 'DV', 'x265', 'PSA']) assert(tags.includes(want), `tag ${want}: ${tags}`);
-        assert.equal(await first.locator('.release-original').textContent(), `${RELEASE} [NZBDAV copy 01]`);
+        assert.equal(await first.locator('.release-original').textContent(), `${RELEASE} [NZBgeek copy 01]`);
+        // copy 02 without Indexer strips NZBDAV to bare [copy 02]
+        assert.equal(await page.locator('#DownloadsTable tbody tr').nth(1).locator('.release-original').textContent(), `${RELEASE} [copy 02]`);
+        // bare [copy NN] is enriched when Indexer metadata is present; existing [<Indexer> copy NN] stays intact
+        assert.equal(await page.evaluate(() => Util.displayNZBName({ Parameters: [{ Name: 'Indexer', Value: 'NZBgeek' }] }, 'Show [copy 01]')), 'Show [NZBgeek copy 01]');
+        assert.equal(await page.evaluate(() => Util.displayNZBName({ Parameters: [] }, 'Show [copy 01]')), 'Show [copy 01]');
+        assert.equal(await page.evaluate(() => Util.displayNZBName({ Parameters: [] }, 'Show [NZBgeek copy 01]')), 'Show [NZBgeek copy 01]');
+        // search matches the displayed indexer name too
+        await page.evaluate(() => { $('#DownloadsTable_filter').val('NZBgeek').trigger('keyup'); });
+        await page.waitForFunction(() => $('#DownloadsTable tbody tr').length === 1, null, { timeout: 5000 });
+        await page.evaluate(() => { $('#DownloadsTable_filter').val('').trigger('keyup'); });
+        await page.waitForFunction(() => $('#DownloadsTable tbody tr').length === 4, null, { timeout: 5000 });
         const obf = page.locator('#DownloadsTable tbody tr').nth(3);
         assert.equal(await obf.locator('a[data-nzbid]').first().textContent(), 'Example Documentary (2023)');
         const under = await obf.locator('.release-original').textContent();

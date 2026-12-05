@@ -90,6 +90,7 @@ pub(crate) const CF_PARTIAL: i32 = 2;
 pub(crate) const CF_FAILURE: i32 = 3;
 
 pub(crate) const AD_RUNNING: i32 = 1;
+pub(crate) const AD_WAITING: i32 = 2;
 pub(crate) const AD_FINISHED: i32 = 3;
 pub(crate) const AD_FAILED: i32 = 4;
 pub(crate) const AD_RETRY: i32 = 5;
@@ -295,6 +296,7 @@ pub(crate) const FILE_INT_FILENAME_CONFIRMED: FileInt = FileInt::FilenameConfirm
 pub(crate) const FILE_INT_FIRST_CONTENT: FileInt = FileInt::FirstContent;
 pub(crate) const FILE_INT_EXTRA_PRIORITY: FileInt = FileInt::ExtraPriority;
 pub(crate) const FILE_INT_FORCE_DIRECT_WRITE: FileInt = FileInt::ForceDirectWrite;
+pub(crate) const FILE_INT_WRITE_MODE: FileInt = FileInt::WriteMode;
 pub(crate) const FILE_INT_OUTPUT_INITIALIZED: FileInt = FileInt::OutputInitialized;
 pub(crate) const FILE_INT_PARTIAL_STATE: FileInt = FileInt::PartialState;
 pub(crate) const FILE_INT_PARTIAL_CHANGED: FileInt = FileInt::PartialChanged;
@@ -659,6 +661,7 @@ pub(crate) struct FileSnap {
     pub first_content: i32,
     pub extra_priority: bool,
     pub force_direct_write: bool,
+    pub write_mode: i32,
     pub output_initialized: bool,
     pub is_hard_linked: bool,
     pub partial_state: i32,
@@ -693,6 +696,25 @@ pub(crate) struct FileSnap {
     pub origname: Vec<u8>,
     pub hash16k: Vec<u8>,
     pub par_set_id: Vec<u8>,
+}
+
+impl FileSnap {
+    pub fn effective_direct_write(&self, opts_direct_write: bool) -> bool {
+        if self.force_direct_write {
+            return true;
+        }
+        match i64::from(self.write_mode) {
+            crate::qfile::WRITE_MODE_DIRECT => true,
+            crate::qfile::WRITE_MODE_ASSEMBLY => false,
+            _ => {
+                if self.output_initialized && !self.output_filename.is_empty() {
+                    true
+                } else {
+                    opts_direct_write
+                }
+            }
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -2028,7 +2050,7 @@ impl QueueSubsysHost {
                 let flen = self.nzb_file_len(nzb_ptr);
                 for j in 0..flen {
                     let fp = self.nzb_file_at(nzb_ptr, j);
-                    let mut f_ints = [0i32; 28];
+                    let mut f_ints = [0i32; 29];
                     let mut f_i64s = [0i64; 8];
                     unsafe {
                         crate::qfile::host_snapshot(
@@ -2146,13 +2168,13 @@ impl QueueSubsysHost {
         crate::qnzb::nzb_snapshot(nzb_ptr, text_status)
     }
 
-    /// Priority, extra priority and paused file count, as `nzb_snap` has them, without the
-    /// rest of the snapshot. On a mock host they are zero, as there.
-    pub fn nzb_pick_fields(&self, nzb_ptr: NzbRef) -> (i32, bool, i32) {
+    /// Priority, extra priority, paused file count, active download count, and post-job flag,
+    /// as `nzb_snap` has them, without the rest of the snapshot. On a mock host they are zero/false.
+    pub fn nzb_pick_fields(&self, nzb_ptr: NzbRef) -> (i32, bool, i32, i32, bool) {
         if nzb_ptr.is_none() || !self.use_active {
-            return (0, false, 0);
+            return (0, false, 0, 0, false);
         }
-        crate::qnzb::nzb_pick_fields(nzb_ptr).unwrap_or((0, false, 0))
+        crate::qnzb::nzb_pick_fields(nzb_ptr).unwrap_or((0, false, 0, 0, false))
     }
 
     /// Id, remaining, paused, success and failed sizes and articles in flight, as `nzb_snap`
@@ -2495,6 +2517,13 @@ impl QueueSubsysHost {
         unsafe { crate::qnzb::host_set_stats(nzb, &ints, &i64s) };
     }
 
+    pub fn nzb_archive_summary(&self, nzb_ptr: NzbRef) -> crate::unpack_progress::NzbArchiveSummary {
+        if !self.use_active || nzb_ptr.is_none() {
+            return crate::unpack_progress::NzbArchiveSummary::default();
+        }
+        crate::qnzb::archive_summary(nzb_ptr)
+    }
+
     pub fn nzb_file_len(&self, nzb_ptr: NzbRef) -> usize {
         if !self.use_active {
             return 0;
@@ -2694,6 +2723,18 @@ impl QueueSubsysHost {
         }
     }
 
+    pub fn nzb_stream_repair_credit_job(
+        &self,
+        nzb_ptr: NzbRef,
+        idx: usize,
+        articles: i32,
+        failed_delta: i64,
+    ) {
+        if self.use_active {
+            crate::qnzb::credit_repair_job(nzb_ptr, idx, articles, failed_delta);
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn nzb_add_parsed_file(
         &self,
@@ -2815,7 +2856,7 @@ impl QueueSubsysHost {
         if file_ptr.is_none() {
             return FileSnap::default();
         }
-        let mut ints = [0i32; 28];
+        let mut ints = [0i32; 29];
         let mut i64s = [0i64; 8];
         if self.use_active {
             let mut texts: [Vec<u8>; 7] = Default::default();
@@ -3760,7 +3801,7 @@ impl QueueSubsysHost {
 
 fn file_snap_from(
     file_ptr: FileRef,
-    ints: &[i32; 28],
+    ints: &[i32; 29],
     i64s: &[i64; 8],
     articles_len: usize,
     mut texts: [Vec<u8>; 7],
@@ -3777,6 +3818,7 @@ fn file_snap_from(
         first_content: ints[6],
         extra_priority: ints[7] != 0,
         force_direct_write: ints[8] != 0,
+        write_mode: ints[28],
         output_initialized: ints[9] != 0,
         is_hard_linked: ints[10] != 0,
         partial_state: ints[11],

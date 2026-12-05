@@ -669,8 +669,25 @@ fn direct_unpack_read_all_damage(
     // count as damage although the extraction read them fine (`put_back`: lent by a duplicate,
     // or a volume end rebuilt from a sibling, whose quick-open record par2 sees as a bad
     // block): its failure would then fail a download direct unpack verified. It is skipped
-    // when it would rebuild borrowed volumes.
-    absent <= borrowed && (absent > 0 || put_back)
+    // when it would rebuild borrowed volumes or when only informational files (`.nfo`/`.sfv`/...)
+    // failed while every payload file succeeded and was extracted.
+    let any_informational_failed = files
+        .iter()
+        .any(|f| f.status != CF_SUCCESS && !f.par_file && is_informational_file(&f.filename));
+    let all_non_info_succeeded = files
+        .iter()
+        .filter(|f| !f.par_file && !is_informational_file(&f.filename))
+        .all(|f| f.status == CF_SUCCESS);
+    let all_non_info_extracted = !extracted.is_empty()
+        && files
+            .iter()
+            .filter(|f| !f.par_file && !is_informational_file(&f.filename))
+            .all(|f| extracted.iter().any(|e| e.eq_ignore_ascii_case(&f.filename)));
+    (absent <= borrowed && (absent > 0 || put_back))
+        || (absent == 0
+            && any_informational_failed
+            && all_non_info_succeeded
+            && all_non_info_extracted)
 }
 
 /// Release side files that hold no payload (`.nfo`, `.sfv`, ...): par-check is not kept for them.
@@ -873,13 +890,38 @@ pub fn eval_post_stages_in_inter(
     }
 }
 
+/// Whether an active post-job stage is suspended by `PausePostProcess`:
+/// `RepairController::check_pause_state` sleeps mid-stage for non-Force jobs, and
+/// `PostStage::Queued` jobs do not start while post-processing is paused.
+pub fn stage_paused_by_post_pause(
+    stage: PostStage,
+    pause_post_process: bool,
+    force_priority: bool,
+) -> bool {
+    pause_post_process
+        && !force_priority
+        && matches!(
+            stage,
+            PostStage::Queued
+                | PostStage::LoadingPars
+                | PostStage::VerifyingSources
+                | PostStage::Repairing
+                | PostStage::VerifyingRepaired
+        )
+}
+
 /// `PrePostProcessor::UpdatePauseState` pause-download evaluator.
 pub fn calc_post_pause_state(
     job_stages: &[PostStage],
+    post_strategy: i32,
+    has_pending_post_job: bool,
     par_pause_queue: bool,
     unpack_pause_queue: bool,
     script_pause_queue: bool,
 ) -> bool {
+    if post_strategy == 0 {
+        return has_pending_post_job || job_stages.iter().any(|&s| s != PostStage::Finished);
+    }
     let mut need_pause = false;
     for &stage in job_stages {
         match stage {
@@ -1229,7 +1271,18 @@ pub(crate) fn delete_cleanup_host(
     let sep = crate::paths::PATH_SEPARATOR;
 
     if mode == 1 {
+        let meta_parent = crate::unpack::queue_partial_meta_parent(&opts.queue_dir);
+        if !nzb.final_dir.is_empty() && nzb.final_dir.as_slice() != dest_bytes {
+            crate::unpack::cleanup_split_persistent_meta_in_dir(
+                &nzb.final_dir,
+                meta_parent.as_deref(),
+            );
+        }
         if crate::fsops::directory_exists(dest_bytes, &crate::fsops::posix_stat) {
+            crate::unpack::cleanup_split_persistent_meta_in_dir(
+                dest_bytes,
+                meta_parent.as_deref(),
+            );
             let mut detail_msg = b"Deleting dir ".to_vec();
             detail_msg.extend_from_slice(dest_bytes);
             if detail_msg.len() > 1023 {
@@ -1518,6 +1571,10 @@ impl NzbgetRsPrePostProcessor {
                 {
                     host.nzb_set_direct_unpack_status(nzb_ptr, DirectUnpackStatus::None);
                 }
+                if !host.opts().direct_unpack && !nzb.has_unpack_thread {
+                    crate::postproc::direct_unpack_forget_holds_keep_borrows(nzb_id);
+                    let _ = crate::postproc::take_direct_unpack_spliced(nzb_id);
+                }
                 // A delete a stop cut short (a failover parking the download, a delete by
                 // hand): its files went, but post-processing takes no queue event once stopped,
                 // so the download itself never left the queue (deaddownloadrestart soak, x86_64
@@ -1582,6 +1639,7 @@ impl NzbgetRsPrePostProcessor {
                     host.post_set_int(nzb.post_info_ptr, POST_INT_WORKING, 0);
                 }
             }
+            self.update_pause_state(host, dq_ptr);
         });
     }
 
@@ -1814,6 +1872,7 @@ impl NzbgetRsPrePostProcessor {
 
             host.nzb_set_int(nzb_ptr, NZB_INT_CHANGED, 1);
             host.dq_save_changed(dq_ptr);
+            self.update_pause_state(host, dq_ptr);
 
             let _wg = self.wait_mutex.lock().unwrap();
             self.queued_jobs.fetch_add(1, Ordering::AcqRel);
@@ -1999,6 +2058,7 @@ impl NzbgetRsPrePostProcessor {
         if !nzb.has_unpack_thread {
             let _ = crate::postproc::take_direct_unpack_spliced(nzb.id);
             crate::postproc::direct_unpack_forget_holds(nzb.id);
+            crate::unpack_progress::clear(nzb.id);
         }
         let fails_over = crate::dupecoord::fails_over_snap(&opts, &nzb);
         let (add_to_history, call_dupe, _, need_save) = eval_nzb_completed(
@@ -2386,8 +2446,8 @@ impl NzbgetRsPrePostProcessor {
 
             if changed {
                 host.dq_save(dq_ptr);
-                self.update_pause_state(host);
             }
+            self.update_pause_state(host, dq_ptr);
 
             let empty = self.active_jobs.lock().unwrap().is_empty();
             host.set_standby_mode(empty);
@@ -2676,6 +2736,21 @@ impl NzbgetRsPrePostProcessor {
                         host.post_set_int(post_ptr, POST_INT_REQUEST_PAR_CHECK, 1);
                     }
                     return;
+                } else if nzb.delete_status == DeleteStatus::None
+                    && crate::repairsummary::live_counts(nzb.id).0 > 0
+                    && has_main_pars(&nzb.dest_dir)
+                {
+                    if trust_live_par(host, &nzb, &ps) {
+                        return;
+                    }
+                    if !allow_par {
+                        host.post_set_int(post_ptr, POST_INT_NEED_PAR_CHECK, 1);
+                        return;
+                    }
+                    self.enter_stage(host, post_ptr, PostStage::LoadingPars);
+                    host.post_set_int(post_ptr, POST_INT_NEED_PAR_CHECK, 0);
+                    host.post_controller_start_job(post_ptr, CTRL_REPAIR);
+                    return;
                 }
             }
         }
@@ -2943,25 +3018,95 @@ impl NzbgetRsPrePostProcessor {
         self.queued_jobs.fetch_sub(1, Ordering::AcqRel);
     }
 
-    fn update_pause_state(&self, host: &crate::queuesubsys_host::QueueSubsysHost) {
+    /// Whether an un-held, non-deleting post-job is queued or pulling extra-priority
+    /// recovery files while post-processing is unpaused (used so `PostStrategy = Sequential`
+    /// keeps downloads paused across job transitions and live/par recovery fetches).
+    fn has_pending_post_job(
+        &self,
+        host: &crate::queuesubsys_host::QueueSubsysHost,
+        dq_ptr: usize,
+        pause_post_process: bool,
+    ) -> bool {
+        let qlen = host.queue_len(dq_ptr);
+        for qi in 0..qlen {
+            let nzb_ptr = host.queue_at(dq_ptr, qi);
+            let nzb = host.nzb_snap(nzb_ptr, false);
+            if nzb.post_info_ptr.is_none()
+                || nzb.deleting
+                || nzb.post_stage == PostStage::Finished
+                || (pause_post_process && !nzb.force_priority)
+            {
+                continue;
+            }
+            if host.post_snap(nzb.post_info_ptr).deleted {
+                continue;
+            }
+            // Keep downloads paused while the post-job waits for its turn OR while Live PAR /
+            // ParChecker / DirectRenamer pulls extra-priority recovery files for it (those
+            // extra-priority files bypass `temp_pause_download` via `file.extra_priority`).
+            let extra_priority_downloading = !nzb.is_download_completed
+                && nzb.has_extra_priority
+                && (0..host.nzb_file_len(nzb_ptr)).any(|fi| {
+                    let f = host.file_snap(host.nzb_file_at(nzb_ptr, fi));
+                    f.extra_priority && !f.paused && !f.deleted
+                });
+            if !nzb.is_download_completed && !extra_priority_downloading {
+                continue;
+            }
+            let held = dupe_post_gate_host(host, dq_ptr, &nzb).0 != GateVerdict::Pass;
+            if !held {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn update_pause_state(
+        &self,
+        host: &crate::queuesubsys_host::QueueSubsysHost,
+        dq_ptr: usize,
+    ) {
         use crate::queuesubsys_host::MK_INFO;
 
-        let stages = self.active_job_stages(host);
         let opts = host.opts();
+        let stages: Vec<PostStage> = if opts.post_strategy == 0 && opts.pause_post_process {
+            let jobs = self.active_jobs.lock().unwrap().clone();
+            let mut out = Vec::with_capacity(jobs.len());
+            for job_ptr in jobs {
+                let nzb = host.nzb_snap(job_ptr, false);
+                if nzb.has_post_info
+                    && !stage_paused_by_post_pause(
+                        nzb.post_stage,
+                        opts.pause_post_process,
+                        nzb.force_priority,
+                    )
+                {
+                    out.push(nzb.post_stage);
+                }
+            }
+            out
+        } else {
+            self.active_job_stages(host)
+        };
+        let has_pending = opts.post_strategy == 0
+            && self.has_pending_post_job(host, dq_ptr, opts.pause_post_process);
         let need_pause = calc_post_pause_state(
             &stages,
+            opts.post_strategy,
+            has_pending,
             crate::parpreset::pause_queue(opts.par_pause_queue),
             opts.unpack_pause_queue,
             opts.script_pause_queue,
         );
 
-        if need_pause && !opts.temp_pause_download {
-            host.log(MK_INFO, b"Pausing download before post-processing");
-        } else if !need_pause && opts.temp_pause_download {
-            host.log(MK_INFO, b"Unpausing download after post-processing");
+        if need_pause != opts.temp_pause_download {
+            if need_pause {
+                host.log(MK_INFO, b"Pausing download before post-processing");
+            } else {
+                host.log(MK_INFO, b"Unpausing download after post-processing");
+            }
+            host.work_state_set_temp_pause_download(need_pause);
         }
-
-        host.work_state_set_temp_pause_download(need_pause);
     }
 
     fn post_queue_delete(
@@ -3020,6 +3165,7 @@ impl NzbgetRsPrePostProcessor {
 
         if ok {
             host.dq_save(dq_ptr);
+            self.update_pause_state(host, dq_ptr);
         }
 
         ok
@@ -3400,6 +3546,21 @@ mod tests {
         let mut plus_sample = borrowed_read;
         plus_sample.push(f("a.sample.mkv", 3, false));
         assert!(!ok(&plus_sample, &extracted, &d, 5, false), "a sample that never arrived");
+
+        // All payload archives succeeded and were extracted; only .nfo failed -> skip redundant par-check.
+        let info_only_failed = [
+            f("a.part01.rar", 1, false),
+            f("a.part02.rar", 1, false),
+            f("a.part03.rar", 1, false),
+            f("Release.nfo", 3, false),
+            f("a.par2", 1, true),
+        ];
+        assert!(ok(&info_only_failed, &extracted, &d, 0, false));
+
+        // If a non-informational unextracted file (sample/subs) exists alongside failed .nfo, keep par-check.
+        let mut with_unextracted_sample = info_only_failed.to_vec();
+        with_unextracted_sample.push(f("sample.mkv", 1, false));
+        assert!(!ok(&with_unextracted_sample, &extracted, &d, 0, false));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3432,8 +3593,31 @@ mod tests {
             sanitise_post_stage(PostStage::VerifyingSources, true, true, NzbParStatus::Skipped),
             (PostStage::Queued, true)
         );
-        assert!(calc_post_pause_state(&[PostStage::VerifyingSources], true, false, false));
-        assert!(!calc_post_pause_state(&[PostStage::VerifyingSources], false, true, true));
+        assert!(calc_post_pause_state(&[PostStage::VerifyingSources], 1, false, true, false, false));
+        assert!(!calc_post_pause_state(&[PostStage::VerifyingSources], 1, false, false, true, true));
+        // Sequential (0) pauses downloads on any pending or active non-Finished stage
+        assert!(!calc_post_pause_state(&[], 0, false, false, false, false));
+        assert!(calc_post_pause_state(&[], 0, true, false, false, false));
+        assert!(calc_post_pause_state(&[PostStage::Queued], 0, false, false, false, false));
+        assert!(calc_post_pause_state(&[PostStage::Unpacking], 0, false, false, false, false));
+        assert!(calc_post_pause_state(&[PostStage::VerifyingSources], 0, false, false, false, false));
+        assert!(calc_post_pause_state(&[PostStage::ExecutingScript], 0, false, false, false, false));
+        assert!(!calc_post_pause_state(&[PostStage::Finished], 0, false, false, false, false));
+        // Balanced/Aggressive/Rocket keep fine-grained *PauseQueue toggles
+        assert!(!calc_post_pause_state(&[PostStage::Unpacking], 2, true, false, false, false));
+        assert!(!calc_post_pause_state(&[PostStage::Unpacking], 3, true, false, false, false));
+        // PausePostProcess suspends Queued and RepairController stages unless forced
+        assert!(stage_paused_by_post_pause(PostStage::Queued, true, false));
+        assert!(stage_paused_by_post_pause(PostStage::LoadingPars, true, false));
+        assert!(stage_paused_by_post_pause(PostStage::VerifyingSources, true, false));
+        assert!(stage_paused_by_post_pause(PostStage::Repairing, true, false));
+        assert!(stage_paused_by_post_pause(PostStage::VerifyingRepaired, true, false));
+        assert!(!stage_paused_by_post_pause(PostStage::Repairing, false, false));
+        assert!(!stage_paused_by_post_pause(PostStage::Repairing, true, true));
+        assert!(!stage_paused_by_post_pause(PostStage::Unpacking, true, false));
+        assert!(!stage_paused_by_post_pause(PostStage::ExecutingScript, true, false));
+        assert!(!stage_paused_by_post_pause(PostStage::StreamRepairing, true, false));
+        assert!(!stage_paused_by_post_pause(PostStage::Finished, true, false));
     }
 
     #[test]

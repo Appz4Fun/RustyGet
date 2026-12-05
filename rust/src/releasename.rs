@@ -279,14 +279,50 @@ fn is_resolution_token(tok: &[u8]) -> bool {
         || tok == b"fhd"
 }
 
-/// ReleaseName::ShortQuery: the title up to the season/episode or year plus the resolution; empty without either.
+/// Parses `YYYY`, `MM`, `DD` tokens as an air date when the year is `19xx`/`20xx`,
+/// month is `01..=12`, and day is `01..=31`.
+fn parse_date_parts(y_tok: &[u8], m_tok: &[u8], d_tok: &[u8]) -> Option<(i32, i32, i32)> {
+    if !is_year_token(y_tok)
+        || m_tok.len() != 2
+        || d_tok.len() != 2
+        || !is_digits(m_tok)
+        || !is_digits(d_tok)
+    {
+        return None;
+    }
+    let y = atoi(y_tok);
+    let m = atoi(m_tok);
+    let d = atoi(d_tok);
+    if (1..=12).contains(&m) && (1..=31).contains(&d) {
+        Some((y, m, d))
+    } else {
+        None
+    }
+}
+
+fn is_air_date_sep(sep: &[u8]) -> bool {
+    sep.len() == 1 && matches!(sep[0], b'.' | b'-' | b'_' | b' ')
+}
+
+/// ReleaseName::ShortQuery: the title up to the season/episode, air date, or year plus the resolution; empty without any.
 pub fn short_query(title: &[u8]) -> Vec<u8> {
     let normalized = normalize(title);
     let tokens: Vec<&[u8]> = normalized.split(|&b| b == b'.').collect();
-    let cut = tokens
+    let Some(mut cut) = tokens
         .iter()
-        .position(|t| (is_episode_token(t) && t.contains(&b'e')) || is_year_token(t));
-    let Some(cut) = cut else { return Vec::new() };
+        .position(|t| (is_episode_token(t) && t.contains(&b'e')) || is_year_token(t))
+    else {
+        return Vec::new();
+    };
+    if !(is_episode_token(tokens[cut]) && tokens[cut].contains(&b'e')) {
+        if let Some(date) = parse(title).air_date {
+            if let Some(idx) = (cut.max(1)..tokens.len().saturating_sub(2))
+                .find(|&i| parse_date_parts(tokens[i], tokens[i + 1], tokens[i + 2]) == Some(date))
+            {
+                cut = idx + 2;
+            }
+        }
+    }
     let mut query = Vec::new();
     for (i, t) in tokens[..=cut].iter().enumerate() {
         if i > 0 {
@@ -327,6 +363,10 @@ pub struct Attrs {
     pub year: i32,
     pub repack: bool,
     pub proper: bool,
+    /// Air date `(year, month, day)` for daily / dated episodes (`YYYY.MM.DD`,
+    /// also with `-`, `_`, or space separators). Appended after `proper` to
+    /// preserve the existing `Attrs` / `encode` layout.
+    pub air_date: Option<(i32, i32, i32)>,
 }
 
 /// C atoi on a run of at most 4 ASCII digits.
@@ -462,18 +502,32 @@ fn audio(tok: &[u8]) -> Option<(&[u8], &[u8])> {
 
 /// ReleaseName::Parse.
 pub fn parse(name: &[u8]) -> Attrs {
+    parse_internal(name).0
+}
+
+/// Parses `name` and also reports whether `attrs.year` was inferred solely
+/// from `attrs.air_date` (as opposed to an explicit standalone year token).
+pub(crate) fn parse_internal(name: &[u8]) -> (Attrs, bool) {
     let mut attrs = Attrs::default();
+    let mut year_from_air_date = false;
     // a copy suffix (`-FraMeSToR_3434`, ` (12)`, `_1.nzb.2.queued`) is no part
     // of the release: the name parses as it would without it
     let name = strip_copy_suffix(name);
     let clean = rewrite_episode_ranges(&clean(&name));
 
-    // the release group follows the last hyphen
+    // the release group follows the last hyphen (unless clean ends in an ISO
+    // air date YYYY-MM-DD with no group tag after it)
     let mut body: &[u8] = &clean;
     if let Some(hyphen) = clean.iter().rposition(|&b| b == b'-') {
         let tail = trim(&clean[hyphen + 1..], b"\"' ");
         let lower_tail = lower(tail);
-        if !tail.is_empty()
+        let trailing_iso_date = hyphen >= 7
+            && clean[hyphen - 3] == b'-'
+            && (hyphen == 7 || !c_alnum(clean[hyphen - 8]))
+            && parse_date_parts(&clean[hyphen - 7..hyphen - 3], &clean[hyphen - 2..hyphen], tail)
+                .is_some();
+        if !trailing_iso_date
+            && !tail.is_empty()
             && !tail.iter().any(|b| b" .\"'".contains(b))
             && !not_a_group(&lower_tail)
         {
@@ -520,10 +574,21 @@ pub fn parse(name: &[u8]) -> Attrs {
         }
     }
 
-    let tokens: Vec<&[u8]> = text
-        .split(|&b| !c_alnum(b))
-        .filter(|t| !t.is_empty())
-        .collect();
+    let mut token_spans: Vec<(usize, usize)> = Vec::new();
+    let mut p = 0;
+    while p < text.len() {
+        while p < text.len() && !c_alnum(text[p]) {
+            p += 1;
+        }
+        let start = p;
+        while p < text.len() && c_alnum(text[p]) {
+            p += 1;
+        }
+        if start < p {
+            token_spans.push((start, p));
+        }
+    }
+    let tokens: Vec<&[u8]> = token_spans.iter().map(|&(s, e)| &text[s..e]).collect();
     let set = |s: &mut BTreeSet<Vec<u8>>, v: &[u8]| {
         s.insert(v.to_vec());
     };
@@ -551,6 +616,11 @@ pub fn parse(name: &[u8]) -> Attrs {
     while i < tokens.len() {
         let tok = tokens[i];
         let next: &[u8] = tokens.get(i + 1).copied().unwrap_or(b"");
+        let pre_spec = attrs.resolution.is_empty()
+            && attrs.quality.is_empty()
+            && attrs.codec.is_empty()
+            && attrs.audio.is_empty()
+            && attrs.hdr.is_empty();
         let mut marker = true;
         if let Some((season, episodes)) = season_episode(tok).filter(|_| tok.len() > 1) {
             attrs.seasons.push(atoi(season));
@@ -560,6 +630,22 @@ pub fn parse(name: &[u8]) -> Attrs {
             attrs.episodes.push(atoi(e));
         } else if is_year_token(tok) && title.is_empty() && !title_done {
             marker = false; // a title can start with a year-like number
+        } else if let Some((y, m, d)) = (attrs.air_date.is_none()
+            && !title.is_empty()
+            && pre_spec
+            && i + 2 < tokens.len()
+            && is_air_date_sep(&text[token_spans[i].1..token_spans[i + 1].0])
+            && text[token_spans[i].1..token_spans[i + 1].0]
+                == text[token_spans[i + 1].1..token_spans[i + 2].0])
+            .then(|| parse_date_parts(tok, tokens[i + 1], tokens[i + 2]))
+            .flatten()
+        {
+            attrs.air_date = Some((y, m, d));
+            if attrs.year == 0 {
+                attrs.year = y;
+                year_from_air_date = true;
+            }
+            i += 2;
         } else if is_year_token(tok) {
             if attrs.year == 0 {
                 attrs.year = atoi(tok);
@@ -672,7 +758,7 @@ pub fn parse(name: &[u8]) -> Attrs {
     attrs.seasons.sort();
     attrs.episodes.sort();
     attrs.title = title;
-    attrs
+    (attrs, year_from_air_date)
 }
 
 /// `^(\d{1,2})x(\d{2,3})$`
@@ -714,24 +800,70 @@ fn compatible(a: &BTreeSet<Vec<u8>>, b: &BTreeSet<Vec<u8>>) -> bool {
     a.is_empty() || b.is_empty() || a.is_subset(b) || b.is_subset(a)
 }
 
+/// Compares episode identity (`seasons`, `episodes`, `air_date`) between two
+/// parsed release names:
+/// - Neither has an air date: exact `seasons` and `episodes` match (movies and
+///   normal `SxxEyy` names behave unchanged).
+/// - Both have an air date: dates must match; if both also carry season/episode
+///   numbers they must agree, while a mixed pair (one carrying `S31E134` plus
+///   the date, the other carrying only the date) still matches on the shared date.
+/// - Exactly one has an air date: matches only when both sides carry the same
+///   concrete season and episode (`SxxEyy`), never against an undated movie,
+///   season pack, or mismatched episode.
+pub(crate) fn episode_identity_matches(a: &Attrs, b: &Attrs) -> bool {
+    let same_se = a.seasons == b.seasons && a.episodes == b.episodes;
+    let a_has_se = !a.seasons.is_empty() || !a.episodes.is_empty();
+    let b_has_se = !b.seasons.is_empty() || !b.episodes.is_empty();
+    let matched_by_ep = !a.seasons.is_empty() && !a.episodes.is_empty() && same_se;
+
+    match (a.air_date, b.air_date) {
+        (None, None) => same_se,
+        (Some(da), Some(db)) => da == db && (!a_has_se || !b_has_se || same_se),
+        (Some(_), None) | (None, Some(_)) => matched_by_ep,
+    }
+}
+
+/// Returns whether two parsed release names have compatible years. Differing
+/// non-zero years reject a match unless both sides match by air date or
+/// concrete `SxxEyy` and at least one side's `year` was inferred solely from
+/// its `air_date` (e.g. `Show.1996.2026.11.16` vs `Show.2026.11.16`, or
+/// `Show.1996.S31E134` vs `Show.S31E134.2026.11.16`). Two differing explicit
+/// premiere years (including `Show.2026.2026.11.16` vs `Show.2020.2026.11.16`)
+/// still reject.
+pub(crate) fn years_compatible(
+    a: &Attrs,
+    a_year_from_date: bool,
+    b: &Attrs,
+    b_year_from_date: bool,
+) -> bool {
+    if a.year == 0 || b.year == 0 || a.year == b.year {
+        return true;
+    }
+    let same_date = a.air_date.is_some() && a.air_date == b.air_date;
+    let matched_by_ep = !a.seasons.is_empty()
+        && !a.episodes.is_empty()
+        && a.seasons == b.seasons
+        && a.episodes == b.episodes;
+    (same_date || matched_by_ep) && (a_year_from_date || b_year_from_date)
+}
+
 /// ReleaseName::SameRelease.
 pub fn same_release(a_name: &[u8], b_name: &[u8]) -> bool {
-    let a = parse(a_name);
-    let b = parse(b_name);
+    let (a, a_year_from_date) = parse_internal(a_name);
+    let (b, b_year_from_date) = parse_internal(b_name);
     if a.group.is_empty() {
         return normalize(a_name) == normalize(b_name); // nothing to anchor on
     }
     if a.title != b.title
         || a.group != b.group
-        || a.seasons != b.seasons
-        || a.episodes != b.episodes
+        || !episode_identity_matches(&a, &b)
         || a.repack != b.repack
         || a.proper != b.proper
         || a.hdr != b.hdr
     {
         return false;
     }
-    if a.year != 0 && b.year != 0 && a.year != b.year {
+    if !years_compatible(&a, a_year_from_date, &b, b_year_from_date) {
         return false;
     }
     compatible(&a.resolution, &b.resolution)
@@ -798,6 +930,13 @@ pub fn strip_copy_suffix(name: &[u8]) -> Vec<u8> {
                 while s.last().is_some_and(|&b| c_space(b)) {
                     s.pop();
                 }
+            }
+        }
+        // "[<optional label> copy <digits>]" (e.g. "[NZBDAV copy 01]", "[NZBgeek copy 01]")
+        if let Some(open) = trailing_bracket_copy_start(&s) {
+            s.truncate(open);
+            while s.last().is_some_and(|&b| c_space(b)) {
+                s.pop();
             }
         }
         // "_N", ".N", "-N" after a scene group tag, in a name with release markers
@@ -896,6 +1035,39 @@ fn trailing_digits(text: &[u8]) -> usize {
     text.iter().rev().take_while(|&&b| ascii_digit(b)).count()
 }
 
+/// If `s` ends in a strict copy tag `[<optional label> copy <digits>]` (such as
+/// `[NZBDAV copy 01]`, `[NZBgeek copy 01]`, `[NZB Planet copy 12]`, `[copy 01]`),
+/// returns the index of its opening `[`. Non-copy bracket tags (`[1080p]`,
+/// `[720p]`, `[2024]`, `[photocopy 01]`) return `None`.
+fn trailing_bracket_copy_start(s: &[u8]) -> Option<usize> {
+    if s.last() != Some(&b']') {
+        return None;
+    }
+    let open = s[..s.len() - 1].iter().rposition(|&b| b == b'[')?;
+    let body = &s[open + 1..s.len() - 1];
+    if body.contains(&b']') {
+        return None;
+    }
+    let inner = trim(body, b" \t\r\n");
+    let digits = trailing_digits(inner);
+    if digits == 0 || inner.len() <= digits {
+        return None;
+    }
+    let mut before_digits = &inner[..inner.len() - digits];
+    let len_with_space = before_digits.len();
+    while before_digits.last().is_some_and(|&b| c_space(b)) {
+        before_digits = &before_digits[..before_digits.len() - 1];
+    }
+    if before_digits.len() == len_with_space || !ends_icase(before_digits, b"copy") {
+        return None;
+    }
+    let before_copy = &before_digits[..before_digits.len() - 4];
+    if !before_copy.is_empty() && !before_copy.last().is_some_and(|&b| c_space(b)) {
+        return None;
+    }
+    Some(open)
+}
+
 fn ends_icase(text: &[u8], suffix: &[u8]) -> bool {
     text.len() >= suffix.len() && text[text.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
 }
@@ -977,45 +1149,6 @@ pub fn group_key(name: &[u8]) -> Vec<u8> {
     key.extend_from_slice(&g);
     key
 }
-/// Parse's attributes as bytes for the C ABI: each set as a u32 count and its
-/// strings, each string as a u32 length and its bytes (LE), in Attrs order; then
-/// title, group, the seasons and episodes (u32 count, i32 each), year, repack, proper.
-pub fn encode(a: &Attrs) -> Vec<u8> {
-    let mut out = Vec::new();
-    let n = |out: &mut Vec<u8>, v: usize| out.extend_from_slice(&(v as u32).to_le_bytes());
-    let string = |out: &mut Vec<u8>, s: &[u8]| {
-        out.extend_from_slice(&(s.len() as u32).to_le_bytes());
-        out.extend_from_slice(s);
-    };
-    for set in [
-        &a.resolution,
-        &a.quality,
-        &a.codec,
-        &a.bit_depth,
-        &a.audio,
-        &a.channels,
-        &a.network,
-        &a.edition,
-        &a.hdr,
-    ] {
-        n(&mut out, set.len());
-        for v in set {
-            string(&mut out, v);
-        }
-    }
-    string(&mut out, &a.title);
-    string(&mut out, &a.group);
-    for list in [&a.seasons, &a.episodes] {
-        n(&mut out, list.len());
-        for v in list {
-            out.extend_from_slice(&v.to_le_bytes());
-        }
-    }
-    out.extend_from_slice(&a.year.to_le_bytes());
-    out.push(a.repack as u8);
-    out.push(a.proper as u8);
-    out
-}
 
 #[cfg(test)]
 mod tests {
@@ -1061,9 +1194,30 @@ mod tests {
             ("Movie.2024.1080p-GRP.1234", "Movie.2024.1080p-GRP"),
             ("Movie.2024.1080p-GRP-2", "Movie.2024.1080p-GRP"),
             ("[Erai-raws] Show - 01 [1080p] (1)", "[Erai-raws] Show - 01 [1080p]"),
+            // Bracketed copy tags strip cleanly while non-copy brackets stay intact
+            ("Movie.2022.2160p-FraMeSToR [NZBDAV copy 01]", "Movie.2022.2160p-FraMeSToR"),
+            ("Movie.2022.2160p-FraMeSToR [NZBgeek copy 01]", "Movie.2022.2160p-FraMeSToR"),
+            ("Movie.2022.2160p-FraMeSToR [DrunkenSlug copy 02]", "Movie.2022.2160p-FraMeSToR"),
+            ("Movie.2022.2160p-FraMeSToR [NZB Planet copy 12]", "Movie.2022.2160p-FraMeSToR"),
+            ("Movie.2022.2160p-FraMeSToR [copy 01]", "Movie.2022.2160p-FraMeSToR"),
+            ("Movie.2022.2160p-FraMeSToR [NZBgeek copy 01] (2).nzb.queued", "Movie.2022.2160p-FraMeSToR"),
+            ("[Erai-raws] Show - 01 [1080p]", "[Erai-raws] Show - 01 [1080p]"),
+            ("[Erai-raws] Show - 01 [720p]", "[Erai-raws] Show - 01 [720p]"),
+            ("Movie.2024 [2024]", "Movie.2024 [2024]"),
+            ("Movie.2024 [photocopy 01]", "Movie.2024 [photocopy 01]"),
+            ("Movie.2024 [NZBgeek copy]", "Movie.2024 [NZBgeek copy]"),
+            ("Movie.2024 [NZBgeek copy01]", "Movie.2024 [NZBgeek copy01]"),
         ] {
             assert_eq!(strip_copy_suffix(name.as_bytes()), kept.as_bytes().to_vec(), "{name}");
         }
+        assert_eq!(
+            group_key(b"Top.Gun.Maverick.2022.2160p-FraMeSToR [NZBgeek copy 01].nzb"),
+            group_key(b"Top.Gun.Maverick.2022.2160p-FraMeSToR [DrunkenSlug copy 02].nzb")
+        );
+        assert_eq!(
+            group_key(b"Top.Gun.Maverick.2022.2160p-FraMeSToR [NZBDAV copy 01].nzb"),
+            group_key(b"Top.Gun.Maverick.2022.2160p-FraMeSToR [NZB Planet copy 12].nzb")
+        );
         // different releases never share a group
         for (a, b) in [
             ("Dune.2021.BluRay.1080p.TrueHD.Atmos.7.1.AVC.REMUX-FraMeSToR.nzb",
@@ -1394,5 +1548,187 @@ mod tests {
             assert_eq!(same_release(row[0].as_bytes(), row[1].as_bytes()), expected);
             assert_eq!(normalize(row[1].as_bytes()), row[3].as_bytes());
         }
+    }
+
+    #[test]
+    fn dated_episodes_parse_match_query_and_encode() {
+        let ep_a = b"The.Daily.Show.2026.11.16.Adam.Ad-Rock.Horovitz.1080p.WEB.h264-EDITH";
+        let ep_b = b"The.Daily.Show.2026.11.19.Gemma.Chan.1080p.WEB.h264-EDITH";
+
+        // Parse air_date, title, and year across '.', '-', '_', and space separators
+        for variant in [
+            ep_a.as_slice(),
+            b"The.Daily.Show.2026-11-16.Adam.Ad-Rock.Horovitz.1080p.WEB.h264-EDITH",
+            b"The_Daily_Show_2026_11_16_Adam_Ad-Rock_Horovitz_1080p_WEB_h264-EDITH",
+            b"The Daily Show 2026 11 16 Adam Ad-Rock Horovitz 1080p WEB h264-EDITH",
+        ] {
+            let a = parse(variant);
+            assert_eq!(a.title, b"thedailyshow", "{:?}", std::str::from_utf8(variant));
+            assert_eq!(a.year, 2026);
+            assert_eq!(a.air_date, Some((2026, 11, 16)));
+            assert_eq!(a.group, b"edith");
+            assert!(same_release(ep_a, variant));
+            assert!(same_release(variant, ep_a));
+        }
+
+        // Bare hyphen-dated name without a group tag does not chop "-16" as a group
+        let bare_iso = parse(b"The.Daily.Show.2026-11-16");
+        assert_eq!(bare_iso.title, b"thedailyshow");
+        assert_eq!(bare_iso.year, 2026);
+        assert_eq!(bare_iso.air_date, Some((2026, 11, 16)));
+        assert!(bare_iso.group.is_empty());
+        assert_eq!(
+            parse(b"The.Daily.Show.2026-11-16.mkv").air_date,
+            Some((2026, 11, 16))
+        );
+
+        // Two different episodes of a daily show never compare equal
+        assert!(!same_release(ep_a, ep_b));
+        assert!(!same_release(ep_b, ep_a));
+        assert!(!same_release(
+            b"Show.Name.2026.11.16.1080p.WEB.h264-GRP",
+            b"Show.Name.2026.11.19.1080p.WEB.h264-GRP"
+        ));
+
+        // Same dated episode with copy suffixes, different indexer spelling, or omitted guest matches
+        for copy in [
+            b"The.Daily.Show.2026.11.16.Adam.Ad-Rock.Horovitz.1080p.WEB.h264-EDITH_2.nzb".as_slice(),
+            b"The.Daily.Show.2026.11.16.Adam.Ad-Rock.Horovitz.1080p.WEB.h264-EDITH (1).nzb",
+            b"The Daily Show 2026-11-16 Adam Ad-Rock Horovitz 1080p WEB H 264-EDITH",
+            b"The.Daily.Show.2026.11.16.1080p.WEB.h264-EDITH",
+        ] {
+            assert!(same_release(ep_a, copy), "{:?}", std::str::from_utf8(copy));
+            assert!(same_release(copy, ep_a), "{:?}", std::str::from_utf8(copy));
+        }
+
+        // Mixed SxxEyy + air_date cases
+        let mixed_a = b"The.Daily.Show.S31E134.2026.11.16.Adam.Ad-Rock.Horovitz.1080p.WEB.h264-EDITH";
+        let mixed_a_rev = b"The.Daily.Show.2026.11.16.S31E134.Adam.Ad-Rock.Horovitz.1080p.WEB.h264-EDITH";
+        let se_only_a = b"The.Daily.Show.S31E134.1080p.WEB.h264-EDITH";
+        let mixed_b_date = b"The.Daily.Show.S31E134.2026.11.19.1080p.WEB.h264-EDITH";
+        let mixed_b_ep = b"The.Daily.Show.S31E135.2026.11.16.1080p.WEB.h264-EDITH";
+        let undated = b"The.Daily.Show.2026.1080p.WEB.h264-EDITH";
+        let season_pack = b"The.Daily.Show.S31.1080p.WEB.h264-EDITH";
+        let season_dated = b"The.Daily.Show.S31.2026.11.16.1080p.WEB.h264-EDITH";
+
+        let ma = parse(mixed_a);
+        assert_eq!((ma.seasons, ma.episodes, ma.air_date), (vec![31], vec![134], Some((2026, 11, 16))));
+        assert!(same_release(mixed_a, ep_a));
+        assert!(same_release(ep_a, mixed_a));
+        assert!(same_release(mixed_a_rev, ep_a));
+        assert!(same_release(mixed_a, se_only_a));
+        assert!(same_release(se_only_a, mixed_a));
+        assert!(!same_release(mixed_a, ep_b));
+        assert!(!same_release(mixed_a, mixed_b_date));
+        assert!(!same_release(mixed_a, mixed_b_ep));
+        assert!(!same_release(ep_a, se_only_a));
+        assert!(!same_release(se_only_a, ep_a));
+        assert!(!same_release(ep_a, undated));
+        assert!(!same_release(undated, ep_a));
+        assert!(!same_release(season_dated, season_pack));
+        assert!(!same_release(season_pack, season_dated));
+
+        // Premiere year + air date matches date-only / mixed SxxEyy+date, while differing explicit premiere years reject
+        let premiere_dated = b"The.Daily.Show.1996.2026.11.16.1080p.WEB.h264-EDITH";
+        let premiere_other = b"The.Daily.Show.2020.2026.11.16.1080p.WEB.h264-EDITH";
+        let premiere_se_only = b"The.Daily.Show.1996.S31E134.1080p.WEB.h264-EDITH";
+        let premiere_se_dated = b"The.Daily.Show.1996.S31E134.2026.11.16.1080p.WEB.h264-EDITH";
+        let premiere_other_se = b"The.Daily.Show.2020.S31E134.1080p.WEB.h264-EDITH";
+        let pd = parse(premiere_dated);
+        assert_eq!((pd.title, pd.year, pd.air_date), (b"thedailyshow".to_vec(), 1996, Some((2026, 11, 16))));
+        assert!(same_release(premiere_dated, ep_a));
+        assert!(same_release(ep_a, premiere_dated));
+        assert!(same_release(premiere_se_only, mixed_a));
+        assert!(same_release(mixed_a, premiere_se_only));
+        assert!(!same_release(premiere_dated, premiere_other));
+        assert!(!same_release(premiere_se_dated, premiere_other_se));
+        assert!(!same_release(premiere_dated, ep_b));
+        // Explicit premiere year numerically equal to the air-date year stays explicit
+        let explicit_same_year = b"Show.2026.2026.11.16.1080p.WEB.h264-GRP";
+        let explicit_diff_year = b"Show.2020.2026.11.16.1080p.WEB.h264-GRP";
+        let inferred_same_year = b"Show.2026.11.16.1080p.WEB.h264-GRP";
+        assert!(!parse_internal(explicit_same_year).1);
+        assert!(parse_internal(inferred_same_year).1);
+        assert!(!same_release(explicit_same_year, explicit_diff_year));
+        assert!(!same_release(explicit_diff_year, explicit_same_year));
+        assert!(same_release(explicit_same_year, inferred_same_year));
+        assert!(same_release(inferred_same_year, explicit_same_year));
+
+        // Non-date names and invalid dates must not be read as air dates
+        for non_date in [
+            b"Movie.2012.2009.1080p.BluRay.x264-GRP".as_slice(),
+            b"2001.A.Space.Odyssey.1968.1080p.BluRay.x264-GRP",
+            b"2001.01.02.Movie.1080p.BluRay.x264-GRP",
+            b"Show.2026.S01E02.1080p.WEB.h264-GRP",
+            b"Show.2026.1.5.1080p.WEB.h264-GRP",
+            b"Movie.2020.5.1.1080p.WEB.h264-GRP",
+            b"Show.2026.13.01.1080p.WEB.h264-GRP",
+            b"Show.2026.00.15.1080p.WEB.h264-GRP",
+            b"Show.2026.11.00.1080p.WEB.h264-GRP",
+            b"Show.2026.11.32.1080p.WEB.h264-GRP",
+            b"Show.2026.11-16.1080p.WEB.h264-GRP",
+            b"Movie (2020) 05 12 1080p WEB h264-GRP",
+            b"Movie.2020.1080p.WEB.h264.2024.05.01-GRP",
+            b"The.Daily.Show.20261116.1080p.WEB.h264-EDITH",
+        ] {
+            assert_eq!(
+                parse(non_date).air_date,
+                None,
+                "unexpected air_date for {:?}",
+                std::str::from_utf8(non_date)
+            );
+        }
+        assert_eq!(parse(b"Movie.2012.2009.1080p.BluRay.x264-GRP").year, 2012);
+        assert_eq!(parse(b"Show.2026.S01E02.1080p.WEB.h264-GRP").year, 2026);
+        assert_eq!(parse(b"Movie.2020.5.1.1080p.WEB.h264-GRP").year, 2020);
+
+        // short_query keeps full YYYY MM DD for dated episodes (including after premiere/leading years)
+        assert_eq!(
+            short_query(ep_a),
+            b"the daily show 2026 11 16 1080p".to_vec()
+        );
+        assert_eq!(
+            short_query(b"The.Daily.Show.2026-11-16.Adam.Ad-Rock.Horovitz.1080p.WEB.h264-EDITH"),
+            b"the daily show 2026 11 16 1080p".to_vec()
+        );
+        assert_eq!(
+            short_query(b"The.Daily.Show.1996.2026.11.16.Adam.1080p.WEB.h264-EDITH"),
+            b"the daily show 1996 2026 11 16 1080p".to_vec()
+        );
+        assert_eq!(
+            short_query(b"2020.2026.11.16.Some.Story.1080p.WEB.h264-GRP"),
+            b"2020 2026 11 16 1080p".to_vec()
+        );
+        assert_eq!(
+            short_query(b"Show.2026.1.5.1080p.WEB.h264-GRP"),
+            b"show 2026 1080p".to_vec()
+        );
+        assert_eq!(
+            short_query(b"Movie (2020) 05 12 1080p WEB h264-GRP"),
+            b"movie 2020 1080p".to_vec()
+        );
+        assert_eq!(
+            short_query(b"Movie.2012.2009.1080p.BluRay.x264-GRP"),
+            b"movie 2012 1080p".to_vec()
+        );
+
+        // group_key separates different dates, normalizes separators, and keeps bare YYYY-MM-DD intact
+        assert_ne!(group_key(ep_a), group_key(ep_b));
+        assert_ne!(
+            group_key(b"Show.Name.2026.11.16.1080p.WEB.h264-GRP.nzb"),
+            group_key(b"Show.Name.2026.11.19.1080p.WEB.h264-GRP.nzb")
+        );
+        assert_eq!(
+            group_key(b"The.Daily.Show.2026.11.16.Adam.Ad-Rock.Horovitz.1080p.WEB.h264-EDITH.nzb"),
+            group_key(b"The.Daily.Show.2026-11-16.Adam.Ad-Rock.Horovitz.1080p.WEB.h264-EDITH_2.nzb")
+        );
+        assert_eq!(
+            group_key(b"The.Daily.Show.2026.11.16.Adam.Ad-Rock.Horovitz.1080p.WEB.h264-EDITH.nzb"),
+            group_key(b"The_Daily_Show_2026_11_16_Adam_Ad-Rock_Horovitz_1080p_WEB_h264-EDITH (1).nzb")
+        );
+        assert_eq!(
+            strip_copy_suffix(b"The.Daily.Show.2026-11-16.nzb"),
+            b"The.Daily.Show.2026-11-16".to_vec()
+        );
     }
 }

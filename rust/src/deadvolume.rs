@@ -86,6 +86,7 @@ fn rar5_volnum_len(index: usize) -> i64 {
 /// bytes are preferred; one from the other side of that boundary is shifted by the
 /// difference. When the nzb lists the dead volume's size it has to fit the sibling's (yEnc
 /// adds 1 to 4 percent), which rules out a short last volume. `inner_size` bounds every range.
+#[cfg(test)]
 pub fn plan(volumes: &[VolumeState], inner_size: i64) -> Vec<Plan> {
     plan_with_stop(volumes, inner_size).0
 }
@@ -149,6 +150,7 @@ impl std::fmt::Display for StopReason {
 
 /// [`plan`], plus why planning stopped before the end of `volumes`, if it did. For the log.
 /// Never plans a dead last volume: see [`plan_with_last`].
+#[cfg(test)]
 pub fn plan_with_stop(volumes: &[VolumeState], inner_size: i64) -> (Vec<Plan>, Option<StopReason>) {
     plan_with_last(volumes, inner_size, None)
 }
@@ -484,6 +486,7 @@ fn data_end(path: &[u8]) -> Option<(u64, u64, bool, bool)> {
 /// goes on in the next volume (nothing else can follow that file in it, and another volume
 /// must), from a sibling that ends alike: its file going on too, its end block saying another
 /// volume follows, the same length behind its data. True when written.
+#[cfg(test)]
 pub fn restore_tail_from_sibling(path: &[u8], holes: &[(u64, u64)], sibling: &[u8]) -> bool {
     restore_tail_from_sibling_checked(path, holes, sibling).unwrap_or(false)
 }
@@ -1164,6 +1167,7 @@ pub fn restore_tail_from_sibling_guarded(path: &[u8], holes: &[(u64, u64)], sibl
 /// Bytes of the rebuilt head that did arrive must match. Returns the head's length when the
 /// head is on disk (also when it already was): the volume's data starts there, and only
 /// the rest of the first hole is part of the file it holds.
+#[cfg(test)]
 pub fn restore_head_from_tail(path: &[u8], holes: &[(u64, u64)], index: usize) -> Option<u64> {
     restore_head_and_data(path, holes, index).map(|(head, _)| head)
 }

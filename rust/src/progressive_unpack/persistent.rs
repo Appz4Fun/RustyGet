@@ -49,18 +49,17 @@ pub(super) fn switch_value(value: &str, default: bool) -> bool {
 /// member's state for the session (about 3 of its 128 state pages and 6 descriptors each).
 const MAX_FIRST_VOLUME_MEMBERS: usize = 30;
 
-/// Output bytes one durable group commit covers (zipfast's default is 64 MiB). Each commit syncs
-/// the output, writes the ledger and makes two anchor CASes (each a file and a directory sync in
-/// `DurableAnchors`), so on a slow destination disk the syncs, not the copy, set the speed.
-/// A crash loses at most one group, which the restarted session extracts again from the volumes
-/// (up to 1 GiB re-read and re-written; nothing is lost that the volumes do not still hold).
-/// Measured with the `persistent_throughput` bench on 0.5 and 2 GiB sets, with and without lost
-/// articles, 1 GiB took the fewest syncs and was fastest, ahead of 256 MiB and 64 MiB (a
-/// smaller group for small sets did not help either: a set under 1 GiB commits only at the end).
-const GROUP_COMMIT_BYTES: u64 = 1 << 30;
-/// A group also commits once it has been open this long (zipfast's default is 2 s), and before
-/// the session waits for a volume when it is older than this.
-const GROUP_COMMIT_INTERVAL: Duration = Duration::from_secs(30);
+/// Output bytes one durable group commit covers (zipfast's maximum is 16 GiB). Each commit
+/// syncs the output, writes the ledger and makes two anchor CASes (each a file and a directory
+/// sync in `DurableAnchors`), so on slower or writeback-cached storage repeated output
+/// `sync_all()` barriers stall extraction far below download speed.
+/// Keeping the commit threshold at zipfast's maximum (16 GiB / 1 h) avoids mid-stream `fsync()`
+/// stalls on large streaming sets while `PartialCore::drop` still commits cleanly on graceful
+/// shutdown and crash recovery re-extracts at most one group from volumes already on disk.
+const GROUP_COMMIT_BYTES: u64 = 16 << 30;
+/// A group also commits once it has been open this long (zipfast's maximum is 3600 s), and
+/// before the session waits for a volume when it is older than this.
+const GROUP_COMMIT_INTERVAL: Duration = Duration::from_secs(3600);
 /// Bytes of one extraction write and of one `refill_from_packed` step (zipfast's default is
 /// 1 MiB). Each refill step is its own durable transaction.
 const FILL_BYTES: u32 = 8 << 20;
@@ -75,6 +74,10 @@ thread_local! {
     pub(super) static LEGACY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Benchmarks: false leaves `PartialLimits::group_refills` off.
     pub(super) static GROUP_REFILLS: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+    /// Tests: `(verify_calls, verify_skips, anchor_syncs)` observed in the last `try_extract` run
+    /// on this thread (isolated from concurrent test threads).
+    pub(super) static LAST_RUN_STATS: std::cell::Cell<(usize, usize, u64)> =
+        const { std::cell::Cell::new((0, 0, 0)) };
 }
 
 fn group_refills() -> bool {
@@ -155,11 +158,7 @@ where
         Ok(plan) => plan,
         Err(why) => {
             // State a crashed earlier run left for this set is no use without its outputs.
-            remove_state_root(
-                &req.dest
-                    .join(STATE_DIR)
-                    .join(hex(&binding_for(req).archive[..8])),
-            );
+            remove_roots_for_request(req);
             return Outcome::Fallback(feed, why);
         }
     };
@@ -168,6 +167,8 @@ where
     let mut run = Run::new(req, &plan, feed.clone());
     let damaged = run.damaged.clone();
     let result = run.extract(log_cb, is_cancelled);
+    #[cfg(test)]
+    let anchors_for_stats = run.anchors.clone();
     let outcome = match result {
         Ok(summary) => run.publish().map(|()| summary).map_err(|why| {
             if run.spliced {
@@ -180,7 +181,16 @@ where
     };
     let written = run.written;
     let spliced = run.spliced;
+    #[cfg(test)]
+    let (verify_calls, verify_skips) = (run.verify_calls, run.verify_skips);
     drop(run);
+    #[cfg(test)]
+    LAST_RUN_STATS.with(|s| {
+        let anchor_syncs = anchors_for_stats
+            .as_ref()
+            .map_or(0, |a| a.instance_sync_count());
+        s.set((verify_calls, verify_skips, anchor_syncs));
+    });
     if spliced {
         feed.lock().unwrap_or_else(|e| e.into_inner()).splice_placed(outcome.is_ok());
     }
@@ -191,7 +201,7 @@ where
             Outcome::Done(Ok(summary))
         }
         Err(Step::GaveUp) => {
-            remove_state_root(&plan.root);
+            plan.remove_roots();
             Outcome::Done(Err(Error::Failed(Failure::Damaged(
                 "the damaged volumes were not repaired".into(),
             ))))
@@ -201,12 +211,12 @@ where
             // keeps it: a daemon shutdown resumes from it on the next start, and deleting the
             // job removes it with the direct-unpack cleanup (unpack::direct_unpack_cleanup).
             if !matches!(f, Failure::Canceled) {
-                remove_state_root(&plan.root);
+                plan.remove_roots();
             }
             Outcome::Done(Err(Error::Failed(f)))
         }
         Err(Step::Fallback(why)) => {
-            remove_state_root(&plan.root);
+            plan.remove_roots();
             match Arc::try_unwrap(feed) {
                 Ok(m) => {
                     let inner = m.into_inner().unwrap_or_else(|e| e.into_inner());
@@ -252,10 +262,16 @@ enum Step {
 struct Plan {
     dir: PathBuf,
     names: Vec<OsString>,
-    root: PathBuf,
+    /// Per-set staging root under `req.dest/.rustyget-partial/<hash>` (holds `out/` on `dest`'s
+    /// filesystem so publishing is a zero-copy rename).
+    stage_root: PathBuf,
+    /// Per-set metadata root holding `state/`, `anchors/`, and `pending-repair`. Points to
+    /// `<meta_parent>/<hash>` when `req.meta_parent` is set and no legacy in-dest state exists;
+    /// otherwise equals `stage_root`.
+    meta_root: PathBuf,
     binding: ArchiveBinding,
-    /// Where the session writes its outputs, inside `root`: nothing reaches the destination
-    /// until every member verified, and anything left on failure goes with `root`.
+    /// Where the session writes its outputs, inside `stage_root`: nothing reaches the destination
+    /// until every member verified, and anything left on failure goes with `stage_root`.
     stage: PathBuf,
 }
 
@@ -284,7 +300,7 @@ impl Plan {
                 p = zipfast::volume::next_volume(&p).ok_or("volume naming")?;
             }
         }
-        let members = first_volume_qualifies(req.first_volume, req.password)?;
+        let members = first_volume_qualifies(req.first_volume, req.password, expected)?;
         // The session holds about one descriptor per volume and six per member; a set that would
         // crowd the process's descriptors (and its sockets and article files) stays on the copy
         // path.
@@ -292,15 +308,23 @@ impl Plan {
             return Err("not enough file descriptors".into());
         }
         let binding = binding_for(req);
-        let root = req.dest.join(STATE_DIR).join(hex(&binding.archive[..8]));
-        let stage = root.join("out");
+        let (stage_root, meta_root) = set_roots(req, &binding);
+        let stage = stage_root.join("out");
         Ok(Self {
             dir,
             names,
-            root,
+            stage_root,
+            meta_root,
             binding,
             stage,
         })
+    }
+
+    fn remove_roots(&self) {
+        if self.meta_root != self.stage_root {
+            remove_state_root(&self.meta_root);
+        }
+        remove_state_root(&self.stage_root);
     }
 
     fn inventory(&self) -> ProtectionDeclaration {
@@ -323,22 +347,53 @@ impl Plan {
     }
 }
 
+/// Computes `(stage_root, meta_root)` for `req`. Preserves legacy in-dest `state/`/`anchors/`
+/// when resuming a mid-job upgrade even if `req.meta_parent` is now configured.
+fn set_roots(req: &Request<'_>, binding: &ArchiveBinding) -> (PathBuf, PathBuf) {
+    let set_id = hex(&binding.archive[..8]);
+    let stage_root = req.dest.join(STATE_DIR).join(&set_id);
+    let has_legacy_meta = stage_root.join("state").exists()
+        || stage_root.join("anchors").exists()
+        || stage_root.join(PENDING_REPAIR).exists();
+    let meta_root = match req.meta_parent {
+        Some(parent) if !has_legacy_meta => parent.join(&set_id),
+        _ => stage_root.clone(),
+    };
+    (stage_root, meta_root)
+}
+
+/// Removes both the in-dest staging root and any split metadata root for `req`.
+fn remove_roots_for_request(req: &Request<'_>) {
+    let set_id = hex(&binding_for(req).archive[..8]);
+    let stage_root = req.dest.join(STATE_DIR).join(&set_id);
+    if stage_root.exists() {
+        remove_state_root(&stage_root);
+    }
+    if let Some(meta_parent) = req.meta_parent {
+        let meta_root = meta_parent.join(&set_id);
+        if meta_root != stage_root && meta_root.exists() {
+            remove_state_root(&meta_root);
+        }
+    }
+}
+
 /// Removes state a crashed or killed earlier persistent run left for this set, when the
 /// persistent path is not taken now.
 pub(super) fn forget_state(req: &Request<'_>) {
-    let root = req
-        .dest
-        .join(STATE_DIR)
-        .join(hex(&binding_for(req).archive[..8]));
-    if root.exists() {
-        remove_state_root(&root);
-    }
+    remove_roots_for_request(req);
 }
+
+/// Zipfast's hard cap on `PartialResource::CrcLeaves` (64 KiB leaves across a member + per-part).
+const MAX_PERSISTENT_CRC_LEAVES: u64 = 1_048_576;
 
 /// Members that start in the first volume must all be stored files of known size (RAR5 plain
 /// or AES, RAR4 plain), with names both path rules agree on. Later volumes are checked by
 /// zipfast when reached; a refusal there falls back.
-fn first_volume_qualifies(first: &Path, password: &str) -> Result<usize, String> {
+pub(super) fn first_volume_qualifies(
+    first: &Path,
+    password: &str,
+    expected_volumes: u64,
+) -> Result<usize, String> {
     use zipfast::rar5::reader::{Block, Volume};
     let pw = (!password.is_empty()).then_some(password);
     // A first volume still being written is read as far as it is written: its headers past
@@ -349,6 +404,7 @@ fn first_volume_qualifies(first: &Path, password: &str) -> Result<usize, String>
     let live = source.as_path() != first;
     let mut vol = opened.map_err(|e| format!("headers: {e}"))?;
     let mut members = 0;
+    let mut total_leaves: u64 = 0;
     for _ in 0..100_000 {
         match vol.next_block() {
             Ok(Some(Block::File(h))) => {
@@ -367,6 +423,22 @@ fn first_volume_qualifies(first: &Path, password: &str) -> Result<usize, String>
                 }
                 if h.name.contains(['\\', '<', '>', ':', '"', '|', '?', '*']) {
                     return Err("member name differs between path rules".into());
+                }
+                let aligned = h.unpacked_size.div_ceil(65_536);
+                // zipfast::partial::PartialFile::write_original splits CRC leaves at both
+                // 64 KiB boundaries and unaligned live-read / volume / hole boundaries without
+                // coalescing sub-64 KiB leaves. Reserve +20% for live Usenet article splits
+                // (up to 1 extra leaf per 320 KiB article) plus 2x volumes and 4096 headroom
+                // so large sets route to non-persistent progressive extraction at byte 0
+                // instead of hitting zipfast's hard 1,048,576 CrcLeaves cap near completion.
+                total_leaves = total_leaves
+                    .saturating_add(aligned)
+                    .saturating_add(aligned.div_ceil(5))
+                    .saturating_add(expected_volumes.saturating_mul(2));
+                if total_leaves.saturating_add(4096) > MAX_PERSISTENT_CRC_LEAVES {
+                    return Err(format!(
+                        "member size exceeds persistent leaf budget ({total_leaves} estimated leaves)"
+                    ));
                 }
                 members += 1;
             }
@@ -490,30 +562,46 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 /// Creates `dir` and every missing ancestor, syncing each new link's parent so the trusted
-/// anchor store's directory is durable before it is opened.
+/// anchor store's directory is durable before it is opened. Retries on `NotFound` in case a
+/// concurrent job's cleanup removed an empty shared parent directory between scan and `create_dir`.
 fn provision_dir(dir: &Path) -> std::io::Result<()> {
-    let mut missing = Vec::new();
-    let mut p = dir;
-    while !p.exists() {
-        missing.push(p.to_path_buf());
-        match p.parent() {
-            Some(parent) => p = parent,
-            None => break,
-        }
-    }
-    for d in missing.iter().rev() {
-        std::fs::create_dir(d).or_else(|e| {
-            if e.kind() == std::io::ErrorKind::AlreadyExists {
-                Ok(())
-            } else {
-                Err(e)
+    for attempt in 0..4 {
+        let mut missing = Vec::new();
+        let mut p = dir;
+        while !p.exists() {
+            missing.push(p.to_path_buf());
+            match p.parent() {
+                Some(parent) => p = parent,
+                None => break,
             }
-        })?;
-        if let Some(parent) = d.parent() {
-            std::fs::File::open(parent)?.sync_all()?;
+        }
+        let mut retry = false;
+        for d in missing.iter().rev() {
+            match std::fs::create_dir(d) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound && attempt < 3 => {
+                    retry = true;
+                    break;
+                }
+                Err(e) => return Err(e),
+            }
+            if let Some(parent) = d.parent() {
+                match std::fs::File::open(parent).and_then(|f| f.sync_all()) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound && attempt < 3 => {
+                        retry = true;
+                        break;
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        if !retry {
+            return Ok(());
         }
     }
-    Ok(())
+    unreachable!()
 }
 
 /// Holes handed to the session, by volume path, until a repair succeeds.
@@ -566,6 +654,12 @@ impl VolumeFeed for RememberedHoles {
     }
     fn set_became_final(&self) -> bool {
         self.inner.set_became_final()
+    }
+    fn rar_set_became_final(&self) -> bool {
+        self.inner.rar_set_became_final()
+    }
+    fn may_become_final(&self) -> bool {
+        self.inner.may_become_final()
     }
     fn has_borrowed(&self) -> bool {
         self.inner.has_borrowed()
@@ -812,6 +906,13 @@ struct Run<'a> {
     reverified: bool,
     /// True once a held or mid-member partial file was spliced in place via another copy's video.
     spliced: bool,
+    /// Members that `zipfast` already verified `Verdict::Ok` when finishing cleanly, so
+    /// `Run::verify` skips redundant `poll_verify` + anchor/state syncs on them.
+    verified: Vec<MemberKey>,
+    #[cfg(test)]
+    verify_calls: usize,
+    #[cfg(test)]
+    verify_skips: usize,
     /// Cancellation control shared with `PartialOptions` / `PartialFile`.
     control: SessionControl,
 }
@@ -1028,6 +1129,7 @@ fn refill_released<F>(
     plan: &Plan,
     feed: &Mutex<Box<dyn VolumeFeed>>,
     log_cb: &mut F,
+    on_progress: Option<&dyn Fn(Progress)>,
     force: bool,
 ) where
     F: FnMut(i32, &str),
@@ -1075,9 +1177,24 @@ fn refill_released<F>(
             None => continue,
         };
         let mut patched: Vec<(String, u64)> = Vec::new();
+        let mut declared_bytes = 0u64;
         for (key, file, member) in handles.iter_mut() {
             if inline.declared.iter().any(|(k, hv, _)| k == key && *hv == v) {
-                refill_declared(inline, key, &member.name, file, v, &volume, &mut f, log_cb);
+                declared_bytes = declared_bytes.saturating_add(refill_declared(
+                    inline,
+                    key,
+                    &member.name,
+                    file,
+                    v,
+                    &volume,
+                    &mut f,
+                    log_cb,
+                ));
+            }
+        }
+        if declared_bytes > 0 {
+            if let Some(cb) = on_progress {
+                cb(Progress::Written(declared_bytes));
             }
         }
         let mut left = Vec::new();
@@ -1111,6 +1228,11 @@ fn refill_released<F>(
                 Ok(r) => {
                     let name = String::from_utf8_lossy(&member.name).into_owned();
                     let bytes: u64 = r.applied.iter().map(|a| a.end - a.start).sum();
+                    if bytes > 0 {
+                        if let Some(cb) = on_progress {
+                            cb(Progress::Written(bytes));
+                        }
+                    }
                     match patched.iter_mut().find(|(n, _)| *n == name) {
                         Some((_, b)) => *b += bytes,
                         None => patched.push((name, bytes)),
@@ -1166,7 +1288,7 @@ fn note_damaged(
     merged.extend_from_slice(add);
     merged.sort_unstable();
     merged.dedup();
-    record_damaged(damaged, saved, &plan.root.join(PENDING_REPAIR), path, &merged, true);
+    record_damaged(damaged, saved, &plan.meta_root.join(PENDING_REPAIR), path, &merged, true);
 }
 
 /// A `DeclaredBad` hole (a stored part that failed its own check): holds each of its volumes,
@@ -1240,6 +1362,7 @@ fn declare_late_damage<F>(
     checked: &mut Option<std::time::Instant>,
     inline: &mut InlineRefill,
     holes: &mut Vec<HoleReport>,
+    verified: &mut Vec<MemberKey>,
     damaged: &HandedHoles,
     saved: &SavedRepairs,
     plan: &Plan,
@@ -1291,6 +1414,7 @@ fn declare_late_damage<F>(
             match session.declare_hole(v as u32, off..off + l) {
                 Ok(receipt) => {
                     for report in receipt.holes {
+                        verified.retain(|k| k != &report.member);
                         inline.pending.extend(
                             report
                                 .packed
@@ -1354,6 +1478,11 @@ impl<'a> Run<'a> {
             saved: Arc::new(Mutex::new(std::collections::HashSet::new())),
             reverified: false,
             spliced: false,
+            verified: Vec::new(),
+            #[cfg(test)]
+            verify_calls: 0,
+            #[cfg(test)]
+            verify_skips: 0,
             control: SessionControl::default(),
         }
     }
@@ -1368,11 +1497,14 @@ impl<'a> Run<'a> {
     {
         // An earlier run's state for this set (a restart) is kept: zipfast adopts the members it
         // anchored and resumes the one that was mid-extraction from its committed output.
-        let state_dir = self.plan.root.join("state");
-        let anchor_dir = self.plan.root.join("anchors");
-        provision_dir(&state_dir)
+        let state_dir = self.plan.meta_root.join("state");
+        let anchor_dir = self.plan.meta_root.join("anchors");
+        // Provision `stage` (`dest/.rustyget-partial/<hash>/out`) BEFORE split `meta_root`
+        // (`<QueueDir>/partial/<hash>/{state,anchors}`) so a crash mid-provisioning can never
+        // leave an undiscoverable `<hash>` under `QueueDir/partial` without its stage marker.
+        provision_dir(&self.plan.stage)
+            .and_then(|_| provision_dir(&state_dir))
             .and_then(|_| provision_dir(&anchor_dir))
-            .and_then(|_| provision_dir(&self.plan.stage))
             .map_err(|e| Step::Fallback(format!("state directory: {e}")))?;
         let anchors = Arc::new(
             DurableAnchors::open(&anchor_dir)
@@ -1395,7 +1527,7 @@ impl<'a> Run<'a> {
             pending: pending.clone(),
             declaration: self.plan.inventory(),
             damaged: self.damaged.clone(),
-            pending_repair: self.plan.root.join(PENDING_REPAIR),
+            pending_repair: self.plan.meta_root.join(PENDING_REPAIR),
             saved: self.saved.clone(),
         };
         let first_name = self.plan.names[0].clone();
@@ -1437,6 +1569,9 @@ impl<'a> Run<'a> {
         // A persistent session keeps every volume it opened.
         opts.limits.volume_handles = opts.limits.volume_handles.max(volumes + 16).min(4096);
         opts.limits.protection_paths = opts.limits.protection_paths.max(volumes + 16);
+        // 64 KiB CRC leaves (~64 B each) across up to 64 GiB plus transaction snapshot copies
+        // and encoded page caches exceed zipfast's 128 MiB default at ~41 GiB.
+        opts.limits.metadata_bytes = opts.limits.metadata_bytes.max(512 << 20);
         // A RAR 1.5-4 dead volume handed over before its borrow finished carries part
         // checksum 0 (see `deadvolume::synthesize_frame`): skip that part's own check, the
         // member checksum still checks the file. Set on every session, a restart included.
@@ -1501,6 +1636,7 @@ impl<'a> Run<'a> {
                         self.plan,
                         &self.feed,
                         log_cb,
+                        self.req.on_progress,
                         false,
                     )
                 });
@@ -1512,6 +1648,7 @@ impl<'a> Run<'a> {
                     self.plan,
                     &self.feed,
                     log_cb,
+                    self.req.on_progress,
                     false,
                 );
                 // Slices live PAR found bad in volumes already complete: holes now, so the
@@ -1521,6 +1658,7 @@ impl<'a> Run<'a> {
                     &mut self.late,
                     &mut self.inline,
                     &mut self.holes,
+                    &mut self.verified,
                     &self.damaged,
                     &self.saved,
                     self.plan,
@@ -1544,8 +1682,11 @@ impl<'a> Run<'a> {
                             );
                         }
                     }
-                    Ok(Some(ProgressiveEvent::MemberStarted { name, .. })) => {
+                    Ok(Some(ProgressiveEvent::MemberStarted { name, size, .. })) => {
                         let meta = meta_cache.lookup(&current_volume, self.req.password, &name);
+                        if let (Some(cb), Some(enc)) = (self.req.on_progress, meta.encrypted) {
+                            cb(Progress::Encrypted(enc));
+                        }
                         let display = String::from_utf8_lossy(&name).into_owned();
                         if name.iter().any(|b| b"\\<>:\"|?*".contains(b)) {
                             return Err(Step::Fallback(
@@ -1553,6 +1694,11 @@ impl<'a> Run<'a> {
                             ));
                         }
                         super::admit_member(self.req.dest, &name, meta).map_err(Step::Fail)?;
+                        if let Some(sz) = size.filter(|&s| s > 0) {
+                            if let Some(cb) = self.req.on_progress {
+                                cb(Progress::MemberSize(sz));
+                            }
+                        }
                         log_cb(4, &format!("Unrar: Extracting  {display}"));
                         current_member = Member {
                             name: name.to_vec(),
@@ -1591,6 +1737,9 @@ impl<'a> Run<'a> {
                             self.adopted_holed.push(member.clone());
                         }
                         self.adopted.push(member.clone());
+                        if let Some(cb) = self.req.on_progress {
+                            cb(Progress::Adopted(produced));
+                        }
                         self.handles.push((member, file, current_member.clone()));
                     }
                     Ok(Some(ProgressiveEvent::Hole(report))) => {
@@ -1604,6 +1753,7 @@ impl<'a> Run<'a> {
                                 report.cause
                             ),
                         );
+                        self.verified.retain(|k| k != &report.member);
                         if report.cause == zipfast::partial::HoleCause::DeclaredBad {
                             self.inline.declared.extend(report.packed.iter().map(|s| {
                                 (report.member.clone(), s.volume, s.range.clone())
@@ -1631,6 +1781,9 @@ impl<'a> Run<'a> {
                     Ok(Some(ProgressiveEvent::BytesWritten { valid_bytes, .. })) => {
                         summary.bytes += valid_bytes;
                         self.written += valid_bytes;
+                        if let Some(cb) = self.req.on_progress {
+                            cb(Progress::Written(valid_bytes));
+                        }
                     }
                     Ok(Some(ProgressiveEvent::MemberFinished {
                         outcome: zipfast::progressive::MemberOutcome::Refused { reason },
@@ -1657,6 +1810,21 @@ impl<'a> Run<'a> {
                         if current.is_some() {
                             self.dirs.push(current_member.clone());
                         }
+                        current = None;
+                    }
+                    Ok(Some(ProgressiveEvent::MemberFinished {
+                        outcome:
+                            zipfast::progressive::MemberOutcome::PersistentComplete {
+                                member,
+                                verdict: Verdict::Ok { .. },
+                                ..
+                            },
+                        ..
+                    })) => {
+                        if !self.verified.contains(&member) {
+                            self.verified.push(member);
+                        }
+                        summary.files += 1;
                         current = None;
                     }
                     Ok(Some(ProgressiveEvent::MemberFinished { .. })) => {
@@ -1713,6 +1881,7 @@ impl<'a> Run<'a> {
             self.plan,
             &self.feed,
             log_cb,
+            self.req.on_progress,
             true,
         );
         // A resumed member that was mid-extraction may have been finished by this run: check
@@ -1769,7 +1938,7 @@ impl<'a> Run<'a> {
     where
         F: FnMut(i32, &str),
     {
-        let saved = load_pending_repair(&self.plan.root.join(PENDING_REPAIR), &self.plan.dir);
+        let saved = load_pending_repair(&self.plan.meta_root.join(PENDING_REPAIR), &self.plan.dir);
         if saved.is_empty() {
             return;
         }
@@ -1811,7 +1980,7 @@ impl<'a> Run<'a> {
             );
             let mut damaged = self.damaged.lock().unwrap_or_else(|e| e.into_inner());
             damaged.clear();
-            save_pending_repair(&self.plan.root.join(PENDING_REPAIR), &damaged);
+            save_pending_repair(&self.plan.meta_root.join(PENDING_REPAIR), &damaged);
             return Ok(());
         }
         let mut damaged: Vec<String> = self
@@ -1851,7 +2020,7 @@ impl<'a> Run<'a> {
             // The holes are really gone now: a later fallback reads the repaired bytes.
             let mut damaged = self.damaged.lock().unwrap_or_else(|e| e.into_inner());
             damaged.clear();
-            save_pending_repair(&self.plan.root.join(PENDING_REPAIR), &damaged);
+            save_pending_repair(&self.plan.meta_root.join(PENDING_REPAIR), &damaged);
         }
         if let Some(cb) = self.req.on_wait {
             cb(false);
@@ -1952,15 +2121,35 @@ impl<'a> Run<'a> {
                     .map_err(|e| Step::Fallback(format!("repaired volume {}: {e}", path.display())))?;
                 if self.inline.declared.iter().any(|(k, hv, _)| k == key && *hv == v) {
                     let volume = name.to_string_lossy().into_owned();
-                    refilled +=
-                        refill_declared(&mut self.inline, key, &member.name, file, v, &volume, &mut f, log_cb);
+                    let decl = refill_declared(
+                        &mut self.inline,
+                        key,
+                        &member.name,
+                        file,
+                        v,
+                        &volume,
+                        &mut f,
+                        log_cb,
+                    );
+                    refilled += decl;
+                    if decl > 0 {
+                        if let Some(cb) = self.req.on_progress {
+                            cb(Progress::Written(decl));
+                        }
+                    }
                 }
                 // A limit or any other refusal here is zipfast's, not damage: the progressive
                 // path extracts the repaired set again.
                 let r = file.refill_from_packed(v, 0..len, &mut f).map_err(|e| {
                     Step::Fallback(format!("refilling from {}: {:?}", path.display(), e.kind))
                 })?;
-                refilled += r.applied.iter().map(|a| a.end - a.start).sum::<u64>();
+                let applied = r.applied.iter().map(|a| a.end - a.start).sum::<u64>();
+                refilled += applied;
+                if applied > 0 {
+                    if let Some(cb) = self.req.on_progress {
+                        cb(Progress::Written(applied));
+                    }
+                }
             }
             log_cb(
                 0,
@@ -1984,8 +2173,31 @@ impl<'a> Run<'a> {
     {
         let mut bad: Vec<(usize, Option<u32>)> = Vec::new();
         for i in 0..self.handles.len() {
+            if is_cancelled() {
+                return Err(Step::Fail(Failure::Canceled));
+            }
+            let key = &self.handles[i].0;
+            if self.verified.contains(key)
+                && !self.holes.iter().any(|h| &h.member == key)
+                && !self.adopted_holed.contains(key)
+            {
+                #[cfg(test)]
+                {
+                    self.verify_skips += 1;
+                }
+                continue;
+            }
+            #[cfg(test)]
+            {
+                self.verify_calls += 1;
+            }
             match self.verify_one(i, is_cancelled)? {
-                Ok(Verdict::Ok { .. }) => {}
+                Ok(Verdict::Ok { .. }) => {
+                    let key = self.handles[i].0.clone();
+                    if !self.verified.contains(&key) {
+                        self.verified.push(key);
+                    }
+                }
                 Ok(Verdict::PartBad { volume, .. }) => bad.push((i, Some(volume))),
                 Ok(Verdict::Bad { .. }) => bad.push((i, None)),
                 // Holes left or no stored checksum: the progressive path decides and reports
@@ -2039,13 +2251,14 @@ impl<'a> Run<'a> {
                 if len == 0 {
                     continue;
                 }
-                let file = &mut self.handles[*i].1;
+                let (key, file, _) = &mut self.handles[*i];
                 let reports = file.declare_hole(v, 0..len).map_err(|e| {
                     Step::Fallback(format!("declaring {} damaged: {:?}", path.display(), e.kind))
                 })?;
                 if reports.is_empty() {
                     continue;
                 }
+                self.verified.retain(|k| k != key);
                 let spans: Vec<(u64, u64)> = reports
                     .iter()
                     .flat_map(|r| r.packed.iter())
@@ -2130,7 +2343,7 @@ impl<'a> Run<'a> {
         {
             let mut damaged = self.damaged.lock().unwrap_or_else(|e| e.into_inner());
             damaged.clear();
-            save_pending_repair(&self.plan.root.join(PENDING_REPAIR), &damaged);
+            save_pending_repair(&self.plan.meta_root.join(PENDING_REPAIR), &damaged);
         }
         for (i, v, _) in &declared {
             let path = self.plan.dir.join(&self.plan.names[*v as usize]);
@@ -2216,6 +2429,7 @@ impl<'a> Run<'a> {
             return Ok(SpliceInPlace::Fallback);
         };
         let (key, file, member) = self.handles.remove(idx);
+        self.verified.retain(|k| k != &key);
         let splice_name = super::splice_file_name(&member.name);
         log_cb(
             2,
@@ -2276,7 +2490,7 @@ impl<'a> Run<'a> {
             {
                 let mut damaged = self.damaged.lock().unwrap_or_else(|e| e.into_inner());
                 damaged.clear();
-                save_pending_repair(&self.plan.root.join(PENDING_REPAIR), &damaged);
+                save_pending_repair(&self.plan.meta_root.join(PENDING_REPAIR), &damaged);
             }
             self.spliced = true;
             return Ok(SpliceInPlace::Spliced {
@@ -2330,10 +2544,17 @@ impl<'a> Run<'a> {
             if self.inline.pending.iter().any(|(k, _, _)| *k == key) {
                 continue;
             }
-            let intact = match self.verify_one(i, is_cancelled) {
-                Ok(Ok(Verdict::Ok { .. })) => true,
-                Ok(Ok(Verdict::Incomplete { holes, .. })) => holes.is_empty(),
-                _ => false,
+            let intact = if self.verified.contains(&key)
+                && !self.holes.iter().any(|h| h.member == key)
+                && !self.adopted_holed.contains(&key)
+            {
+                true
+            } else {
+                match self.verify_one(i, is_cancelled) {
+                    Ok(Ok(Verdict::Ok { .. })) => true,
+                    Ok(Ok(Verdict::Incomplete { holes, .. })) => holes.is_empty(),
+                    _ => false,
+                }
             };
             if intact {
                 let m = &self.handles[i].2;
@@ -2407,7 +2628,7 @@ impl<'a> Run<'a> {
         // publishes just its intact files and leaves no empty folders behind.
         let dirs = std::mem::take(&mut self.dirs);
         if keep.is_some() {
-            remove_state_root(&self.plan.root);
+            self.plan.remove_roots();
             return Ok(());
         }
         let mut placed = Vec::new();
@@ -2422,7 +2643,7 @@ impl<'a> Run<'a> {
             }
         }
         super::set_directory_times(placed);
-        remove_state_root(&self.plan.root);
+        self.plan.remove_roots();
         Ok(())
     }
 }
@@ -2447,6 +2668,11 @@ fn set_copy_path_mode(path: &Path, stored: Option<u32>) {
     }
     #[cfg(not(unix))]
     let _ = (path, stored);
+}
+
+#[cfg(test)]
+pub(super) fn set_id_for_test(req: &Request<'_>) -> String {
+    hex(&binding_for(req).archive[..8])
 }
 
 #[cfg(test)]

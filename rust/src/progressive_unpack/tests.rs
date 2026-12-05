@@ -198,6 +198,8 @@ fn run_with(
         overwrite,
         on_wait: None,
         on_boundary: None,
+        on_progress: None,
+        meta_parent: None,
     };
     let r = extract(
         &req,
@@ -636,6 +638,8 @@ fn run_pw(
         overwrite: Overwrite::Always,
         on_wait: None,
         on_boundary: None,
+        on_progress: None,
+        meta_parent: None,
     };
     let r = extract(
         &req,
@@ -886,6 +890,99 @@ fn rar5_encrypted_headers_missing_password_is_typed() {
         Err(Error::Failed(f)) => assert!(f.is_password(), "{f:?} {log:?}"),
         _ => panic!("expected a password failure: {log:?}"),
     }
+}
+
+#[test]
+fn progress_reports_encrypted_vs_plain_rar() {
+    let t = TestDir::new("rar5encprog");
+    let data = pattern(120_000);
+
+    // 1. Encrypted RAR5 (-hp) with valid password reports Progress::Encrypted(true)
+    let (enc_vols, _) = rar5_hp_volumes("movie.mkv", &data, 64_000, "pw");
+    let enc_first = write_set(&t.dl(), &enc_vols);
+    let seen_enc = Mutex::new(Vec::new());
+    let cb_enc = |p: Progress| {
+        if let Progress::Encrypted(b) = p {
+            seen_enc.lock().unwrap().push(b);
+        }
+    };
+    let req_enc = Request {
+        first_volume: &enc_first,
+        dest: &t.out(),
+        password: "pw",
+        overwrite: Overwrite::Always,
+        on_wait: None,
+        on_boundary: None,
+        on_progress: Some(&cb_enc),
+        meta_parent: None,
+    };
+    let r = extract(&req_enc, Box::new(CompleteSet), &mut |_, _| {}, &mut || false);
+    expect_ok(r, &[]);
+    assert!(
+        seen_enc.into_inner().unwrap().contains(&true),
+        "encrypted RAR5 -hp must report Progress::Encrypted(true)"
+    );
+
+    // 2. Encrypted RAR5 (-hp) with missing password still reports Progress::Encrypted(true)
+    let seen_nopw = Mutex::new(Vec::new());
+    let cb_nopw = |p: Progress| {
+        if let Progress::Encrypted(b) = p {
+            seen_nopw.lock().unwrap().push(b);
+        }
+    };
+    let req_nopw = Request {
+        first_volume: &enc_first,
+        dest: &t.out(),
+        password: "",
+        overwrite: Overwrite::Always,
+        on_wait: None,
+        on_boundary: None,
+        on_progress: Some(&cb_nopw),
+        meta_parent: None,
+    };
+    let r2 = extract(&req_nopw, Box::new(CompleteSet), &mut |_, _| {}, &mut || false);
+    assert!(matches!(r2, Err(Error::Failed(Failure::PasswordRequired))));
+    assert!(
+        seen_nopw.into_inner().unwrap().contains(&true),
+        "missing-password RAR5 -hp must report Progress::Encrypted(true)"
+    );
+
+    // 3. Plain RAR5 (even with an unused password passed) reports Progress::Encrypted(false)
+    let t_plain = TestDir::new("rar5plainprog");
+    let plain_vols = rar5_volumes("movie.mkv", &data, 64_000);
+    let plain_first = write_set(&t_plain.dl(), &plain_vols);
+    let seen_plain = Mutex::new(Vec::new());
+    let cb_plain = |p: Progress| {
+        if let Progress::Encrypted(b) = p {
+            seen_plain.lock().unwrap().push(b);
+        }
+    };
+    let req_plain = Request {
+        first_volume: &plain_first,
+        dest: &t_plain.out(),
+        password: "unused-bogus-password",
+        overwrite: Overwrite::Always,
+        on_wait: None,
+        on_boundary: None,
+        on_progress: Some(&cb_plain),
+        meta_parent: None,
+    };
+    let r3 = extract(&req_plain, Box::new(CompleteSet), &mut |_, _| {}, &mut || false);
+    expect_ok(r3, &[]);
+    let flags = seen_plain.into_inner().unwrap();
+    assert!(
+        !flags.is_empty() && flags.iter().all(|&b| !b),
+        "plain RAR5 must only report Progress::Encrypted(false), got {flags:?}"
+    );
+
+    // 4. MetaCache lookup miss returns encrypted: None (never false) so callers
+    //    do not stamp ArchiveEncrypted=no when a volume header wasn't read.
+    let mut cache = super::MetaCache::default();
+    let missing_vol = t_plain.dl().join("nonexistent.part01.rar");
+    assert_eq!(cache.lookup(&missing_vol, "", b"movie.mkv").encrypted, None);
+    assert_eq!(cache.lookup(&plain_first, "", b"wrong_name.mkv").encrypted, None);
+    assert_eq!(cache.lookup(&plain_first, "", b"movie.mkv").encrypted, Some(false));
+    assert_eq!(cache.lookup(&enc_first, "pw", b"movie.mkv").encrypted, Some(true));
 }
 
 /// A RAR5 volume with only an encryption header asking for `kdf_count`.
@@ -1311,6 +1408,8 @@ fn rename_mode_keeps_duplicate_members_and_existing_files() {
         overwrite: Overwrite::Rename,
         on_wait: None,
         on_boundary: None,
+        on_progress: None,
+        meta_parent: None,
     };
     let r = extract(
         &req,
@@ -1462,6 +1561,8 @@ fn duplicate_names_keep_their_own_metadata() {
         overwrite: Overwrite::Rename,
         on_wait: None,
         on_boundary: None,
+        on_progress: None,
+        meta_parent: None,
     };
     let r = extract(&req, Box::new(Growing), &mut |_, _| {}, &mut || false);
     expect_ok(r, &[]);
@@ -1503,6 +1604,8 @@ fn skip_mode_keeps_the_first_of_duplicate_names() {
         overwrite: Overwrite::Skip,
         on_wait: None,
         on_boundary: None,
+        on_progress: None,
+        meta_parent: None,
     };
     let r = extract(&req, Box::new(Growing), &mut |_, _| {}, &mut || false);
     expect_ok(r, &[]);
@@ -1562,6 +1665,8 @@ fn repairing_a_duplicate_name_uses_its_own_bytes() {
         overwrite: Overwrite::Rename,
         on_wait: None,
         on_boundary: None,
+        on_progress: None,
+        meta_parent: None,
     };
     let mut log = Vec::new();
     let r = extract(
@@ -1642,6 +1747,8 @@ fn repair_reads_the_right_copy_when_a_member_is_named_like_a_renamed_one() {
         overwrite: Overwrite::Rename,
         on_wait: None,
         on_boundary: None,
+        on_progress: None,
+        meta_parent: None,
     };
     let mut log = Vec::new();
     let r = extract(
@@ -1693,6 +1800,8 @@ fn waiting_for_a_volume_is_reported() {
         overwrite: Overwrite::Always,
         on_wait: Some(&on_wait),
         on_boundary: None,
+        on_progress: None,
+        meta_parent: None,
     };
     let r = extract(&req, Box::new(feed), &mut |_, _| {}, &mut || false);
     releaser.join().unwrap();
@@ -1746,6 +1855,8 @@ fn rename_mode_out_of_slots_behind_damage_reports_damage() {
         overwrite: Overwrite::Rename,
         on_wait: None,
         on_boundary: None,
+        on_progress: None,
+        meta_parent: None,
     };
     let r = extract(&req, Box::new(feed), &mut |_, _| {}, &mut || false);
     match r {
@@ -1791,6 +1902,8 @@ fn rename_mode_names_follow_archive_order() {
         overwrite: Overwrite::Rename,
         on_wait: None,
         on_boundary: None,
+        on_progress: None,
+        meta_parent: None,
     };
     let r = extract(&req, Box::new(Growing), &mut |_, _| {}, &mut || false);
     expect_ok(r, &[]);
@@ -2345,6 +2458,8 @@ fn patch_timing() {
         overwrite: Overwrite::Always,
         on_wait: None,
         on_boundary: None,
+        on_progress: None,
+        meta_parent: None,
     };
     let r = extract(
         &req,
@@ -2459,6 +2574,8 @@ fn repaired_output_with_many_damaged_volumes_is_moved_not_copied() {
         overwrite: Overwrite::Always,
         on_wait: None,
         on_boundary: None,
+        on_progress: None,
+        meta_parent: None,
     };
     let mut log = Vec::new();
     let mut copied: Outputs = Vec::new();
@@ -2517,6 +2634,8 @@ fn run_late(
         overwrite,
         on_wait: None,
         on_boundary: None,
+        on_progress: None,
+        meta_parent: None,
     };
     let mut log = Vec::new();
     let mut copied: Outputs = Vec::new();
@@ -2706,6 +2825,8 @@ fn repaired_output_of_a_final_set_is_moved_not_copied() {
         overwrite: Overwrite::Always,
         on_wait: None,
         on_boundary: None,
+        on_progress: None,
+        meta_parent: None,
     };
     let mut log = Vec::new();
     let mut copied: Outputs = Vec::new();
@@ -2824,6 +2945,8 @@ fn big_final_set_unpacks() {
         overwrite: Overwrite::Always,
         on_wait: None,
         on_boundary: None,
+        on_progress: None,
+        meta_parent: None,
     };
     let mut log = Vec::new();
     let mut copied: Outputs = Vec::new();
@@ -3047,6 +3170,8 @@ fn run_downloading(
         overwrite: Overwrite::Always,
         on_wait: None,
         on_boundary: None,
+        on_progress: None,
+        meta_parent: None,
     };
     let r = extract(
         &req,
@@ -3207,6 +3332,8 @@ fn holes_are_patched_inline_as_soon_as_their_volume_is_repaired() {
         overwrite: Overwrite::Always,
         on_wait: None,
         on_boundary: None,
+        on_progress: None,
+        meta_parent: None,
     };
     let r = extract(
         &req,
@@ -3509,6 +3636,8 @@ fn big_member_timing() {
             overwrite,
             on_wait: None,
             on_boundary: None,
+        on_progress: None,
+        meta_parent: None,
         };
         let mut log = Vec::new();
         let started = std::time::Instant::now();
@@ -3656,6 +3785,8 @@ fn a_cancel_right_after_a_member_starts_places_nothing() {
         overwrite: Overwrite::Always,
         on_wait: None,
         on_boundary: None,
+        on_progress: None,
+        meta_parent: None,
     };
     let r = extract(
         &req,
@@ -3815,6 +3946,8 @@ fn stale_persistent_state_is_removed_when_the_path_is_not_taken() {
         overwrite: Overwrite::Always,
         on_wait: None,
         on_boundary: None,
+        on_progress: None,
+        meta_parent: None,
     };
     // A crashed run's state for this set, then a post-download (final) unpack.
     persistent::plant_state_for_test(&req);
@@ -4950,6 +5083,8 @@ fn a_directory_entry_extracts_from_an_undeclared_complete_set() {
         overwrite: Overwrite::Skip,
         on_wait: None,
         on_boundary: None,
+        on_progress: None,
+        meta_parent: None,
     };
     let mut log = Vec::new();
     let r = extract(
@@ -4991,6 +5126,8 @@ fn a_windows_directory_entry_lands_where_its_files_are_copied() {
         overwrite: Overwrite::Skip,
         on_wait: None,
         on_boundary: None,
+        on_progress: None,
+        meta_parent: None,
     };
     let mut log = Vec::new();
     let r = extract(
@@ -5073,6 +5210,8 @@ fn a_restart_resumes_the_persistent_extraction_from_its_saved_state() {
         overwrite: Overwrite::Always,
         on_wait: None,
         on_boundary: None,
+        on_progress: None,
+        meta_parent: None,
     };
     let feed = Downloading {
         damaged: Damaged {
@@ -5137,6 +5276,8 @@ fn a_resumed_member_refills_holes_the_earlier_run_reported() {
         overwrite: Overwrite::Always,
         on_wait: None,
         on_boundary: None,
+        on_progress: None,
+        meta_parent: None,
     };
     let feed = Downloading {
         damaged: Damaged {
@@ -5207,6 +5348,8 @@ fn a_resumed_member_with_old_and_new_holes_refills_both() {
         overwrite: Overwrite::Always,
         on_wait: None,
         on_boundary: None,
+        on_progress: None,
+        meta_parent: None,
     };
     let feed = Downloading {
         damaged: Damaged {
@@ -5313,6 +5456,8 @@ fn a_restart_waits_for_the_repair_of_a_volume_the_earlier_run_saw_damaged() {
         overwrite: Overwrite::Always,
         on_wait: None,
         on_boundary: None,
+        on_progress: None,
+        meta_parent: None,
     };
     let feed = Downloading {
         damaged: Damaged {
@@ -5443,6 +5588,8 @@ fn a_damaged_volume_released_before_a_restart_is_not_saved_for_it() {
             overwrite: Overwrite::Always,
             on_wait: None,
             on_boundary: None,
+        on_progress: None,
+        meta_parent: None,
         };
         let inner = Downloading {
             damaged: Damaged {
@@ -5527,6 +5674,8 @@ fn a_release_seen_while_the_next_volume_is_not_there_is_saved() {
         overwrite: Overwrite::Always,
         on_wait: None,
         on_boundary: None,
+        on_progress: None,
+        meta_parent: None,
     };
     let feed = ReleasedThenNotYet {
         inner: Downloading {
@@ -5727,6 +5876,8 @@ fn the_copy_path_reads_borrowed_volumes_after_the_download_ends() {
             overwrite: Overwrite::Always,
             on_wait: None,
             on_boundary: None,
+        on_progress: None,
+        meta_parent: None,
         };
         let mut log = Vec::new();
         let mut declared = false;
@@ -5973,6 +6124,8 @@ fn a_half_borrowed_dead_volume_is_extracted_past_and_patched_inline() {
         overwrite: Overwrite::Always,
         on_wait: None,
         on_boundary: None,
+        on_progress: None,
+        meta_parent: None,
     };
     let r = extract(
         &req,
@@ -6013,6 +6166,8 @@ fn a_dead_volume_handed_over_before_any_byte_is_borrowed_is_extracted_past() {
         overwrite: Overwrite::Always,
         on_wait: None,
         on_boundary: None,
+        on_progress: None,
+        meta_parent: None,
     };
     let r = extract(
         &req,
@@ -6056,6 +6211,8 @@ fn a_half_borrowed_rar4_dead_volume_is_extracted_past_and_patched_inline() {
         overwrite: Overwrite::Always,
         on_wait: None,
         on_boundary: None,
+        on_progress: None,
+        meta_parent: None,
     };
     let r = extract(
         &req,
@@ -6584,6 +6741,8 @@ fn a_crash_before_a_grouped_hole_commits_reports_the_hole_again() {
         overwrite: Overwrite::Always,
         on_wait: None,
         on_boundary: None,
+        on_progress: None,
+        meta_parent: None,
     };
     let mut log1 = Vec::new();
     let flag = taken.clone();
@@ -6729,6 +6888,8 @@ fn a_crash_before_a_grouped_refill_commits_refills_the_hole_again() {
         overwrite: Overwrite::Always,
         on_wait: None,
         on_boundary: None,
+        on_progress: None,
+        meta_parent: None,
     };
     let mut log1 = Vec::new();
     let flag = taken.clone();
@@ -6822,7 +6983,13 @@ impl VolumeFeed for WrittenFeed {
         self.handed.lock().unwrap().push(live.clone());
         Some(live)
     }
-    fn wait_repaired(&mut self, _is_cancelled: &mut dyn FnMut() -> bool) -> bool {
+    fn wait_repaired(&mut self, is_cancelled: &mut dyn FnMut() -> bool) -> bool {
+        while !self.done.load(Ordering::Acquire) {
+            if is_cancelled() {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
         for (p, bytes) in &self.repair {
             std::fs::write(p, bytes).unwrap();
         }
@@ -6944,6 +7111,8 @@ fn volumes_being_written_are_read_article_by_article_on_the_copy_path() {
         overwrite: Overwrite::Always,
         on_wait: None,
         on_boundary: None,
+        on_progress: None,
+        meta_parent: None,
     };
     let r = extract_recording(
         &req,
@@ -7353,6 +7522,8 @@ fn corrupt_part_run_with(
         overwrite: Overwrite::Always,
         on_wait: None,
         on_boundary: None,
+        on_progress: None,
+        meta_parent: None,
     };
     let r = extract(
         &req,
@@ -7692,6 +7863,8 @@ fn cancel_during_splice_preserves_state_and_returns_canceled() {
         overwrite: Overwrite::Always,
         on_wait: None,
         on_boundary: None,
+        on_progress: None,
+        meta_parent: None,
     };
     let r = extract(
         &req,
@@ -7706,4 +7879,821 @@ fn cancel_during_splice_preserves_state_and_returns_canceled() {
         Err(Error::Unsupported(_)) => panic!("expected Canceled after cancel during splice, got Unsupported\n{log:#?}"),
     }
     assert!(t.out().join(persistent::STATE_DIR).exists());
+}
+
+#[test]
+fn a_final_windows_set_with_ascii_name_moves_in_place() {
+    RAR5_HOST.with(|h| h.set((0, 0x20)));
+    let data = pattern(600_000);
+    let vols = rar5_volumes("movie.mkv", &data, 100_000);
+    RAR5_HOST.with(|h| h.set((1, 0o644)));
+    let t = TestDir::new("latewin_ascii");
+    let first = write_set(&t.dl(), &vols);
+    let feed = LateFinal {
+        became: true,
+        volumes: vols.len() as u64,
+    };
+    let (_log, copied) = run_late(&first, &t.out(), Box::new(feed), Overwrite::Always);
+    assert_eq!(std::fs::read(t.out().join("movie.mkv")).unwrap(), data);
+    assert!(copied.is_empty(), "expected move in place, got copied={copied:?}");
+}
+
+#[test]
+fn persistent_declines_members_exceeding_crc_leaf_budget() {
+    let t = TestDir::new("leafbudget");
+    let first = t.dl().join("set.part01.rar");
+    let make_first = |unpacked_size: u64| {
+        let mut v = SIG.to_vec();
+        v.extend(main_block(true, None));
+        v.extend(file_block("movie.mkv", unpacked_size, b"head", 0, false, true));
+        v.extend(end_block(true));
+        std::fs::write(&first, &v).unwrap();
+    };
+    make_first(48 << 30);
+    assert_eq!(
+        persistent::first_volume_qualifies(&first, "", 110),
+        Ok(1),
+        "48 GiB member fits persistent leaf budget with live-split headroom"
+    );
+    for (size_gib, vols) in [(60u64, 128u64), (70u64, 165u64)] {
+        make_first(size_gib << 30);
+        let err = persistent::first_volume_qualifies(&first, "", vols).unwrap_err();
+        assert!(
+            err.contains("persistent leaf budget"),
+            "expected leaf budget decline for {size_gib} GiB / {vols} vols, got {err}"
+        );
+    }
+}
+
+#[test]
+fn protected_read_budget_covers_large_multivolume_sets() {
+    use std::ffi::OsString;
+    use zipfast::progressive::{ProtectedPath, ProtectedVolume, ProtectionInventory, VolumeBacking};
+    let volumes = (0..165u32)
+        .map(|index| ProtectedVolume {
+            index,
+            name: OsString::from(format!("archive.part{:03}.rar", index + 1)),
+            backing: VolumeBacking::Native(vec![ProtectedPath {
+                path: PathBuf::from(format!(
+                    "/mnt/storage/inter/Release.Title.2026.2160p.UHD.BluRay.Remux.#1234/obfuscatedfilename{:03}.part{:03}.rar",
+                    index,
+                    index + 1
+                )),
+                file: None,
+            }]),
+        })
+        .collect();
+    let inventory = ProtectionInventory {
+        volumes,
+        auxiliary_paths: Vec::new(),
+    };
+    assert!(
+        fits_protected_read_budget(&inventory, 600),
+        "165-volume set must fit protected read budget for move-in-place upgrade"
+    );
+}
+
+#[test]
+fn clean_provisional_set_becoming_final_after_member_finish_is_moved_not_copied() {
+    let t = TestDir::new("late_after_finish");
+    let data = pattern(600_000);
+    let vols = rar5_volumes("movie.mkv", &data, 100_000);
+    let first = write_set(&t.dl(), &vols);
+
+    let became = Arc::new(AtomicBool::new(false));
+    struct FlipOnEnd {
+        became: Arc<AtomicBool>,
+        volumes: u64,
+    }
+    impl VolumeFeed for FlipOnEnd {
+        fn volume(&mut self, path: &Path) -> VolumeView {
+            if path.is_file() {
+                VolumeView::Ready { holes: Vec::new() }
+            } else {
+                VolumeView::Missing
+            }
+        }
+        fn set_became_final(&self) -> bool {
+            self.became.load(Ordering::Acquire)
+        }
+        fn expected_volumes(&self) -> u64 {
+            self.volumes
+        }
+    }
+
+    let boundaries = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let became_cb = became.clone();
+    let boundaries_cb = boundaries.clone();
+    let vol_count = vols.len();
+    // Flip `became` only AFTER all volumes have been opened (at the MemberFinished boundary),
+    // so during extraction the member finishes as Provisional and only post-loop upgrade moves it.
+    let on_boundary = move || {
+        let n = boundaries_cb.fetch_add(1, Ordering::AcqRel) + 1;
+        if n > vol_count {
+            became_cb.store(true, Ordering::Release);
+        }
+    };
+    let req = Request {
+        first_volume: &first,
+        dest: &t.out(),
+        password: "",
+        overwrite: Overwrite::Always,
+        on_wait: None,
+        on_boundary: Some(&on_boundary),
+        on_progress: None,
+        meta_parent: None,
+    };
+    let mut log = Vec::new();
+    let mut copied: Outputs = Vec::new();
+    let r = extract_recording(
+        &req,
+        Box::new(FlipOnEnd {
+            became,
+            volumes: vol_count as u64,
+        }),
+        &mut |_, m: &str| log.push(m.to_string()),
+        &mut || false,
+        Some(&mut copied),
+    );
+    expect_ok(r, &log);
+    assert_eq!(std::fs::read(t.out().join("movie.mkv")).unwrap(), data);
+    assert!(
+        copied.is_empty(),
+        "clean provisional member should be renamed into place, not copied: {copied:?}\n{log:#?}"
+    );
+    assert!(moved(&log), "expected post-loop protection upgrade log\n{log:#?}");
+}
+
+#[test]
+fn clean_rar_set_with_par2_still_downloading_is_moved_not_copied() {
+    let t = TestDir::new("late_rar_only_final");
+    let data = pattern(600_000);
+    let vols = rar5_volumes("movie.mkv", &data, 100_000);
+    let first = write_set(&t.dl(), &vols);
+
+    struct RarOnlyFinal(u64);
+    impl VolumeFeed for RarOnlyFinal {
+        fn volume(&mut self, path: &Path) -> VolumeView {
+            if path.is_file() {
+                VolumeView::Ready { holes: Vec::new() }
+            } else {
+                VolumeView::Missing
+            }
+        }
+        fn set_became_final(&self) -> bool {
+            false
+        }
+        fn rar_set_became_final(&self) -> bool {
+            true
+        }
+        fn expected_volumes(&self) -> u64 {
+            self.0
+        }
+    }
+
+    let (_log, copied) = run_late(
+        &first,
+        &t.out(),
+        Box::new(RarOnlyFinal(vols.len() as u64)),
+        Overwrite::Always,
+    );
+    assert_eq!(std::fs::read(t.out().join("movie.mkv")).unwrap(), data);
+    assert!(
+        copied.is_empty(),
+        "RAR-only final set should move instead of copy: {copied:?}"
+    );
+}
+
+#[test]
+fn multi_member_downloading_set_moves_earlier_provisional_members_too() {
+    let t = TestDir::new("late_multimember");
+    let nfo = b"Release info text for multi-member late protection test.\n".repeat(128);
+    let movie = pattern(350_000);
+    let chunk = 120_000;
+    let whole_crc = crc32fast::hash(&movie);
+    let p0 = &movie[..chunk];
+    let p1 = &movie[chunk..2 * chunk];
+    let p2 = &movie[2 * chunk..];
+
+    let mut v0 = SIG.to_vec();
+    v0.extend(main_block(true, None));
+    v0.extend(file_block("small.nfo", nfo.len() as u64, &nfo, crc32fast::hash(&nfo), false, false));
+    v0.extend(file_block("movie.mkv", movie.len() as u64, p0, crc32fast::hash(p0), false, true));
+    v0.extend(end_block(true));
+
+    let mut v1 = SIG.to_vec();
+    v1.extend(main_block(true, Some(1)));
+    v1.extend(file_block("movie.mkv", movie.len() as u64, p1, crc32fast::hash(p1), true, true));
+    v1.extend(end_block(true));
+
+    let mut v2 = SIG.to_vec();
+    v2.extend(main_block(true, Some(2)));
+    v2.extend(file_block("movie.mkv", movie.len() as u64, p2, whole_crc, true, false));
+    v2.extend(end_block(false));
+
+    let vols = vec![v0, v1, v2];
+    let first = write_set(&t.dl(), &vols);
+    let last_vol = t.dl().join(volume_name(2, 3));
+
+    struct FinalOnLastVol {
+        last: PathBuf,
+        saw_last: AtomicBool,
+    }
+    impl VolumeFeed for FinalOnLastVol {
+        fn volume(&mut self, path: &Path) -> VolumeView {
+            if path == self.last {
+                self.saw_last.store(true, Ordering::Release);
+            }
+            if path.is_file() {
+                VolumeView::Ready { holes: Vec::new() }
+            } else {
+                VolumeView::Missing
+            }
+        }
+        fn rar_set_became_final(&self) -> bool {
+            self.saw_last.load(Ordering::Acquire)
+        }
+        fn expected_volumes(&self) -> u64 {
+            3
+        }
+    }
+
+    let (log, copied) = run_late(
+        &first,
+        &t.out(),
+        Box::new(FinalOnLastVol {
+            last: last_vol,
+            saw_last: AtomicBool::new(false),
+        }),
+        Overwrite::Always,
+    );
+    assert_eq!(std::fs::read(t.out().join("small.nfo")).unwrap(), nfo);
+    assert_eq!(std::fs::read(t.out().join("movie.mkv")).unwrap(), movie);
+    assert!(
+        copied.is_empty(),
+        "both small.nfo and movie.mkv should be moved, not copied: {copied:?}\n{log:#?}"
+    );
+}
+
+#[test]
+fn clean_persistent_extract_avoids_redundant_verify_and_anchor_syncs() {
+    let t = TestDir::new("persist_sync_budget");
+    let data = pattern(400_000);
+    let vols = rar5_volumes("movie.mkv", &data, 100_000);
+    let first = write_set(&t.dl(), &vols);
+    let req = Request {
+        first_volume: &first,
+        dest: &t.out(),
+        password: "",
+        overwrite: Overwrite::Always,
+        on_wait: None,
+        on_boundary: None,
+        on_progress: None,
+        meta_parent: None,
+    };
+    let mut log = Vec::new();
+    let r = extract(
+        &req,
+        Box::new(LateFinal {
+            became: false,
+            volumes: vols.len() as u64,
+        }),
+        &mut |_, m: &str| log.push(m.to_string()),
+        &mut || false,
+    );
+    expect_ok(r, &log);
+    assert_eq!(std::fs::read(t.out().join("movie.mkv")).unwrap(), data);
+    // Parse "with N durable syncs (Z output and state, A anchor store; ...)"
+    let line = log
+        .iter()
+        .find(|l| l.contains("persistent partial files wrote"))
+        .unwrap_or_else(|| panic!("missing persistent throughput log line:\n{log:#?}"));
+    assert!(
+        line.contains("anchor store"),
+        "expected sync breakdown in log line: {line}"
+    );
+    let (verify_calls, verify_skips, anchor_syncs) =
+        persistent::LAST_RUN_STATS.with(|s| s.get());
+    assert_eq!(
+        verify_calls, 0,
+        "Run::verify should skip redundant verify_one on already-verified clean member ({line})"
+    );
+    assert_eq!(
+        verify_skips, 1,
+        "expected Run::verify to record 1 skipped clean member ({line})"
+    );
+    // Previously a clean 4-volume extraction issued 21 anchor syncs (1 initial open dir sync +
+    // 7 CASes * 2 syncs + 6 redundant current() dir syncs across commits and Run::verify). With
+    // dir_dirty tracking and skipping redundant Run::verify, only 1 + 7 * 2 = 15 remain.
+    assert_eq!(
+        anchor_syncs, 15,
+        "expected exactly 15 anchor syncs (1 open dir sync + 7 CASes * 2) for clean 4-volume extract, got {anchor_syncs} ({line})"
+    );
+}
+
+#[test]
+fn split_meta_root_extracts_publishes_and_cleans_both_roots() {
+    let t = TestDir::new("split_meta_clean");
+    let data = pattern(400_000);
+    let vols = rar5_volumes("movie.mkv", &data, 100_000);
+    let first = write_set(&t.dl(), &vols);
+    let queue_dir = t.0.join("queue");
+    let meta_parent = queue_dir.join("partial");
+    let sibling = meta_parent.join("otherjob12345678");
+    std::fs::create_dir_all(&sibling).unwrap();
+    std::fs::write(sibling.join("keep"), b"sibling").unwrap();
+
+    let out = t.out();
+    let probe_req = Request {
+        first_volume: &first,
+        dest: &out,
+        password: "",
+        overwrite: Overwrite::Always,
+        on_wait: None,
+        on_boundary: None,
+        on_progress: None,
+        meta_parent: Some(&meta_parent),
+    };
+    let set_id = persistent::set_id_for_test(&probe_req);
+    let expected_meta_root = meta_parent.join(&set_id);
+    let expected_stage_root = out.join(persistent::STATE_DIR).join(&set_id);
+
+    let saw_split_layout = Arc::new(AtomicBool::new(false));
+    let saw_cb = saw_split_layout.clone();
+    let meta_check = expected_meta_root.clone();
+    let stage_check = expected_stage_root.clone();
+    let on_boundary = move || {
+        if meta_check.join("state").is_dir()
+            && meta_check.join("anchors").is_dir()
+            && stage_check.join("out").is_dir()
+        {
+            assert!(
+                !stage_check.join("state").exists(),
+                "state/ must live under meta_parent, not dest/.rustyget-partial"
+            );
+            assert!(
+                !stage_check.join("anchors").exists(),
+                "anchors/ must live under meta_parent, not dest/.rustyget-partial"
+            );
+            saw_cb.store(true, Ordering::Release);
+        }
+    };
+    let req = Request {
+        first_volume: &first,
+        dest: &out,
+        password: "",
+        overwrite: Overwrite::Always,
+        on_wait: None,
+        on_boundary: Some(&on_boundary),
+        on_progress: None,
+        meta_parent: Some(&meta_parent),
+    };
+    let mut log = Vec::new();
+    let r = extract(
+        &req,
+        Box::new(LateFinal {
+            became: false,
+            volumes: vols.len() as u64,
+        }),
+        &mut |_, m: &str| log.push(m.to_string()),
+        &mut || false,
+    );
+    expect_ok(r, &log);
+    assert!(saw_split_layout.load(Ordering::Acquire), "expected split layout during run");
+    assert_eq!(std::fs::read(out.join("movie.mkv")).unwrap(), data);
+    assert!(
+        !out.join(persistent::STATE_DIR).exists(),
+        "stage root and empty .rustyget-partial must be removed after publish"
+    );
+    assert!(
+        !expected_meta_root.exists(),
+        "split meta root must be removed after publish"
+    );
+    assert!(
+        sibling.join("keep").exists(),
+        "sibling job's split metadata must not be touched"
+    );
+
+    // Without a sibling set, the empty `meta_parent` directory itself is removed (leaving queue_dir).
+    std::fs::remove_dir_all(&sibling).unwrap();
+    std::fs::remove_file(out.join("movie.mkv")).unwrap();
+    let mut log2 = Vec::new();
+    let r2 = extract(
+        &probe_req,
+        Box::new(LateFinal {
+            became: false,
+            volumes: vols.len() as u64,
+        }),
+        &mut |_, m: &str| log2.push(m.to_string()),
+        &mut || false,
+    );
+    expect_ok(r2, &log2);
+    assert_eq!(std::fs::read(out.join("movie.mkv")).unwrap(), data);
+    assert!(!out.join(persistent::STATE_DIR).exists());
+    assert!(!meta_parent.exists(), "empty meta_parent should be removed");
+    assert!(queue_dir.exists(), "QueueDir itself must never be removed");
+}
+
+#[test]
+fn split_meta_root_cleans_both_roots_on_fallback_failure_and_forget() {
+    let t = TestDir::new("split_meta_cleanup");
+    let data = pattern(300_000);
+    let vols = rar5_volumes("movie.mkv", &data, 100_000);
+    let first = write_set(&t.dl(), &vols);
+    let out = t.out();
+    let meta_parent = t.0.join("queue/partial");
+
+    let req_skip = Request {
+        first_volume: &first,
+        dest: &out,
+        password: "",
+        overwrite: Overwrite::Skip,
+        on_wait: None,
+        on_boundary: None,
+        on_progress: None,
+        meta_parent: Some(&meta_parent),
+    };
+    let set_id = persistent::set_id_for_test(&req_skip);
+    let stage_root = out.join(persistent::STATE_DIR).join(&set_id);
+    let meta_root = meta_parent.join(&set_id);
+
+    // 1. Plan::new fallback (Overwrite::Skip) cleans stale split roots before falling back.
+    std::fs::create_dir_all(stage_root.join("out")).unwrap();
+    std::fs::create_dir_all(meta_root.join("state")).unwrap();
+    let mut log = Vec::new();
+    let r = extract(
+        &req_skip,
+        Box::new(LateFinal {
+            became: false,
+            volumes: vols.len() as u64,
+        }),
+        &mut |_, m: &str| log.push(m.to_string()),
+        &mut || false,
+    );
+    expect_ok(r, &log);
+    assert!(!out.join(persistent::STATE_DIR).exists());
+    assert!(!meta_parent.exists());
+
+    // 2. Final set (`forget_state`) cleans stale split roots when persistent path is skipped.
+    std::fs::remove_file(out.join("movie.mkv")).unwrap();
+    std::fs::create_dir_all(stage_root.join("out")).unwrap();
+    std::fs::create_dir_all(meta_root.join("state")).unwrap();
+    let req_always = Request {
+        first_volume: &first,
+        dest: &out,
+        password: "",
+        overwrite: Overwrite::Always,
+        on_wait: None,
+        on_boundary: None,
+        on_progress: None,
+        meta_parent: Some(&meta_parent),
+    };
+    let mut log = Vec::new();
+    let r = extract(
+        &req_always,
+        Box::new(CompleteSet),
+        &mut |_, m: &str| log.push(m.to_string()),
+        &mut || false,
+    );
+    expect_ok(r, &log);
+    assert!(!out.join(persistent::STATE_DIR).exists());
+    assert!(!meta_parent.exists());
+
+    // 3. Unrepaired damage (`Step::GaveUp`) removes both split roots.
+    std::fs::remove_file(out.join("movie.mkv")).unwrap();
+    let v1_path = t.dl().join(volume_name(1, vols.len()));
+    let p1 = payload_offset(&vols[1], 100_000) as u64;
+    let mut dmg = vols[1].clone();
+    dmg[(p1 + 2_000) as usize..(p1 + 6_000) as usize].fill(0);
+    std::fs::write(&v1_path, &dmg).unwrap();
+    struct UnrepairedHole(PathBuf, u64, u64);
+    impl VolumeFeed for UnrepairedHole {
+        fn volume(&mut self, path: &Path) -> VolumeView {
+            if path == self.0 {
+                VolumeView::Ready {
+                    holes: vec![(self.1, 4_000)],
+                }
+            } else if path.is_file() {
+                VolumeView::Ready { holes: Vec::new() }
+            } else {
+                VolumeView::Missing
+            }
+        }
+        fn expected_volumes(&self) -> u64 {
+            self.2
+        }
+    }
+    let mut log = Vec::new();
+    let r = extract(
+        &req_always,
+        Box::new(UnrepairedHole(v1_path, p1 + 2_000, vols.len() as u64)),
+        &mut |_, m: &str| log.push(m.to_string()),
+        &mut || false,
+    );
+    assert!(
+        matches!(r, Err(Error::Failed(Failure::Damaged(_)))),
+        "expected Damaged failure\n{log:#?}"
+    );
+    assert!(!out.join(persistent::STATE_DIR).exists());
+    assert!(!meta_parent.exists());
+}
+
+#[test]
+fn split_meta_root_resumes_after_cancel_and_preserves_legacy_in_dest_state() {
+    let t = TestDir::new("split_meta_resume");
+    let data = pattern(600_000);
+    let vols = rar5_volumes("movie.mkv", &data, 100_000);
+    let first = write_set(&t.dl(), &vols);
+    let out = t.out();
+    let meta_parent = t.0.join("queue/partial");
+
+    // Part 1: Cancel mid-run with split roots -> both roots kept -> resume adopts prior bytes.
+    let cancel_after_vol2 = Arc::new(AtomicBool::new(false));
+    let boundaries = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let cancel_cb = cancel_after_vol2.clone();
+    let b_cb = boundaries.clone();
+    let on_boundary = move || {
+        if b_cb.fetch_add(1, Ordering::AcqRel) + 1 >= 3 {
+            cancel_cb.store(true, Ordering::Release);
+        }
+    };
+    let req_cancel = Request {
+        first_volume: &first,
+        dest: &out,
+        password: "",
+        overwrite: Overwrite::Always,
+        on_wait: None,
+        on_boundary: Some(&on_boundary),
+        on_progress: None,
+        meta_parent: Some(&meta_parent),
+    };
+    let set_id = persistent::set_id_for_test(&req_cancel);
+    let stage_root = out.join(persistent::STATE_DIR).join(&set_id);
+    let meta_root = meta_parent.join(&set_id);
+
+    let mut log1 = Vec::new();
+    let r1 = extract(
+        &req_cancel,
+        Box::new(LateFinal {
+            became: false,
+            volumes: vols.len() as u64,
+        }),
+        &mut |_, m: &str| log1.push(m.to_string()),
+        &mut || cancel_after_vol2.load(Ordering::Acquire),
+    );
+    assert!(
+        matches!(r1, Err(Error::Failed(Failure::Canceled))),
+        "expected Canceled\n{log1:#?}"
+    );
+    assert!(meta_root.join("state").is_dir(), "split state/ kept on cancel");
+    assert!(meta_root.join("anchors").is_dir(), "split anchors/ kept on cancel");
+    assert!(stage_root.join("out").is_dir(), "stage out/ kept on cancel");
+    assert!(!stage_root.join("state").exists(), "state/ not duplicated in dest");
+
+    let adopted = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let adopted_cb = adopted.clone();
+    let on_progress = move |p: Progress| {
+        if let Progress::Adopted(n) = p {
+            adopted_cb.fetch_add(n, Ordering::AcqRel);
+        }
+    };
+    let req_resume = Request {
+        first_volume: &first,
+        dest: &out,
+        password: "",
+        overwrite: Overwrite::Always,
+        on_wait: None,
+        on_boundary: None,
+        on_progress: Some(&on_progress),
+        meta_parent: Some(&meta_parent),
+    };
+    let mut log2 = Vec::new();
+    let r2 = extract(
+        &req_resume,
+        Box::new(LateFinal {
+            became: false,
+            volumes: vols.len() as u64,
+        }),
+        &mut |_, m: &str| log2.push(m.to_string()),
+        &mut || false,
+    );
+    expect_ok(r2, &log2);
+    assert!(
+        adopted.load(Ordering::Acquire) > 0,
+        "resumed split-root run should adopt prior bytes\n{log2:#?}"
+    );
+    assert_eq!(std::fs::read(out.join("movie.mkv")).unwrap(), data);
+    assert!(!out.join(persistent::STATE_DIR).exists());
+    assert!(!meta_parent.exists());
+
+    // Part 2: Mid-job daemon upgrade: pre-upgrade run created legacy in-dest `state/`
+    // (`meta_parent: None`), then upgraded daemon resumes with `meta_parent: Some(...)` and
+    // keeps using legacy in-dest `state/` without losing progress or creating `meta_parent`.
+    std::fs::remove_file(out.join("movie.mkv")).unwrap();
+    let cancel_legacy = Arc::new(AtomicBool::new(false));
+    let b_legacy = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let c_cb = cancel_legacy.clone();
+    let bl_cb = b_legacy.clone();
+    let on_boundary_legacy = move || {
+        if bl_cb.fetch_add(1, Ordering::AcqRel) + 1 >= 3 {
+            c_cb.store(true, Ordering::Release);
+        }
+    };
+    let req_legacy_run = Request {
+        first_volume: &first,
+        dest: &out,
+        password: "",
+        overwrite: Overwrite::Always,
+        on_wait: None,
+        on_boundary: Some(&on_boundary_legacy),
+        on_progress: None,
+        meta_parent: None,
+    };
+    let mut log3 = Vec::new();
+    let r3 = extract(
+        &req_legacy_run,
+        Box::new(LateFinal {
+            became: false,
+            volumes: vols.len() as u64,
+        }),
+        &mut |_, m: &str| log3.push(m.to_string()),
+        &mut || cancel_legacy.load(Ordering::Acquire),
+    );
+    assert!(matches!(r3, Err(Error::Failed(Failure::Canceled))));
+    assert!(stage_root.join("state").is_dir(), "legacy in-dest state/ exists");
+
+    let legacy_adopted = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let la_cb = legacy_adopted.clone();
+    let on_progress_legacy = move |p: Progress| {
+        if let Progress::Adopted(n) = p {
+            la_cb.fetch_add(n, Ordering::AcqRel);
+        }
+    };
+    let req_upgraded_resume = Request {
+        first_volume: &first,
+        dest: &out,
+        password: "",
+        overwrite: Overwrite::Always,
+        on_wait: None,
+        on_boundary: None,
+        on_progress: Some(&on_progress_legacy),
+        meta_parent: Some(&meta_parent),
+    };
+    let mut log4 = Vec::new();
+    let r4 = extract(
+        &req_upgraded_resume,
+        Box::new(LateFinal {
+            became: false,
+            volumes: vols.len() as u64,
+        }),
+        &mut |_, m: &str| log4.push(m.to_string()),
+        &mut || false,
+    );
+    expect_ok(r4, &log4);
+    assert!(
+        legacy_adopted.load(Ordering::Acquire) > 0,
+        "upgraded daemon must resume legacy in-dest state without losing bytes\n{log4:#?}"
+    );
+    assert_eq!(std::fs::read(out.join("movie.mkv")).unwrap(), data);
+    assert!(!out.join(persistent::STATE_DIR).exists());
+    assert!(
+        !meta_parent.exists(),
+        "upgraded resume of legacy in-dest state should not create split meta_parent"
+    );
+}
+
+#[test]
+fn clean_provisional_set_waits_briefly_when_final_flips_after_all_volumes_renamed() {
+    let t = TestDir::new("late_post_rename_race");
+    let data = pattern(600_000);
+    let vols = rar5_volumes("movie.mkv", &data, 100_000);
+    let first = write_set(&t.dl(), &vols);
+    let last_vol = t.dl().join(volume_name(vols.len() - 1, vols.len()));
+
+    let became = Arc::new(AtomicBool::new(false));
+    let spawned = Arc::new(AtomicBool::new(false));
+
+    struct DelayedFinalAfterRename {
+        last: PathBuf,
+        volumes: u64,
+        became: Arc<AtomicBool>,
+        spawned: Arc<AtomicBool>,
+    }
+    impl VolumeFeed for DelayedFinalAfterRename {
+        fn volume(&mut self, path: &Path) -> VolumeView {
+            if path == self.last && !self.spawned.swap(true, Ordering::AcqRel) {
+                // All volume files are already renamed (`path.is_file() == true`), simulating
+                // `articledl` renaming the final volume ~30 ms before `file_downloaded` flips
+                // `rar_volumes_finished`.
+                let flag = self.became.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(30));
+                    flag.store(true, Ordering::Release);
+                });
+            }
+            if path.is_file() {
+                VolumeView::Ready { holes: Vec::new() }
+            } else {
+                VolumeView::Missing
+            }
+        }
+        fn rar_set_became_final(&self) -> bool {
+            self.became.load(Ordering::Acquire)
+        }
+        fn may_become_final(&self) -> bool {
+            true
+        }
+        fn expected_volumes(&self) -> u64 {
+            self.volumes
+        }
+    }
+
+    let (log, copied) = run_late(
+        &first,
+        &t.out(),
+        Box::new(DelayedFinalAfterRename {
+            last: last_vol,
+            volumes: vols.len() as u64,
+            became,
+            spawned,
+        }),
+        Overwrite::Always,
+    );
+    assert_eq!(std::fs::read(t.out().join("movie.mkv")).unwrap(), data);
+    assert!(
+        copied.is_empty(),
+        "expected move-not-copy after brief post-rename wait, got copied={copied:?}\n{log:#?}"
+    );
+    assert!(moved(&log), "expected post-loop protection upgrade log\n{log:#?}");
+}
+
+#[test]
+fn rar_extract_emits_member_size_written_and_inline_refill_progress() {
+    let t = TestDir::new("progress_inline_refill");
+    let data = pattern(600_000);
+    let chunk = 100_000;
+    let vols = rar5_volumes("movie.mkv", &data, chunk);
+    let first = write_set(&t.dl(), &vols);
+    let v2 = t.dl().join(volume_name(1, vols.len()));
+    let p2 = payload_offset(&vols[1], chunk) as u64;
+    let mut dmg = vols[1].clone();
+    dmg[(p2 + 10_000) as usize..(p2 + 30_000) as usize].fill(0);
+    std::fs::write(&v2, &dmg).unwrap();
+    let park_name = volume_name(3, vols.len());
+    let waited = Arc::new(AtomicBool::new(false));
+    let feed = RepairedMidway {
+        damaged: v2,
+        holes: vec![(p2 + 10_000, 20_000)],
+        original: vols[1].clone(),
+        park_on: t.dl().join(&park_name),
+        parks: 0,
+        repaired: false,
+        waited: waited.clone(),
+        volumes: vols.len() as u64,
+    };
+
+    let events = Mutex::new(Vec::new());
+    let on_progress = |ev: Progress| events.lock().unwrap().push(ev);
+    let mut log = Vec::new();
+    let req = Request {
+        first_volume: &first,
+        dest: &t.out(),
+        password: "",
+        overwrite: Overwrite::Always,
+        on_wait: None,
+        on_boundary: None,
+        on_progress: Some(&on_progress),
+        meta_parent: None,
+    };
+    let r = extract(
+        &req,
+        Box::new(feed),
+        &mut |_, m: &str| log.push(m.to_string()),
+        &mut || false,
+    );
+    expect_ok(r, &log);
+    assert!(persistent(&log), "{log:?}");
+    assert_eq!(std::fs::read(t.out().join("movie.mkv")).unwrap(), data);
+
+    let evs = events.into_inner().unwrap();
+    let member_sizes: u64 = evs
+        .iter()
+        .filter_map(|e| match *e {
+            Progress::MemberSize(n) => Some(n),
+            _ => None,
+        })
+        .sum();
+    let written_total: u64 = evs
+        .iter()
+        .filter_map(|e| match *e {
+            Progress::Written(n) => Some(n),
+            _ => None,
+        })
+        .sum();
+    assert_eq!(member_sizes, data.len() as u64, "events={evs:?}");
+    assert_eq!(
+        written_total,
+        data.len() as u64,
+        "initial writes + inline hole refill must sum to exact member size: events={evs:?}"
+    );
 }

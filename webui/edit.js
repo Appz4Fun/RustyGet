@@ -139,6 +139,39 @@ var DetailsPanel = (new function($)
 		return (item.FailedArticles > 0 && value == 100 ? '99.9' : value) + '%';
 	}
 
+	function passwordStrip(item)
+	{
+		if (!item || item.Kind !== 'NZB')
+		{
+			return '';
+		}
+		var pw = param(item, '*Unpack:Password');
+		if (pw === '')
+		{
+			return '';
+		}
+		var encrypted = DownloadsUI.isEncrypted(item);
+		var state = 'encrypted';
+		var note = '';
+		if (!encrypted)
+		{
+			state = item.UnpackState === 'NONE' ? 'no-archive' : 'unencrypted';
+			note = I18n.translate(item.UnpackState === 'NONE' ?
+				'details_password_no_archive' : 'details_password_not_encrypted');
+		}
+		var copyLabel = I18n.translate('btn_copy');
+		var copyTitle = I18n.translate('details_password_copy_title');
+		return '<div class="details-password is-' + state + '">' +
+			'<span class="details-password-label">' +
+			'<i class="material-icon" aria-hidden="true">key</i>' +
+			Util.textToHtml(I18n.translate('details_password')) + '</span>' +
+			'<code class="details-password-value" title="' + Util.textToAttr(pw) + '">' + Util.textToHtml(pw) + '</code>' +
+			(note ? '<span class="details-password-note">' + Util.textToHtml(note) + '</span>' : '') +
+			'<button type="button" class="details-password-copy" aria-label="' + Util.textToAttr(copyTitle) +
+			'" title="' + Util.textToAttr(copyTitle) + '">' + Util.textToHtml(copyLabel) + '</button>' +
+			'</div>';
+	}
+
 	// headline numbers of a queued download (prefix 'DownloadsEdit') or of a
 	// history item (prefix 'HistoryEdit')
 	this.summary = function(item, prefix)
@@ -156,7 +189,7 @@ var DetailsPanel = (new function($)
 		}
 		else
 		{
-			var left = Util.formatSizeMB(item.RemainingSizeMB - item.PausedSizeMB, item.RemainingSizeLo - item.PausedSizeLo);
+			var left = DownloadsUI.formatRemaining(item);
 			sub = I18n.translate('details_left', left);
 			if (item.PausedSizeMB > 0 || item.PausedSizeLo > 0)
 			{
@@ -175,13 +208,44 @@ var DetailsPanel = (new function($)
 				title: I18n.translate(history ? 'tooltip_history_server_stats' : 'tooltip_per_server_stats') } : null);
 
 		var bar = '';
-		if (!history && item.FileSizeMB > 0)
+		if (!history && (item.FileSizeMB > 0 || item.FileSizeHi > 0 || item.FileSizeLo > 0))
 		{
-			var percent = Math.max(0, Math.min(100, Math.round((item.FileSizeMB - item.RemainingSizeMB) * 100 / item.FileSizeMB)));
-			bar = '<div class="details-progress" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="' + percent +
-				'"><span style="width:' + percent + '%"></span></div>';
+			var dl = DownloadsUI.downloadProgress(item);
+			var ex = DownloadsUI.extractProgress(item);
+			var detailsLane = function(lane, kind)
+			{
+				var meta = lane.na ? lane.statusText :
+					(lane.percent + '%' + (kind === 'extract' && lane.statusText ? ' · ' + lane.statusText : ''));
+				var aria = 'role="progressbar" aria-label="' + Util.textToAttr(lane.label) + '"';
+				if (lane.na)
+				{
+					aria += ' aria-valuetext="' + Util.textToAttr(lane.ariaValText) + '"';
+				}
+				else
+				{
+					aria += ' aria-valuemin="0" aria-valuemax="100" aria-valuenow="' + lane.percent + '"';
+					if (lane.ariaValText)
+					{
+						aria += ' aria-valuetext="' + Util.textToAttr(lane.ariaValText) + '"';
+					}
+				}
+				return '<div class="details-progress-lane details-progress-lane-' + kind + ' ' + lane.cls +
+					'" title="' + Util.textToAttr(lane.tooltip) + '">' +
+					'<div class="details-progress-head">' +
+					'<span class="details-progress-label"><span class="progress-dot" aria-hidden="true"></span>' +
+					Util.textToHtml(lane.label) + '</span>' +
+					'<span class="details-progress-val">' + Util.textToHtml(meta) + '</span>' +
+					'</div>' +
+					'<div class="details-progress" ' + aria + '>' +
+					(lane.na ? '' : '<span class="details-progress-fill" style="width:' + lane.percent + '%"></span>') +
+					'</div></div>';
+			};
+			bar = '<div class="details-progress-dual">' +
+				detailsLane(dl, 'download') +
+				detailsLane(ex, 'extract') +
+				'</div>';
 		}
-		return '<div class="details-tiles">' + html + '</div>' + bar;
+		return '<div class="details-tiles">' + html + '</div>' + bar + passwordStrip(item);
 	}
 
 	// every copy sharing the item's dupe key, the queue first, in donor priority
@@ -229,8 +293,8 @@ var DetailsPanel = (new function($)
 			(withCopy && role.copy ? ' <span class="fleet-copy">' + Util.textToHtml(role.copy) + '</span>' : '');
 	}
 
-	// length of the prefix all names share, cut back to a word start; 0 when
-	// it is too short to be worth hiding
+	// length of the prefix all names share, cut back to a word start (never
+	// inside an open bracket tag like "[NZBgeek copy 01]"); 0 when too short
 	function commonPrefixAtWord(names)
 	{
 		if (names.length < 2)
@@ -248,6 +312,24 @@ var DetailsPanel = (new function($)
 			len = k;
 		}
 		var cut = names[0].lastIndexOf(' ', len) + 1;
+		var pairs = [['[', ']'], ['(', ')'], ['{', '}']];
+		var changed = true;
+		while (changed)
+		{
+			changed = false;
+			var prefix = names[0].substring(0, cut);
+			for (var p = 0; p < pairs.length; p++)
+			{
+				var open = prefix.lastIndexOf(pairs[p][0]);
+				var close = prefix.lastIndexOf(pairs[p][1]);
+				if (open > close)
+				{
+					cut = open;
+					changed = true;
+					break;
+				}
+			}
+		}
 		return cut >= 16 ? cut : 0;
 	}
 
@@ -405,7 +487,8 @@ var DetailsPanel = (new function($)
 		var names = [];
 		for (var j = 0; j < members.length; j++)
 		{
-			names.push(Util.formatNZBName(members[j].item.NZBName));
+			var memberItem = members[j].item;
+			names.push(Util.formatNZBName(Util.displayNZBName(memberItem, memberItem.NZBName || memberItem.Name)));
 		}
 		var common = commonPrefixAtWord(names);
 
@@ -498,6 +581,70 @@ var DetailsPanel = (new function($)
 			DetailsPanel.open($(this).attr('data-fleet-source'), parseInt($(this).attr('data-fleet-id'), 10));
 		});
 	}
+
+	function copyText(text, done)
+	{
+		function fallback()
+		{
+			var ta = document.createElement('textarea');
+			ta.value = text;
+			ta.setAttribute('readonly', '');
+			ta.style.position = 'fixed';
+			ta.style.left = '-9999px';
+			ta.style.top = '0';
+			document.body.appendChild(ta);
+			ta.focus();
+			ta.select();
+			var ok = false;
+			try
+			{
+				ok = document.execCommand('copy');
+			}
+			catch (err)
+			{
+				ok = false;
+			}
+			document.body.removeChild(ta);
+			done(ok);
+		}
+		if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function')
+		{
+			navigator.clipboard.writeText(text).then(function() { done(true); }, fallback);
+		}
+		else
+		{
+			fallback();
+		}
+	}
+
+	this.bindSummary = function($container)
+	{
+		$container.on('click', 'button.details-password-copy', function(e)
+		{
+			e.preventDefault();
+			var $btn = $(this);
+			var pw = $btn.closest('.details-password').find('.details-password-value').text();
+			if (!pw)
+			{
+				return;
+			}
+			copyText(pw, function(ok)
+			{
+				if (!ok)
+				{
+					return;
+				}
+				clearTimeout($btn.data('copyTimer'));
+				$btn.addClass('is-copied').html('<i class="material-icon" aria-hidden="true">check</i>' +
+					Util.textToHtml(I18n.translate('btn_copied')));
+				var timer = setTimeout(function()
+				{
+					$btn.removeClass('is-copied').text(I18n.translate('btn_copy'));
+				}, 1500);
+				$btn.data('copyTimer', timer);
+			});
+		});
+	}
 }(jQuery));
 
 
@@ -571,6 +718,7 @@ var DownloadsEditDialog = (new function($)
 
 		TabDialog.extend($DownloadsEditDialog);
 		DetailsPanel.bindFleet($('#DownloadsEdit_Fleet'));
+		DetailsPanel.bindSummary($('#DownloadsEdit_Summary'));
 
 		if (UISettings.setFocus)
 		{
@@ -641,7 +789,7 @@ var DownloadsEditDialog = (new function($)
 		EditUI.fillServStats($ServStatsTable, group);
 		$ServStatsTable.fasttable('setCurPage', 1);
 
-		$('#DownloadsEdit_Title').html(Util.textToHtml(Util.formatNZBName(group.NZBName)) +
+		$('#DownloadsEdit_Title').html(Util.textToHtml(Util.formatNZBName(Util.displayNZBName(group))) +
 		    (group.Kind === 'URL' ? '&nbsp;<span class="label label-info text-uppercase">' + I18n.translate('label_kind_url') + '</span>' : ''));
 
 		$('#DownloadsEdit_NZBName').attr('value', group.NZBName);
@@ -1948,7 +2096,7 @@ var DownloadsMergeDialog = (new function($)
 			{
 				mergeEditIDList.push(group.NZBID);
 				var html = '<table><tr><td width="18px" valign="top"><i class="material-icon" style="vertical-align:top;margin-top:2px;">draft</i></td><td>' +
-					Util.textToHtml(Util.formatNZBName(group.NZBName)) + '</td></tr></table>';
+					Util.textToHtml(Util.formatNZBName(Util.displayNZBName(group))) + '</td></tr></table>';
 				$tbody.append(html);
 			}
 		}
@@ -2092,6 +2240,7 @@ var HistoryEditDialog = (new function($)
 
 		TabDialog.extend($HistoryEditDialog);
 		DetailsPanel.bindFleet($('#HistoryEdit_Fleet'));
+		DetailsPanel.bindSummary($('#HistoryEdit_Summary'));
 
 		I18n.subscribe(function()
 		{
@@ -2174,7 +2323,7 @@ var HistoryEditDialog = (new function($)
 		}
 		$('#HistoryEdit_Status').html(status);
 
-		$('#HistoryEdit_Title').text(Util.formatNZBName(hist.Name));
+		$('#HistoryEdit_Title').text(Util.formatNZBName(Util.displayNZBName(hist, hist.Name)));
 		if (hist.Kind !== 'NZB')
 		{
 			$('#HistoryEdit_Title').html($('#HistoryEdit_Title').html() + '&nbsp;' + '<span class="label label-info">' +

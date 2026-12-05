@@ -41,12 +41,13 @@ pub unsafe trait Io {
 }
 
 /// The login state NntpConnection keeps.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Auth {
     pub error: bool,
     pub rejected: bool,
     /// the connection closed or timed out during the login (no answer at all)
     pub dropped: bool,
+    pub greeting: String,
 }
 
 /// BString<1024>'s capacity: 1023 bytes and the NUL.
@@ -257,7 +258,9 @@ pub unsafe fn request(
     auth: &mut Auth,
     req: *const c_char,
 ) -> Result<*mut c_char, Abort> {
-    *auth = Auth::default();
+    auth.error = false;
+    auth.rejected = false;
+    auth.dropped = false;
     // Borrow only during the write: a read may change both contents and length.
     io.write_line(unsafe { CStr::from_ptr(req) })?;
     let answer = io.read_line()?;
@@ -283,6 +286,7 @@ pub unsafe fn request(
 /// NntpConnection::Connect after the socket connected: 0 connected, 1 the
 /// greeting failed (the C++ disconnects), 2 the login failed.
 pub fn handshake(io: &mut dyn Io, auth: &mut Auth) -> Result<i32, Abort> {
+    auth.greeting.clear();
     let answer = io.read_line()?;
     if answer.is_null() {
         report_answer(
@@ -297,6 +301,7 @@ pub fn handshake(io: &mut dyn Io, auth: &mut Auth) -> Result<i32, Abort> {
         report_answer(io, b"Connection to %s (%s) failed: %s", Some(bytes))?;
         return Ok(1);
     }
+    auth.greeting = String::from_utf8_lossy(bytes).trim().to_owned();
     if !io.user().is_empty() && !io.password().is_empty() && !authenticate(io, auth)? {
         return Ok(2);
     }
@@ -941,7 +946,7 @@ pub fn server_pool_match_ignore_server(cand_id: i32, ign_id: i32) -> bool {
 // ============================================================================
 
 pub const ARTICLE_BATCH_MAX_WINDOW_PARTS: i32 = 8;
-pub const ARTICLE_BATCH_MAX_BUFFERED_BYTES: i64 = 128 * 1024 * 1024;
+pub const ARTICLE_BATCH_MAX_BUFFERED_BYTES: i64 = 256 * 1024 * 1024;
 
 #[derive(Clone, Debug, Default)]
 pub struct BatchRequest {
@@ -969,6 +974,8 @@ pub struct BatchFetchedArticle {
 struct BatchSlot {
     result: BatchFetchedArticle,
     ready: bool,
+    claimed_by: Option<usize>,
+    claimed_at_ms: u64,
 }
 
 #[derive(Default)]
@@ -990,7 +997,12 @@ impl BatchInner {
             .max(ARTICLE_BATCH_MAX_WINDOW_PARTS)
     }
 
-    fn claim_next(&mut self, batch_id: i32, stopped: bool) -> Option<(usize, BatchRequest)> {
+    fn claim_next(
+        &mut self,
+        batch_id: i32,
+        stopped: bool,
+        worker_idx: usize,
+    ) -> Option<(usize, BatchRequest)> {
         if !article_batch_can_claim_next(
             batch_id,
             self.batch_id,
@@ -1007,6 +1019,8 @@ impl BatchInner {
         }
         let index = self.next_claim;
         self.next_claim += 1;
+        self.slots[index].claimed_by = Some(worker_idx);
+        self.slots[index].claimed_at_ms = crate::liveorder::now_ms();
         let req = std::mem::take(&mut self.requests[index]);
         Some((index, req))
     }
@@ -1039,6 +1053,9 @@ pub struct ArticleBatchFetcher {
     workers: std::sync::Mutex<Vec<std::thread::JoinHandle<()>>>,
     fetch_fn: std::sync::Arc<BatchFetchFn>,
     stop_hook: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
+    hedge_hook: Option<std::sync::Arc<dyn Fn(usize) + Send + Sync>>,
+    #[cfg(test)]
+    hedge_threshold_override_ms: Option<u64>,
 }
 
 impl ArticleBatchFetcher {
@@ -1055,7 +1072,24 @@ impl ArticleBatchFetcher {
             workers: std::sync::Mutex::new(Vec::new()),
             fetch_fn: std::sync::Arc::new(fetch_fn),
             stop_hook,
+            hedge_hook: None,
+            #[cfg(test)]
+            hedge_threshold_override_ms: None,
         }
+    }
+
+    pub fn with_hedge_hook(
+        mut self,
+        hook: std::sync::Arc<dyn Fn(usize) + Send + Sync>,
+    ) -> Self {
+        self.hedge_hook = Some(hook);
+        self
+    }
+
+    #[cfg(test)]
+    pub fn with_hedge_threshold_ms(mut self, ms: u64) -> Self {
+        self.hedge_threshold_override_ms = Some(ms);
+        self
     }
 
     pub fn set_worker_count(&self, worker_count: i32) {
@@ -1099,7 +1133,8 @@ impl ArticleBatchFetcher {
                         std::thread::sleep(std::time::Duration::from_millis(20));
                         continue;
                     }
-                    let claimed = lock(&inner).claim_next(batch_id, stopped.load(Ordering::SeqCst));
+                    let claimed =
+                        lock(&inner).claim_next(batch_id, stopped.load(Ordering::SeqCst), worker_idx);
                     if let Some((index, req)) = claimed {
                         let fetched = (fetch_fn)(worker_idx, &req).unwrap_or_default();
                         lock(&inner).store_result(batch_id, index, fetched);
@@ -1160,7 +1195,22 @@ impl ArticleBatchFetcher {
             return Some(result);
         }
 
+        let mut head_hedges: u32 = 0;
+        let mut last_hedge_check = std::time::Instant::now();
+        let check_interval = {
+            #[cfg(test)]
+            {
+                self.hedge_threshold_override_ms
+                    .map(|ms| std::time::Duration::from_millis((ms / 2).max(5)))
+                    .unwrap_or_else(|| std::time::Duration::from_millis(250))
+            }
+            #[cfg(not(test))]
+            {
+                std::time::Duration::from_millis(250)
+            }
+        };
         while !self.stopped.load(Ordering::SeqCst) {
+            let mut hedge_worker: Option<usize> = None;
             {
                 let mut guard = lock(&self.inner);
                 if guard.cancelled {
@@ -1173,6 +1223,39 @@ impl ArticleBatchFetcher {
                     guard.next_deliver += 1;
                     return Some(result);
                 }
+                if self.hedge_hook.is_some()
+                    && head_hedges < crate::liveorder::MAX_RESTARTS
+                    && last_hedge_check.elapsed() >= check_interval
+                {
+                    last_hedge_check = std::time::Instant::now();
+                    let threshold = {
+                        #[cfg(test)]
+                        {
+                            self.hedge_threshold_override_ms.unwrap_or_else(|| {
+                                crate::liveorder::median_ms()
+                                    .map(crate::liveorder::hedge_threshold)
+                                    .unwrap_or(crate::liveorder::HEDGE_MIN_MS * 2)
+                            })
+                        }
+                        #[cfg(not(test))]
+                        {
+                            crate::liveorder::median_ms()
+                                .map(crate::liveorder::hedge_threshold)
+                                .unwrap_or(crate::liveorder::HEDGE_MIN_MS * 2)
+                        }
+                    };
+                    if let Some(worker_idx) = guard.slots[index].claimed_by {
+                        let now = crate::liveorder::now_ms();
+                        if now.saturating_sub(guard.slots[index].claimed_at_ms) >= threshold {
+                            guard.slots[index].claimed_at_ms = now;
+                            head_hedges += 1;
+                            hedge_worker = Some(worker_idx);
+                        }
+                    }
+                }
+            }
+            if let (Some(worker_idx), Some(ref hook)) = (hedge_worker, &self.hedge_hook) {
+                hook(worker_idx);
             }
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
@@ -2499,5 +2582,59 @@ mod article_fetcher_tests {
         retries.set_remained_retries(server_b, 2);
         assert_eq!(retries.remained_retries(server_b), 2);
         assert_eq!(retries.remained_retries(server_a), 1);
+    }
+
+    #[test]
+    fn batch_buffer_is_256_mib_and_head_of_line_hedge_fires_for_stalled_slot() {
+        assert_eq!(ARTICLE_BATCH_MAX_BUFFERED_BYTES, 256 * 1024 * 1024);
+
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let unblock_slot0 = std::sync::Arc::new(AtomicBool::new(false));
+        let unblock_hook = std::sync::Arc::clone(&unblock_slot0);
+        let hedge_calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let hedge_calls_hook = std::sync::Arc::clone(&hedge_calls);
+
+        let fetcher = ArticleBatchFetcher::new(
+            move |_worker_idx, req| {
+                if req.message_id == b"<slow-0>" {
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+                    while !unblock_slot0.load(Ordering::SeqCst)
+                        && std::time::Instant::now() < deadline
+                    {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                }
+                Ok(BatchFetchedArticle {
+                    data: req.message_id.clone(),
+                    success: true,
+                    ..Default::default()
+                })
+            },
+            None,
+        )
+        .with_hedge_threshold_ms(20)
+        .with_hedge_hook(std::sync::Arc::new(move |_worker| {
+            hedge_calls_hook.fetch_add(1, Ordering::SeqCst);
+            unblock_hook.store(true, Ordering::SeqCst);
+        }));
+
+        fetcher.set_worker_count(2);
+        fetcher.begin(vec![
+            BatchRequest {
+                message_id: b"<slow-0>".to_vec(),
+                ..Default::default()
+            },
+            BatchRequest {
+                message_id: b"<fast-1>".to_vec(),
+                ..Default::default()
+            },
+        ]);
+        let first = fetcher.next().expect("slot 0 result");
+        let second = fetcher.next().expect("slot 1 result");
+        assert_eq!(first.data, b"<slow-0>");
+        assert_eq!(second.data, b"<fast-1>");
+        assert!(hedge_calls.load(Ordering::SeqCst) >= 1);
+        fetcher.stop();
+        fetcher.reset();
     }
 }

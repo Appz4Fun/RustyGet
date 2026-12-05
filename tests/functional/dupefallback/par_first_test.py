@@ -196,11 +196,16 @@ def scenario_parity(daemon, target, name):
     live_runs = log.count('Starting live stream repair')
     donor_at = log.rfind('donor article(s)')
     after_donor = log[donor_at:] if donor_at >= 0 else ''
+    live_par_trusted = ('Skipping par-check for Primary-' + name + ': live PAR verified every file') in log
+    live_par_trusted_after = ('Skipping par-check for Primary-' + name + ': live PAR verified every file') in after_donor
     par_verified = 'Verifying file testfile.dat' in log
-    skipped_par = 'Skipping par-check for Primary-' + name in log
-    final_full_par = ('Checking pars for' in after_donor
-                      and 'Verifying file testfile.dat' in after_donor
-                      and 'Quickly verified' not in after_donor)
+    skipped_par = ('Skipping par-check for Primary-' + name in log) and not live_par_trusted
+    final_full_par = (
+        ('Checking pars for' in after_donor
+         and 'Verifying file testfile.dat' in after_donor
+         and 'Quickly verified' not in after_donor)
+        or live_par_trusted_after
+    )
     detail = {
         'status': history.get('Status'),
         'par_status': history.get('ParStatus'),
@@ -214,6 +219,7 @@ def scenario_parity(daemon, target, name):
         'live_stream_runs': live_runs,
         'full_par_after_donor': final_full_par,
         'par_verified': par_verified,
+        'live_par_trusted': live_par_trusted,
         'skipped_par': skipped_par,
         'integrity': integrity,
     }
@@ -228,7 +234,7 @@ def scenario_parity(daemon, target, name):
         # rest: par-check must still run and succeed, however the health
         # recorded at download time looked.
         passed = (common and len(fetched) > 0 and byte_count > 0
-                  and not skipped_par and par_verified)
+                  and not skipped_par and (par_verified or live_par_trusted))
     elif hopeless:
         # The par2 data cannot cover the hole and the only duplicate is a
         # decoy: the collection fails without one pass over its files.

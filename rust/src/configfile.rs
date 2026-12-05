@@ -300,6 +300,239 @@ pub fn script_config_save_checked(
     crate::firstrun::write_config_atomically(&path, &merged).map_err(SaveError::Failed)
 }
 
+/// A request to persist a discovered `ServerN.Backbone` only when empty and unchanged on disk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BackbonePatch<'a> {
+    pub server_id: i32,
+    pub expected_host: &'a str,
+    pub expected_port: i32,
+    pub backbone: &'a str,
+}
+
+fn parse_server_field_key(name: &[u8]) -> Option<(i32, Vec<u8>)> {
+    let name = name.trim_ascii();
+    if name.len() < 8 || !name[..6].eq_ignore_ascii_case(b"server") {
+        return None;
+    }
+    let dot = 6 + name[6..].iter().position(|&b| b == b'.')?;
+    let digits = &name[6..dot];
+    if digits.is_empty() || digits[0] == b'0' || !digits.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let id = std::str::from_utf8(digits).ok()?.parse::<i32>().ok()?;
+    let field: Vec<u8> = name[dot + 1..].iter().map(u8::to_ascii_lowercase).collect();
+    Some((id, field))
+}
+
+fn line_server_kv(raw_line: &[u8]) -> Option<(i32, Vec<u8>, Vec<u8>)> {
+    let nul_trimmed = match raw_line.iter().position(|&b| b == 0) {
+        Some(pos) => &raw_line[..pos],
+        None => raw_line,
+    };
+    let trimmed_len = crate::util::trim_right_line(nul_trimmed);
+    let line = &nul_trimmed[..trimmed_len];
+    if line.is_empty() || line[0] == b'#' || line.len() > MAX_CONFIG_LINE {
+        return None;
+    }
+    let (raw_name, raw_val) = crate::options::options_split_option_string(line)?;
+    let (id, field) = parse_server_field_key(raw_name)?;
+    Some((id, field, raw_val.trim_ascii().to_vec()))
+}
+
+#[derive(Default)]
+struct DiskServerFields {
+    host: Option<String>,
+    port: Option<String>,
+    backbone: Option<String>,
+    group: Option<String>,
+    last_line: Option<usize>,
+}
+
+/// Writes discovered `ServerN.Backbone` values into `filename` only for servers whose
+/// `ServerN.Backbone` (and legacy `ServerN.Group`) are blank and whose endpoint still matches.
+pub fn patch_empty_server_backbones(
+    filename: &[u8],
+    updates: &[BackbonePatch<'_>],
+) -> Result<Vec<i32>, SaveError> {
+    patch_empty_server_backbones_with_limit(filename, updates, MAX_CONFIG_FILE)
+}
+
+fn patch_empty_server_backbones_with_limit(
+    filename: &[u8],
+    updates: &[BackbonePatch<'_>],
+    max_bytes: u64,
+) -> Result<Vec<i32>, SaveError> {
+    if updates.is_empty() {
+        return Ok(Vec::new());
+    }
+    let _guard = CONFIG_WRITE_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let path = bytes_to_path(filename);
+    let failed = |what: &str, e: &std::io::Error| {
+        SaveError::Failed(format!("{} can't be {what}: {}", path.display(), crate::firstrun::plain_io(e)))
+    };
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .open(&path)
+        .map_err(|e| failed("opened", &e))?;
+    let meta = file.metadata().map_err(|e| failed("read", &e))?;
+    if meta.is_dir() {
+        return Err(SaveError::Failed(format!("{} is a folder, not a file", path.display())));
+    }
+    if meta.len() > max_bytes {
+        return Err(SaveError::Failed(format!(
+            "{} is larger than the {} byte limit",
+            path.display(),
+            max_bytes
+        )));
+    }
+    let mut raw = Vec::with_capacity(meta.len() as usize);
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut raw)
+        .map_err(|e| failed("read", &e))?;
+    if raw.len() as u64 > max_bytes {
+        return Err(SaveError::Failed(format!(
+            "{} is larger than the {} byte limit",
+            path.display(),
+            max_bytes
+        )));
+    }
+
+    let norm = normalize_line_ends(&raw);
+    let default_eol: &[u8] = if norm.windows(2).any(|w| w == b"\r\n") {
+        b"\r\n"
+    } else {
+        b"\n"
+    };
+
+    let mut disk: BTreeMap<i32, DiskServerFields> = BTreeMap::new();
+    for (idx, raw_line) in norm.split_inclusive(|&b| b == b'\n').enumerate() {
+        let Some((id, field, val)) = line_server_kv(raw_line) else {
+            continue;
+        };
+        let entry = disk.entry(id).or_default();
+        entry.last_line = Some(idx);
+        let text = String::from_utf8_lossy(&val).into_owned();
+        match field.as_slice() {
+            b"host" => entry.host = Some(text),
+            b"port" => entry.port = Some(text),
+            b"backbone" => entry.backbone = Some(text),
+            b"group" => entry.group = Some(text),
+            _ => {}
+        }
+    }
+
+    let mut qualified: Vec<(i32, String, usize)> = Vec::new();
+    for patch in updates {
+        if patch.server_id <= 0 || qualified.iter().any(|(id, _, _)| *id == patch.server_id) {
+            continue;
+        }
+        let bb = patch.backbone.trim();
+        if bb.is_empty() || bb.len() > 200 || bb.bytes().any(|b| matches!(b, b'\r' | b'\n' | 0)) {
+            continue;
+        }
+        let expected_host = patch.expected_host.trim().trim_end_matches('.');
+        if expected_host.is_empty() || expected_host.contains("${") {
+            continue;
+        }
+        let Some(state) = disk.get(&patch.server_id) else {
+            continue;
+        };
+        let Some(disk_host) = state.host.as_deref() else {
+            continue;
+        };
+        if disk_host.contains("${")
+            || !disk_host
+                .trim()
+                .trim_end_matches('.')
+                .eq_ignore_ascii_case(expected_host)
+        {
+            continue;
+        }
+        let port_ok = match state.port.as_deref() {
+            Some(p) if !p.contains("${") && !p.trim().is_empty() => {
+                p.trim().parse::<i32>().ok() == Some(patch.expected_port)
+            }
+            Some(p) if p.contains("${") => false,
+            _ => patch.expected_port == 119,
+        };
+        if !port_ok {
+            continue;
+        }
+        if state
+            .backbone
+            .as_deref()
+            .is_some_and(|b| !b.trim().is_empty())
+        {
+            continue;
+        }
+        let legacy_group_set = state.group.as_deref().is_some_and(|g| {
+            let gt = g.trim();
+            gt.contains("${") || gt.parse::<i32>().unwrap_or(0) > 0
+        });
+        if legacy_group_set {
+            continue;
+        }
+        if let Some(last_line) = state.last_line {
+            qualified.push((patch.server_id, bb.to_string(), last_line));
+        }
+    }
+
+    if qualified.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    crate::firstrun::config_writable(Some(&path)).map_err(SaveError::Failed)?;
+
+    let mut replaced = vec![false; qualified.len()];
+    let mut out = Vec::with_capacity(norm.len() + qualified.len() * 40);
+    for (idx, raw_line) in norm.split_inclusive(|&b| b == b'\n').enumerate() {
+        let line_eol: &[u8] = if raw_line.ends_with(b"\r\n") {
+            b"\r\n"
+        } else if raw_line.ends_with(b"\n") {
+            b"\n"
+        } else {
+            b""
+        };
+        let mut wrote_line = false;
+        if let Some((id, field, _)) = line_server_kv(raw_line) {
+            if field.as_slice() == b"backbone" {
+                if let Some(pos) = qualified.iter().position(|(qid, _, _)| *qid == id) {
+                    if !replaced[pos] {
+                        replaced[pos] = true;
+                        out.extend_from_slice(format!("Server{id}.Backbone={}", qualified[pos].1).as_bytes());
+                        out.extend_from_slice(line_eol);
+                    }
+                    wrote_line = true;
+                }
+            }
+        }
+        if !wrote_line {
+            out.extend_from_slice(raw_line);
+        }
+        let mut need_eol_before_insert = line_eol.is_empty();
+        for (pos, &(id, ref bb, last_line)) in qualified.iter().enumerate() {
+            if !replaced[pos] && last_line == idx {
+                if need_eol_before_insert {
+                    out.extend_from_slice(default_eol);
+                    need_eol_before_insert = false;
+                }
+                replaced[pos] = true;
+                out.extend_from_slice(format!("Server{id}.Backbone={bb}").as_bytes());
+                out.extend_from_slice(default_eol);
+            }
+        }
+    }
+
+    if let Err(why) = crate::firstrun::backup_config(&path) {
+        crate::log::log_active_bytes(
+            1,
+            format!("No backup copy of the settings could be made before saving ({why}); saving anyway").as_bytes(),
+        );
+    }
+    crate::firstrun::write_config_atomically(&path, &out).map_err(SaveError::Failed)?;
+    Ok(qualified.into_iter().map(|(id, _, _)| id).collect())
+}
+
 /// Text with old Mac line ends (CR only, no LF) read with LF line ends;
 /// anything else unchanged.
 pub fn normalize_line_ends(raw: &[u8]) -> std::borrow::Cow<'_, [u8]> {
@@ -1475,5 +1708,168 @@ mod tests {
             );
             assert_eq!(std::fs::read(&file.path).unwrap(), snapshot);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn patch_empty_server_backbones_preserves_and_respects_guards() {
+        use std::os::unix::ffi::OsStrExt as _;
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = std::env::temp_dir().join(format!(
+            "rg_patch_backbones_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let conf = dir.join("rustyget.conf");
+        let conf_bytes = conf.as_os_str().as_bytes();
+
+        let original = concat!(
+            "# keep comment\n",
+            "UnknownCustomOption=keep-me\n",
+            "broken line stay\n",
+            "Server1.Host=news.eweka.nl.\n",
+            "Server1.Port=563\n",
+            "Server1.Backbone=\n",
+            "Server2.Host=news.thecubenet.com\n",
+            "Server2.Port=119\n",
+            "Server3.Host=news.easynews.com\n",
+            "Server3.Port=563\n",
+            "Server3.Backbone=Manual Choice\n",
+            "Server4.Host=news.old.example\n",
+            "Server4.Port=563\n",
+            "Server4.Group=3\n",
+            "Server5.Host=news.changed.example\n",
+            "Server5.Port=563\n",
+            "Server6.Host=${SHARED_HOST}\n",
+            "Server6.Port=563\n",
+        );
+        std::fs::write(&conf, original).unwrap();
+
+        let updates = [
+            BackbonePatch {
+                server_id: 1,
+                expected_host: "News.Eweka.NL",
+                expected_port: 563,
+                backbone: "Eweka Internet Services",
+            },
+            BackbonePatch {
+                server_id: 2,
+                expected_host: "news.thecubenet.com",
+                expected_port: 119,
+                backbone: "UsenetExpress",
+            },
+            BackbonePatch {
+                server_id: 3,
+                expected_host: "news.easynews.com",
+                expected_port: 563,
+                backbone: "Omicron",
+            },
+            BackbonePatch {
+                server_id: 4,
+                expected_host: "news.old.example",
+                expected_port: 563,
+                backbone: "Giganews",
+            },
+            BackbonePatch {
+                server_id: 5,
+                expected_host: "news.other.example",
+                expected_port: 563,
+                backbone: "Abavia",
+            },
+            BackbonePatch {
+                server_id: 6,
+                expected_host: "news.macro.example",
+                expected_port: 563,
+                backbone: "Abavia",
+            },
+        ];
+
+        let persisted = patch_empty_server_backbones(conf_bytes, &updates).unwrap();
+        assert_eq!(persisted, vec![1, 2]);
+        let after = std::fs::read_to_string(&conf).unwrap();
+        assert!(after.starts_with("# keep comment\nUnknownCustomOption=keep-me\nbroken line stay\n"));
+        assert!(after.contains("Server1.Backbone=Eweka Internet Services\n"));
+        assert!(after.contains("Server2.Port=119\nServer2.Backbone=UsenetExpress\n"));
+        assert!(after.contains("Server3.Backbone=Manual Choice\n"));
+        assert!(!after.contains("Server4.Backbone="));
+        assert!(!after.contains("Server5.Backbone="));
+        assert!(!after.contains("Server6.Backbone="));
+
+        // Second run is a clean no-op and writes no additional backup
+        let backups_before: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".bak-"))
+            .collect();
+        assert_eq!(backups_before.len(), 1);
+        assert_eq!(patch_empty_server_backbones(conf_bytes, &updates).unwrap(), Vec::<i32>::new());
+        let backups_after: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".bak-"))
+            .collect();
+        assert_eq!(backups_after.len(), 1);
+
+        // Read-only config returns Err(Failed) cleanly without altering bytes
+        let ro_conf = dir.join("readonly.conf");
+        std::fs::write(&ro_conf, "Server1.Host=news.eweka.nl\nServer1.Port=563\nServer1.Backbone=\n").unwrap();
+        std::fs::set_permissions(&ro_conf, std::fs::Permissions::from_mode(0o444)).unwrap();
+        let err = patch_empty_server_backbones(
+            ro_conf.as_os_str().as_bytes(),
+            &[updates[0]],
+        )
+        .unwrap_err();
+        assert!(matches!(err, SaveError::Failed(_)));
+        assert_eq!(
+            std::fs::read_to_string(&ro_conf).unwrap(),
+            "Server1.Host=news.eweka.nl\nServer1.Port=563\nServer1.Backbone=\n"
+        );
+        let _ = std::fs::set_permissions(&ro_conf, std::fs::Permissions::from_mode(0o600));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn patch_empty_server_backbones_rejects_oversized_file_without_truncating() {
+        use std::os::unix::ffi::OsStrExt as _;
+
+        let dir = std::env::temp_dir().join(format!(
+            "rg_patch_oversized_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let conf = dir.join("oversized.conf");
+        let content = concat!(
+            "Server1.Host=news.example.com\n",
+            "Server1.Port=119\n",
+            "# trailing data past 64 bytes that must not be silently truncated on save\n"
+        );
+        assert!(content.len() > 64);
+        std::fs::write(&conf, content).unwrap();
+
+        let update = BackbonePatch {
+            server_id: 1,
+            expected_host: "news.example.com",
+            expected_port: 119,
+            backbone: "Abavia",
+        };
+        let err = patch_empty_server_backbones_with_limit(
+            conf.as_os_str().as_bytes(),
+            &[update],
+            64,
+        )
+        .unwrap_err();
+        assert!(matches!(err, SaveError::Failed(_)));
+        assert_eq!(std::fs::read_to_string(&conf).unwrap(), content);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -26,6 +26,7 @@ pub struct Snapshot {
 struct Mark {
     at: Instant,
     shown: Snapshot,
+    generation: Option<u64>,
 }
 
 /// Why a line is due.
@@ -89,12 +90,34 @@ const MAX_TRACKED: usize = 4096;
 
 /// Returns the line tail to print for `nzb_id`, or `None` when nothing worth
 /// showing changed since the last line.
+#[cfg(test)]
 pub fn line_if_due(nzb_id: i32, cur: Snapshot) -> Option<String> {
+    line_if_due_for_generation(nzb_id, None, cur)
+}
+
+/// Like [`line_if_due`], tagging snapshots with the live session generation so
+/// out-of-order stale snapshots from concurrent callers within the same session
+/// cannot oscillate the `damaged` or `verified` counts backward.
+pub fn line_if_due_for_generation(
+    nzb_id: i32,
+    generation: Option<u64>,
+    cur: Snapshot,
+) -> Option<String> {
     let now = Instant::now();
     let mut guard = MARKS.lock().unwrap_or_else(|e| e.into_inner());
     let map = guard.get_or_insert_with(HashMap::new);
-    let prev = map.get(&nzb_id).map(|m| (m.at, m.shown));
-    let why = due(prev, now, &cur)?;
+    let prev = map.get(&nzb_id).copied();
+    if let Some(mark) = prev {
+        if generation.is_some()
+            && mark.generation == generation
+            && cur.total == mark.shown.total
+            && (cur.verified < mark.shown.verified
+                || (cur.verified == mark.shown.verified && cur.damaged < mark.shown.damaged))
+        {
+            return None;
+        }
+    }
+    let why = due(prev.map(|m| (m.at, m.shown)), now, &cur)?;
     if map.len() >= MAX_TRACKED && !map.contains_key(&nzb_id) {
         map.clear();
     }
@@ -103,9 +126,17 @@ pub fn line_if_due(nzb_id: i32, cur: Snapshot) -> Option<String> {
         Mark {
             at: now,
             shown: cur,
+            generation,
         },
     );
     Some(format(&cur, why))
+}
+
+/// Clears tracked log marks across an in-process daemon reload.
+pub(crate) fn clear_all() {
+    if let Some(map) = MARKS.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        map.clear();
+    }
 }
 
 #[cfg(test)]
@@ -200,9 +231,33 @@ mod tests {
 
     #[test]
     fn line_if_due_suppresses_repeats_per_nzb() {
+        let _guard = crate::queuecoord::RELOAD_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let id = -424_242;
         assert!(line_if_due(id, snap(10)).is_some());
         assert!(line_if_due(id, snap(11)).is_none());
         assert!(line_if_due(id - 1, snap(11)).is_some());
+    }
+
+    #[test]
+    fn same_generation_stale_damaged_regression_does_not_oscillate() {
+        let _guard = crate::queuecoord::RELOAD_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let id = -424_243;
+        let mut s2 = snap(273);
+        s2.damaged = 2;
+        let mut s5 = snap(273);
+        s5.damaged = 5;
+
+        assert!(line_if_due_for_generation(id, Some(1), s2).is_some());
+        assert!(line_if_due_for_generation(id, Some(1), s5).is_some());
+        // Out-of-order stale snapshots from the same session must not ping-pong 5 -> 2 -> 5.
+        assert!(line_if_due_for_generation(id, Some(1), s2).is_none());
+        assert!(line_if_due_for_generation(id, Some(1), s5).is_none());
+        // A rebuilt session (new generation) resetting verified/damaged reports restarted.
+        let line = line_if_due_for_generation(id, Some(2), snap(0)).unwrap();
+        assert!(line.contains("rebuilt"), "{line}");
     }
 }

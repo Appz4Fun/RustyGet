@@ -216,7 +216,7 @@ impl NntpHost for NativeNntpHost {
         if bytes_read > 0 {
             if let Some(sm) = crate::statmeter::active_statmeter() {
                 let off = crate::ffi::active_workstate().map_or(0, |w| w.local_time_offset());
-                sm.add_server_stats(bytes_read, 0, 0, c.server.id, off);
+                sm.add_server_stats_for_epoch(bytes_read, 0, 0, c.server.id, c.server.pool_epoch(), off);
             }
         }
         if !keep_connected || c.is_cancelled() {
@@ -691,15 +691,31 @@ pub(crate) fn note_bad_body_since(message_id: &[u8], server_id: i32, epoch: u64)
     note_bad_body_at(&mut set, id, server_id, Instant::now())
 }
 
-/// The RustyGet server ids recorded by [`note_bad_body_since`] for
-/// `message_id` (with or without angle brackets).
+/// The RustyGet server ids recorded by [`note_bad_body_since`] or the active
+/// nntp-rs pool for `message_id` (with or without angle brackets).
 pub(crate) fn bad_body_servers(message_id: &[u8]) -> Vec<i32> {
     let id = bare_message_id(message_id);
     if id.is_empty() {
         return Vec::new();
     }
-    let mut set = bad_bodies().lock().unwrap_or_else(|e| e.into_inner());
-    bad_body_servers_at(&mut set, id, Instant::now())
+    let mut out = {
+        let mut set = bad_bodies().lock().unwrap_or_else(|e| e.into_inner());
+        bad_body_servers_at(&mut set, id, Instant::now())
+    };
+    #[cfg(unix)]
+    if crate::net::active_server_pool().is_some() {
+        if let Some(shared) = crate::nntprs_pool::shared().filter(|s| !s.is_retired()) {
+            let bracketed = format!("<{}>", String::from_utf8_lossy(id));
+            for idx in shared.pool.bad_body_servers(&bracketed) {
+                if let Some(srv) = shared.server(idx) {
+                    if !out.contains(&srv.id) {
+                        out.push(srv.id);
+                    }
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Forgets every recorded bad body, for when the server configuration
@@ -890,76 +906,19 @@ pub fn download_must_wait(limit: i64, cur_speed: i64, mom_speed: i64) -> bool {
     )
 }
 
-/// The speed limit as one token bucket for every connection of the shared
-/// pool: `bytes` (counted `weight` times, so the download leaves most of the
-/// line to repair fetches that wait) are owed at the limit's rate, and the
-/// time until they are paid off is returned for the caller to wait before
-/// its next read. No limit: no wait. Credit never builds up beyond a moment.
-#[cfg(unix)]
-pub(crate) fn paced_delay(bytes: usize, class: PaceClass) -> Duration {
-    static ALL: Mutex<Option<Instant>> = Mutex::new(None);
-    static DOWNLOAD: Mutex<Option<Instant>> = Mutex::new(None);
-    let limit = crate::ffi::active_workstate().map_or(0, |w| i64::from(w.speed_limit()));
-    if limit <= 0 {
-        return Duration::ZERO;
-    }
-    let now = Instant::now();
-    // owe `bytes` to a bucket draining at `rate` bytes/s; when it is paid off
-    let owe = |bucket: &Mutex<Option<Instant>>, rate: f64| -> Instant {
-        let cost = Duration::from_secs_f64(bytes as f64 / rate);
-        let mut g = bucket.lock().unwrap_or_else(|e| e.into_inner());
-        let start = match *g {
-            Some(t) if t > now => t,
-            _ => now,
-        };
-        *g = Some(start + cost);
-        start + cost
-    };
-    let all = owe(&ALL, limit as f64);
-    let until = match class {
-        // reads past the limit still count, so the others back off
-        PaceClass::Unthrottled => return Duration::ZERO,
-        PaceClass::Repair => all,
-        PaceClass::Download if repair_waiting() => all.max(owe(&DOWNLOAD, limit as f64 / DOWNLOAD_SHARE_DURING_REPAIR as f64)),
-        PaceClass::Download => all,
-    };
-    until.saturating_duration_since(now + Duration::from_millis(5))
-}
-
-/// Who a read through the shared pool is paced as ([`paced_delay`]).
-#[cfg(unix)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum PaceClass {
-    /// A download: a quarter of the line while repair fetches wait.
-    Download,
-    /// A repair or donor read.
-    Repair,
-    /// A read past the limit (fleet classification): counted, never held.
-    Unthrottled,
-}
-
 /// The pacer for repair-class reads outside an [`ArticleFetcher`] (donor
-/// body checks): the speed meter, repair traffic and the speed limit.
+/// body checks): counts read bytes on the speed meter and repair traffic
+/// while `nntp-rs` handles speed-limit pacing.
 #[cfg(unix)]
 pub(crate) fn repair_pace() -> nntp_rs::Pace {
-    nntp_rs::Pace::new(RepairPacer { unthrottled: false })
+    nntp_rs::Pace::new(RepairPacer)
 }
 
-/// Whether a repair fetch was held back by the speed limit just now (the
-/// download then yields most of the line, see [`download_must_wait`]).
+/// Counts read bytes for a repair or donor fetch through the shared pool on
+/// the speed meter and as repair traffic; rate limiting itself is enforced by
+/// `nntp-rs`'s `BandwidthLimiter`.
 #[cfg(unix)]
-pub(crate) fn repair_waiting() -> bool {
-    unix_now_ms() - REPAIR_WAITED_AT_MS.load(Ordering::SeqCst) <= REPAIR_DEMAND_MS
-}
-
-/// Paces a repair or donor fetch through the shared pool as the raw read
-/// loop did: every read counts on the speed meter and as repair traffic;
-/// over the speed limit the next read waits (and the download yields its
-/// share, see [`download_must_wait`]) unless the fetcher is unthrottled.
-#[cfg(unix)]
-struct RepairPacer {
-    unthrottled: bool,
-}
+struct RepairPacer;
 
 #[cfg(unix)]
 impl nntp_rs::Pacer for RepairPacer {
@@ -968,14 +927,7 @@ impl nntp_rs::Pacer for RepairPacer {
             sm.add_speed_reading_locked(c_int::try_from(bytes).unwrap_or(c_int::MAX));
         }
         note_repair_bytes(bytes);
-        if self.unthrottled {
-            return paced_delay(bytes, PaceClass::Unthrottled);
-        }
-        let wait = paced_delay(bytes, PaceClass::Repair);
-        if !wait.is_zero() {
-            REPAIR_WAITED_AT_MS.store(unix_now_ms(), Ordering::SeqCst);
-        }
-        wait
+        Duration::ZERO
     }
 }
 
@@ -1012,6 +964,12 @@ pub struct ArticleFetcher {
     conn_ptr: Mutex<ConnHandle>,
     /// Cancels a fetch in flight through the shared pool ([`Self::stop`]).
     cancel: Mutex<nntp_rs::CancelHandle>,
+    /// Cancels only the active pooled attempt when a batch head-of-line hedge triggers.
+    attempt_cancel: Mutex<nntp_rs::CancelHandle>,
+    /// Set by [`Self::request_hedge`] so the current `fetch_pooled` call retries without `stopped`.
+    hedge_requested: AtomicBool,
+    /// Pool server index currently running for the active pooled attempt (`usize::MAX` if none).
+    active_server: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl ArticleFetcher {
@@ -1024,7 +982,20 @@ impl ArticleFetcher {
             bypass_known_missing: AtomicBool::new(false),
             conn_ptr: Mutex::new(ConnHandle::default()),
             cancel: Mutex::new(nntp_rs::CancelHandle::new()),
+            attempt_cancel: Mutex::new(nntp_rs::CancelHandle::new()),
+            hedge_requested: AtomicBool::new(false),
+            active_server: Arc::new(std::sync::atomic::AtomicUsize::new(usize::MAX)),
         }
+    }
+
+    /// Cancels only the current pooled attempt so [`Self::fetch_pooled`] retries on another server
+    /// without marking this fetcher permanently stopped.
+    pub fn request_hedge(&self) {
+        self.hedge_requested.store(true, Ordering::SeqCst);
+        self.attempt_cancel
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .cancel();
     }
 
     pub fn set_bypass_known_missing(&self) {
@@ -1057,6 +1028,10 @@ impl ArticleFetcher {
         self.stopped.store(true, Ordering::SeqCst);
         guard.cancel();
         drop(guard);
+        self.attempt_cancel
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .cancel();
         if let Ok(guard) = self.conn_ptr.lock() {
             let conn = *guard;
             if !conn.is_none() {
@@ -1068,6 +1043,11 @@ impl ArticleFetcher {
     pub fn reset(&self) {
         let mut guard = self.cancel.lock().unwrap_or_else(|e| e.into_inner());
         *guard = nntp_rs::CancelHandle::new();
+        drop(guard);
+        *self.attempt_cancel.lock().unwrap_or_else(|e| e.into_inner()) =
+            nntp_rs::CancelHandle::new();
+        self.hedge_requested.store(false, Ordering::SeqCst);
+        self.active_server.store(usize::MAX, Ordering::SeqCst);
         self.stopped.store(false, Ordering::SeqCst);
     }
 
@@ -1102,6 +1082,7 @@ impl ArticleFetcher {
                 // connection, or paused): wait it out, up to RetryInterval and a bit
                 let blocked_budget = crate::net::active_server_pool().map_or(10, |p| p.retry_interval().max(1)) + 5;
                 let mut blocked_waited = 0;
+                let mut pool_reloads = 0;
                 loop {
                     // a config reload retires the pool this fetch began on: try
                     // again on the current one (a retired pool says Unavailable)
@@ -1111,6 +1092,19 @@ impl ArticleFetcher {
                     let got = self.fetch_pooled(&shared, work, priority, message_id, None);
                     if got.success || !got.transient || self.is_stopped() {
                         return got;
+                    }
+                    if shared.is_retired() && pool_reloads < 16 {
+                        pool_reloads += 1;
+                        if let Some(now) = crate::nntprs_pool::shared() {
+                            if !Arc::ptr_eq(&now, &shared) && !now.is_retired() {
+                                shared = now;
+                                continue;
+                            }
+                        }
+                        if !self.wait_before_retry(1) {
+                            return got;
+                        }
+                        continue;
                     }
                     if got.retry && blocked_waited < blocked_budget {
                         blocked_waited += 1;
@@ -1414,14 +1408,9 @@ impl ArticleFetcher {
             }
         }
         let wait_done = FinishWait(wait.clone());
-        // A fetch that follows another caller's read of the same article
-        // (nntp-rs single flight) never hears started(), so it would count as
-        // waiting for all of that read and hide a stalled stream from the
-        // watchdog. A counted fetch (stream repair) therefore reads on its own,
-        // as the per-server path did: a skip list naming no server makes
-        // nntp-rs go to the network (the body still lands in the shared cache
-        // for later borrows). OPEN ITEM: a follower signal from nntp-rs.
-        // A body already cached is taken from the cache (no flight to follow).
+        // A fetch that joins an in-flight single-flight leader clears WaitMark
+        // via LogObserver::joined_in_flight so it does not hide a stalled
+        // stream from the watchdog.
         let cached = shared.pool.cached(&id).is_some();
         if only_server.is_none()
             && !cached
@@ -1453,29 +1442,86 @@ impl ArticleFetcher {
             result.transient = false;
             return result;
         }
-        let mut skip_servers = bad.clone();
-        if wait.is_some() && !cached && skip_servers.is_empty() {
-            skip_servers.push(usize::MAX);
-        }
         let epoch = missing_epoch();
-        let attempts = crate::nntprs_pool::AttemptLog::default();
-        let opts = nntp_rs::FetchOptions {
-            skip_servers,
-            cancel: Some(self.cancel.lock().unwrap_or_else(|e| e.into_inner()).clone()),
-            // no deadline for the whole fetch (a slot wait plus a paced body can
-            // be long under a speed limit); each read waits at most ArticleTimeout
-            work,
-            only_server,
-            priority,
-            observer: Some(attempts.observer_with(shared, None, None, wait)),
-            pacer: Some(nntp_rs::Pace::new(RepairPacer {
+        let mut hedged_servers: Vec<usize> = Vec::new();
+        let mut hedge_retries: u32 = 0;
+        let (got, recs);
+        loop {
+            if self.is_stopped() {
+                return result;
+            }
+            self.hedge_requested.store(false, Ordering::SeqCst);
+            self.active_server.store(usize::MAX, Ordering::SeqCst);
+            let attempt_cancel = nntp_rs::CancelHandle::new();
+            {
+                let mut g = self.attempt_cancel.lock().unwrap_or_else(|e| e.into_inner());
+                *g = attempt_cancel.clone();
+            }
+            if self.is_stopped() {
+                attempt_cancel.cancel();
+                return result;
+            }
+            let skip_servers =
+                crate::nntprs_pool::filter_hedged_skip_servers(shared, &bad, &hedged_servers);
+            let attempts = crate::nntprs_pool::AttemptLog::default();
+            let started_ms = Arc::new(AtomicU64::new(0));
+            let opts = nntp_rs::FetchOptions {
+                skip_servers,
+                cancel: Some(attempt_cancel),
+                // no deadline for the whole fetch (a slot wait plus a paced body can
+                // be long under a speed limit); each read waits at most ArticleTimeout
+                work,
+                only_server,
+                priority,
+                observer: Some(attempts.observer_with(
+                    shared,
+                    Some({
+                        let active_server = Arc::clone(&self.active_server);
+                        Arc::new(move || active_server.store(usize::MAX, Ordering::SeqCst))
+                    }),
+                    Some({
+                        let active_server = Arc::clone(&self.active_server);
+                        let started_ms = Arc::clone(&started_ms);
+                        Arc::new(move |srv| {
+                            active_server.store(srv, Ordering::SeqCst);
+                            started_ms.store(crate::liveorder::now_ms().max(1), Ordering::Relaxed);
+                        })
+                    }),
+                    wait.clone(),
+                )),
+                pacer: Some(nntp_rs::Pace::new(RepairPacer)),
                 unthrottled: self.unthrottled.load(Ordering::Relaxed),
-            })),
-            ..Default::default()
-        };
-        let got = shared.pool.fetch_shared(&id, &opts);
+                ..Default::default()
+            };
+            let res = shared.pool.fetch_shared(&id, &opts);
+            let took_recs = attempts.take();
+            if !cached && res.is_ok() {
+                let s = started_ms.load(Ordering::Relaxed);
+                if s > 0 {
+                    crate::liveorder::note_duration(crate::liveorder::now_ms().saturating_sub(s));
+                }
+            }
+            if matches!(res, Err(nntp_rs::Error::Cancelled))
+                && !self.is_stopped()
+                && self.hedge_requested.swap(false, Ordering::SeqCst)
+                && hedge_retries < crate::liveorder::MAX_RESTARTS
+            {
+                let slow_srv = self.active_server.swap(usize::MAX, Ordering::SeqCst);
+                if slow_srv != usize::MAX && !hedged_servers.contains(&slow_srv) {
+                    hedged_servers.push(slow_srv);
+                }
+                hedge_retries += 1;
+                let mut l = b"Stream repair: hedging stalled article ".to_vec();
+                l.extend_from_slice(msg_slice);
+                l.extend_from_slice(format!(" (retry {hedge_retries})").as_bytes());
+                self.host.detail(&l);
+                continue;
+            }
+            got = res;
+            recs = took_recs;
+            break;
+        }
         drop(wait_done);
-        let recs = attempts.take();
         for a in &recs {
             // stream-repair lines name the server alone, as before
             let name = shared
@@ -1519,6 +1565,17 @@ impl ArticleFetcher {
         note_bad_bodies(shared, &recs, msg_slice, bad_epoch, b"Stream repair: ", NOT_ASKING_AGAIN, |l| {
             self.host.detail(l);
         });
+        // A hot-reload retired this pool while fetch_shared() was in flight:
+        // treat any non-cancelled error as retryable on the new pool rather
+        // than marking missing or consuming a transient retry budget.
+        if !matches!(got, Ok(_) | Err(nntp_rs::Error::Cancelled))
+            && !self.is_stopped()
+            && shared.is_retired()
+        {
+            result.transient = true;
+            result.retry = true;
+            return result;
+        }
         match got {
             Ok(d) => {
                 if d.format == nntp_rs::Format::Yenc && d.part_end >= d.part_begin && !d.data.is_empty() {
@@ -1547,14 +1604,18 @@ impl ArticleFetcher {
                     && only_server.is_none()
                     && crate::nntprs_pool::shared().is_some_and(|now| std::ptr::eq(&*now, shared))
                     // a server skipped for its bad body was not asked: a 430 of
-                    // its backbone sibling must not stand in for it
+                    // its backbone sibling must not stand in for it; and require
+                    // live attempts so cached 451s are never promoted to KNOWN_MISSING
                     && bad.is_empty()
-                    && crate::nntprs_pool::missing_everywhere(shared, &recs)
+                    && !recs.is_empty()
+                    && crate::nntprs_pool::missing_everywhere_for(shared, &id, None, &recs)
                 {
                     note_missing_everywhere_since(message_id, epoch);
                 }
             }
-            Err(nntp_rs::Error::Unavailable) if crate::nntprs_pool::missing_on_usable(shared, &recs) => {
+            Err(nntp_rs::Error::Unavailable)
+                if crate::nntprs_pool::missing_on_usable_for(shared, &id, None, &recs) =>
+            {
                 // every server switched on said 430 (or 451); switched-off ones were
                 // never asked. Only an all-430 answer is 430 proof, and none
                 // when a server was skipped for its bad body.
@@ -1574,10 +1635,12 @@ impl ArticleFetcher {
             Err(nntp_rs::Error::Decode(_)) => {
                 // A body that did not decode is final on its server (asking it
                 // again brings the same bytes); a retry, which skips it, helps
-                // only if another server failed for a passing reason, or was
-                // passed over while blocked.
+                // only if another server failed for a passing reason, was
+                // passed over while blocked, or a joined single-flight leader's
+                // failure left other usable servers unrecorded here.
                 result.transient = crate::nntprs_pool::other_server_failed_passingly(&recs)
-                    || crate::nntprs_pool::unasked_server_may_return(shared, &recs, &bad);
+                    || crate::nntprs_pool::unasked_server_may_return(shared, &recs, &bad)
+                    || (recs.is_empty() && !crate::nntprs_pool::every_usable_server_in(shared, &bad));
             }
             Err(nntp_rs::Error::TooLarge { .. }) => {
                 // larger than this caller takes, on every server
@@ -1920,6 +1983,7 @@ impl BatchFetcherPool {
                 }
             }
         });
+        let state_hedge = Arc::clone(&state);
         let batch = ArticleBatchFetcher::new(
             move |worker_idx, req: &BatchRequest| {
                 let fetcher = {
@@ -1952,7 +2016,21 @@ impl BatchFetcherPool {
                 })
             },
             Some(stop_hook),
-        );
+        )
+        .with_hedge_hook(Arc::new(move |worker_idx| {
+            let fetcher = state_hedge.lock().ok().and_then(|guard| {
+                if worker_idx != usize::MAX && worker_idx < guard.worker_fetchers.len() {
+                    Some(Arc::clone(&guard.worker_fetchers[worker_idx]))
+                } else if worker_idx == usize::MAX {
+                    Some(Arc::clone(&guard.inline_fetcher))
+                } else {
+                    None
+                }
+            });
+            if let Some(f) = fetcher {
+                f.request_hedge();
+            }
+        }));
         Self { host, state, batch, fetched_bytes, edge_misses }
     }
 
@@ -3018,5 +3096,44 @@ mod tests {
         let direct = ArticleFetcher::new(&MockHost).fetch(id, &[]);
         assert!(!direct.success && direct.not_found_430);
         assert_eq!(miss_bodies.load(Ordering::SeqCst), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn retired_pool_error_marks_fetch_for_retry() {
+        let _held = BAD_BODY_TEST_LOCK.read().unwrap_or_else(|e| e.into_inner());
+        let (miss_port, _miss_bodies) = fake_news_server(FakeCopy::Missing);
+        let shared = crate::nntprs_pool::Shared::for_test(vec![pooled_test_server(9381, miss_port, 0)]);
+        shared.retire_for_test();
+        shared.pool.retire();
+        let fetcher = ArticleFetcher::new(&PooledTestHost);
+        let got = fetcher.fetch_pooled(
+            &shared,
+            nntp_rs::Work::Download,
+            nntp_rs::Priority::Next,
+            b"<retired-pool-9381@test>",
+            None,
+        );
+        assert!(!got.success);
+        assert!(!got.not_found_430);
+        assert!(got.transient);
+        assert!(got.retry);
+    }
+
+    #[test]
+    fn request_hedge_cancels_only_attempt_without_stopping_fetcher() {
+        let fetcher = ArticleFetcher::new(&MockHost);
+        assert!(!fetcher.is_stopped());
+        assert!(!fetcher.attempt_cancel.lock().unwrap().is_cancelled());
+        fetcher.request_hedge();
+        assert!(!fetcher.is_stopped());
+        assert!(fetcher.hedge_requested.load(Ordering::SeqCst));
+        assert!(fetcher.attempt_cancel.lock().unwrap().is_cancelled());
+        fetcher.reset();
+        assert!(!fetcher.hedge_requested.load(Ordering::SeqCst));
+        assert!(!fetcher.attempt_cancel.lock().unwrap().is_cancelled());
+        fetcher.stop();
+        assert!(fetcher.is_stopped());
+        assert!(fetcher.attempt_cancel.lock().unwrap().is_cancelled());
     }
 }

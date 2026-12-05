@@ -11,16 +11,17 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU32, AtomicU64, 
 use std::sync::{Condvar, Mutex};
 
 use crate::artwritercore::{
-    article_cache_should_flush, article_dl_format_connection_name, article_dl_format_fetch_command,
-    article_writer_advance_and_check_range, article_writer_build_output_filenames,
-    article_writer_classify_completion_status, article_writer_create_output_file_guarded,
-    article_writer_execute_cleanup_old_data, article_writer_execute_setup_output_file,
-    article_writer_finish_disk_ops, article_writer_flush_cache_guarded,
-    article_writer_format_dest_file_path, article_writer_format_info_path,
-    article_writer_post_process_rename_and_hardlink,
+    article_cache_flush_priority, article_cache_should_flush, article_dl_format_connection_name,
+    article_dl_format_fetch_command, article_writer_advance_and_check_range,
+    article_writer_build_output_filenames, article_writer_classify_completion_status,
+    article_writer_create_output_file_guarded, article_writer_execute_cleanup_old_data,
+    article_writer_execute_setup_output_file, article_writer_finish_disk_ops,
+    article_writer_flush_cache_guarded, article_writer_format_dest_file_path,
+    article_writer_format_info_path, article_writer_post_process_rename_and_hardlink,
     article_writer_process_articles_counted, article_writer_resolve_direct_write_ready,
-    calc_write_buffer_size, join_c_slices, memory_monitor_step, ArticleWriterFlushItem,
-    ArticleWriterProcessItem, PRESSURE_CONSTRAINED, PRESSURE_CRITICAL, PRESSURE_NORMAL,
+    calc_write_buffer_size, join_c_slices, memory_monitor_step, should_defer_direct_write_create,
+    ArticleWriterFlushItem, ArticleWriterProcessItem, PRESSURE_CONSTRAINED, PRESSURE_CRITICAL,
+    PRESSURE_NORMAL,
 };
 use crate::decoder::{Decoder, Format};
 use crate::dupefallback::{
@@ -37,12 +38,11 @@ use crate::nntp::{
 use crate::queuesubsys_host::{
     FileRef,
     ActiveDownloadSnap, OpArgs, QueueSubsysHost, AD_FAILED, AD_FATAL_ERROR, AD_FINISHED, AD_RETRY,
-    AD_RUNNING, MK_DEBUG, MK_DETAIL, MK_ERROR, MK_INFO, MK_WARNING,
+    AD_RUNNING, AD_WAITING, MK_DEBUG, MK_DETAIL, MK_ERROR, MK_INFO, MK_WARNING,
 };
 use crate::renameanalyzer::Analyzer;
 use crate::status::DupeMode;
 
-const AD_WAITING: i32 = 2;
 const AD_CRC_ERROR: i32 = 6;
 const AD_NOT_FOUND: i32 = 7;
 const AD_CONNECT_ERROR: i32 = 8;
@@ -100,6 +100,37 @@ struct DlHost<'a> {
     stopped: &'a AtomicBool,
 }
 
+/// Runs `f` while holding `file_ptr`'s per-file `output_lock` (never taking the queue lock),
+/// matching `DlHost::with_output_guard` and `qfile::host_cache_op` sub-op 4.
+fn with_file_output_guard<R, F: FnOnce() -> R>(
+    qh: &QueueSubsysHost,
+    file_ptr: FileRef,
+    always_lock: bool,
+    f: F,
+) -> R {
+    struct GuardCall<F, R> {
+        f: Option<F>,
+        out: Option<R>,
+    }
+    unsafe extern "C" fn tramp<F: FnOnce() -> R, R>(raw: *mut c_void) {
+        let c = &mut *raw.cast::<GuardCall<F, R>>();
+        if let Some(func) = c.f.take() {
+            c.out = Some(func());
+        }
+    }
+    let mut call = GuardCall {
+        f: Some(f),
+        out: None,
+    };
+    let mut i64s = [(&mut call as *mut GuardCall<F, R>) as usize as i64];
+    let args = OpArgs::NONE
+        .a2(c_int::from(always_lock))
+        .p2(tramp::<F, R> as *const () as usize)
+        .i64s(i64s.as_mut_ptr());
+    qh.output_op(file_ptr, 0, args);
+    call.out.expect("output_guard callback did not run")
+}
+
 impl DlHost<'_> {
     #[inline]
     #[allow(clippy::too_many_arguments)]
@@ -120,32 +151,7 @@ impl DlHost<'_> {
     }
 
     fn with_output_guard<R, F: FnOnce() -> R>(&self, always_lock: bool, f: F) -> R {
-        struct GuardCall<F, R> {
-            f: Option<F>,
-            out: Option<R>,
-        }
-        unsafe extern "C" fn tramp<F: FnOnce() -> R, R>(raw: *mut c_void) {
-            let c = &mut *raw.cast::<GuardCall<F, R>>();
-            if let Some(func) = c.f.take() {
-                c.out = Some(func());
-            }
-        }
-        let mut call = GuardCall {
-            f: Some(f),
-            out: None,
-        };
-        let mut i64s = [(&mut call as *mut GuardCall<F, R>) as usize as i64];
-        self.op45(
-            0,
-            c_int::from(always_lock),
-            tramp::<F, R> as *const () as usize,
-            std::ptr::null(),
-            std::ptr::null(),
-            std::ptr::null_mut(),
-            i64s.as_mut_ptr(),
-            std::ptr::null_mut(),
-        );
-        call.out.expect("output_guard callback did not run")
+        with_file_output_guard(self.qh, self.file_ptr, always_lock, f)
     }
 
     #[inline]
@@ -538,11 +544,13 @@ pub(crate) fn memory_monitor_init_options(reset_state: bool) {
 
 static DAEMON_MEM_RUNNING: AtomicBool = AtomicBool::new(false);
 static DAEMON_MEM_STOPPED: AtomicBool = AtomicBool::new(false);
+static DAEMON_MEM_WAIT: (Mutex<bool>, Condvar) = (Mutex::new(false), Condvar::new());
 static DAEMON_MEM_HANDLE: Mutex<Option<std::thread::JoinHandle<()>>> = Mutex::new(None);
 
 pub(crate) fn create_daemon_memory_monitor() {
     DAEMON_MEM_RUNNING.store(false, Ordering::SeqCst);
     DAEMON_MEM_STOPPED.store(false, Ordering::SeqCst);
+    *DAEMON_MEM_WAIT.0.lock().unwrap_or_else(|e| e.into_inner()) = false;
     memory_monitor_init_options(true);
 }
 
@@ -552,6 +560,7 @@ pub(crate) fn start_daemon_memory_monitor() {
         return;
     }
     DAEMON_MEM_STOPPED.store(false, Ordering::SeqCst);
+    *DAEMON_MEM_WAIT.0.lock().unwrap_or_else(|e| e.into_inner()) = false;
     DAEMON_MEM_RUNNING.store(true, Ordering::SeqCst);
     if let Ok(h) = std::thread::Builder::new()
         .name("memory-monitor".into())
@@ -566,11 +575,23 @@ pub(crate) fn start_daemon_memory_monitor() {
             let _tg = crate::ffi::RustThreadGuard::enter(&DAEMON_MEM_STOPPED);
             crate::log::log_active_bytes(MK_DEBUG, b"MemoryMonitor thread started");
             while !DAEMON_MEM_STOPPED.load(Ordering::SeqCst) {
-                let interval = memory_monitor_update_state();
-                let mut slept = 0;
-                while !DAEMON_MEM_STOPPED.load(Ordering::SeqCst) && slept < interval {
-                    sleep_ms(50);
-                    slept += 50;
+                let interval = memory_monitor_update_state().max(1) as u64;
+                let deadline =
+                    std::time::Instant::now() + std::time::Duration::from_millis(interval);
+                let mut stopped = DAEMON_MEM_WAIT.0.lock().unwrap_or_else(|e| e.into_inner());
+                while !*stopped && !DAEMON_MEM_STOPPED.load(Ordering::SeqCst) {
+                    let now = std::time::Instant::now();
+                    if now >= deadline {
+                        break;
+                    }
+                    let (guard, timeout_res) = DAEMON_MEM_WAIT
+                        .1
+                        .wait_timeout(stopped, deadline.saturating_duration_since(now))
+                        .unwrap_or_else(|e| e.into_inner());
+                    stopped = guard;
+                    if timeout_res.timed_out() {
+                        break;
+                    }
                 }
             }
             crate::log::log_active_bytes(MK_DEBUG, b"MemoryMonitor thread stopped");
@@ -584,6 +605,9 @@ pub(crate) fn start_daemon_memory_monitor() {
 
 pub(crate) fn stop_daemon_memory_monitor() {
     DAEMON_MEM_STOPPED.store(true, Ordering::SeqCst);
+    let mut stopped = DAEMON_MEM_WAIT.0.lock().unwrap_or_else(|e| e.into_inner());
+    *stopped = true;
+    DAEMON_MEM_WAIT.1.notify_all();
 }
 
 pub(crate) fn is_daemon_memory_monitor_running() -> bool {
@@ -591,7 +615,7 @@ pub(crate) fn is_daemon_memory_monitor_running() -> bool {
 }
 
 pub(crate) fn shutdown_daemon_memory_monitor() {
-    DAEMON_MEM_STOPPED.store(true, Ordering::SeqCst);
+    stop_daemon_memory_monitor();
     let handle = DAEMON_MEM_HANDLE
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -704,10 +728,33 @@ fn live_flush_reports(par_file: bool, has_session: bool) -> bool {
     has_session && !par_file
 }
 
+/// Leaf mutex mapping `(nzb_id, file_id) -> yEnc decoded file_size` for files whose
+/// `<id>.out.tmp` DirectWrite output creation was deferred while their speculative DirectRename
+/// article-1 probe sits in `ArticleCache` RAM. Never held across disk I/O or any other lock;
+/// actual `.out.tmp` creation is serialized per file by `with_file_output_guard` (`file.output_lock()`).
+static DEFERRED_OUTPUT_SIZES: std::sync::LazyLock<Mutex<std::collections::HashMap<(i32, i32), i64>>> =
+    std::sync::LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
+
+pub(crate) fn clear_deferred_output_for_file(nzb_id: i32, file_id: i32) {
+    DEFERRED_OUTPUT_SIZES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&(nzb_id, file_id));
+}
+
+pub(crate) fn clear_deferred_output_for_nzb(nzb_id: i32) {
+    DEFERRED_OUTPUT_SIZES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|&(n, _), _| n != nzb_id);
+}
+
 fn daemon_article_cache_check_flush(allocated: usize, flush_everything: bool) -> bool {
     let Some(qh) = crate::ffi::queue_host() else {
         return false;
     };
+    let direct_write_opt =
+        crate::options::active_options().is_some_and(|o| o.scalars().direct_write != 0);
     crate::log::log_active_bytes(
         MK_DEBUG,
         format!(
@@ -725,8 +772,21 @@ fn daemon_article_cache_check_flush(allocated: usize, flush_everything: bool) ->
     // after marking the file deadlocked all three (seen with many connections
     // and frequent DirectWrite flushes). Always flush lock, then queue lock.
     cache_lock_flush();
+    struct FlushCandidate {
+        priority: (u8, i32),
+        fp: FileRef,
+        nzb_id: i32,
+        file_id: i32,
+        info_name: Vec<u8>,
+        write_context: crate::parlive::SourceWriteContext,
+        live: Option<(i32, i32, Vec<u8>, Vec<u8>)>,
+        recovery: Option<(i32, i32, u64)>,
+        early: Option<(i32, i32, bool, Vec<u8>, Vec<u8>)>,
+        deferred_direct_write: Option<(Vec<u8>, Vec<u8>, i64, bool)>,
+    }
     let selected = qh.with_locked_queue(|dq_ptr| {
         let qlen = qh.queue_len(dq_ptr);
+        let mut best: Option<FlushCandidate> = None;
         for ni in 0..qlen {
             let nzb_ptr = qh.queue_at(dq_ptr, ni);
             let nzb = qh.nzb_snap(nzb_ptr, false);
@@ -737,55 +797,103 @@ fn daemon_article_cache_check_flush(allocated: usize, flush_everything: bool) ->
             for fi in 0..flen {
                 let fp = qh.nzb_file_at(nzb_ptr, fi);
                 let f = qh.file_snap(fp);
-                // A file a live extraction waits on is written out at once (see `livewrite`).
-                if f.cached_articles > 0
-                    && (f.active_downloads == 0
-                        || flush_everything
-                        || crate::livewrite::wanted(nzb.id, f.id))
-                {
-                    let Ok(write_context) = crate::parlive::source_write_context(
-                        nzb.id,
-                        f.id,
-                        &crate::fsops::path(&nzb.dest_dir),
-                        &f.filename,
-                    ) else {
-                        continue;
-                    };
-                    CACHE_FILE_INFO.store(fp.addr(), Ordering::SeqCst);
-                    let info_name = article_writer_format_info_path(
-                        &nzb.name,
-                        crate::paths::PATH_SEPARATOR,
-                        &f.filename,
-                    );
-                    // Identity for live PAR's flush report, decided once here: copied only
-                    // when a session runs now (one starting mid-flush catches up from the
-                    // completion replay).
-                    let session = crate::parchecker::streaming_session_has_session(nzb.id);
-                    let live = live_flush_reports(f.par_file, session)
-                        .then(|| (nzb.id, f.id, f.filename.clone(), f.hash16k.clone()));
-                    // A recovery volume's written bytes are kept for its absorption at
-                    // completion (`on_recovery_volume_bytes`), never read back.
-                    let recovery = (f.par_file
-                        && f.decoded_file_size > 0
-                        && crate::parchecker::streaming_session_wants_recovery_bytes(nzb.id))
-                    .then(|| (nzb.id, f.id, f.decoded_file_size as u64));
-                    // Written before live PAR can take them (no session yet, or a recovery
-                    // volume of unknown size): kept for it (`presession_keep`).
-                    let early = (live.is_none()
-                        && recovery.is_none()
-                        && (!session || f.par_file)
-                        && memory_monitor_tier() != PRESSURE_CRITICAL
-                        && crate::parchecker::presession_wanted_for(nzb.id, nzb.par_size))
-                    .then(|| (nzb.id, f.id, f.par_file, f.filename.clone(), f.hash16k.clone()));
-                    return Some((fp, info_name, write_context, live, recovery, early, (nzb.id, f.id)));
+                let wanted_in_cache =
+                    f.cached_articles > 0 && crate::livewrite::wanted_in_cache(nzb.id, f.id);
+                let Some(priority) = article_cache_flush_priority(
+                    f.cached_articles,
+                    f.active_downloads,
+                    f.completed_articles,
+                    f.articles_len,
+                    flush_everything,
+                    wanted_in_cache,
+                ) else {
+                    continue;
+                };
+                if best.as_ref().is_some_and(|cur| priority <= cur.priority) {
+                    continue;
                 }
+                let Ok(write_context) = crate::parlive::source_write_context(
+                    nzb.id,
+                    f.id,
+                    &crate::fsops::path(&nzb.dest_dir),
+                    &f.filename,
+                ) else {
+                    continue;
+                };
+                let info_name = article_writer_format_info_path(
+                    &nzb.name,
+                    crate::paths::PATH_SEPARATOR,
+                    &f.filename,
+                );
+                // Identity for live PAR's flush report, decided once here: copied only
+                // when a session runs now (one starting mid-flush catches up from the
+                // completion replay).
+                let session = crate::parchecker::streaming_session_has_session(nzb.id);
+                let live = live_flush_reports(f.par_file, session)
+                    .then(|| (nzb.id, f.id, f.filename.clone(), f.hash16k.clone()));
+                // A recovery volume's written bytes are kept for its absorption at
+                // completion (`on_recovery_volume_bytes`), never read back.
+                let recovery = (f.par_file
+                    && f.decoded_file_size > 0
+                    && crate::parchecker::streaming_session_wants_recovery_bytes(nzb.id))
+                .then(|| (nzb.id, f.id, f.decoded_file_size as u64));
+                // Written before live PAR can take them (no session yet, or a recovery
+                // volume of unknown size): kept for it (`presession_keep`).
+                let early = (live.is_none()
+                    && recovery.is_none()
+                    && (!session || f.par_file)
+                    && memory_monitor_tier() != PRESSURE_CRITICAL
+                    && crate::parchecker::presession_wanted_for(nzb.id, nzb.par_size))
+                .then(|| (nzb.id, f.id, f.par_file, f.filename.clone(), f.hash16k.clone()));
+                let deferred_direct_write = (!f.output_initialized
+                    && !nzb.skip_disk_write
+                    && f.effective_direct_write(direct_write_opt)
+                    && !f.output_filename.is_empty())
+                .then(|| {
+                    let final_path = article_writer_format_dest_file_path(
+                        &nzb.dest_dir,
+                        crate::paths::PATH_SEPARATOR,
+                        cstr::until_nul(&f.filename),
+                    );
+                    (
+                        f.output_filename.clone(),
+                        final_path,
+                        f.decoded_file_size,
+                        f.par_file,
+                    )
+                });
+                best = Some(FlushCandidate {
+                    priority,
+                    fp,
+                    nzb_id: nzb.id,
+                    file_id: f.id,
+                    info_name,
+                    write_context,
+                    live,
+                    recovery,
+                    early,
+                    deferred_direct_write,
+                });
             }
         }
-        None
+        if let Some(ref c) = best {
+            CACHE_FILE_INFO.store(c.fp.addr(), Ordering::SeqCst);
+        }
+        best
     });
 
-    let Some((file_ptr, info_name, write_context, live, recovery, early, (nzb_id, file_id))) =
-        selected
+    let Some(FlushCandidate {
+        fp: file_ptr,
+        nzb_id,
+        file_id,
+        info_name,
+        write_context,
+        live,
+        recovery,
+        early,
+        deferred_direct_write,
+        ..
+    }) = selected
     else {
         CACHE_FILE_INFO.store(0, Ordering::SeqCst);
         cache_unlock_flush();
@@ -805,6 +913,78 @@ fn daemon_article_cache_check_flush(allocated: usize, flush_everything: bool) ->
         MK_DETAIL,
         &join_c_slices(&[b"Flushing cache for ", &info_name]),
     );
+
+    // If DirectWrite output creation was deferred during speculative probing, materialize
+    // `<id>.out.tmp` now under the file's `output_lock` (matching `ArticleWriter::start` and
+    // `file_cache_flush_prepare`), NEVER taking the queue lock while `CACHE_FILE_INFO`
+    // (`_busy_guard`) is held (avoiding AB-BA deadlock with `delete_file_info`), and NEVER
+    // holding `DEFERRED_OUTPUT_SIZES` across disk I/O.
+    if let Some((out_fn, final_path, snap_decoded_size, par_file)) = deferred_direct_write {
+        enum DeferredInit {
+            Ready(Option<(u64, bool)>),
+            Deleted,
+            Error(Vec<u8>),
+        }
+        let init = with_file_output_guard(&qh, file_ptr, true, || {
+            if qh.file_cache_is_deleted_unparked(file_ptr) {
+                clear_deferred_output_for_file(nzb_id, file_id);
+                return DeferredInit::Deleted;
+            }
+            let file_size = DEFERRED_OUTPUT_SIZES
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&(nzb_id, file_id))
+                .copied()
+                .filter(|&s| s > 0)
+                .or_else(|| (snap_decoded_size > 0).then_some(snap_decoded_size));
+            let Some(file_size) = file_size else {
+                return DeferredInit::Ready(None);
+            };
+            let exists = crate::fsops::file_exists(&out_fn, &crate::fsops::posix_stat);
+            if !exists {
+                if let Err(err) = article_writer_create_output_file_guarded(
+                    &out_fn,
+                    file_size,
+                    &write_context,
+                ) {
+                    return DeferredInit::Error(err);
+                }
+            }
+            qh.output_op(file_ptr, 6, OpArgs::NONE);
+            clear_deferred_output_for_file(nzb_id, file_id);
+            let reg = u64::try_from(file_size).ok().map(|sz| (sz, !exists));
+            DeferredInit::Ready(reg)
+        });
+        match init {
+            DeferredInit::Deleted => {
+                cache_unlock_flush();
+                return false;
+            }
+            DeferredInit::Error(err) => {
+                // Do not fall through into `file_cache_flush_prepare` with
+                // `output_initialized == 0`, which would flip `direct_write` off and
+                // spill DirectWrite cached articles into non-DirectWrite temp files.
+                crate::log::log_active_bytes(MK_ERROR, &err);
+                cache_unlock_flush();
+                return false;
+            }
+            DeferredInit::Ready(Some((sz, created))) => {
+                if !par_file && !qh.file_cache_is_deleted_unparked(file_ptr) {
+                    if crate::livewrite::register(
+                        nzb_id,
+                        file_id,
+                        &final_path,
+                        cstr::until_nul(&out_fn),
+                        sz,
+                        created,
+                    ) {
+                        cache_wakeup_flush();
+                    }
+                }
+            }
+            DeferredInit::Ready(None) => {}
+        }
+    }
 
     let (direct_write, skip_disk_write, nzb_ptr, output_filename) =
         qh.file_cache_flush_prepare(file_ptr);
@@ -910,6 +1090,19 @@ fn daemon_article_cache_check_flush(allocated: usize, flush_everything: bool) ->
         }
         for (offset, len) in flushed_ranges(&shapes, flushed_articles, flushed_size) {
             crate::livewrite::written(nzb_id, file_id, offset, len);
+        }
+    }
+    // Remove only the exact ranges processed from `metas` in this flush pass (written
+    // ranges were already removed by `livewrite::written`; this cleans any skipped,
+    // certified-dropped, or failed items without erasing concurrently-arrived articles).
+    let processed = usize::try_from(flushed_articles)
+        .unwrap_or(0)
+        .min(shapes.len());
+    for &(offset, size, _) in &shapes[..processed] {
+        if let (Ok(offset), Ok(len)) = (u64::try_from(offset), u64::try_from(size)) {
+            if len > 0 {
+                crate::livewrite::uncached(nzb_id, file_id, offset, len);
+            }
         }
     }
     let lost: Vec<usize> = lost.borrow().iter().filter_map(|&i| metas.get(i).map(|m| m.0)).collect();
@@ -1081,9 +1274,9 @@ fn daemon_article_cache_run() {
             is_stopped,
             direct_write,
         );
-        // A live extraction waits for articles held here: write them out now, not at the next
-        // periodic flush (see `livewrite`).
-        should_flush |= direct_write && allocated > 0 && crate::livewrite::any_wanted();
+        // A live extraction waits for an offset held in cache right now: write that file out
+        // at once instead of flushing unrelated articles one by one (see `livewrite::wanted_in_cache`).
+        should_flush |= allocated > 0 && crate::livewrite::any_wanted_in_cache();
         if should_flush {
             just_flushed = daemon_article_cache_check_flush(allocated, flush_everything);
             trim_pending |= just_flushed;
@@ -1617,6 +1810,7 @@ struct RsArticleWriter {
     article_size: i32,
     article_ptr: i32,
     duplicate: bool,
+    started_direct_write: bool,
     commit_error: bool,
     out_file: Option<BufferedDiskFile>,
     proc_info_path: Vec<u8>,
@@ -1688,6 +1882,7 @@ impl Default for RsArticleWriter {
             article_size: 0,
             article_ptr: 0,
             duplicate: false,
+            started_direct_write: false,
             commit_error: false,
             out_file: None,
             proc_info_path: Vec::new(),
@@ -1730,11 +1925,11 @@ impl RsArticleWriter {
     /// `dest_dir` is the collection's folder, read under the queue lock before the output
     /// lock (held here) was taken.
     fn build_filenames_locked(&mut self, host: &DlHost<'_>, dest_dir: &[u8]) {
-        let mut ints = [0i32; 4];
+        let mut ints = [0i32; 5];
         let mut strs = [std::ptr::null::<c_char>(); 3];
         host.op45(
             1,
-            0,
+            1,
             host.article_ptr,
             std::ptr::null(),
             std::ptr::null(),
@@ -1746,10 +1941,10 @@ impl RsArticleWriter {
         let part_num = ints[1];
         let force_direct_write = ints[2] != 0;
         let output_initialized = ints[3] != 0;
-        let (direct_write, tmp_dir) = match crate::options::active_options() {
-            Some(opts) => (opts.scalars().direct_write != 0, opts.str_bytes(OptStr::TempDir).to_vec()),
-            None => (false, Vec::new()),
-        };
+        let direct_write = ints[4] != 0;
+        let tmp_dir = crate::options::active_options()
+            .map(|opts| opts.str_bytes(OptStr::TempDir).to_vec())
+            .unwrap_or_default();
         let existing_out = unsafe { cstr_or_empty(strs[1]) };
         let file_filename = unsafe { cstr_or_empty(strs[2]) };
 
@@ -1845,6 +2040,7 @@ impl RsArticleWriter {
                 (fsnap, nzb, host.qh.article_snap(host.article_ptr), context)
             });
         self.out_file = None;
+        self.started_direct_write = false;
         self.drop_cached();
         self.live_tee = None;
         self.recovery_tee = None;
@@ -1876,13 +2072,16 @@ impl RsArticleWriter {
         };
         let dupe_mode = nzb.dupe_mode;
         let many_dupe_files = nzb.many_dupe_files;
-        let force_direct_write = fsnap.force_direct_write;
         let skip_disk_write = nzb.skip_disk_write || skip_write_opt;
         let art_info_size = art.size;
         let is_dupe_fallback = art.dupe_fallback_round > 0;
+        let file_direct_write = fsnap.effective_direct_write(direct_write_opt);
+        let effective_direct_write =
+            file_direct_write && format == Format::Yenc && !is_dupe_fallback;
         let dest_dir = nzb.dest_dir;
 
         self.format = format;
+        self.started_direct_write = effective_direct_write;
         self.article_offset = article_offset;
         self.article_size = if article_size > 0 {
             article_size
@@ -1925,81 +2124,6 @@ impl RsArticleWriter {
                     }
                 }
             }
-
-            if direct_write_opt && !is_dupe_fallback {
-                let out_fn_ref = &self.output_filename;
-                let created = std::cell::Cell::new(false);
-                // printed after the output lock is released (see `DlHost::log_nzb`)
-                let create_err = std::cell::RefCell::new(Vec::new());
-                let ok = host.with_output_guard(true, || {
-                    let mut cints = [0i32; 4];
-                    let mut cstrs = [std::ptr::null::<c_char>(); 3];
-                    host.op45(
-                        1,
-                        0,
-                        host.article_ptr,
-                        std::ptr::null(),
-                        std::ptr::null(),
-                        cints.as_mut_ptr(),
-                        std::ptr::null_mut(),
-                        cstrs.as_mut_ptr(),
-                    );
-                    let cur_init = cints[3] != 0;
-                    if !cur_init
-                        || (!skip_disk_write
-                            && !crate::fsops::file_exists(out_fn_ref, &crate::fsops::posix_stat))
-                    {
-                        if !skip_disk_write {
-                            if let Err(err) = article_writer_create_output_file_guarded(
-                                out_fn_ref,
-                                file_size,
-                                self.write_context.as_ref().unwrap(),
-                            ) {
-                                *create_err.borrow_mut() = err;
-                                return false;
-                            }
-                            created.set(true);
-                        }
-                        host.op45(
-                            6,
-                            0,
-                            0,
-                            std::ptr::null(),
-                            std::ptr::null(),
-                            std::ptr::null_mut(),
-                            std::ptr::null_mut(),
-                            std::ptr::null_mut(),
-                        );
-                    }
-                    true
-                });
-                let create_err = create_err.into_inner();
-                if !create_err.is_empty() {
-                    host.log_nzb(MK_ERROR, &create_err);
-                }
-                if !ok {
-                    return false;
-                }
-                // Live extraction reads this volume's articles as they are written (see
-                // `livewrite`): the output exists at its decoded length from here on.
-                if !skip_disk_write && !fsnap.par_file {
-                    if let Ok(size) = u64::try_from(file_size) {
-                        let final_path = article_writer_format_dest_file_path(
-                            &dest_dir,
-                            crate::paths::PATH_SEPARATOR,
-                            cstr::until_nul(&fsnap.filename),
-                        );
-                        crate::livewrite::register(
-                            nzb.id,
-                            fsnap.id,
-                            &final_path,
-                            cstr::until_nul(&self.output_filename),
-                            size,
-                            created.get(),
-                        );
-                    }
-                }
-            }
         }
 
         let is_critical = memory_monitor_tier() == PRESSURE_CRITICAL;
@@ -2024,6 +2148,105 @@ impl RsArticleWriter {
                     MK_DETAIL,
                     &join_c_slices(&[b"Article cache is full, using disk for ", info_name]),
                 );
+            }
+        }
+
+        if self.format == Format::Yenc && file_direct_write && !is_dupe_fallback {
+            let defer_create = should_defer_direct_write_create(
+                !self.cached_ptr.is_null(),
+                skip_disk_write,
+                fsnap.output_initialized,
+                crate::unpack::direct_unpack_is_main_archive(&fsnap.filename),
+                art.part_number,
+                fsnap.articles_len,
+                fsnap.completed_articles,
+                nzb.direct_rename_status <= crate::status::DirectRenameStatus::Running
+                    && !nzb.all_first,
+            );
+            if defer_create && file_size > 0 {
+                DEFERRED_OUTPUT_SIZES
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert((nzb.id, fsnap.id), file_size);
+            } else {
+                let out_fn_ref = &self.output_filename;
+                let created = std::cell::Cell::new(false);
+                // printed after the output lock is released (see `DlHost::log_nzb`)
+                let create_err = std::cell::RefCell::new(Vec::new());
+                let ok = host.with_output_guard(true, || {
+                    let mut cints = [0i32; 4];
+                    let mut cstrs = [std::ptr::null::<c_char>(); 3];
+                    host.op45(
+                        1,
+                        0,
+                        host.article_ptr,
+                        std::ptr::null(),
+                        std::ptr::null(),
+                        cints.as_mut_ptr(),
+                        std::ptr::null_mut(),
+                        cstrs.as_mut_ptr(),
+                    );
+                    let cur_init = cints[3] != 0;
+                    let need_create = !cur_init
+                        || (!skip_disk_write
+                            && !crate::fsops::file_exists(out_fn_ref, &crate::fsops::posix_stat));
+                    if need_create {
+                        if !skip_disk_write
+                            && !crate::fsops::file_exists(out_fn_ref, &crate::fsops::posix_stat)
+                        {
+                            if let Err(err) = article_writer_create_output_file_guarded(
+                                out_fn_ref,
+                                file_size,
+                                self.write_context.as_ref().unwrap(),
+                            ) {
+                                *create_err.borrow_mut() = err;
+                                return false;
+                            }
+                            created.set(true);
+                        }
+                        host.op45(
+                            6,
+                            0,
+                            0,
+                            std::ptr::null(),
+                            std::ptr::null(),
+                            std::ptr::null_mut(),
+                            std::ptr::null_mut(),
+                            std::ptr::null_mut(),
+                        );
+                        clear_deferred_output_for_file(nzb.id, fsnap.id);
+                    }
+                    true
+                });
+                let create_err = create_err.into_inner();
+                if !create_err.is_empty() {
+                    host.log_nzb(MK_ERROR, &create_err);
+                }
+                if !ok {
+                    self.drop_cached();
+                    return false;
+                }
+                // Live extraction reads this volume's articles as they are written (see
+                // `livewrite`): the output exists at its decoded length from here on.
+                if !skip_disk_write && !fsnap.par_file {
+                    if let Ok(size) = u64::try_from(file_size) {
+                        let final_path = article_writer_format_dest_file_path(
+                            &dest_dir,
+                            crate::paths::PATH_SEPARATOR,
+                            cstr::until_nul(&fsnap.filename),
+                        );
+                        if crate::livewrite::register(
+                            nzb.id,
+                            fsnap.id,
+                            &final_path,
+                            cstr::until_nul(&self.output_filename),
+                            size,
+                            created.get(),
+                        ) {
+                            cache_wakeup_flush();
+                        }
+                    }
+                }
             }
         }
 
@@ -2094,9 +2317,7 @@ impl RsArticleWriter {
                     Vec::with_capacity(usize::try_from(self.article_size).unwrap_or(0)),
                 ));
             }
-            let direct_write = (direct_write_opt || force_direct_write)
-                && self.format == Format::Yenc
-                && !is_dupe_fallback;
+            let direct_write = effective_direct_write;
             let out_filename = if direct_write {
                 &self.output_filename
             } else {
@@ -2229,29 +2450,20 @@ impl RsArticleWriter {
 
         // Snapshots copy strings out of the queue; hold its lock so a concurrent
         // edit (for example a new dupe key) cannot free them mid-copy.
-        let (fsnap, nzb, art) = host.qh.with_locked_queue(|_| {
+        let (fsnap, nzb) = host.qh.with_locked_queue(|_| {
             let fsnap = host.qh.file_snap(host.file_ptr);
             let nzb = host.qh.nzb_snap(fsnap.nzb_ptr, false);
-            (fsnap, nzb, host.qh.article_snap(host.article_ptr))
+            (fsnap, nzb)
         });
-        let (direct_write_opt, skip_write_opt, raw_article) = match crate::options::active_options()
-        {
+        let (skip_write_opt, raw_article) = match crate::options::active_options() {
             Some(opts) => {
                 let sc = opts.scalars();
-                (
-                    sc.direct_write != 0,
-                    sc.skip_write != 0,
-                    sc.raw_article != 0,
-                )
+                (sc.skip_write != 0, sc.raw_article != 0)
             }
-            None => (false, false, false),
+            None => (false, false),
         };
-        let force_direct_write = fsnap.force_direct_write;
         let skip_disk_write = nzb.skip_disk_write || skip_write_opt;
-        let is_dupe_fallback = art.dupe_fallback_round > 0;
-        let direct_write = (direct_write_opt || force_direct_write)
-            && self.format == Format::Yenc
-            && !is_dupe_fallback;
+        let direct_write = self.started_direct_write;
         let has_cached = !self.cached_ptr.is_null();
 
         article_writer_finish_disk_ops(
@@ -2348,6 +2560,16 @@ impl RsArticleWriter {
                     std::ptr::null_mut(),
                 );
             });
+            if direct_write && !skip_disk_write && !fsnap.par_file {
+                if let (Ok(offset), Ok(len)) = (
+                    u64::try_from(self.article_offset),
+                    u64::try_from(self.article_ptr.min(self.article_size)),
+                ) {
+                    if crate::livewrite::cached(nzb.id, fsnap.id, offset, len) {
+                        cache_wakeup_flush();
+                    }
+                }
+            }
         } else {
             let mut ints_arr = [self.article_ptr];
             let mut off = [self.article_offset];
@@ -2909,6 +3131,10 @@ impl RsArticleWriter {
             (context, Some(live))
         });
         self.write_context = write_context;
+        if let Some(ref live) = proc_live {
+            clear_deferred_output_for_file(live.nzb_id, live.file_id);
+            crate::livewrite::clear_cached(live.nzb_id, live.file_id);
+        }
         self.proc_live = proc_live;
         if self.write_context.is_none() {
             return (false, false);
@@ -3503,6 +3729,9 @@ struct PooledJob {
 #[cfg(unix)]
 struct DownloadPacer {
     dl: std::sync::Arc<NzbgetRsArticleDownloader>,
+    nzb_id: i32,
+    file_name: Vec<u8>,
+    skip_unpack_pace: bool,
 }
 
 #[cfg(unix)]
@@ -3511,15 +3740,27 @@ impl nntp_rs::Pacer for DownloadPacer {
         if let Some(sm) = crate::statmeter::active_statmeter() {
             sm.add_speed_reading_locked(i32::try_from(bytes).unwrap_or(i32::MAX));
         }
-        // the speed limit as one bucket for all connections; while repair
-        // fetches wait, the download takes a quarter of the line
-        let wait = crate::articlefetcher::paced_delay(bytes, crate::articlefetcher::PaceClass::Download);
-        // running, and fresh until the wait ends (the hanging-download check
-        // must not take a paced download for a stalled one)
-        let until = now_sec() + i64::try_from(wait.as_secs()).unwrap_or(i64::MAX / 2) + 1;
+        let unpack_wait = if self.skip_unpack_pace {
+            std::time::Duration::ZERO
+        } else {
+            crate::liveorder::unpack_pace_delay(self.nzb_id, &self.file_name, bytes)
+        };
+        if !unpack_wait.is_zero() {
+            self.dl
+                .shift_running_since_ms(unpack_wait.as_millis() as u64);
+        }
+        // nntp-rs's BandwidthLimiter paces both global and per-server rates
+        // (up to MAX_DEBT = 1 s); keep the deadline fresh past both that and
+        // any unpack pace wait so the hanging-download check never mistakes a
+        // paced read for a stall.
+        let until = now_sec()
+            + i64::try_from(unpack_wait.as_secs())
+                .unwrap_or(i64::MAX / 2)
+                .max(1)
+            + 1;
         self.dl.last_update_time.store(until, Ordering::SeqCst);
         self.dl.status.store(AD_RUNNING, Ordering::SeqCst);
-        wait
+        unpack_wait
     }
 }
 
@@ -3533,6 +3774,14 @@ pub struct NzbgetRsArticleDownloader {
     /// When the current request started (`liveorder::now_ms`, 0: none yet): a request far
     /// slower than the others is asked again for a live extraction (see `liveorder`).
     running_since_ms: std::sync::atomic::AtomicU64,
+    /// When the current pooled fetch entered `AD_WAITING` inside `fetch_shared`
+    /// (`liveorder::now_ms`, 0: not waiting inside the pool).
+    waiting_since_ms: std::sync::atomic::AtomicU64,
+    /// Pool server index currently running for this article (`usize::MAX` when waiting/idle).
+    active_server: std::sync::atomic::AtomicUsize,
+    /// Set when [`Self::abort_side_file_tail`] stops a stalling tail side-file so cancellation
+    /// finishes the article as `AD_FAILED` rather than retrying indefinitely.
+    side_file_aborted: AtomicBool,
     /// Who decides the current request's end: `REQ_READING` while its body is read, then either
     /// the reader (`REQ_BODY_DONE`: decoded and written from here on) or a restart for a live
     /// extraction (`REQ_RESTART`, see `restart_for_live`), whichever swaps first.
@@ -3572,6 +3821,9 @@ impl NzbgetRsArticleDownloader {
             status: AtomicI32::new(AD_UNDEFINED),
             last_update_time: AtomicI64::new(now_sec()),
             running_since_ms: std::sync::atomic::AtomicU64::new(0),
+            waiting_since_ms: std::sync::atomic::AtomicU64::new(0),
+            active_server: std::sync::atomic::AtomicUsize::new(usize::MAX),
+            side_file_aborted: AtomicBool::new(false),
             request_state: std::sync::atomic::AtomicU8::new(REQ_READING),
             conn_state: Mutex::new((initial_conn, Vec::new())),
             cancel: nntp_rs::CancelHandle::new(),
@@ -3618,9 +3870,57 @@ impl NzbgetRsArticleDownloader {
         self.set_status(AD_RUNNING, true);
     }
 
+    /// Marks the download waiting inside the pool since `since_ms` (for unit tests).
+    #[cfg(test)]
+    pub(crate) fn test_mark_waiting(&self, since_ms: u64) {
+        self.request_state.store(REQ_READING, Ordering::SeqCst);
+        self.running_since_ms.store(0, Ordering::SeqCst);
+        self.clear_active_server();
+        self.waiting_since_ms
+            .store(since_ms.max(1), Ordering::SeqCst);
+        self.status.store(AD_WAITING, Ordering::SeqCst);
+    }
+
+    /// Clears `waiting_since_ms` while leaving `status` unchanged (simulates `AD_WAITING`
+    /// outside `fetch_shared`, e.g. during retry backoff).
+    #[cfg(test)]
+    pub(crate) fn test_clear_waiting(&self) {
+        self.clear_pool_waiting();
+    }
+
     /// When the request running now started (`liveorder::now_ms`); `None` before the first.
     pub(crate) fn running_since_ms(&self) -> Option<u64> {
         Some(self.running_since_ms.load(Ordering::SeqCst)).filter(|&ms| ms > 0)
+    }
+
+    /// When the current pooled fetch began waiting for a connection (`liveorder::now_ms`);
+    /// `None` when not waiting inside `fetch_shared`.
+    pub(crate) fn waiting_since_ms(&self) -> Option<u64> {
+        Some(self.waiting_since_ms.load(Ordering::SeqCst)).filter(|&ms| ms > 0)
+    }
+
+    /// Pool server index currently running this article, if any.
+    pub(crate) fn active_server(&self) -> Option<usize> {
+        let s = self.active_server.load(Ordering::Relaxed);
+        (s != usize::MAX).then_some(s)
+    }
+
+    fn clear_active_server(&self) {
+        self.active_server.store(usize::MAX, Ordering::Relaxed);
+    }
+
+    /// Stops a stalled tail side-file article so it ends as `AD_FAILED` instead of retrying.
+    pub(crate) fn abort_side_file_tail(&self) -> bool {
+        if self
+            .request_state
+            .compare_exchange(REQ_READING, REQ_RESTART, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return false;
+        }
+        self.side_file_aborted.store(true, Ordering::SeqCst);
+        self.stop();
+        true
     }
 
     /// Stops the request running now so its article is handed out again, for a live extraction
@@ -3798,14 +4098,49 @@ impl NzbgetRsArticleDownloader {
     /// A pooled fetch's attempt has its connection: running from now, unless a
     /// restart for a live extraction already claimed this request (it stays
     /// claimed; the cancel ends the fetch).
-    fn mark_attempt_running(&self) {
+    fn mark_attempt_running(&self, server: usize) {
         if self.request_state.load(Ordering::SeqCst) == REQ_RESTART {
             return;
         }
+        self.active_server.store(server, Ordering::Relaxed);
         self.last_update_time.store(now_sec(), Ordering::SeqCst);
+        self.waiting_since_ms.store(0, Ordering::SeqCst);
         self.running_since_ms
             .store(crate::liveorder::now_ms().max(1), Ordering::SeqCst);
         self.status.store(AD_RUNNING, Ordering::SeqCst);
+    }
+
+    /// A pooled fetch is actively blocked inside `fetch_shared` waiting for a pool slot
+    /// or `Conn::connect`, unless a live restart already claimed this request.
+    #[cfg_attr(not(any(unix, test)), allow(dead_code))]
+    fn mark_pool_waiting(&self) {
+        if self.request_state.load(Ordering::SeqCst) == REQ_RESTART {
+            return;
+        }
+        self.running_since_ms.store(0, Ordering::SeqCst);
+        self.clear_active_server();
+        self.waiting_since_ms
+            .store(crate::liveorder::now_ms().max(1), Ordering::SeqCst);
+        self.last_update_time.store(now_sec(), Ordering::SeqCst);
+        self.status.store(AD_WAITING, Ordering::SeqCst);
+    }
+
+    /// Clears `waiting_since_ms` once `fetch_shared` returns so backoff sleeps, decode,
+    /// or disk writes are never mistaken for a pool-wait stall.
+    #[cfg_attr(not(any(unix, test)), allow(dead_code))]
+    fn clear_pool_waiting(&self) {
+        self.waiting_since_ms.store(0, Ordering::SeqCst);
+    }
+
+    fn shift_running_since_ms(&self, delta_ms: u64) {
+        if delta_ms == 0 {
+            return;
+        }
+        let _ = self
+            .running_since_ms
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |cur| {
+                (cur != 0).then(|| cur.saturating_add(delta_ms))
+            });
     }
 
     fn set_status(&self, st: i32, touch_now: bool) {
@@ -3814,8 +4149,15 @@ impl NzbgetRsArticleDownloader {
         }
         if st == AD_RUNNING && touch_now {
             self.request_state.store(REQ_READING, Ordering::SeqCst);
+            self.waiting_since_ms.store(0, Ordering::SeqCst);
             self.running_since_ms
                 .store(crate::liveorder::now_ms().max(1), Ordering::SeqCst);
+        } else if st != AD_RUNNING {
+            self.running_since_ms.store(0, Ordering::SeqCst);
+            self.clear_active_server();
+            if st != AD_WAITING {
+                self.waiting_since_ms.store(0, Ordering::SeqCst);
+            }
         }
         self.status.store(st, Ordering::SeqCst);
     }
@@ -3837,7 +4179,14 @@ impl NzbgetRsArticleDownloader {
             let bytes_read = conn.fetch_total_bytes_read();
             if let Some(sm) = crate::statmeter::active_statmeter() {
                 let off = crate::ffi::active_workstate().map_or(0, |ws| ws.local_time_offset());
-                sm.add_server_stats(bytes_read, 0, 0, conn.server.id, off);
+                sm.add_server_stats_for_epoch(
+                    bytes_read,
+                    0,
+                    0,
+                    conn.server.id,
+                    conn.server.pool_epoch(),
+                    off,
+                );
             }
             crate::net::return_connection(cptr, true);
             *downloaded_size = downloaded_size.wrapping_add(bytes_read);
@@ -3854,7 +4203,14 @@ impl NzbgetRsArticleDownloader {
         let bytes_read = conn.fetch_total_bytes_read();
         if let Some(sm) = crate::statmeter::active_statmeter() {
             let off = crate::ffi::active_workstate().map_or(0, |ws| ws.local_time_offset());
-            sm.add_server_stats(bytes_read, 0, 0, conn.server.id, off);
+            sm.add_server_stats_for_epoch(
+                bytes_read,
+                0,
+                0,
+                conn.server.id,
+                conn.server.pool_epoch(),
+                off,
+            );
         }
         *downloaded_size = downloaded_size.wrapping_add(bytes_read);
     }
@@ -4367,11 +4723,15 @@ impl NzbgetRsArticleDownloader {
             None => (false, true, false, Vec::new()),
         };
         drop(opts);
-        let (nzb_skip, file_name, art) = host.qh.with_locked_queue(|_| {
+        let (nzb_id, nzb_skip, file_name, art) = host.qh.with_locked_queue(|_| {
             let fsnap = host.qh.file_snap(host.file_ptr);
-            let nzb_skip =
-                fsnap.nzb_ptr.is_some() && host.qh.nzb_snap(fsnap.nzb_ptr, false).skip_disk_write;
-            (nzb_skip, fsnap.filename, host.qh.article_snap(host.article_ptr))
+            let (nzb_id, nzb_skip) = if fsnap.nzb_ptr.is_some() {
+                let nzb = host.qh.nzb_snap(fsnap.nzb_ptr, false);
+                (nzb.id, nzb.skip_disk_write)
+            } else {
+                (0, false)
+            };
+            (nzb_id, nzb_skip, fsnap.filename, host.qh.article_snap(host.article_ptr))
         });
         let skip_disk_write = nzb_skip || opt_skip_write;
         let message_id = art.message_id;
@@ -4452,6 +4812,7 @@ impl NzbgetRsArticleDownloader {
             if stopped
                 || (paused_or_quota && !job.force)
                 || (dl_held && !job.extra_priority)
+                || shared.is_retired()
                 || generation != job.server_config_gen
             {
                 return AD_RETRY;
@@ -4487,15 +4848,25 @@ impl NzbgetRsArticleDownloader {
             let missing_epoch = crate::articlefetcher::missing_epoch();
             let bad_body_epoch = crate::articlefetcher::bad_body_epoch();
             let attempts = crate::nntprs_pool::AttemptLog::default();
+            let (tier, hedged) = if job.extra_priority || job.force {
+                (
+                    crate::liveorder::FetchTier::Urgent,
+                    crate::liveorder::hedged_skip_servers(nzb_id, host.article_ptr),
+                )
+            } else {
+                crate::liveorder::fetch_hint(nzb_id, &file_name, host.article_ptr)
+            };
+            let skip_servers =
+                crate::nntprs_pool::filter_hedged_skip_servers(shared, &rejected, &hedged);
             let fetch_opts = nntp_rs::FetchOptions {
                 cancel: Some(self.cancel.clone()),
                 posted,
                 only_server,
-                skip_servers: rejected.clone(),
-                priority: if job.extra_priority || job.force {
-                    nntp_rs::Priority::Next
-                } else {
-                    nntp_rs::Priority::Bulk
+                skip_servers,
+                priority: match tier {
+                    crate::liveorder::FetchTier::Urgent => nntp_rs::Priority::Next,
+                    crate::liveorder::FetchTier::Ahead => nntp_rs::Priority::Ahead,
+                    crate::liveorder::FetchTier::Bulk => nntp_rs::Priority::Bulk,
                 },
                 skip_crc_check: !crc_check,
                 // RawArticle=yes wrote the ARTICLE reply exactly as it arrived
@@ -4509,19 +4880,22 @@ impl NzbgetRsArticleDownloader {
                     shared,
                     Some({
                         let dl = std::sync::Arc::clone(self);
-                        std::sync::Arc::new(move || dl.set_status(AD_WAITING, true))
+                        std::sync::Arc::new(move || dl.mark_pool_waiting())
                     }),
                     // a connection in hand: running, as the per-connection
                     // download was once connected (the hanging-download check
-                    // and a live extraction's straggler re-ask go by this)
+                    // and a straggler hedge go by this)
                     Some({
                         let dl = std::sync::Arc::clone(self);
-                        std::sync::Arc::new(move || dl.mark_attempt_running())
+                        std::sync::Arc::new(move |srv| dl.mark_attempt_running(srv))
                     }),
                     None,
                 )),
                 pacer: Some(nntp_rs::Pace::new(DownloadPacer {
                     dl: std::sync::Arc::clone(self),
+                    nzb_id,
+                    file_name: file_name.clone(),
+                    skip_unpack_pace: job.force || job.extra_priority || only_server.is_some(),
                 })),
                 ..Default::default()
             };
@@ -4551,9 +4925,30 @@ impl NzbgetRsArticleDownloader {
             }
             let got = match stored {
                 Some(d) => Ok(std::sync::Arc::new(d)),
-                None => shared.pool.fetch_shared(&id, &fetch_opts),
+                None => {
+                    struct PoolWaitGuard<'a>(&'a NzbgetRsArticleDownloader);
+                    impl Drop for PoolWaitGuard<'_> {
+                        fn drop(&mut self) {
+                            self.0.clear_pool_waiting();
+                        }
+                    }
+                    self.mark_pool_waiting();
+                    let _wait_guard = PoolWaitGuard(self);
+                    shared.pool.fetch_shared(&id, &fetch_opts)
+                }
             };
             let recs = attempts.take();
+            // A hot-reload replaced and retired this pool while fetch_shared() was in
+            // flight: requeue immediately on the new pool instead of counting a transient
+            // failure, logging "all servers failed", or marking the article missing.
+            if got.is_err()
+                && !self.side_file_aborted.load(Ordering::SeqCst)
+                && (shared.is_retired()
+                    || crate::net::active_server_pool().map_or(0, |p| p.generation())
+                        != job.server_config_gen)
+            {
+                return AD_RETRY;
+            }
             self.log_attempts(w, host, shared, posted, &recs, &mut noted_backbones);
             // a body that did not decode: stream repair and the dupe fetches
             // do not ask that server for this article again
@@ -4577,11 +4972,21 @@ impl NzbgetRsArticleDownloader {
                         .is_err()
                     {
                         self.stopped.store(true, Ordering::SeqCst);
-                        return AD_RETRY;
+                        return if self.side_file_aborted.load(Ordering::SeqCst) {
+                            AD_FAILED
+                        } else {
+                            AD_RETRY
+                        };
                     }
                     d
                 }
-                Err(nntp_rs::Error::Cancelled) => return AD_RETRY,
+                Err(nntp_rs::Error::Cancelled) => {
+                    return if self.side_file_aborted.load(Ordering::SeqCst) {
+                        AD_FAILED
+                    } else {
+                        AD_RETRY
+                    };
+                }
                 Err(nntp_rs::Error::NotFound) => {
                     host.log(
                         MK_DETAIL,
@@ -4657,7 +5062,7 @@ impl NzbgetRsArticleDownloader {
                     }
                     continue;
                 }
-                Err(e) if e.is_retryable() && !matches!(e, nntp_rs::Error::Decode(_)) => {
+                Err(e) if e.is_retryable() => {
                     let (max_retries, base_interval) =
                         effective_transient_limits(is_side_file, job.retries, job.interval_sec);
                     transient_errors += 1;
@@ -4712,6 +5117,9 @@ impl NzbgetRsArticleDownloader {
                 );
             }
             let written = self.write_decoded_from(w, host, &d, raw_article, skip_disk_write);
+            if written && nzb_id > 0 {
+                crate::liveorder::note_downloaded(nzb_id, &file_name, d.data.len() as u64);
+            }
             let mut status = if written {
                 self.decode_check_from(w, host, &d, raw_article, crc_check)
             } else {
@@ -4731,7 +5139,13 @@ impl NzbgetRsArticleDownloader {
             if status != AD_FATAL_ERROR {
                 if let Some(srv) = shared.server(d.server) {
                     let ok = status == AD_FINISHED;
-                    self.count_server_article(w, srv.id, i32::from(ok), i32::from(!ok));
+                    self.count_server_article(
+                        w,
+                        srv.id,
+                        srv.pool_epoch(),
+                        i32::from(ok),
+                        i32::from(!ok),
+                    );
                 }
             }
             if status == AD_FINISHED {
@@ -4909,7 +5323,7 @@ impl NzbgetRsArticleDownloader {
                 article_dl_classify_attempt_stat(status, AD_FINISHED, AD_FAILED, AD_NOT_FOUND, AD_CRC_ERROR);
             // a copy that arrived is counted once the writer has taken or rejected it
             if rec && status != AD_FINISHED && !no_answer {
-                self.count_server_article(w, srv.id, succ, fail);
+                self.count_server_article(w, srv.id, srv.pool_epoch(), succ, fail);
             }
             w.downloaded_size = w
                 .downloaded_size
@@ -4920,7 +5334,14 @@ impl NzbgetRsArticleDownloader {
     /// One article success or failure on server `server_id`, for the file's
     /// per-server counts and the statistics.
     #[cfg(unix)]
-    fn count_server_article(&self, w: &mut DlWorker, server_id: i32, succ: i32, fail: i32) {
+    fn count_server_article(
+        &self,
+        w: &mut DlWorker,
+        server_id: i32,
+        pool_epoch: u64,
+        succ: i32,
+        fail: i32,
+    ) {
         if let Some(ent) = w.server_stats.iter_mut().find(|(sid, _, _)| *sid == server_id) {
             let (ns, nf) = crate::downloadinfo::server_stat_apply_op(ent.1, ent.2, succ, fail, 0, 0, 1, 2);
             ent.1 = ns;
@@ -4931,7 +5352,7 @@ impl NzbgetRsArticleDownloader {
         }
         if let Some(sm) = crate::statmeter::active_statmeter() {
             let off = crate::ffi::active_workstate().map_or(0, |ws| ws.local_time_offset());
-            sm.add_server_stats(0, fail as u32, succ as u32, server_id, off);
+            sm.add_server_stats_for_epoch(0, fail as u32, succ as u32, server_id, pool_epoch, off);
         }
     }
 
@@ -5254,7 +5675,10 @@ impl NzbgetRsArticleDownloader {
                     &join_c_slices(&[b"Not fetching ", &self.info_name, b": its download is cut at its frontier, the alt lends the rest"]),
                 );
                 status = AD_NOT_FOUND;
-            } else if pooled.as_ref().is_some_and(|s| s.generation() != server_config_gen) {
+            } else if pooled
+                .as_ref()
+                .is_some_and(|s| s.is_retired() || s.generation() != server_config_gen)
+            {
                 status = AD_RETRY;
             } else if let Some(shared) = pooled {
                 status = self.download_pooled(
@@ -5367,6 +5791,7 @@ impl NzbgetRsArticleDownloader {
                 level = srv.norm_level.load(Ordering::SeqCst);
                 let retention = srv.retention;
                 let server_id = srv.id;
+                let server_pool_epoch = srv.pool_epoch();
                 let backbone = srv.group();
                 let join_group = srv.join_group;
                 let mut remained_retries = transient_retries.remained_retries(last_server);
@@ -5495,7 +5920,14 @@ impl NzbgetRsArticleDownloader {
                         if let Some(sm) = crate::statmeter::active_statmeter() {
                             let off = crate::ffi::active_workstate()
                                 .map_or(0, |ws| ws.local_time_offset());
-                            sm.add_server_stats(0, fail as u32, succ as u32, server_id, off);
+                            sm.add_server_stats_for_epoch(
+                                0,
+                                fail as u32,
+                                succ as u32,
+                                server_id,
+                                server_pool_epoch,
+                                off,
+                            );
                         }
                     }
                 }
@@ -6280,6 +6712,80 @@ mod tests {
         assert_eq!(effective_transient_limits(true, 1, 2), (1, 2));
         assert_eq!(effective_transient_limits(true, 0, -5), (1, 0));
     }
+
+    #[test]
+    fn article_writer_finish_preserves_started_write_mode_across_direct_write_toggle() {
+        use crate::qqueue;
+        let _opt_s = crate::options::test_options_serial();
+        let _s = qqueue::tests::serial();
+        qqueue::daemon_queue_init();
+
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "rustyget-writer-mode-{}-{nonce}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let qh = QueueSubsysHost::active();
+        let (hn, nzb_addr) = qqueue::new_nzb_handle();
+        let nzb = NzbRef::from_addr(nzb_addr);
+        qqueue::with_current_locked(|dq| unsafe {
+            qqueue::queue_add_handle(dq, hn);
+        });
+        crate::qnzb::add_stub_file(nzb, 9_002, false, None, false);
+        let file = qh.nzb_file_at(nzb, 0);
+        let stopped = AtomicBool::new(false);
+        let host = DlHost {
+            qh: &qh,
+            file_ptr: file,
+            article_ptr: 0,
+            stopped: &stopped,
+        };
+
+        // Case 1: article started in assembly mode (`started_direct_write = false`), then global
+        // `DirectWrite` toggles to `yes` before `finish(true)` -> must still rename temp -> result.
+        let opts_yes = crate::options::test_options(&[c"WriteLog=none", c"DirectWrite=yes"]);
+        let tmp_path = dir.join("1.001.tmp");
+        let res_path = dir.join("1.001");
+        std::fs::write(&tmp_path, b"article-bytes").unwrap();
+        let mut w_asm = RsArticleWriter::default();
+        w_asm.format = Format::Yenc;
+        w_asm.started_direct_write = false;
+        w_asm.temp_filename = tmp_path.as_os_str().as_bytes().to_vec();
+        w_asm.result_filename = res_path.as_os_str().as_bytes().to_vec();
+        assert!(w_asm.finish(&host, true));
+        assert!(!tmp_path.exists());
+        assert_eq!(std::fs::read(&res_path).unwrap(), b"article-bytes");
+
+        // Case 2: article started in direct-write mode (`started_direct_write = true`), then global
+        // `DirectWrite` toggles to `no` before `finish(true)` -> must NOT rename temp -> result.
+        let opts_no = crate::options::test_options(&[c"WriteLog=none", c"DirectWrite=no"]);
+        let tmp_dw = dir.join("2.001.tmp");
+        let res_dw = dir.join("2.001");
+        std::fs::write(&tmp_dw, b"should-stay").unwrap();
+        let mut w_dw = RsArticleWriter::default();
+        w_dw.format = Format::Yenc;
+        w_dw.started_direct_write = true;
+        w_dw.temp_filename = tmp_dw.as_os_str().as_bytes().to_vec();
+        w_dw.result_filename = res_dw.as_os_str().as_bytes().to_vec();
+        assert!(w_dw.finish(&host, true));
+        assert!(tmp_dw.exists());
+        assert!(!res_dw.exists());
+
+        crate::options::release_options(opts_no);
+        crate::options::release_options(opts_yes);
+        qqueue::with_current_locked(|dq| {
+            while qqueue::queue_len(dq) > 0 {
+                qqueue::queue_remove(dq, qqueue::queue_at(dq, 0));
+            }
+        });
+        qqueue::daemon_queue_final();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 /// Informational side files (`.nfo`, `.sfv`, ...) are never repaired by par2 or
@@ -6365,5 +6871,103 @@ mod stored_body_tests {
         crate::donorstore::put_named(7102, &id, 995, 1000, b"lent bytes", b"Show.part02.rar");
         assert!(stored_body(&id).is_none());
         crate::donorstore::forget(7102);
+    }
+}
+
+#[cfg(test)]
+mod deferred_output_tests {
+    use super::*;
+
+    #[test]
+    fn deferred_output_sizes_clear_per_file_and_per_nzb() {
+        let nzb_a = -7_330_001;
+        let nzb_b = -7_330_002;
+        {
+            let mut m = DEFERRED_OUTPUT_SIZES
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            m.insert((nzb_a, 10), 100_000_000);
+            m.insert((nzb_a, 11), 100_000_000);
+            m.insert((nzb_b, 20), 50_000_000);
+        }
+        clear_deferred_output_for_file(nzb_a, 10);
+        {
+            let m = DEFERRED_OUTPUT_SIZES
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            assert!(!m.contains_key(&(nzb_a, 10)));
+            assert_eq!(m.get(&(nzb_a, 11)), Some(&100_000_000));
+            assert_eq!(m.get(&(nzb_b, 20)), Some(&50_000_000));
+        }
+        // `livewrite::forget` cleans up all deferred entries for the forgotten NZB only.
+        crate::livewrite::forget(nzb_a);
+        {
+            let m = DEFERRED_OUTPUT_SIZES
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            assert!(!m.contains_key(&(nzb_a, 11)));
+            assert_eq!(m.get(&(nzb_b, 20)), Some(&50_000_000));
+        }
+        clear_deferred_output_for_nzb(nzb_b);
+        assert!(!DEFERRED_OUTPUT_SIZES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&(nzb_b, 20)));
+    }
+
+    #[test]
+    fn pool_waiting_and_running_timestamps_are_mutually_exclusive_and_guard_restarts() {
+        let dl = NzbgetRsArticleDownloader::new_for_queue(
+            FileRef::NONE,
+            1,
+            false,
+            false,
+            0,
+            b"test/art [1/1]".to_vec(),
+        );
+        assert_eq!(dl.waiting_since_ms(), None);
+        assert_eq!(dl.running_since_ms(), None);
+
+        // Entering pool wait sets waiting_since_ms and clears running/active_server.
+        dl.mark_pool_waiting();
+        assert_eq!(dl.status(), AD_WAITING);
+        assert!(dl.waiting_since_ms().is_some());
+        assert_eq!(dl.running_since_ms(), None);
+        assert_eq!(dl.active_server(), None);
+
+        // Acquiring a connection transitions to AD_RUNNING and clears waiting_since_ms.
+        dl.mark_attempt_running(3);
+        assert_eq!(dl.status(), AD_RUNNING);
+        assert_eq!(dl.waiting_since_ms(), None);
+        assert!(dl.running_since_ms().is_some());
+        assert_eq!(dl.active_server(), Some(3));
+
+        // Miss re-enters pool wait, clearing running_since_ms and active_server.
+        dl.mark_pool_waiting();
+        assert_eq!(dl.status(), AD_WAITING);
+        assert!(dl.waiting_since_ms().is_some());
+        assert_eq!(dl.running_since_ms(), None);
+        assert_eq!(dl.active_server(), None);
+
+        // Exiting fetch_shared clears waiting_since_ms while keeping status until next step.
+        dl.clear_pool_waiting();
+        assert_eq!(dl.status(), AD_WAITING);
+        assert_eq!(dl.waiting_since_ms(), None);
+
+        // set_status(AD_RUNNING, true) clears waiting_since_ms; set_status(AD_WAITING, true) clears running.
+        dl.mark_pool_waiting();
+        dl.set_status(AD_RUNNING, true);
+        assert_eq!(dl.waiting_since_ms(), None);
+        assert!(dl.running_since_ms().is_some());
+        dl.set_status(AD_WAITING, true);
+        assert_eq!(dl.running_since_ms(), None);
+        assert_eq!(dl.active_server(), None);
+
+        // Once restart_for_live claims REQ_RESTART, late mark_pool_waiting is a no-op.
+        dl.mark_pool_waiting();
+        dl.clear_pool_waiting();
+        assert!(dl.restart_for_live());
+        dl.mark_pool_waiting();
+        assert_eq!(dl.waiting_since_ms(), None);
     }
 }

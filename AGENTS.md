@@ -69,6 +69,14 @@ this project. Human instructions and current coordination ownership take priorit
   `(cd rust && CARGO_BUILD_JOBS=3 RUSTFLAGS="-D warnings" cargo test --tests -- --test-threads=3)`,
   `CARGO_BUILD_JOBS=3 just test-daemon 3`, and the functional scenarios that
   cover what you touched (`tests/functional/dupefallback/harness.py`).
+- Those `3`-job / `3`-thread limits remain mandatory on CI and shared remote
+  workers (under `i7-heavy.lock`). On dedicated local Apple silicon dev
+  machines, higher local concurrency (such as `CARGO_BUILD_JOBS=8`, default
+  test threads, and `just test-daemon 8`) is allowed, and
+  `(cd rust && RUSTFLAGS="-D warnings" cargo nextest run --retries 1)` is an
+  accepted equivalent to `cargo test --tests` so transient timing flakes
+  (such as `statesaver`) retry once instead of forcing a full rerun; paste
+  the summary line (and any retried or failed tests) into the PR description.
 - A change must also build and pass on Linux. macOS-only validation is not
   enough: `libc` constants, `c_char` signedness and linker flags differ. Build
   and test in a Linux machine (for example an OrbStack VM with a copy of the
@@ -268,8 +276,8 @@ identity, preservation, rollback, and exact-artifact handoff requirements.
   Per-job `TMPDIR`, build/target folders and NVMe destinations must never
   relocate or split the shared locks.
   Admission waits default to 120 seconds unless the coordinating owner has
-  explicitly assigned another bounded cap. Respect the assigned stage's job
-  cap, never exceeding three, including `CARGO_BUILD_JOBS`.
+  explicitly assigned another bounded cap. On shared remote worker stages,
+  respect the assigned stage's job cap, never exceeding three, including `CARGO_BUILD_JOBS`.
 - Prebuilt timing takes only the benchmark lock exclusively and releases it
   after each bounded process. Never acquire the heavy lock afterward.
 - Tracing, packaging and backup work must also be scheduled according to cost
@@ -278,6 +286,30 @@ identity, preservation, rollback, and exact-artifact handoff requirements.
 - The designated NVMe build destination is already created and verified. Use
   unique owner/job output folders for already-approved work; do not add another
   folder-setup approval process or migrate/delete existing evidence implicitly.
+
+## Settings UI and option documentation links
+
+- **Nothing in Settings is collapsible except option documentation (`?`).**
+  Never add `<details>` elements or collapsible "Advanced" dropdowns inside
+  Settings sections or cards; switching between `Simple`, `Advanced`, and
+  `Expert` must reveal options directly in place.
+- **Every Settings option** (every core option in `rustyget.conf`, every WebUI
+  browser preference in `webui/index.js`, and every synthetic option/preset
+  control in `webui/config.js`) MUST provide:
+  1. a concise hover and keyboard-focus `?` tooltip summarizing what the
+     option does without crowding the row inline;
+  2. a compact collapsible `?` documentation drawer for any extra details; and
+  3. a direct GitHub Pages documentation link pointing to its exact option
+     anchor at `https://rustyget.xbmc4lyfe.com/options.html#<slug>`.
+- Update `site/build.py` and `site/check.py` whenever adding or renaming an
+  option, WebUI preference, or synthetic Settings control so `options.html`
+  renders every `<slug>` anchor and `site/check.py` verifies 100% coverage.
+- **Hot reload by default:** editing and saving settings via `saveconfig`
+  applies changes live without a full restart; only truly structural startup
+  options (`ControlIP`, `ControlPort`, `SecureControl`, `SecureCert`,
+  `SecureKey`, `QueueDir`, `TempDir`, `LockFile`, `DaemonUsername`,
+  `OutputMode`, `CrashTrace`, `CrashDump`) require a restart and are reported
+  in `status.RestartRequired`.
 
 <!-- oxide:start -->
 ## Design system (Oxide)

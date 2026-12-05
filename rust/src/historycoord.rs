@@ -769,6 +769,11 @@ pub(crate) trait HistoryHost {
     }
     /// Edits a hidden dupe record.
     fn edit_dup(&self, _hist: usize, _edit: DupEdit<'_>) {}
+    /// Returns the configured `QueueDir` bytes, used to clean up split persistent unpack metadata
+    /// before removing a download's destination directory.
+    fn queue_dir(&self) -> Vec<u8> {
+        Vec::new()
+    }
 }
 
 #[cfg(unix)]
@@ -824,6 +829,9 @@ impl HistoryCoord<'_> {
 
     fn delete_dest_dir_if_present(&self, dest_dir: &[u8], level: HcLevel) {
         if crate::fsops::directory_exists(dest_dir, &crate::fsops::posix_stat) {
+            let qdir = self.host.queue_dir();
+            let meta_parent = crate::unpack::queue_partial_meta_parent(&qdir);
+            crate::unpack::cleanup_split_persistent_meta_in_dir(dest_dir, meta_parent.as_deref());
             let mut msg = b"Deleting ".to_vec();
             msg.extend_from_slice(dest_dir);
             self.log(level, &msg);
@@ -1746,6 +1754,10 @@ mod native {
     };
 
     impl HistoryHost for QueueSubsysHost {
+        fn queue_dir(&self) -> Vec<u8> {
+            self.opts().queue_dir
+        }
+
         fn log(&self, level: HcLevel, msg: &[u8]) {
             let mk = match level {
                 HcLevel::Debug => MK_DEBUG,
@@ -1822,6 +1834,9 @@ mod native {
 
         fn finish_add_to_history(&self, job: NzbRef, parked_count: c_int) {
             let nzb = self.nzb_snap(job, false);
+            crate::unpack_progress::clear(nzb.id);
+            crate::livewrite::forget(nzb.id);
+            crate::livewrite::forget_nzb_writes(nzb.id);
             self.nzb_set_int(job, NZB_INT_PARKED_FILE_COUNT, parked_count);
             self.nzb_action(job, NZB_ACT_CLEAR_FILE_LIST);
             self.nzb_set_int(job, NZB_INT_REMAINING_PAR_COUNT, 0);
@@ -2006,6 +2021,7 @@ mod native {
             let nzb = self.nzb_snap(nzb_ptr, false);
             // Live work that ended after the job reached history is no part of it.
             crate::postproc::live_par_time_discard(nzb.id);
+            crate::unpack_progress::clear(nzb.id);
             if !nzb.unpack_cleaned_up_disk {
                 self.nzb_set_unpack_status(nzb_ptr, UnpackStatus::None);
                 self.nzb_set_direct_unpack_status(nzb_ptr, DirectUnpackStatus::None);
@@ -2113,7 +2129,9 @@ mod native {
                 }
             }
             self.disk_discard_files(job);
-            crate::postproc::live_par_time_discard(self.nzb_snap(job, false).id);
+            let job_id = self.nzb_snap(job, false).id;
+            crate::postproc::live_par_time_discard(job_id);
+            crate::unpack_progress::clear(job_id);
             self.nzb_set_move_status(job, MoveStatus::None);
             self.nzb_set_int(job, NZB_INT_UNPACK_CLEANED_UP_DISK, 0);
             self.nzb_set_par_status(job, NzbParStatus::None);
@@ -2641,6 +2659,7 @@ mod tests {
                 filename_confirmed: 1,
                 time: 0,
                 output_initialized: 0,
+                write_mode: 0,
                 size: 16,
                 missed_size: if failed_article { 4 } else { 8 },
                 par_file: 0,
@@ -2839,6 +2858,7 @@ mod tests {
                 par_file: 0,
                 decoded_file_size: 12,
                 output_initialized: 0,
+                write_mode: 0,
             };
             let state_bytes = unsafe {
                 format_file_state_bytes(
@@ -3073,5 +3093,52 @@ mod tests {
         HistoryCoord { host: &mock, dq: 1 }.redownload(1);
         assert_eq!(mock.paused.get(), Some(false));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn delete_dest_dir_if_present_cleans_split_persistent_meta() {
+        struct MockQueueHist {
+            qdir: Vec<u8>,
+        }
+        impl HistoryHost for MockQueueHist {
+            fn queue_dir(&self) -> Vec<u8> {
+                self.qdir.clone()
+            }
+        }
+
+        let base = std::env::temp_dir().join(format!(
+            "hc-split-meta-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let dest = base.join("job");
+        let queue_dir = base.join("queue");
+        let meta_parent = queue_dir.join("partial");
+        let hash = "abcdef0123456789";
+        let sibling = "fedcba9876543210";
+
+        std::fs::create_dir_all(
+            dest.join("_unpack")
+                .join(crate::progressive_unpack::PERSISTENT_STATE_DIR)
+                .join(hash)
+                .join("out"),
+        )
+        .unwrap();
+        std::fs::create_dir_all(meta_parent.join(hash).join("state")).unwrap();
+        std::fs::create_dir_all(meta_parent.join(sibling).join("state")).unwrap();
+
+        let mock = MockQueueHist {
+            qdir: queue_dir.as_os_str().as_encoded_bytes().to_vec(),
+        };
+        HistoryCoord { host: &mock, dq: 1 }
+            .delete_dest_dir_if_present(dest.as_os_str().as_encoded_bytes(), HcLevel::Info);
+
+        assert!(!dest.exists());
+        assert!(!meta_parent.join(hash).exists());
+        assert!(meta_parent.join(sibling).exists());
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

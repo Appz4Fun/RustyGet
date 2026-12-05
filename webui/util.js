@@ -370,6 +370,52 @@ var Util = (new function($)
 			.replace(/_/g, ' ');
 	}
 
+	this.indexerOf = function(item)
+	{
+		if (!item || typeof item !== 'object')
+		{
+			return '';
+		}
+		if (typeof item.Indexer === 'string')
+		{
+			var top = item.Indexer.trim();
+			if (top !== '')
+			{
+				return top;
+			}
+		}
+		var params = item.Parameters;
+		if (params && params.length)
+		{
+			for (var i = 0; i < params.length; i++)
+			{
+				var p = params[i];
+				if (p && typeof p.Name === 'string' && p.Name.toLowerCase() === 'indexer' && p.Value)
+				{
+					var val = String(p.Value).trim();
+					if (val !== '')
+					{
+						return val;
+					}
+				}
+			}
+		}
+		return '';
+	}
+
+	this.displayNZBName = function(item, fallbackName)
+	{
+		var raw = typeof fallbackName === 'string' ? fallbackName :
+			(typeof item === 'string' ? item :
+			(item ? (item.NZBName || item.Name || item.NZBNicename || '') : ''));
+		raw = String(raw || '');
+		var indexer = this.indexerOf(item);
+		return raw.replace(/\[\s*(?:NZBDAV\s+)?(copy\s+\d+)\s*\]/i, function(_match, tail)
+		{
+			return indexer ? '[' + indexer + ' ' + tail + ']' : '[' + tail + ']';
+		});
+	}
+
 	this.textToHtml = function(str)
 	{
 		return str.replace(/&/g, '&amp;')

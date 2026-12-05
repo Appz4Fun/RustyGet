@@ -60,3 +60,14 @@ pub fn rar_twin_probe(first: &[u8], last: &[u8], single: bool, min_size: u64) {
 pub fn par2_salvage(pieces: &[(usize, u64, &[u8])]) -> bool {
     crate::twinfields::salvage_par2(pieces).is_some()
 }
+
+/// RAR5 dead-volume header/CRC helpers exercised by the `rar_headers` fuzz target.
+pub fn rar5_deadvolume_probe(rest: &[u8], sel: u8) {
+    let _ = crate::deadvolume::rar5_part_crc(rest);
+    let _ = crate::deadvolume::rar5_head_from_tail(
+        rest,
+        u64::from(sel) * 4096,
+        usize::from(sel & 3),
+    );
+    let _ = crate::deadvolume::rar5_tail_is_rebuilt(rest);
+}

@@ -3506,6 +3506,14 @@
     "message": "encrypted",
     "description": "Status label indicating that a download contains encrypted files. Used in UI labels."
   },
+  "desc_encrypted": {
+    "message": "Encrypted archive",
+    "description": "Tooltip of the encrypted badge when the download contains an encrypted archive."
+  },
+  "desc_encrypted_with_password": {
+    "message": "Encrypted archive (password provided)",
+    "description": "Tooltip of the encrypted badge when the download contains an encrypted archive and has an unpack password set."
+  },
   "status_twin": {
     "message": "twin",
     "description": "History status of a duplicate whose files are byte-identical to the primary download's (by their par2 checksums)."
@@ -3851,7 +3859,7 @@
     "description": "Description for the option Server1.Optional"
   },
   "config_desc_server_backbone": {
-    "message": "Usenet backbone of news server.\n\nThe backbone is the company whose article storage the server reads from.\nMany providers resell the same backbone, so servers from different\nproviders can hold exactly the same articles.\n\nWhen a server answers that an article does not exist (430), RustyGet does\nnot ask the other servers on the same backbone for it, at any priority,\nunless they keep articles longer (see option <ServerX.Retention>). Login\nerrors, \"too many connections\" and timeouts only rule out that one server:\nthe next server on the same backbone is still tried.\n\nPick the backbone from the list, or type a name of your own: servers with\nthe same name count as one backbone. The web interface suggests the\nbackbone from the host name. Leave it empty and RustyGet finds out itself:\nat start and after a server change it compares the servers' article\nnumbers (and treats servers with the same host and port as one), and puts\nservers that read one article store on one backbone: the backbone one of\nthem has, or else one named \"Store of\" its first server. The log says how\nit grouped them. When the evidence contradicts a backbone you typed (other\narticle numbers, or the same numbers with another retention), the evidence\nwins for that server: it leaves that backbone, for the one its store has or\nnone.\n\nThis is not a priority: use option <ServerX.Priority> to make a server a\nfill (backfill) server.\n\nNOTE: Older configuration files used ServerX.Group (0-99). A group above\n0 is read as the backbone \"Group N\".",
+    "message": "Usenet backbone of news server.\n\nThe backbone is the company whose article storage the server reads from.\nMany providers resell the same backbone, so servers from different\nproviders can hold exactly the same articles.\n\nWhen a server answers that an article does not exist (430), RustyGet does\nnot ask the other servers on the same backbone for it, at any priority,\nunless they keep articles longer (see option <ServerX.Retention>). Login\nerrors, \"too many connections\" and timeouts only rule out that one server:\nthe next server on the same backbone is still tried.\n\nPick the backbone from the list, or type a name of your own: servers with\nthe same name count as one backbone. The web interface suggests the\nbackbone from the host name. Leave it empty and RustyGet finds out itself:\nat start and after a server change it checks the host list, server greeting\nand shared article numbers (and treats servers with the same host and port as\none), puts servers that read one article store on one backbone, and saves the\ndiscovered backbone back into this file when writable. The log says how it\ngrouped them. When the evidence contradicts a backbone you typed (other\narticle numbers, or the same numbers with another retention), the evidence\nwins for that server: it leaves that backbone, for the one its store has or\nnone.\n\nThis is not a priority: use option <ServerX.Priority> to make a server a\nfill (backfill) server.\n\nNOTE: Older configuration files used ServerX.Group (0-99). A group above\n0 is read as the backbone \"Group N\".",
     "description": "Description for the option Server1.Backbone DO NOT translate technical values enclosed in quotes. If 'News server' sounds like 'Newspaper' in your language, use 'Usenet server'."
   },
   "config_desc_server_host": {
@@ -4163,7 +4171,7 @@
     "description": "Description for the option ReorderFiles DO NOT translate option names enclosed in angle brackets (e.g., <OptionName>). DO NOT translate technical values enclosed in quotes. DO NOT translate the exact uppercase keywords (NOTE:, WARNING:, INFO:, INFO FOR DEVELOPERS:, MORE INFO:) as they are used to render UI badges."
   },
   "config_desc_poststrategy": {
-    "message": "Post-processing strategy.\n\n Sequential - downloaded items are post processed from a queue, one item at a\n              time, to dedicate the most computer resources to each\n              item. Therefore, a post process par repair will prevent another\n              task from running even if the item does not require a par repair;\n Balanced   - items that do not need par repair are post processed one at a\n              time while par repair tasks may also run simultaneously one after\n              another at the same time. This means that a post process par\n              repair will not prevent another task from running, but at a cost\n              of using more computer resource;\n Aggressive - will simultaneously post process up to three items including\n              one par repair task;\n Rocket     - will simultaneously post process up to six items including one\n              or two par repair tasks.\n\nNOTE: Computer resources are in heavy demand when post-processing with\nsimultaneous tasks - make sure the hardware is capable.",
+    "message": "Post-processing strategy.\n\n Sequential - items are downloaded and post-processed from a queue one at a\n              time; downloading of the next NZB waits until the current item\n              finishes post-processing, dedicating CPU and disk I/O to one\n              item at a time (extra par2 files needed for repair still\n              download). A post process par repair also prevents another task\n              from running even if the item does not require a par repair;\n Balanced   - items that do not need par repair are post processed one at a\n              time while par repair tasks may also run simultaneously one after\n              another at the same time. This means that a post process par\n              repair will not prevent another task from running, but at a cost\n              of using more computer resource;\n Aggressive - will simultaneously post process up to three items including\n              one par repair task;\n Rocket     - will simultaneously post process up to six items including one\n              or two par repair tasks.\n\nNOTE: Computer resources are in heavy demand when post-processing with\nsimultaneous tasks - make sure the hardware is capable.",
     "description": "Description for the option PostStrategy DO NOT translate the exact uppercase keywords (NOTE:, WARNING:, INFO:, INFO FOR DEVELOPERS:, MORE INFO:) as they are used to render UI badges. DO NOT translate configuration option values (Aggressive, Balanced, Rocket, Sequential) as they are fixed configuration values."
   },
   "config_desc_diskspace": {
@@ -4880,6 +4888,30 @@
   "details_total_time": {
     "message": "$1 total time",
     "description": "Details panel tile caption for a history item: $1 is download plus post-processing time."
+  },
+  "details_password": {
+    "message": "Password",
+    "description": "Details panel password strip label."
+  },
+  "details_password_no_archive": {
+    "message": "no archive",
+    "description": "Details panel password strip note when a password parameter is set on a download with no archive to extract."
+  },
+  "details_password_not_encrypted": {
+    "message": "not encrypted",
+    "description": "Details panel password strip note when a password parameter is set on a download that is not encrypted."
+  },
+  "details_password_copy_title": {
+    "message": "Copy password",
+    "description": "Tooltip and accessible label of the copy button on the details panel password strip."
+  },
+  "btn_copy": {
+    "message": "Copy",
+    "description": "Short button label to copy a value to the clipboard."
+  },
+  "btn_copied": {
+    "message": "Copied",
+    "description": "Short button label shown briefly after a value is copied to the clipboard."
   },
   "fleet_title": {
     "message": "Dupe fleet",
@@ -5693,6 +5725,9 @@
   "config_server_saved": {
     "message": "Saved and in use."
   },
+  "config_server_identifying_backbone": {
+    "message": "Saved. Identifying backbone…"
+  },
   "config_server_saved_reload": {
     "message": "Saved. Reload RustyGet to use it."
   },
@@ -6223,5 +6258,117 @@
   },
   "repair_result_failed": {
     "message": "Failed: the repair was not enough"
+  },
+  "btn_save_changes": {
+    "message": "Save changes",
+    "description": "Button in Settings save bar to write and apply changes live"
+  },
+  "btn_restart_now": {
+    "message": "Restart now",
+    "description": "Button in the Settings restart-required banner"
+  },
+  "config_full_docs": {
+    "message": "Full documentation",
+    "description": "Link inside Settings option help to open full option documentation"
+  },
+  "config_saved_applied": {
+    "message": "Saved and applied",
+    "description": "Transient confirmation badge after live config reload"
+  },
+  "config_saved_restart_required": {
+    "message": "Saved — restart required",
+    "description": "Transient confirmation badge when saved changes also modified structural options"
+  },
+  "config_restart_required_title": {
+    "message": "Restart required:",
+    "description": "Prefix in persistent Settings banner listing options requiring a daemon restart"
+  },
+  "config_server_saved_applied": {
+    "message": "Saved and applied.",
+    "description": "News-server editor status after saving and applying live"
+  },
+  "config_renaming_docs": {
+    "message": "When to restore the original file names from par2 and RAR files.\n\nSets DirectRename, ParRename, and RarRename together in Simple and Advanced modes. Switch to Expert mode to configure each option individually.",
+    "description": "Help text for the synthetic Renaming control"
+  },
+  "progress_download": {
+    "message": "Download",
+    "description": "Short label for the download progress bar in the Downloads table and details panel"
+  },
+  "progress_extract": {
+    "message": "Extract",
+    "description": "Short label for the extraction progress bar in the Downloads table and details panel"
+  },
+  "progress_extract_direct": {
+    "message": "direct",
+    "description": "Short state label when DirectUnpack is extracting alongside downloading"
+  },
+  "progress_extract_unpacking": {
+    "message": "unpacking",
+    "description": "Short state label when post-download extraction is actively running"
+  },
+  "progress_extract_waiting": {
+    "message": "waiting",
+    "description": "Short state label when extraction is waiting for data, a volume, or an unpack slot"
+  },
+  "progress_extract_queued": {
+    "message": "queued",
+    "description": "Short state label when extraction is queued and has not started yet"
+  },
+  "progress_extract_after_repair": {
+    "message": "after repair",
+    "description": "Short state label when DirectUnpack stopped and extraction will run after repair"
+  },
+  "progress_extract_paused": {
+    "message": "paused",
+    "description": "Short state label when extraction is paused"
+  },
+  "progress_extract_done": {
+    "message": "done",
+    "description": "Short state label when extraction finished successfully"
+  },
+  "progress_extract_failed": {
+    "message": "failed",
+    "description": "Short state label when extraction failed"
+  },
+  "progress_extract_none": {
+    "message": "no archive",
+    "description": "Short state label when a download contains no archive to extract"
+  },
+  "progress_extract_na": {
+    "message": "n/a",
+    "description": "Short state label when extraction does not apply (for example, a URL fetch)"
+  },
+  "progress_extract_disabled": {
+    "message": "off",
+    "description": "Short state label when unpacking is disabled for a download"
+  },
+  "progress_download_tooltip": {
+    "message": "Download: $1% ($2 of $3, $4 left)",
+    "description": "Tooltip for an in-progress download bar"
+  },
+  "progress_download_done_tooltip": {
+    "message": "Download: 100% ($1)",
+    "description": "Tooltip for a completed download bar"
+  },
+  "progress_download_queued_tooltip": {
+    "message": "Download: $1% ($2)",
+    "description": "Tooltip for a queued or paused download bar"
+  },
+  "progress_extract_tooltip": {
+    "message": "Extraction: $1% ($2)",
+    "description": "Tooltip for an extraction progress bar without byte totals"
+  },
+  "progress_extract_bytes_tooltip": {
+    "message": "Extraction: $1% ($2 of $3, $4)",
+    "description": "Tooltip for an extraction progress bar with byte totals"
+  },
+  "progress_extract_none_tooltip": {
+    "message": "No archive to extract",
+    "description": "Tooltip when a download has no extractable archive"
+  },
+  "progress_extract_disabled_tooltip": {
+    "message": "Unpack disabled for this download",
+    "description": "Tooltip when unpacking is disabled for a download"
   }
 }

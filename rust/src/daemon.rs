@@ -27,18 +27,26 @@ use crate::nserv::NzbgetRsNservEnv;
 use crate::options::NzbgetRsOptions;
 
 /// `Message::EKind` values.
+const KIND_WARNING: i32 = 1;
 const KIND_ERROR: i32 = 2;
 const KIND_DEBUG: i32 = 3;
+const KIND_DETAIL: i32 = 4;
 
 /// Whether a daemon instance exists (phase 1 until phase 4 or exit).
 static INSTANCE: AtomicBool = AtomicBool::new(false);
 static LOG: Mutex<Option<Arc<NzbgetRsLog>>> = Mutex::new(None);
 static OPTIONS: Mutex<Option<Arc<NzbgetRsOptions>>> = Mutex::new(None);
+static BOOT_OPTIONS: Mutex<Option<Arc<NzbgetRsOptions>>> = Mutex::new(None);
+static HOT_RELOAD_LOCK: Mutex<()> = Mutex::new(());
 static WORK_STATE: Mutex<Option<Arc<NzbgetRsWorkState>>> = Mutex::new(None);
 static SERVER_POOL: Mutex<Option<Arc<NzbgetRsServerPool>>> = Mutex::new(None);
 /// The daemon's pre/post-processor thread (rust/src/jobthread.rs).
 static PRE_POST: Mutex<Option<Arc<PrePostRunner>>> = Mutex::new(None);
 static ATEXIT: Once = Once::new();
+
+pub(crate) fn has_instance() -> bool {
+    INSTANCE.load(Ordering::SeqCst)
+}
 
 /// Registers the daemon's lifecycle hooks for `nzbget_rs_main`. Called by
 /// the process entry.
@@ -225,6 +233,8 @@ fn destroy_instance() {
     // Every queued state save runs now; one still failing (a full queue disk) makes the
     // stop unclean: logged here, and the process exits with status 1.
     crate::statesaver::stop_report();
+    *BOOT_OPTIONS.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    crate::options::reset_reload_state();
     if let Some(opts) = OPTIONS.lock().unwrap_or_else(PoisonError::into_inner).take() {
         crate::options::release_options(opts);
     }
@@ -243,6 +253,7 @@ unsafe fn phase1_init(reload: bool) -> c_int {
     destroy_instance();
     INSTANCE.store(true, Ordering::SeqCst);
 
+    crate::options::reset_reload_state();
     crate::lifecycle::reset_instance(reload);
     *LOG.lock().unwrap_or_else(PoisonError::into_inner) = Some(new_log());
 
@@ -275,6 +286,7 @@ unsafe fn phase1_init(reload: bool) -> c_int {
     );
     *OPTIONS.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::clone(&options));
     crate::lifecycle::apply_command_line();
+    *BOOT_OPTIONS.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::clone(&options));
 
     if !crate::ffi::build_tls_disabled() {
         let opts = &*options;
@@ -297,6 +309,173 @@ fn phase3_server_activate() -> c_int {
     }
     crate::lifecycle::run_daemon(&DAEMON);
     0
+}
+
+fn apply_hot_reload_speed_limit(
+    ws: &crate::ffi::NzbgetRsWorkState,
+    prev_download_rate: Option<i32>,
+    next_download_rate: i32,
+) {
+    if prev_download_rate != Some(next_download_rate) {
+        ws.set_speed_limit(next_download_rate);
+    }
+}
+
+/// Applies non-structural configuration edits live without restarting the daemon,
+/// and records any structural option names (`ControlIP`, `QueueDir`, etc.) that
+/// require a full daemon restart to take effect.
+pub(crate) fn hot_reload_config() -> bool {
+    if !has_instance() || crate::lifecycle::daemon_is_winding_down() {
+        return false;
+    }
+    let _guard = HOT_RELOAD_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    if !has_instance() || crate::lifecycle::daemon_is_winding_down() {
+        return false;
+    }
+
+    let prev_opts = OPTIONS.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    let boot_opts = BOOT_OPTIONS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()
+        .or_else(|| prev_opts.clone());
+    let Some(boot_opts) = boot_opts else {
+        return false;
+    };
+
+    let (mut next_opts, staged) = crate::options::parse_options_for_reload(
+        options_flags(),
+        crate::ffi::build_version_cstr(),
+    );
+    if next_opts.has_fatal_error() {
+        crate::log::log_active_bytes(
+            KIND_ERROR,
+            b"Hot configuration reload aborted due to fatal configuration error",
+        );
+        return false;
+    }
+
+    let restart_required = crate::options::diff_restart_required(&boot_opts, &next_opts);
+    if let Some(next_mut) = Arc::get_mut(&mut next_opts) {
+        crate::options::pin_boot_structural_fields(next_mut, &boot_opts);
+    }
+
+    let prev_download_rate = prev_opts.as_ref().map(|o| o.scalars().download_rate);
+    *OPTIONS.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::clone(&next_opts));
+    crate::options::set_active_options(&next_opts);
+
+    let ns = next_opts.scalars();
+    if let Some(ws) = crate::ffi::active_workstate() {
+        apply_hot_reload_speed_limit(&ws, prev_download_rate, ns.download_rate);
+    }
+    #[cfg(unix)]
+    crate::lifecycle::apply_umask_from_options(&next_opts);
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    if !crate::ffi::build_tls_disabled() {
+        let cert_store = if ns.cert_check != 0 {
+            next_opts.str_bytes(OptStr::CertStore)
+        } else {
+            &[]
+        };
+        crate::tlssock::init_options(cert_store);
+    }
+
+    let old_pool = SERVER_POOL
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    if let Some(old_pool) = old_pool {
+        let old_srvs = old_pool.servers_snapshot();
+        if crate::net::server_configs_identical(&old_srvs, &staged.servers) {
+            old_pool.set_timeout(ns.article_timeout);
+            old_pool.set_retry_interval(ns.article_interval);
+            #[cfg(unix)]
+            if crate::nntprs_pool::sync_global_options(&old_pool) {
+                old_pool.close_unused_connections();
+            }
+        } else if crate::net::server_configs_match_except_active(&old_srvs, &staged.servers) {
+            old_pool.set_timeout(ns.article_timeout);
+            old_pool.set_retry_interval(ns.article_interval);
+            crate::net::update_active_flags_from_staged(&old_pool, &staged.servers);
+        } else {
+            let new_pool = crate::net::build_server_pool_from_staged(
+                &staged.servers,
+                Some(&old_pool),
+                ns.article_timeout,
+                ns.article_interval,
+            );
+            let new_srvs = new_pool.servers_snapshot();
+            let taken = SERVER_POOL
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take();
+            if let Some(taken) = taken {
+                crate::net::release_server_pool(taken);
+            }
+            *SERVER_POOL.lock().unwrap_or_else(PoisonError::into_inner) =
+                Some(Arc::clone(&new_pool));
+            #[cfg(unix)]
+            crate::statmeter::reconcile_active_statmeter_servers(
+                old_pool.stats_epoch(),
+                new_pool.stats_epoch(),
+                &old_srvs,
+                &new_srvs,
+            );
+            crate::net::install_existing_server_pool(&new_pool);
+            new_pool.changed();
+        }
+    }
+
+    if let Some(sc) = crate::scheduler::active_scheduler() {
+        sc.replace_tasks(&staged.tasks);
+    }
+    if let Some(fc) = crate::feed::active_feed_coord() {
+        fc.replace_feeds(&staged.feeds);
+    }
+    if let Some(lg) = crate::log::active_log() {
+        lg.reconfigure_active();
+    }
+    if let Some(sc) = crate::scanner::active_scanner() {
+        sc.reconfigure_active();
+    }
+    crate::ffi::reload_script_templates();
+    if crate::articledl::memory_monitor_active() {
+        crate::articledl::memory_monitor_init_options(false);
+    }
+
+    if boot_opts.daemon_subsystems()
+        && !next_opts.no_disk_access()
+        && crate::options::par_preset() == crate::parpreset::DETECT
+    {
+        let inter_changed = prev_opts.as_deref().is_some_and(|p| {
+            crate::parpreset::probe_dir(p) != crate::parpreset::probe_dir(&next_opts)
+        });
+        crate::parpreset::start_probe(
+            crate::parpreset::probe_dir(&next_opts),
+            if inter_changed {
+                Duration::ZERO
+            } else {
+                Duration::from_secs(u64::MAX / 4)
+            },
+        );
+    }
+
+    #[cfg(unix)]
+    crate::lifecycle::reconcile_auto_pause_after_hot_reload(&next_opts, &restart_required);
+
+    crate::options::set_restart_required_options(restart_required.clone());
+    crate::options::bump_config_generation();
+
+    crate::log::log_active_bytes(KIND_DETAIL, b"Configuration applied live");
+    if !restart_required.is_empty() {
+        let joined = restart_required.join(", ");
+        let msg = format!(
+            "Restart required for changed option(s) to take effect: {joined}"
+        );
+        crate::log::log_active_bytes(KIND_WARNING, msg.as_bytes());
+    }
+    true
 }
 
 /// Phase 4: stop the subsystems, shut TLS down, and free the instance.
@@ -385,4 +564,23 @@ unsafe fn nserv_main(argc: c_int, argv: *mut *mut c_char) -> c_int {
     }
     crate::log::uninstall_log(log);
     rc
+}
+
+#[cfg(test)]
+mod tests {
+    use super::apply_hot_reload_speed_limit;
+
+    #[test]
+    fn hot_reload_preserves_runtime_speed_override_when_download_rate_is_unchanged() {
+        let ws = crate::ffi::NzbgetRsWorkState::new();
+        ws.set_speed_limit(512 * 1024);
+
+        // Saving unrelated settings with `DownloadRate` unchanged keeps the runtime override.
+        apply_hot_reload_speed_limit(&ws, Some(0), 0);
+        assert_eq!(ws.speed_limit(), 512 * 1024);
+
+        // Changing `DownloadRate` applies the newly saved setting.
+        apply_hot_reload_speed_limit(&ws, Some(0), 2048 * 1024);
+        assert_eq!(ws.speed_limit(), 2048 * 1024);
+    }
 }

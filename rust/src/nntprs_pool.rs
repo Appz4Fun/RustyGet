@@ -12,6 +12,15 @@ use std::time::Duration;
 
 /// `ServerN.*` as an nntp-rs server. `light_cap` is `LightConnections`.
 pub fn server_config(srv: &RsNewsServer, light_cap: usize) -> nntp_rs::ServerConfig {
+    server_config_with_options(srv, light_cap, true, None)
+}
+
+fn server_config_with_options(
+    srv: &RsNewsServer,
+    light_cap: usize,
+    cert_check: bool,
+    ca_pem: Option<&[u8]>,
+) -> nntp_rs::ServerConfig {
     let text = |c: &std::ffi::CString| String::from_utf8_lossy(c.to_bytes()).into_owned();
     let mut cfg = nntp_rs::ServerConfig::new(text(&srv.host))
         .with_name(text(&srv.name))
@@ -35,21 +44,43 @@ pub fn server_config(srv: &RsNewsServer, light_cap: usize) -> nntp_rs::ServerCon
             text(&srv.password),
         );
     }
-    cfg = cfg
-        .with_cert_verification(match srv.cert_verif_level {
+    let cert_verif = if !cert_check {
+        nntp_rs::CertVerification::None
+    } else {
+        match srv.cert_verif_level {
             0 => nntp_rs::CertVerification::None,
             1 => nntp_rs::CertVerification::Minimal,
             _ => nntp_rs::CertVerification::Strict,
-        })
+        }
+    };
+    cfg = cfg
+        .with_cert_verification(cert_verif)
         .with_cipher(text(&srv.cipher))
         .with_ip_version(match srv.ip_version {
             4 => nntp_rs::IpVersion::V4,
             6 => nntp_rs::IpVersion::V6,
             _ => nntp_rs::IpVersion::Auto,
         });
+    if cert_check {
+        if let Some(pem) = ca_pem {
+            if !pem.is_empty() {
+                cfg = cfg.with_ca_pem(pem.to_vec());
+            }
+        }
+    }
     #[cfg(unix)]
     if crate::addrpick::wants_plan(&cfg.host) {
-        cfg = cfg.with_address_plan(std::sync::Arc::new(AddrPlan::new(srv)));
+        let pin = crate::addrpick::pinned_ip(srv.id);
+        let strict_tls = cfg.tls != nntp_rs::TlsMode::None
+            && cfg.cert_verification == nntp_rs::CertVerification::Strict;
+        let plan = std::sync::Arc::new(nntp_rs::RankedAddressPlan::new(
+            &cfg.host,
+            cfg.port,
+            cfg.ip_version,
+            pin,
+            strict_tls,
+        ));
+        cfg = cfg.with_address_plan(plan);
     }
     cfg.optional = srv.optional;
     // what the user typed, never a backbone identification made earlier
@@ -58,108 +89,6 @@ pub fn server_config(srv: &RsNewsServer, light_cap: usize) -> nntp_rs::ServerCon
     );
     cfg.io_timeout = Duration::from_secs(60);
     cfg
-}
-
-/// `ServerN.Address` for nntp-rs (`crate::addrpick`): the addresses of the
-/// host fastest first, or the pinned one first; network-level failures move
-/// an address back. nntp-rs asks on its I/O threads, which must not block, so
-/// the order is worked out (looked up and timed) on a thread of its own and
-/// kept; until the first one is ready nntp-rs resolves the host itself.
-#[cfg(unix)]
-struct AddrPlan {
-    id: i32,
-    name: String,
-    host: String,
-    port: i32,
-    ip_version: i32,
-    tls: bool,
-    cert_verif_level: u32,
-    cached: std::sync::Arc<std::sync::Mutex<(Vec<std::net::SocketAddr>, Option<std::time::Instant>, bool)>>,
-}
-
-#[cfg(unix)]
-impl AddrPlan {
-    /// How long a worked-out order is used before it is worked out again.
-    const KEEP: Duration = Duration::from_secs(60);
-
-    fn new(srv: &RsNewsServer) -> Self {
-        let text = |c: &std::ffi::CString| String::from_utf8_lossy(c.to_bytes()).into_owned();
-        Self {
-            id: srv.id,
-            name: text(&srv.name),
-            host: text(&srv.host),
-            port: srv.port,
-            ip_version: srv.ip_version,
-            tls: srv.tls,
-            cert_verif_level: srv.cert_verif_level,
-            cached: Default::default(),
-        }
-    }
-
-    fn refresh(&self, port: u16) {
-        let (id, name, host, p, ipv, tls, cv) = (
-            self.id,
-            self.name.clone(),
-            self.host.clone(),
-            self.port,
-            self.ip_version,
-            self.tls,
-            self.cert_verif_level,
-        );
-        let cached = std::sync::Arc::clone(&self.cached);
-        let retry = std::sync::Arc::clone(&self.cached);
-        let spawned = std::thread::Builder::new().name("addrplan".into()).spawn(move || {
-            let order = crate::addrpick::plan(&crate::addrpick::ServerFacts {
-                id,
-                name: &name,
-                host: &host,
-                port: p,
-                ip_version: ipv,
-                tls,
-                cert_verif_level: cv,
-            });
-            let addrs: Vec<std::net::SocketAddr> = order
-                .iter()
-                .filter_map(|a| a.trim_matches(|c| c == '[' || c == ']').parse::<std::net::IpAddr>().ok())
-                .map(|ip| std::net::SocketAddr::new(ip, port))
-                .collect();
-            if let Ok(mut g) = cached.lock() {
-                *g = (addrs, Some(std::time::Instant::now()), false);
-            }
-        });
-        if spawned.is_err() {
-            if let Ok(mut g) = retry.lock() {
-                g.2 = false;
-            }
-        }
-    }
-}
-
-#[cfg(unix)]
-impl nntp_rs::AddressPlan for AddrPlan {
-    fn addresses(&self, _host: &str, port: u16) -> Vec<std::net::SocketAddr> {
-        let Ok(mut g) = self.cached.lock() else {
-            return Vec::new();
-        };
-        let stale = g.1.is_none_or(|t| t.elapsed() >= Self::KEEP);
-        if stale && !g.2 {
-            g.2 = true;
-            drop(g);
-            self.refresh(port);
-            return self.cached.lock().map(|g| g.0.clone()).unwrap_or_default();
-        }
-        g.0.clone()
-    }
-
-    fn report(&self, addr: std::net::SocketAddr, ok: bool) {
-        crate::addrpick::report(self.id, &addr.ip().to_string(), ok);
-        if !ok {
-            // the next connect works the order out again
-            if let Ok(mut g) = self.cached.lock() {
-                g.1 = None;
-            }
-        }
-    }
 }
 
 /// What identification learned about one server's article numbers.
@@ -249,6 +178,201 @@ pub fn backend_log_lines(names: &[String], probes: &[Probe], verdicts: &[nntp_rs
         .collect()
 }
 
+/// In-memory and persistence assignments from [`identified_groups_detailed`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IdentifiedOutcome {
+    pub in_memory: Vec<i32>,
+    pub persist: Vec<Option<String>>,
+}
+
+/// The backbone each server should be on after identification, given its host,
+/// configured backbone (`groups`, `ServerN.Backbone`, 0 = none), verdicts and
+/// greetings, in server order. `persist` lists newly discovered backbones safe
+/// to write to empty `ServerN.Backbone` entries in the configuration file.
+pub fn identified_groups_detailed(
+    names: &[String],
+    hosts: &[String],
+    groups: &[i32],
+    verdicts: &[nntp_rs::Verdict],
+    greetings: &[Option<&str>],
+    mut intern: impl FnMut(&str) -> i32,
+    mut name_of: impl FnMut(i32) -> Option<String>,
+) -> IdentifiedOutcome {
+    use nntp_rs::backend::Finding;
+    let n = names.len().min(groups.len()).min(verdicts.len());
+    let mut out: Vec<i32> = groups[..n].to_vec();
+    let mut persist: Vec<Option<String>> = vec![None; n];
+    // a new backbone's id must not be one a configured backbone or another
+    // store of this run already has: server names need not be unique
+    let mut taken: Vec<i32> = groups[..n].iter().copied().filter(|&g| g > 0).collect();
+
+    let fresh = |first: usize,
+                 taken: &mut Vec<i32>,
+                 intern: &mut dyn FnMut(&str) -> i32|
+     -> Option<(i32, String)> {
+        let mut name = format!("Store of {}", names[first]);
+        for k in 2..=64 {
+            let id = intern(&name);
+            if id <= 0 {
+                return None; // the backbone table is unusable: leave this store alone
+            }
+            if !taken.contains(&id) {
+                taken.push(id);
+                return Some((id, name));
+            }
+            name = format!("Store of {} ({k})", names[first]);
+        }
+        None
+    };
+
+    let direct_backbone = |i: usize| -> Option<String> {
+        let host = hosts.get(i).map(String::as_str).unwrap_or("");
+        let found = crate::backbones::lookup(host);
+        if found.kind == crate::backbones::MatchKind::Confirmed {
+            return found.backbones.into_iter().next();
+        }
+        greetings
+            .get(i)
+            .and_then(|g| *g)
+            .and_then(crate::backbones::identify_from_greeting)
+    };
+
+    let contradicted = |i: usize| matches!(verdicts[i].finding, Finding::Misconfigured { .. });
+    let mut identities: Vec<usize> = verdicts[..n].iter().map(|v| v.identity).collect();
+    identities.sort_unstable();
+    identities.dedup();
+
+    for identity in identities {
+        let members: Vec<usize> = (0..n)
+            .filter(|&i| verdicts[i].identity == identity)
+            .collect();
+        if members.len() < 2 {
+            for &i in &members {
+                if contradicted(i) {
+                    out[i] = 0;
+                } else if groups[i] == 0 {
+                    if let Some(bb) = direct_backbone(i) {
+                        let id = intern(&bb);
+                        if id > 0 && !taken.contains(&id) {
+                            taken.push(id);
+                            out[i] = id;
+                            persist[i] = Some(bb);
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+
+        if let Some(cfg_idx) = members
+            .iter()
+            .copied()
+            .find(|&i| groups[i] > 0 && !contradicted(i))
+        {
+            let target = groups[cfg_idx];
+            let target_name = name_of(target);
+            for &i in &members {
+                out[i] = target;
+                if groups[i] == 0 {
+                    persist[i] = match direct_backbone(i) {
+                        Some(own)
+                            if target_name.as_deref().is_none_or(|t| {
+                                crate::backbones::normalize(&own) != crate::backbones::normalize(t)
+                            }) =>
+                        {
+                            Some(own)
+                        }
+                        _ => target_name.as_ref().and_then(|t| {
+                            let host = hosts.get(i).map(String::as_str).unwrap_or("");
+                            let found = crate::backbones::lookup(host);
+                            let incompatible = !found.backbones.is_empty()
+                                && !found.backbones.iter().any(|b| {
+                                    crate::backbones::normalize(b) == crate::backbones::normalize(t)
+                                });
+                            if incompatible { None } else { Some(t.clone()) }
+                        }),
+                    };
+                }
+            }
+            continue;
+        }
+
+        let member_hosts: Vec<&str> = members
+            .iter()
+            .map(|&i| hosts.get(i).map(String::as_str).unwrap_or(""))
+            .collect();
+        let member_greetings: Vec<Option<&str>> = members
+            .iter()
+            .map(|&i| greetings.get(i).and_then(|g| *g))
+            .collect();
+        if let Some(common_bb) = crate::backbones::common_store_backbone(&member_hosts, &member_greetings) {
+            let id = intern(&common_bb);
+            if id > 0 && !taken.contains(&id) {
+                taken.push(id);
+                for &i in &members {
+                    out[i] = id;
+                    if groups[i] == 0 {
+                        persist[i] = Some(common_bb.clone());
+                    }
+                }
+                continue;
+            }
+        }
+
+        let Some((target, fresh_name)) = fresh(members[0], &mut taken, &mut intern) else {
+            continue;
+        };
+        let mut remaining = Vec::new();
+        for &i in &members {
+            out[i] = target;
+            if groups[i] == 0 {
+                if let Some(own) = direct_backbone(i) {
+                    persist[i] = Some(own);
+                } else {
+                    remaining.push(i);
+                }
+            }
+        }
+        if remaining.len() >= 2 {
+            let rem_hosts: Vec<&str> = remaining
+                .iter()
+                .map(|&i| hosts.get(i).map(String::as_str).unwrap_or(""))
+                .collect();
+            let rem_greetings: Vec<Option<&str>> = remaining
+                .iter()
+                .map(|&i| greetings.get(i).and_then(|g| *g))
+                .collect();
+            let rem_common = crate::backbones::common_store_backbone(&rem_hosts, &rem_greetings)
+                .and_then(|bb| {
+                    let id = intern(&bb);
+                    if id > 0 && !taken.contains(&id) {
+                        taken.push(id);
+                        Some(bb)
+                    } else {
+                        None
+                    }
+                });
+            let rem_bb = rem_common.unwrap_or_else(|| {
+                if remaining.contains(&members[0]) {
+                    fresh_name
+                } else {
+                    fresh(remaining[0], &mut taken, &mut intern)
+                        .map(|(_, n)| n)
+                        .unwrap_or(fresh_name)
+                }
+            });
+            for i in remaining {
+                persist[i] = Some(rem_bb.clone());
+            }
+        }
+    }
+
+    IdentifiedOutcome {
+        in_memory: out,
+        persist,
+    }
+}
+
 /// The backbone each server should be on after identification, given its
 /// configured backbone (`groups`, `ServerN.Backbone`, 0 = none) and the
 /// verdicts, in server order; `intern` names a new backbone. The servers of
@@ -263,57 +387,18 @@ pub fn identified_groups(
     verdicts: &[nntp_rs::Verdict],
     mut intern: impl FnMut(&str) -> i32,
 ) -> Vec<i32> {
-    // a new backbone's id must not be one a configured backbone or another
-    // store of this run already has: server names need not be unique
-    let mut taken: Vec<i32> = groups.iter().copied().filter(|&g| g > 0).collect();
-    let mut fresh = |first: usize, taken: &mut Vec<i32>| -> Option<i32> {
-        let mut name = format!("Store of {}", names[first]);
-        for k in 2..=64 {
-            let id = intern(&name);
-            if id <= 0 {
-                return None; // the backbone table is unusable: leave this store alone
-            }
-            if !taken.contains(&id) {
-                taken.push(id);
-                return Some(id);
-            }
-            name = format!("Store of {} ({k})", names[first]);
-        }
-        None
-    };
-    use nntp_rs::backend::Finding;
-    let n = names.len().min(groups.len()).min(verdicts.len());
-    let mut out: Vec<i32> = groups[..n].to_vec();
-    let mut identities: Vec<usize> = verdicts[..n].iter().map(|v| v.identity).collect();
-    identities.sort_unstable();
-    identities.dedup();
-    for identity in identities {
-        let members: Vec<usize> = (0..n)
-            .filter(|&i| verdicts[i].identity == identity)
-            .collect();
-        let contradicted = |i: usize| matches!(verdicts[i].finding, Finding::Misconfigured { .. });
-        if members.len() < 2 {
-            for &i in &members {
-                if contradicted(i) {
-                    out[i] = 0;
-                }
-            }
-            continue;
-        }
-        let kept = members
-            .iter()
-            .copied()
-            .find(|&i| groups[i] > 0 && !contradicted(i))
-            .map(|i| groups[i]);
-        let target = match kept.or_else(|| fresh(members[0], &mut taken)) {
-            Some(g) => g,
-            None => continue,
-        };
-        for &i in &members {
-            out[i] = target;
-        }
-    }
-    out
+    let empty_hosts = vec![String::new(); groups.len()];
+    let empty_greetings = vec![None; groups.len()];
+    identified_groups_detailed(
+        names,
+        &empty_hosts,
+        groups,
+        verdicts,
+        &empty_greetings,
+        &mut intern,
+        |_| None,
+    )
+    .in_memory
 }
 
 /// What one server answered, as an [`AttemptLog`] keeps it.
@@ -393,12 +478,13 @@ impl AttemptLog {
         &self,
         shared: &Shared,
         on_miss: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
-        on_start: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
+        on_start: Option<std::sync::Arc<dyn Fn(usize) + Send + Sync>>,
         wait: Option<WaitMark>,
     ) -> nntp_rs::Observe {
         nntp_rs::Observe::new(LogObserver {
             log: self.clone(),
             ids: shared.servers.iter().map(|s| s.id).collect(),
+            pool_epoch: shared.pool_epoch,
             on_miss,
             on_start,
             wait,
@@ -418,8 +504,9 @@ impl AttemptLog {
 struct LogObserver {
     log: AttemptLog,
     ids: Vec<i32>,
+    pool_epoch: u64,
     on_miss: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
-    on_start: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
+    on_start: Option<std::sync::Arc<dyn Fn(usize) + Send + Sync>>,
     wait: Option<WaitMark>,
     /// Per server, the attempts that have their connection (`started`) and
     /// have not reported yet (more than one in a pipelined batch).
@@ -458,7 +545,14 @@ impl nntp_rs::Observer for LogObserver {
         if a.wire_bytes > 0 {
             if let (Some(sm), Some(&id)) = (crate::statmeter::active_statmeter(), self.ids.get(a.server)) {
                 let off = crate::ffi::active_workstate().map_or(0, |w| w.local_time_offset());
-                sm.add_server_stats(i32::try_from(a.wire_bytes).unwrap_or(i32::MAX), 0, 0, id, off);
+                sm.add_server_stats_for_epoch(
+                    i32::try_from(a.wire_bytes).unwrap_or(i32::MAX),
+                    0,
+                    0,
+                    id,
+                    self.pool_epoch,
+                    off,
+                );
             }
         }
         if !matches!(a.outcome, Outcome::Have { .. }) {
@@ -515,7 +609,13 @@ impl nntp_rs::Observer for LogObserver {
             w.set_waiting(false);
         }
         if let Some(f) = &self.on_start {
-            f();
+            f(server);
+        }
+    }
+
+    fn joined_in_flight(&self, _id: &str) {
+        if let Some(w) = &self.wait {
+            w.set_waiting(false);
         }
     }
 }
@@ -792,8 +892,9 @@ static BLOCKS: std::sync::Mutex<Vec<(i32, std::time::Instant, bool)>> = std::syn
 
 #[cfg(unix)]
 fn note_block(id: i32, for_: Duration, auth: bool) {
+    let now = std::time::Instant::now();
     if let Ok(mut b) = BLOCKS.lock() {
-        let until = std::time::Instant::now() + for_;
+        let until = now + for_;
         b.retain(|e| e.0 != id);
         b.push((id, until, auth));
     }
@@ -802,7 +903,7 @@ fn note_block(id: i32, for_: Duration, auth: bool) {
         // could not be reached at all) ends what the refusal said
         r.retain(|e| e.0 != id);
         if auth {
-            r.push((id, std::time::Instant::now()));
+            r.push((id, now + for_.max(AUTH_REFUSAL_MEMORY)));
         }
     }
 }
@@ -816,27 +917,34 @@ fn forget_auth_refusals() {
     }
 }
 
-/// How long a refused login keeps a server counted as refusing logins for
-/// [`missing_on_all_but_refusing`]. Its block lasts only RetryInterval (one
+/// Minimum duration a refused login keeps a server counted as refusing logins
+/// for [`missing_on_all_but_refusing`]. Its block lasts only RetryInterval (one
 /// second on the test instance), so the block alone would be over by the time
-/// the fetch's walk is judged.
+/// the fetch's walk is judged; longer nntp-rs auth backoffs keep this memory
+/// alive through the full block window (`for_.max(AUTH_REFUSAL_MEMORY)`).
 #[cfg(unix)]
 const AUTH_REFUSAL_MEMORY: Duration = Duration::from_secs(5 * 60);
 
 /// Servers nntp-rs blocked for a refused login, by RustyGet server id, with
-/// when the newest refusal came.
+/// the deadline until which the refusal stays remembered.
 #[cfg(unix)]
 static AUTH_REFUSALS: std::sync::Mutex<Vec<(i32, std::time::Instant)>> = std::sync::Mutex::new(Vec::new());
 
-/// Whether server `id` refused a login less than [`AUTH_REFUSAL_MEMORY`] ago,
-/// and was not blocked for any other reason since.
+/// Whether server `id` is still within its remembered login-refusal window at
+/// `now`, and has not been blocked as unreachable since.
+#[cfg(unix)]
+fn refused_login_at(id: i32, now: std::time::Instant) -> bool {
+    !blocked_unreachable_at(id, now)
+        && AUTH_REFUSALS
+            .lock()
+            .is_ok_and(|r| r.iter().any(|e| e.0 == id && now < e.1))
+}
+
+/// Whether server `id` refused a login within `for_.max(AUTH_REFUSAL_MEMORY)`
+/// of the refusal, and was not blocked for any other reason since.
 #[cfg(unix)]
 fn refused_login_lately(id: i32) -> bool {
-    let now = std::time::Instant::now();
-    !blocked_unreachable(id)
-        && AUTH_REFUSALS
-        .lock()
-        .is_ok_and(|r| r.iter().any(|e| e.0 == id && now.saturating_duration_since(e.1) < AUTH_REFUSAL_MEMORY))
+    refused_login_at(id, std::time::Instant::now())
 }
 
 /// Shared evaluation for [`missing_on_all_but_refusing_for`] and [`missing_on_all_but_refusing`].
@@ -902,12 +1010,18 @@ pub fn missing_on_all_but_refusing(shared: &Shared, recs: &[Rec]) -> bool {
     missing_on_all_but_refusing_with_cache(shared, recs, &Default::default(), &view, false)
 }
 
+/// Whether nntp-rs holds the server `id` blocked at `now` because it could not
+/// be connected to (not for a refused login).
+#[cfg(unix)]
+fn blocked_unreachable_at(id: i32, now: std::time::Instant) -> bool {
+    BLOCKS.lock().is_ok_and(|b| b.iter().any(|e| e.0 == id && e.1 > now && !e.2))
+}
+
 /// Whether nntp-rs holds the server `id` blocked now because it could not
 /// be connected to (not for a refused login).
 #[cfg(unix)]
 fn blocked_unreachable(id: i32) -> bool {
-    let now = std::time::Instant::now();
-    BLOCKS.lock().is_ok_and(|b| b.iter().any(|e| e.0 == id && e.1 > now && !e.2))
+    blocked_unreachable_at(id, std::time::Instant::now())
 }
 
 /// Whether a failed fetch should wait for a news server instead of spending
@@ -950,6 +1064,66 @@ pub fn usable_count(shared: &Shared) -> usize {
         .count()
 }
 
+#[cfg(unix)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct PoolConfigSig {
+    light_connections: i32,
+    article_timeout: i32,
+    retry_interval: i32,
+    cert_check: bool,
+    cert_store: Vec<u8>,
+    server_pins: Vec<(i32, Option<std::net::IpAddr>)>,
+}
+
+#[cfg(unix)]
+fn current_config_sig(servers: &[std::sync::Arc<RsNewsServer>], retry_interval: i32) -> PoolConfigSig {
+    let opts = crate::options::active_options();
+    let (light_connections, article_timeout, cert_check, cert_store) = opts
+        .as_deref()
+        .map_or((crate::light_pool::LIGHT_MAX, 60, true, Vec::new()), |o| {
+            let s = o.scalars();
+            (
+                s.light_connections,
+                s.article_timeout,
+                s.cert_check != 0,
+                o.str_bytes(crate::options::OptStr::CertStore).to_vec(),
+            )
+        });
+    let server_pins = servers
+        .iter()
+        .map(|s| (s.id, crate::addrpick::pinned_ip(s.id)))
+        .collect();
+    PoolConfigSig {
+        light_connections,
+        article_timeout,
+        retry_interval,
+        cert_check,
+        cert_store,
+        server_pins,
+    }
+}
+
+#[cfg(unix)]
+fn initial_discovered(servers: &[std::sync::Arc<RsNewsServer>]) -> Vec<crate::backbones::LiveServerBackbone> {
+    servers
+        .iter()
+        .map(|srv| {
+            let backbone = if srv.configured_group > 0 {
+                crate::backbones::name_of(srv.configured_group).unwrap_or_default()
+            } else {
+                String::new()
+            };
+            crate::backbones::LiveServerBackbone {
+                id: srv.id,
+                host: String::from_utf8_lossy(srv.host.to_bytes()).into_owned(),
+                port: srv.port,
+                backbone,
+                persisted: srv.configured_group > 0,
+            }
+        })
+        .collect()
+}
+
 /// The process-wide nntp-rs pool: every news server connection of the
 /// daemon (downloads, repair and donor fetches, checks, probes) goes
 /// through it. Built from the server pool's servers for one server
@@ -960,10 +1134,14 @@ pub struct Shared {
     /// The server pool generation this pool serves (moves on when only a
     /// server's Active flag changed).
     generation: std::sync::atomic::AtomicI32,
+    pool_epoch: u64,
     /// The RustyGet server behind each nntp-rs server index.
     servers: Vec<std::sync::Arc<RsNewsServer>>,
     /// A rebuild replaced this pool (see [`rebuild`]).
     retired: std::sync::atomic::AtomicBool,
+    config_sig: PoolConfigSig,
+    /// Per-server effective and persisted backbone status for UI queries.
+    discovered: std::sync::Mutex<Vec<crate::backbones::LiveServerBackbone>>,
 }
 
 #[cfg(unix)]
@@ -988,11 +1166,15 @@ impl Shared {
     /// A pool over `servers` that is never installed as the process-wide one.
     #[cfg(test)]
     pub(crate) fn for_test(servers: Vec<std::sync::Arc<RsNewsServer>>) -> std::sync::Arc<Shared> {
+        let discovered = initial_discovered(&servers);
         std::sync::Arc::new(Shared {
             pool: nntp_rs::BlockingPool::new(pool_config(&servers, 10), 2).expect("test pool"),
             generation: std::sync::atomic::AtomicI32::new(0),
+            pool_epoch: 0,
             servers,
             retired: std::sync::atomic::AtomicBool::new(false),
+            config_sig: PoolConfigSig::default(),
+            discovered: std::sync::Mutex::new(discovered),
         })
     }
 
@@ -1020,6 +1202,96 @@ impl Shared {
             )
         })
     }
+
+    /// Closes connections idle longer than `older_than`.
+    pub fn close_idle(&self, older_than: Duration) {
+        self.pool.close_idle(older_than);
+    }
+
+    /// Active nntp-rs connections checked out right now (download + light).
+    pub fn connections_in_use(&self) -> usize {
+        self.pool
+            .stats()
+            .iter()
+            .map(|s| s.in_use_download + s.in_use_light)
+            .sum()
+    }
+
+    /// `(server id, light reserve, light connections busy)` per server from nntp-rs.
+    pub fn light_status(&self) -> Vec<(i32, i32, i32)> {
+        self.servers
+            .iter()
+            .zip(self.pool.stats())
+            .map(|(srv, st)| {
+                (
+                    srv.id,
+                    i32::try_from(st.light_size).unwrap_or(i32::MAX),
+                    i32::try_from(st.in_use_light).unwrap_or(i32::MAX),
+                )
+            })
+            .collect()
+    }
+
+    pub fn stats(&self) -> Vec<nntp_rs::ServerStats> {
+        self.pool.stats()
+    }
+
+    pub fn total_bytes_per_sec(&self) -> u64 {
+        self.pool.total_bytes_per_sec()
+    }
+
+    pub fn backend_bytes_per_sec(&self) -> Vec<(String, u64)> {
+        self.pool.backend_bytes_per_sec()
+    }
+}
+
+/// Pure helper for [`filter_hedged_skip_servers`]: merges `base_skip` with
+/// `hedged_slow` server indices without ever skipping the last active
+/// non-skipped server at a given priority level.
+pub fn filter_hedged_skip_servers_levels(
+    servers: &[(bool, i32)],
+    base_skip: &[usize],
+    hedged_slow: &[usize],
+) -> Vec<usize> {
+    let mut skip = base_skip.to_vec();
+    for &idx in hedged_slow {
+        if idx >= servers.len() || skip.contains(&idx) {
+            continue;
+        }
+        let (active, level) = servers[idx];
+        if !active {
+            skip.push(idx);
+            continue;
+        }
+        let remaining_same_level = servers
+            .iter()
+            .enumerate()
+            .filter(|(j, &(act, lvl))| *j != idx && act && lvl == level && !skip.contains(j))
+            .count();
+        if remaining_same_level > 0 {
+            skip.push(idx);
+        }
+    }
+    skip
+}
+
+/// Merges `base_skip` with straggler-hedged slow servers while keeping at least
+/// one active server per priority level when available.
+#[cfg(unix)]
+pub fn filter_hedged_skip_servers(
+    shared: &Shared,
+    base_skip: &[usize],
+    hedged_slow: &[usize],
+) -> Vec<usize> {
+    if hedged_slow.is_empty() {
+        return base_skip.to_vec();
+    }
+    let levels: Vec<(bool, i32)> = shared
+        .servers
+        .iter()
+        .map(|s| (s.active.load(Ordering::Relaxed), s.level))
+        .collect();
+    filter_hedged_skip_servers_levels(&levels, base_skip, hedged_slow)
 }
 
 #[cfg(unix)]
@@ -1127,26 +1399,71 @@ impl nntp_rs::PoolEvents for EventLog {
     }
 }
 
+#[cfg(unix)]
+fn active_speed_limit_bps() -> u64 {
+    crate::ffi::active_workstate().map_or(0, |w| u64::try_from(w.speed_limit()).unwrap_or(0))
+}
+
+/// Syncs `WorkState::speed_limit()` (bytes/s) to the active nntp-rs pool.
+#[cfg(unix)]
+pub fn sync_speed_limit() {
+    if let Some(sh) = shared() {
+        sh.pool.set_speed_limit(active_speed_limit_bps());
+    }
+}
+
 /// The nntp-rs pool configuration for `servers` and the current options.
 #[cfg(unix)]
 pub fn pool_config(
     servers: &[std::sync::Arc<RsNewsServer>],
     retry_interval: i32,
 ) -> nntp_rs::PoolConfig {
+    use std::os::unix::ffi::OsStrExt;
     let opts = crate::options::active_options();
-    let (light_cap, article_timeout) = opts
+    let (light_cap, article_timeout, cert_check, cert_store_path) = opts
         .as_deref()
-        .map_or((crate::light_pool::LIGHT_MAX as i32, 60), |o| {
+        .map_or((crate::light_pool::LIGHT_MAX, 60, true, Vec::new()), |o| {
             let s = o.scalars();
-            (s.light_connections, s.article_timeout)
+            (
+                s.light_connections,
+                s.article_timeout,
+                s.cert_check != 0,
+                o.str_bytes(crate::options::OptStr::CertStore).to_vec(),
+            )
         });
+    let ca_pem = if cert_check && !cert_store_path.is_empty() {
+        let path = std::path::Path::new(std::ffi::OsStr::from_bytes(&cert_store_path));
+        if path.is_dir() {
+            crate::log::log_active_bytes(
+                crate::log::MK_WARNING,
+                format!("CertStore {} is a directory; nntp-rs requires a PEM file", path.display())
+                    .as_bytes(),
+            );
+            None
+        } else {
+            match std::fs::read(path) {
+                Ok(bytes) if !bytes.is_empty() => Some(bytes),
+                Ok(_) => None,
+                Err(e) => {
+                    crate::log::log_active_bytes(
+                        crate::log::MK_WARNING,
+                        format!("Could not read CertStore {}: {e}", path.display()).as_bytes(),
+                    );
+                    None
+                }
+            }
+        }
+    } else {
+        None
+    };
     let light_cap = usize::try_from(light_cap).unwrap_or(0);
     let io_timeout = Duration::from_secs(u64::try_from(article_timeout.max(1)).unwrap_or(60));
     let configs = servers
         .iter()
         .map(|s| {
-            let mut c = server_config(s, light_cap);
+            let mut c = server_config_with_options(s, light_cap, cert_check, ca_pem.as_deref());
             c.io_timeout = io_timeout;
+            c.connect_timeout = io_timeout;
             c
         })
         .collect();
@@ -1175,15 +1492,17 @@ pub fn pool_config(
 pub fn rebuild(pool: &crate::net::NzbgetRsServerPool) {
     let servers = pool.servers_snapshot();
     let generation = pool.generation();
+    let next_sig = current_config_sig(&servers, pool.retry_interval());
     if let Some(cur) = shared() {
         let same = cur.servers.len() == servers.len()
             && cur.servers.iter().zip(&servers).all(|(a, b)| std::sync::Arc::ptr_eq(a, b));
-        if same {
+        if same && cur.config_sig == next_sig {
             // only Active flags can have changed: switch them in place
             for (i, s) in servers.iter().enumerate() {
                 cur.pool
                     .set_server_active(i, s.active.load(Ordering::SeqCst) && s.max_connections > 0);
             }
+            cur.pool.set_speed_limit(active_speed_limit_bps());
             cur.generation.fetch_max(generation, Ordering::SeqCst);
             spawn_identification(generation);
             return;
@@ -1195,12 +1514,19 @@ pub fn rebuild(pool: &crate::net::NzbgetRsServerPool) {
     } else {
         let threads = std::thread::available_parallelism().map_or(4, |n| n.get().clamp(2, 8));
         match nntp_rs::BlockingPool::new(pool_config(&servers, pool.retry_interval()), threads) {
-            Ok(p) => Some(std::sync::Arc::new(Shared {
-                pool: p,
-                generation: std::sync::atomic::AtomicI32::new(generation),
-                servers,
-                retired: std::sync::atomic::AtomicBool::new(false),
-            })),
+            Ok(p) => {
+                p.set_speed_limit(active_speed_limit_bps());
+                let discovered = initial_discovered(&servers);
+                Some(std::sync::Arc::new(Shared {
+                    pool: p,
+                    generation: std::sync::atomic::AtomicI32::new(generation),
+                    pool_epoch: pool.stats_epoch(),
+                    servers,
+                    retired: std::sync::atomic::AtomicBool::new(false),
+                    config_sig: next_sig,
+                    discovered: std::sync::Mutex::new(discovered),
+                }))
+            }
             Err(e) => {
                 crate::log::log_active_bytes(
                     crate::log::MK_ERROR,
@@ -1213,19 +1539,39 @@ pub fn rebuild(pool: &crate::net::NzbgetRsServerPool) {
     let ready = next.is_some();
     let old = SHARED.write().ok().and_then(|mut g| std::mem::replace(&mut *g, next));
     if let Some(old) = old {
+        // Mark retired BEFORE waking/retiring the pool so any in-flight
+        // fetch_shared() returning because of retire() immediately observes
+        // old.is_retired() == true (and records no bad bodies on the old ids).
+        old.retired.store(true, Ordering::SeqCst);
         // the old pool opens no new connection and closes its idle ones now, so
         // an account never has the old pool's sockets beside the new pool's;
         // requests still running on it finish on their own Arc
         old.pool.retire();
-        // its server ids may name other servers now: a bad body it recorded
-        // goes, and a fetch still on it records none (after this flag, the
-        // forget takes the memo's lock)
-        old.retired.store(true, Ordering::SeqCst);
         crate::articlefetcher::forget_bad_bodies();
     }
     if ready {
         spawn_identification(generation);
     }
+}
+
+/// Refreshes the active `nntp-rs` pool when global connection options
+/// (`ArticleTimeout`, `ArticleInterval`, `LightConnections`, `CertCheck`,
+/// `CertStore`, or server IP pins) or speed limits change while the server list
+/// itself is unchanged. Returns `true` when the `nntp-rs` pool was rebuilt.
+#[cfg(unix)]
+pub fn sync_global_options(pool: &crate::net::NzbgetRsServerPool) -> bool {
+    let servers = pool.servers_snapshot();
+    let next_sig = current_config_sig(&servers, pool.retry_interval());
+    if let Some(cur) = shared() {
+        let same = cur.servers.len() == servers.len()
+            && cur.servers.iter().zip(&servers).all(|(a, b)| std::sync::Arc::ptr_eq(a, b));
+        if same && cur.config_sig == next_sig {
+            cur.pool.set_speed_limit(active_speed_limit_bps());
+            return false;
+        }
+    }
+    rebuild(pool);
+    true
 }
 
 /// Identifies which servers read one article store (nntp-rs
@@ -1296,46 +1642,338 @@ struct IdState {
 #[cfg(unix)]
 static ID_STATE: std::sync::Mutex<IdState> = std::sync::Mutex::new(IdState { running: false, again: false });
 
+/// Whether backend identification is currently probing news servers.
+#[cfg(unix)]
+pub fn identification_running() -> bool {
+    ID_STATE
+        .lock()
+        .map_or(false, |st| st.running)
+}
+
+/// Whether backend identification is currently probing news servers.
+#[cfg(not(unix))]
+pub fn identification_running() -> bool {
+    false
+}
+
+/// Current per-server backbone state learned or configured for the active pool.
+#[cfg(unix)]
+pub fn live_server_backbones() -> Vec<crate::backbones::LiveServerBackbone> {
+    shared()
+        .and_then(|s| s.discovered.lock().ok().map(|g| g.clone()))
+        .unwrap_or_default()
+}
+
+/// Current per-server backbone state learned or configured for the active pool.
+#[cfg(not(unix))]
+pub fn live_server_backbones() -> Vec<crate::backbones::LiveServerBackbone> {
+    Vec::new()
+}
+
+#[cfg(unix)]
+fn refresh_discovered_from_servers(
+    s: &Shared,
+    generation: i32,
+    hosts: &[String],
+    outcome: &IdentifiedOutcome,
+    persisted_ids: &[i32],
+) {
+    if shared().is_none_or(|now| now.generation() != generation) {
+        return;
+    }
+    if let Ok(mut guard) = s.discovered.lock() {
+        let prev = std::mem::take(&mut *guard);
+        *guard = s
+            .servers
+            .iter()
+            .enumerate()
+            .map(|(i, srv)| {
+                let host = hosts
+                    .get(i)
+                    .cloned()
+                    .unwrap_or_else(|| String::from_utf8_lossy(srv.host.to_bytes()).into_owned());
+                let active = srv.active.load(Ordering::SeqCst) && srv.max_connections > 0;
+                let backbone = if srv.configured_group > 0 {
+                    crate::backbones::name_of(srv.configured_group).unwrap_or_default()
+                } else if active {
+                    outcome
+                        .persist
+                        .get(i)
+                        .and_then(|p| p.clone())
+                        .or_else(|| {
+                            outcome
+                                .in_memory
+                                .get(i)
+                                .copied()
+                                .and_then(crate::backbones::name_of)
+                        })
+                        .unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                let was_persisted = !backbone.is_empty()
+                    && prev.iter().any(|p| {
+                        p.persisted
+                            && p.id == srv.id
+                            && p.host.eq_ignore_ascii_case(&host)
+                            && p.port == srv.port
+                            && crate::backbones::normalize(&p.backbone)
+                                == crate::backbones::normalize(&backbone)
+                    });
+                crate::backbones::LiveServerBackbone {
+                    id: srv.id,
+                    host,
+                    port: srv.port,
+                    persisted: srv.configured_group > 0
+                        || was_persisted
+                        || persisted_ids.contains(&srv.id),
+                    backbone,
+                }
+            })
+            .collect();
+    }
+}
+
+#[cfg(unix)]
+fn persist_and_record_backbones(
+    s: &Shared,
+    generation: i32,
+    names: &[String],
+    hosts: &[String],
+    outcome: &IdentifiedOutcome,
+) {
+    use crate::log::{log_active_bytes, MK_DETAIL, MK_INFO};
+    if shared().is_none_or(|now| now.generation() != generation) {
+        return;
+    }
+    let patches_owned: Vec<(i32, String, i32, String, usize)> = s
+        .servers
+        .iter()
+        .enumerate()
+        .filter_map(|(i, srv)| {
+            if srv.configured_group > 0 {
+                return None;
+            }
+            let bb = outcome.persist.get(i)?.as_ref()?;
+            let host = hosts.get(i)?.trim().to_string();
+            if host.is_empty() {
+                return None;
+            }
+            Some((srv.id, host, srv.port, bb.clone(), i))
+        })
+        .collect();
+
+    let mut persisted_ids: Vec<i32> = Vec::new();
+    if !patches_owned.is_empty() {
+        let cfg_path = crate::options::active_options().and_then(|o| {
+            let b = o.str_bytes(crate::options::OptStr::ConfigFile);
+            if b.is_empty() { None } else { Some(b.to_vec()) }
+        });
+        if let Some(cfg_bytes) = cfg_path {
+            let patch_refs: Vec<crate::configfile::BackbonePatch<'_>> = patches_owned
+                .iter()
+                .map(|(id, host, port, bb, _)| crate::configfile::BackbonePatch {
+                    server_id: *id,
+                    expected_host: host.as_str(),
+                    expected_port: *port,
+                    backbone: bb.as_str(),
+                })
+                .collect();
+            match crate::configfile::patch_empty_server_backbones(&cfg_bytes, &patch_refs) {
+                Ok(ids) => {
+                    for &id in &ids {
+                        if let Some((_, _, _, bb, idx)) =
+                            patches_owned.iter().find(|(pid, ..)| *pid == id)
+                        {
+                            let msg = format!(
+                                "{}: saved discovered backbone {bb} to configuration",
+                                names[*idx]
+                            );
+                            log_active_bytes(MK_INFO, msg.as_bytes());
+                        }
+                    }
+                    persisted_ids = ids;
+                }
+                Err(why) => {
+                    let detail = match why {
+                        crate::configfile::SaveError::Conflict => "configuration changed concurrently".to_string(),
+                        crate::configfile::SaveError::Failed(msg) => msg,
+                    };
+                    let msg = format!("Could not save discovered backbones to configuration: {detail}");
+                    log_active_bytes(MK_DETAIL, msg.as_bytes());
+                }
+            }
+        }
+    }
+
+    refresh_discovered_from_servers(s, generation, hosts, outcome, &persisted_ids);
+}
+
 #[cfg(unix)]
 fn identify(generation: i32) {
     use crate::log::{log_active_bytes, MK_INFO};
     let Some(s) = shared() else {
         return;
     };
-    if s.generation() != generation
-        || s.servers
-            .iter()
-            .filter(|srv| srv.active.load(Ordering::SeqCst))
-            .count()
-            < 2
-    {
+    if s.generation() != generation {
         return;
     }
-    let verdicts = s.pool.identify_backends();
-    let prints = s.pool.pool().fingerprints();
-    if shared().is_none_or(|now| now.generation() != generation) {
+    let hosts: Vec<String> = s
+        .servers
+        .iter()
+        .map(|srv| String::from_utf8_lossy(srv.host.to_bytes()).into_owned())
+        .collect();
+    let configured: Vec<i32> = s.servers.iter().map(|srv| srv.configured_group).collect();
+    let active_indices: Vec<usize> = s
+        .servers
+        .iter()
+        .enumerate()
+        .filter(|(_, srv)| srv.active.load(Ordering::SeqCst) && srv.max_connections > 0)
+        .map(|(i, _)| i)
+        .collect();
+    if active_indices.is_empty() {
+        let mut changed = false;
+        for srv in &s.servers {
+            if srv.group() != srv.configured_group {
+                srv.set_group(srv.configured_group);
+                changed = true;
+            }
+        }
+        if changed {
+            crate::articlefetcher::forget_missing_everywhere();
+        }
+        let outcome = IdentifiedOutcome {
+            in_memory: configured.clone(),
+            persist: vec![None; s.servers.len()],
+        };
+        refresh_discovered_from_servers(&s, generation, &hosts, &outcome, &[]);
         return;
     }
-    let probes = probe_states(&prints, s.servers.len());
+
     let names: Vec<String> = s
         .servers
         .iter()
         .map(|srv| String::from_utf8_lossy(srv.name.to_bytes()).into_owned())
         .collect();
-    for line in backend_log_lines(&names, &probes, &verdicts) {
-        log_active_bytes(MK_INFO, line.as_bytes());
+
+    if active_indices.len() == 1 {
+        let idx = active_indices[0];
+        let srv = &s.servers[idx];
+        let mut changed = false;
+        for (i, other) in s.servers.iter().enumerate() {
+            if i != idx && other.group() != other.configured_group {
+                other.set_group(other.configured_group);
+                changed = true;
+            }
+        }
+        if srv.configured_group > 0 {
+            if changed {
+                crate::articlefetcher::forget_missing_everywhere();
+            }
+            let outcome = IdentifiedOutcome {
+                in_memory: configured.clone(),
+                persist: vec![None; s.servers.len()],
+            };
+            refresh_discovered_from_servers(&s, generation, &hosts, &outcome, &[]);
+            return;
+        }
+        let lookup = crate::backbones::lookup(&hosts[idx]);
+        if lookup.kind == crate::backbones::MatchKind::Skipped {
+            if srv.group() != 0 {
+                srv.set_group(0);
+                changed = true;
+            }
+            if changed {
+                crate::articlefetcher::forget_missing_everywhere();
+            }
+            let outcome = IdentifiedOutcome {
+                in_memory: configured.clone(),
+                persist: vec![None; s.servers.len()],
+            };
+            refresh_discovered_from_servers(&s, generation, &hosts, &outcome, &[]);
+            return;
+        }
+        let known = if lookup.kind == crate::backbones::MatchKind::Confirmed {
+            lookup.backbones.into_iter().next()
+        } else {
+            crate::backbones::detected_for_host(&hosts[idx])
+        };
+        if let Some(bb) = known {
+            let id = crate::backbones::intern(&bb);
+            let taken_by_other = s
+                .servers
+                .iter()
+                .enumerate()
+                .any(|(j, other)| j != idx && other.configured_group == id);
+            let mut outcome = IdentifiedOutcome {
+                in_memory: configured.clone(),
+                persist: vec![None; s.servers.len()],
+            };
+            if id > 0 && !taken_by_other {
+                outcome.in_memory[idx] = id;
+                outcome.persist[idx] = Some(bb.clone());
+                if srv.group() != id {
+                    srv.set_group(id);
+                    changed = true;
+                    let msg = format!(
+                        "{}: backbone {bb} (backend identification); a 430 there is not asked again on its other servers",
+                        names[idx]
+                    );
+                    log_active_bytes(MK_INFO, msg.as_bytes());
+                }
+            }
+            if changed {
+                crate::articlefetcher::forget_missing_everywhere();
+            }
+            persist_and_record_backbones(&s, generation, &names, &hosts, &outcome);
+            return;
+        }
+        if changed {
+            crate::articlefetcher::forget_missing_everywhere();
+        }
     }
-    let configured: Vec<i32> = s.servers.iter().map(|srv| srv.configured_group).collect();
-    let next = identified_groups(&names, &configured, &verdicts, crate::backbones::intern);
+
+    let verdicts = s.pool.identify_backends();
+    let prints = s.pool.pool().fingerprints();
+    if shared().is_none_or(|now| now.generation() != generation) {
+        return;
+    }
+    for (i, fp) in prints.iter().enumerate() {
+        if let (Some(fp), Some(host)) = (fp.as_ref(), hosts.get(i)) {
+            crate::backbones::remember_greeting(host, &fp.greeting);
+        }
+    }
+    if active_indices.len() >= 2 {
+        let probes = probe_states(&prints, s.servers.len());
+        for line in backend_log_lines(&names, &probes, &verdicts) {
+            log_active_bytes(MK_INFO, line.as_bytes());
+        }
+    }
+    let greetings: Vec<Option<&str>> = prints
+        .iter()
+        .map(|p| p.as_ref().map(|fp| fp.greeting.as_str()))
+        .collect();
+    let outcome = identified_groups_detailed(
+        &names,
+        &hosts,
+        &configured,
+        &verdicts,
+        &greetings,
+        crate::backbones::intern,
+        crate::backbones::name_of,
+    );
     let mut changed = false;
     for (i, srv) in s.servers.iter().enumerate() {
         if shared().is_none_or(|now| now.generation() != generation) {
             break;
         }
-        if srv.group() != next[i] {
-            srv.set_group(next[i]);
+        let Some(&target_group) = outcome.in_memory.get(i) else {
+            break;
+        };
+        if srv.group() != target_group {
+            srv.set_group(target_group);
             changed = true;
-            let backbone = crate::backbones::name_of(next[i]).unwrap_or_else(|| "none".into());
+            let backbone = crate::backbones::name_of(target_group).unwrap_or_else(|| "none".into());
             let msg = format!(
                 "{}: backbone {backbone} (backend identification); a 430 there is not asked again on its other servers",
                 names[i]
@@ -1348,6 +1986,7 @@ fn identify(generation: i32) {
         // are set, so no miss recorded under the old ones survives)
         crate::articlefetcher::forget_missing_everywhere();
     }
+    persist_and_record_backbones(&s, generation, &names, &hosts, &outcome);
 }
 
 #[cfg(test)]
@@ -1387,7 +2026,7 @@ mod tests {
         let c = std::sync::Arc::new(std::sync::atomic::AtomicI32::new(0));
         let w = WaitMark::start(std::sync::Arc::clone(&c));
         let log = AttemptLog::default();
-        let obs = LogObserver { log: log.clone(), ids: vec![3, 4], on_miss: None, on_start: None, wait: Some(w.clone()), in_hand: std::sync::Mutex::new(Vec::new()), clock: std::sync::Mutex::new((std::time::Instant::now(), Vec::new())) };
+        let obs = LogObserver { log: log.clone(), ids: vec![3, 4], pool_epoch: 0, on_miss: None, on_start: None, wait: Some(w.clone()), in_hand: std::sync::Mutex::new(Vec::new()), clock: std::sync::Mutex::new((std::time::Instant::now(), Vec::new())) };
         obs.started(0, "<a@b>", true);
         assert_eq!(c.load(Ordering::SeqCst), 0, "a connection in hand is the server's time");
         obs.attempt(&nntp_rs::Attempt {
@@ -1402,9 +2041,21 @@ mod tests {
         assert_eq!(c.load(Ordering::SeqCst), 1, "waiting for the next server's connection");
         obs.started(1, "<a@b>", false);
         assert_eq!(c.load(Ordering::SeqCst), 0);
+        obs.attempt(&nntp_rs::Attempt {
+            id: "<a@b>",
+            server: 1,
+            outcome: nntp_rs::Outcome::Missing { removed: false },
+            wire_bytes: 0,
+            elapsed: Duration::ZERO,
+            reply: Some("430 no such article"),
+            fresh: false,
+        });
+        assert_eq!(c.load(Ordering::SeqCst), 1, "waiting after attempt miss");
+        obs.joined_in_flight("<a@b>");
+        assert_eq!(c.load(Ordering::SeqCst), 0, "joining an in-flight leader ends connection wait");
         w.finish();
         assert_eq!(c.load(Ordering::SeqCst), 0);
-        assert_eq!(log.take().len(), 1);
+        assert_eq!(log.take().len(), 2);
     }
 
     fn server(group: i32, user: &[u8]) -> RsNewsServer {
@@ -1602,11 +2253,15 @@ mod tests {
     /// A Shared over `servers` (no connection is made until a request).
     fn shared_of(servers: Vec<std::sync::Arc<RsNewsServer>>) -> Shared {
         let pool = nntp_rs::BlockingPool::new(pool_config(&servers, 10), 1).expect("pool");
+        let discovered = initial_discovered(&servers);
         Shared {
             pool,
             generation: std::sync::atomic::AtomicI32::new(1),
+            pool_epoch: 0,
             servers,
             retired: std::sync::atomic::AtomicBool::new(false),
+            config_sig: PoolConfigSig::default(),
+            discovered: std::sync::Mutex::new(discovered),
         }
     }
 
@@ -1795,5 +2450,348 @@ mod tests {
         av_all.record_missing(k_young, 2, vw_all.slot_of[2], true);
         assert!(!missing_on_usable_for(&sh_all, id_young, young_now, &[rec(2, Seen::Missing)]));
         assert!(!missing_everywhere_for(&sh_all, id_young, young_now, &[rec(2, Seen::Missing)]));
+    }
+
+    #[test]
+    fn long_auth_block_keeps_refused_login_remembered_beyond_five_minutes() {
+        let before_long = std::time::Instant::now();
+        note_block(-9221, Duration::from_secs(1800), true);
+        let after_long = std::time::Instant::now();
+        assert!(refused_login_at(
+            -9221,
+            before_long + AUTH_REFUSAL_MEMORY + Duration::from_secs(60)
+        ));
+        assert!(!refused_login_at(-9221, after_long + Duration::from_secs(1801)));
+
+        let before_short = std::time::Instant::now();
+        note_block(-9222, Duration::from_secs(1), true);
+        let after_short = std::time::Instant::now();
+        assert!(refused_login_at(
+            -9222,
+            before_short + AUTH_REFUSAL_MEMORY - Duration::from_secs(1)
+        ));
+        assert!(!refused_login_at(
+            -9222,
+            after_short + AUTH_REFUSAL_MEMORY + Duration::from_secs(1)
+        ));
+        let before_clear = std::time::Instant::now();
+        note_block(-9222, Duration::from_secs(30), false);
+        assert!(!refused_login_at(-9222, before_clear + Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn identified_groups_detailed_resolves_catalog_greetings_and_persistence() {
+        use nntp_rs::backend::Finding::*;
+
+        struct Table(Vec<String>);
+        impl Table {
+            fn intern(&mut self, n: &str) -> i32 {
+                let key = crate::backbones::normalize(n);
+                if key.is_empty() {
+                    return 0;
+                }
+                if let Some(pos) = self.0.iter().position(|x| crate::backbones::normalize(x) == key) {
+                    return pos as i32 + 1;
+                }
+                self.0.push(crate::backbones::display_name(n));
+                self.0.len() as i32
+            }
+            fn name_of(&self, id: i32) -> Option<String> {
+                if id <= 0 { None } else { self.0.get(id as usize - 1).cloned() }
+            }
+        }
+
+        // 1. NGD + TheCubeNet share store -> UsenetExpress in memory & persisted
+        {
+            let mut tbl = Table(Vec::new());
+            let out = identified_groups_detailed(
+                &["ngd".into(), "cubenet".into()],
+                &["news.newsgroupdirect.com".into(), "news.thecubenet.com".into()],
+                &[0, 0],
+                &[verdict(0, Detected), verdict(0, Detected)],
+                &[Some("200 Welcome (p03.dc1)"), Some("200 Welcome (cn06.iad1)")],
+                |n| tbl.intern(n),
+                |_| None,
+            );
+            let ue = tbl.intern("UsenetExpress");
+            assert_eq!(out.in_memory, vec![ue, ue]);
+            assert_eq!(
+                out.persist,
+                vec![Some("UsenetExpress".into()), Some("UsenetExpress".into())]
+            );
+        }
+
+        // 2. {newshosting, newshosting-2, eweka}: all share store in memory, eweka persists its
+        //    real backbone and the 2 newshosting servers persist Store of newshosting.
+        {
+            let mut tbl = Table(Vec::new());
+            let out = identified_groups_detailed(
+                &["newshosting".into(), "newshosting-2".into(), "eweka".into()],
+                &[
+                    "news.newshosting.com".into(),
+                    "news.newshosting.com".into(),
+                    "news.eweka.nl".into(),
+                ],
+                &[0, 0, 0],
+                &[verdict(0, Detected), verdict(0, Detected), verdict(0, Detected)],
+                &[
+                    Some("200 NNTP unlimited.newshosting.com Service Ready"),
+                    Some("200 NNTP unlimited.newshosting.com Service Ready"),
+                    Some("200 Welcome to Eweka"),
+                ],
+                |n| tbl.intern(n),
+                |_| None,
+            );
+            assert!(out.in_memory[0] > 0 && out.in_memory[0] == out.in_memory[1] && out.in_memory[1] == out.in_memory[2]);
+            assert_eq!(
+                out.persist,
+                vec![
+                    Some("Store of newshosting".into()),
+                    Some("Store of newshosting".into()),
+                    Some("Eweka Internet Services".into()),
+                ]
+            );
+        }
+
+        // 3. {eweka, newshosting, newshosting-2}: eweka persists Eweka Internet Services; the 2
+        //    remaining newshosting servers persist Store of newshosting (not Store of eweka).
+        {
+            let mut tbl = Table(Vec::new());
+            let out = identified_groups_detailed(
+                &["eweka".into(), "newshosting".into(), "newshosting-2".into()],
+                &[
+                    "news.eweka.nl".into(),
+                    "news.newshosting.com".into(),
+                    "news.newshosting.com".into(),
+                ],
+                &[0, 0, 0],
+                &[verdict(0, Detected), verdict(0, Detected), verdict(0, Detected)],
+                &[
+                    Some("200 Welcome to Eweka"),
+                    Some("200 NNTP unlimited.newshosting.com Service Ready"),
+                    Some("200 NNTP unlimited.newshosting.com Service Ready"),
+                ],
+                |n| tbl.intern(n),
+                |_| None,
+            );
+            assert_eq!(
+                out.persist,
+                vec![
+                    Some("Eweka Internet Services".into()),
+                    Some("Store of newshosting".into()),
+                    Some("Store of newshosting".into()),
+                ]
+            );
+        }
+
+        // 4. {newshosting, eweka}: eweka persists Eweka Internet Services; singleton remaining
+        //    newshosting does NOT persist "Store of ...". And on a second reload (when eweka is
+        //    already configured), newshosting must STILL stay None rather than persisting Eweka.
+        {
+            let mut tbl = Table(Vec::new());
+            let out = identified_groups_detailed(
+                &["newshosting".into(), "eweka".into()],
+                &["news.newshosting.com".into(), "news.eweka.nl".into()],
+                &[0, 0],
+                &[verdict(0, Detected), verdict(0, Detected)],
+                &[Some("200 unlimited.newshosting.com"), Some("200 Welcome to Eweka")],
+                |n| tbl.intern(n),
+                |_| None,
+            );
+            assert!(out.in_memory[0] > 0 && out.in_memory[0] == out.in_memory[1]);
+            assert_eq!(out.persist, vec![None, Some("Eweka Internet Services".into())]);
+
+            let eweka_id = tbl.intern("Eweka Internet Services");
+            let snap = tbl.0.clone();
+            let names_tbl = Table(snap);
+            let out2 = identified_groups_detailed(
+                &["newshosting".into(), "eweka".into()],
+                &["news.newshosting.com".into(), "news.eweka.nl".into()],
+                &[0, eweka_id],
+                &[verdict(0, Detected), verdict(0, Unchecked)],
+                &[Some("200 unlimited.newshosting.com"), Some("200 Welcome to Eweka")],
+                |n| tbl.intern(n),
+                |id| names_tbl.name_of(id),
+            );
+            assert_eq!(out2.in_memory, vec![eweka_id, eweka_id]);
+            assert_eq!(out2.persist, vec![None, None]);
+        }
+
+        // 5. Secondary intersection pushes to taken so a subsequent separate store cannot collide.
+        {
+            let mut tbl = Table(Vec::new());
+            let out = identified_groups_detailed(
+                &[
+                    "eweka".into(),
+                    "ngd".into(),
+                    "cubenet".into(),
+                    "late-solo-ue".into(),
+                ],
+                &[
+                    "news.eweka.nl".into(),
+                    "news.newsgroupdirect.com".into(),
+                    "news.thecubenet.com".into(),
+                    "news.usenetexpress.com".into(),
+                ],
+                &[0, 0, 0, 0],
+                &[
+                    verdict(0, Detected),
+                    verdict(0, Detected),
+                    verdict(0, Detected),
+                    verdict(1, Alone),
+                ],
+                &[
+                    Some("200 Welcome to Eweka"),
+                    Some("200 Welcome (p03.dc1)"),
+                    Some("200 Welcome (cn06.iad1)"),
+                    None,
+                ],
+                |n| tbl.intern(n),
+                |_| None,
+            );
+            assert_eq!(
+                out.persist[..3],
+                [
+                    Some("Eweka Internet Services".into()),
+                    Some("UsenetExpress".into()),
+                    Some("UsenetExpress".into()),
+                ]
+            );
+            assert_eq!(out.in_memory[3], 0);
+            assert_eq!(out.persist[3], None);
+        }
+
+        // 5. Standalone server with greeting -> Giganews, ambiguous -> None, collision -> no merge.
+        {
+            let mut tbl = Table(Vec::new());
+            let pre_gid = tbl.intern("Giganews");
+            let snap = tbl.0.clone();
+            let names_tbl = Table(snap);
+            let out = identified_groups_detailed(
+                &["already-giga".into(), "standalone-ngd-super".into(), "frugal".into(), "colliding-giga".into()],
+                &[
+                    "news.giganews.com".into(),
+                    "super.newsgroupdirect.com".into(),
+                    "news.frugalusenet.com".into(),
+                    "news.supernews.com".into(),
+                ],
+                &[pre_gid, 0, 0, 0],
+                &[verdict(0, Unchecked), verdict(1, Alone), verdict(2, Alone), verdict(3, Alone)],
+                &[
+                    None,
+                    Some("200 News.GigaNews.Com"),
+                    Some("200 news.frugalusenet.com Service Ready"),
+                    Some("200 News.GigaNews.Com"),
+                ],
+                |n| tbl.intern(n),
+                |id| names_tbl.name_of(id),
+            );
+            assert_eq!(out.persist[0], None);
+            assert_eq!(out.in_memory[1], 0);
+            assert_eq!(out.persist[1], None);
+            assert_eq!(out.in_memory[2], 0);
+            assert_eq!(out.persist[2], None);
+            assert_eq!(out.in_memory[3], 0);
+            assert_eq!(out.persist[3], None);
+        }
+
+        // 6. Standalone without collision persists cleanly
+        {
+            let mut tbl = Table(Vec::new());
+            let out_solo = identified_groups_detailed(
+                &["ngd-super".into(), "frugal".into()],
+                &["super.newsgroupdirect.com".into(), "news.frugalusenet.com".into()],
+                &[0, 0],
+                &[verdict(0, Alone), verdict(1, Alone)],
+                &[Some("200 News.GigaNews.Com"), Some("200 news.frugalusenet.com Ready")],
+                |n| tbl.intern(n),
+                |_| None,
+            );
+            assert_ne!(out_solo.in_memory[0], 0);
+            assert_eq!(out_solo.persist, vec![Some("Giganews".into()), None]);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sync_global_options_rebuilds_only_when_config_signature_changes() {
+        let pool = crate::net::build_server_pool_from_staged(
+            &[crate::options::StagedNewsServer {
+                id: 991,
+                active: false,
+                name: b"test-srv".to_vec(),
+                host: b"127.0.0.1".to_vec(),
+                port: 119,
+                ip_version: 0,
+                user: Vec::new(),
+                pass: Vec::new(),
+                join_group: false,
+                tls: false,
+                cipher: Vec::new(),
+                max_connections: 2,
+                retention: 0,
+                level: 0,
+                group: 0,
+                optional: false,
+                cert_verif_level: 0,
+            }],
+            None,
+            60,
+            10,
+        );
+        rebuild(&pool);
+        let first = shared().expect("initial shared pool installed");
+        assert!(!first.is_retired());
+        assert_eq!(first.config_sig.retry_interval, 10);
+
+        // Unchanged global options: keeps the same pool without retiring it.
+        assert!(!sync_global_options(&pool));
+        let still_same = shared().expect("shared pool present");
+        assert!(std::sync::Arc::ptr_eq(&first, &still_same));
+        assert!(!first.is_retired());
+
+        // Changing a global option (ArticleInterval -> retry_interval) with identical servers
+        // forces a rebuild and retires the old pool.
+        pool.set_retry_interval(25);
+        assert!(sync_global_options(&pool));
+        let refreshed = shared().expect("rebuilt shared pool present");
+        assert!(!std::sync::Arc::ptr_eq(&first, &refreshed));
+        assert!(first.is_retired());
+        assert!(!refreshed.is_retired());
+        assert_eq!(refreshed.config_sig.retry_interval, 25);
+
+        // Tear down process-wide test state cleanly.
+        if let Ok(mut g) = SHARED.write() {
+            if let Some(old) = g.take() {
+                old.retired.store(true, Ordering::SeqCst);
+                old.pool.retire();
+            }
+        }
+        crate::net::release_server_pool(pool);
+    }
+
+    #[test]
+    fn filter_hedged_skip_servers_never_skips_last_active_at_level() {
+        // Two active level-0 servers and one level-1 backup.
+        let servers = vec![(true, 0), (true, 0), (true, 1)];
+        assert_eq!(
+            filter_hedged_skip_servers_levels(&servers, &[], &[0]),
+            vec![0]
+        );
+        // Skipping both level-0 servers leaves server 1 active so primary level is kept.
+        assert_eq!(
+            filter_hedged_skip_servers_levels(&servers, &[], &[0, 1]),
+            vec![0]
+        );
+        // When server 1 is already in base_skip, server 0 cannot be hedged away.
+        assert_eq!(
+            filter_hedged_skip_servers_levels(&servers, &[1], &[0]),
+            vec![1]
+        );
+        // Backup level 1 with only one server at level 1 is also preserved.
+        assert_eq!(
+            filter_hedged_skip_servers_levels(&servers, &[], &[0, 2]),
+            vec![0]
+        );
     }
 }

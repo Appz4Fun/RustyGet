@@ -15,13 +15,13 @@
 //! ([`next_size`]):
 //!
 //! * `LightConnections=0` turns the reserve off; a server with at most
-//!   [`TOO_FEW_CONNECTIONS`] connections gets none (a third or half of its
+//!   [`nntp_rs::light::TOO_FEW_CONNECTIONS`] connections gets none (a third or half of its
 //!   connections would be a lasting loss for downloads).
-//! * The ceiling is one light connection per [`CONNECTIONS_PER_LIGHT`]
+//! * The ceiling is one light connection per [`nntp_rs::light::CONNECTIONS_PER_LIGHT`]
 //!   server connections, at most [`LIGHT_MAX`] and at most
 //!   `LightConnections`; never more than `Connections - 1`.
 //! * At most 1 for a flaky server (connect, request and timeout failures
-//!   above [`FLAKY_ERROR_PERCENT`] in a window, or a blocked server; held
+//!   above [`nntp_rs::light::FLAKY_ERROR_PERCENT`] in a window, or a blocked server; held
 //!   for [`FLAKY_HOLD_MS`]) and for a server with at most
 //!   [`FEW_CONNECTIONS`] connections.
 //! * Growing only takes connections the download left idle the whole window
@@ -35,27 +35,22 @@
 //!   back once the download leaves a connection idle).
 
 /// The most light connections per news server.
-pub const LIGHT_MAX: i32 = 5;
+pub const LIGHT_MAX: i32 = nntp_rs::light::LIGHT_MAX as i32;
 /// A server with at most this many connections keeps at most one light
 /// connection, and gives it back while the download needs every connection.
-pub const FEW_CONNECTIONS: i32 = 8;
+pub const FEW_CONNECTIONS: i32 = nntp_rs::light::FEW_CONNECTIONS as i32;
 /// A server with at most this many connections keeps none.
-pub const TOO_FEW_CONNECTIONS: i32 = 3;
-/// One light connection per this many server connections, up to [`LIGHT_MAX`].
-pub const CONNECTIONS_PER_LIGHT: i32 = 8;
+#[cfg(test)]
+pub const TOO_FEW_CONNECTIONS: i32 = nntp_rs::light::TOO_FEW_CONNECTIONS as i32;
 /// How often the sizes are recomputed (milliseconds).
-pub const RECOMPUTE_MS: i64 = 5_000;
-/// A window with more failed requests than this share (percent) makes a server flaky...
-pub const FLAKY_ERROR_PERCENT: u64 = 5;
-/// ... once at least this many requests failed in it.
-pub const FLAKY_MIN_ERRORS: u64 = 3;
+pub const RECOMPUTE_MS: i64 = nntp_rs::light::RECOMPUTE.as_millis() as i64;
 /// How long a server counts as flaky after its last flaky window (milliseconds).
-pub const FLAKY_HOLD_MS: i64 = 60_000;
+pub const FLAKY_HOLD_MS: i64 = nntp_rs::light::FLAKY_HOLD.as_millis() as i64;
 /// Read and write timeout of a light connection (seconds), or `ArticleTimeout`
 /// when that is shorter; connecting keeps `ArticleTimeout`. A light job that
 /// times out counts as unverified, never as missing, and a light connection
 /// that cannot connect proves nothing about the server.
-pub const LIGHT_IO_TIMEOUT_SECS: i32 = 15;
+pub const LIGHT_IO_TIMEOUT_SECS: i32 = nntp_rs::light::IO_TIMEOUT.as_secs() as i32;
 /// A download at this share (percent) of its speed limit cannot go faster
 /// with more connections.
 pub const SPEED_LIMIT_BOUND_PERCENT: i64 = 90;
@@ -65,7 +60,7 @@ pub const SPEED_LIMIT_BOUND_PERCENT: i64 = 90;
 pub enum Reason {
     /// `LightConnections=0`.
     Disabled,
-    /// At most [`TOO_FEW_CONNECTIONS`] connections: the download keeps them.
+    /// At most [`nntp_rs::light::TOO_FEW_CONNECTIONS`] connections: the download keeps them.
     TooFewConnections,
     /// At most [`FEW_CONNECTIONS`] connections.
     FewConnections,
@@ -79,6 +74,21 @@ pub enum Reason {
     Ceiling,
     /// No change.
     Steady,
+}
+
+impl From<nntp_rs::light::Reason> for Reason {
+    fn from(r: nntp_rs::light::Reason) -> Self {
+        match r {
+            nntp_rs::light::Reason::Disabled => Reason::Disabled,
+            nntp_rs::light::Reason::TooFewConnections => Reason::TooFewConnections,
+            nntp_rs::light::Reason::FewConnections => Reason::FewConnections,
+            nntp_rs::light::Reason::Flaky => Reason::Flaky,
+            nntp_rs::light::Reason::Spare => Reason::Spare,
+            nntp_rs::light::Reason::DownloadSaturated => Reason::DownloadSaturated,
+            nntp_rs::light::Reason::Ceiling => Reason::Ceiling,
+            nntp_rs::light::Reason::Steady => Reason::Steady,
+        }
+    }
 }
 
 impl Reason {
@@ -117,76 +127,34 @@ pub struct SizingInput {
 }
 
 /// The most light connections a server may have, and why it is not more.
+#[cfg(test)]
 pub fn ceiling(max_connections: i32, cap: i32, flaky: bool) -> (i32, Reason) {
-    if cap <= 0 {
-        return (0, Reason::Disabled);
-    }
-    if max_connections <= TOO_FEW_CONNECTIONS {
-        return (0, Reason::TooFewConnections);
-    }
-    if flaky {
-        return (1, Reason::Flaky);
-    }
-    if max_connections <= FEW_CONNECTIONS {
-        return (1, Reason::FewConnections);
-    }
-    let top = (max_connections / CONNECTIONS_PER_LIGHT)
-        .clamp(1, LIGHT_MAX)
-        .min(cap)
-        .min(max_connections - 1);
-    (top, Reason::Ceiling)
+    let (top, reason) = nntp_rs::light::ceiling(
+        max_connections.max(0) as usize,
+        cap.max(0) as usize,
+        flaky,
+    );
+    (i32::try_from(top).unwrap_or(i32::MAX), Reason::from(reason))
 }
 
 /// The next reserve of a server and the reason for a change (see the module
 /// documentation for the rule).
 pub fn next_size(inp: &SizingInput) -> (i32, Reason) {
-    let (top, top_reason) = ceiling(inp.max_connections, inp.cap, inp.flaky);
-    if top == 0 {
-        return (
-            0,
-            if inp.current == 0 {
-                Reason::Steady
-            } else {
-                top_reason
-            },
-        );
-    }
-    let spare = inp.spare.max(0);
-    let saturated = spare == 0 && inp.download_starved && !inp.bandwidth_bound;
-    let wanted = if saturated {
-        inp.current - 1
-    } else {
-        inp.current.saturating_add(spare)
-    };
-    // a small server hands its one light connection to a download that needs it
-    let floor = if inp.max_connections <= FEW_CONNECTIONS {
-        0
-    } else {
-        1
-    };
-    let size = wanted.clamp(floor, top);
-    let reason = if size == inp.current {
-        Reason::Steady
-    } else if size > inp.current {
-        if inp.current <= 0 || spare > 0 {
-            Reason::Spare
-        } else {
-            Reason::Ceiling
-        }
-    } else if size == top && wanted > top {
-        top_reason
-    } else {
-        Reason::DownloadSaturated
-    };
-    (size, reason)
+    let (size, reason) = nntp_rs::light::next_size(&nntp_rs::light::SizingInput {
+        max_connections: inp.max_connections.max(0) as usize,
+        cap: inp.cap.max(0) as usize,
+        flaky: inp.flaky,
+        current: inp.current.max(0) as usize,
+        spare: inp.spare.max(0) as usize,
+        download_starved: inp.download_starved,
+        bandwidth_bound: inp.bandwidth_bound,
+    });
+    (i32::try_from(size).unwrap_or(i32::MAX), Reason::from(reason))
 }
 
 /// Whether a window's request outcomes make a server flaky.
 pub fn window_flaky(ok: u64, errors: u64) -> bool {
-    errors >= FLAKY_MIN_ERRORS
-        && errors.saturating_mul(100)
-            > ok.saturating_add(errors)
-                .saturating_mul(FLAKY_ERROR_PERCENT)
+    nntp_rs::light::window_flaky(ok, errors)
 }
 
 /// Whether a download at `cur_speed` runs at its speed limit (both bytes/s).

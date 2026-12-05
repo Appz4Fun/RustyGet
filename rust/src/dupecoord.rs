@@ -1165,6 +1165,171 @@ fn scrub_password_keys_host(host: &crate::queuesubsys_host::QueueSubsysHost, dq_
     }
 }
 
+/// Reads at most the first 8 KiB of an NZB file to extract its indexer metadata
+/// (`<meta type="indexer">` or header generator comment).
+pub(crate) fn read_indexer_from_nzb_file(path: &[u8]) -> Option<Vec<u8>> {
+    use std::io::Read;
+    const HEAD_LIMIT: usize = 8192;
+    let mut file = std::fs::File::open(crate::fsops::path(path)).ok()?;
+    let mut buf = [0u8; HEAD_LIMIT];
+    let mut total = 0usize;
+    while total < HEAD_LIMIT {
+        match file.read(&mut buf[total..]) {
+            Ok(0) => break,
+            Ok(n) => total += n,
+            Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    if total == 0 {
+        return None;
+    }
+    crate::nzbfile::extract_indexer_from_nzb_head(&buf[..total])
+}
+
+fn resolve_indexer_from_queued_filename(queued_filename: &[u8]) -> Option<Vec<u8>> {
+    queued_filename
+        .split(|&b| b == b'|')
+        .filter(|part| !part.is_empty())
+        .find_map(read_indexer_from_nzb_file)
+}
+
+#[cfg(unix)]
+static INDEXER_BACKFILLED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(unix)]
+pub(crate) fn reset_indexer_backfill() {
+    INDEXER_BACKFILLED.store(false, std::sync::atomic::Ordering::Release);
+}
+
+/// One-shot startup backfill for queued and history NZBs loaded from an
+/// earlier build that did not persist [`crate::nzbfile::INDEXER_PARAM`].
+///
+/// Split into three phases so disk I/O never runs while holding the
+/// `DownloadQueue` lock and no raw [`crate::queuesubsys_host::NzbRef`]
+/// crosses an unlock boundary:
+/// 1. Briefly lock the queue to snapshot `(nzb_id, queued_filename)` for
+///    queued and `HK_NZB` history items missing a non-empty `Indexer`.
+/// 2. Release the lock and read at most the first 8 KiB of each queued NZB
+///    file on disk.
+/// 3. If any indexers were recovered, re-lock the queue, re-resolve each
+///    item by `nzb_id`, verify `Indexer` is still unset, apply `Indexer`,
+///    and persist once.
+#[cfg(unix)]
+pub(crate) fn backfill_indexer_active(host: &crate::queuesubsys_host::QueueSubsysHost) {
+    use std::sync::atomic::Ordering;
+    if INDEXER_BACKFILLED.load(Ordering::Acquire) || !host.dq_is_loaded() {
+        return;
+    }
+    if INDEXER_BACKFILLED
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+
+    // Phase 1: snapshot candidates under a brief queue lock (no disk I/O).
+    let mut candidates: Vec<(i32, Vec<u8>)> = Vec::new();
+    let mut queue_missing = false;
+    host.with_locked_queue(|dq_ptr| {
+        if dq_ptr == 0 {
+            queue_missing = true;
+            return;
+        }
+        let mut collect = |ptr: crate::queuesubsys_host::NzbRef| {
+            if ptr.is_none() {
+                return;
+            }
+            if host
+                .nzb_get_param(ptr, crate::nzbfile::INDEXER_PARAM)
+                .is_some_and(|v| !v.trim_ascii().is_empty())
+            {
+                return;
+            }
+            let snap = host.nzb_snap(ptr, false);
+            if snap.id > 0 && !snap.queued_filename.is_empty() {
+                candidates.push((snap.id, snap.queued_filename));
+            }
+        };
+        for i in 0..host.queue_len(dq_ptr) {
+            collect(host.queue_at(dq_ptr, i));
+        }
+        for i in 0..host.history_len(dq_ptr) {
+            let hi = host.history_at(dq_ptr, i);
+            if hi.kind == crate::queuesubsys_host::HK_NZB {
+                collect(hi.nzb());
+            }
+        }
+    });
+    if queue_missing {
+        INDEXER_BACKFILLED.store(false, Ordering::Release);
+        return;
+    }
+    if candidates.is_empty() {
+        return;
+    }
+
+    // Phase 2: read at most the first 8 KiB of each NZB file completely unlocked.
+    let mut recovered: Vec<(i32, Vec<u8>)> = Vec::new();
+    for (nzb_id, queued_filename) in candidates {
+        if let Some(indexer) = resolve_indexer_from_queued_filename(&queued_filename) {
+            recovered.push((nzb_id, indexer));
+        }
+    }
+    if recovered.is_empty() {
+        return;
+    }
+
+    // Phase 3: re-lock, re-resolve each item by nzb_id, apply if still unset, save once.
+    host.with_locked_queue(|dq_ptr| {
+        if dq_ptr == 0 {
+            return;
+        }
+        let mut changed_queue = false;
+        let mut changed_history = false;
+        for (nzb_id, indexer) in recovered {
+            let q_ptr = host.queue_find_by_id(dq_ptr, nzb_id);
+            let (ptr, in_history) = if q_ptr.is_some() {
+                (q_ptr, false)
+            } else {
+                let hi_ptr = host.history_find_by_id(dq_ptr, nzb_id);
+                if hi_ptr == 0 {
+                    continue;
+                }
+                let hi = host.hist_item_snap(hi_ptr);
+                if hi.kind != crate::queuesubsys_host::HK_NZB {
+                    continue;
+                }
+                let p = crate::queuesubsys_host::NzbRef::from_addr(hi.inner_ptr);
+                if p.is_none() {
+                    continue;
+                }
+                (p, true)
+            };
+            if host
+                .nzb_get_param(ptr, crate::nzbfile::INDEXER_PARAM)
+                .is_some_and(|v| !v.trim_ascii().is_empty())
+            {
+                continue;
+            }
+            host.nzb_set_param(ptr, crate::nzbfile::INDEXER_PARAM, Some(&indexer));
+            host.nzb_set_int(ptr, crate::queuesubsys_host::NZB_INT_CHANGED, 1);
+            if in_history {
+                changed_history = true;
+            } else {
+                changed_queue = true;
+            }
+        }
+        if changed_history {
+            host.dq_history_changed(dq_ptr);
+        }
+        if changed_queue || changed_history {
+            host.dq_save(dq_ptr);
+        }
+    });
+}
+
 /// Groups the queued downloads without a DupeKey with the copies of their
 /// release ([`join_copy_group_host`]): a queue loaded from an earlier run, or
 /// filled while the grouping did not exist, gets the keys a download added
@@ -2503,5 +2668,62 @@ mod tests {
             Some(DupeMode::Force)
         );
         assert_eq!(crate::queueeditor::parse_dupe_mode(b"bad"), None);
+    }
+
+    #[test]
+    fn read_indexer_from_nzb_file_reads_first_8k_only() {
+        let dir = std::env::temp_dir().join(format!(
+            "rustyget_indexer_backfill_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let padding = "x".repeat(16 * 1024);
+
+        let geek_path = dir.join("geek.nzb.queued");
+        let geek_xml = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+             <nzb xmlns=\"http://www.newzbin.com/DTD/2003/nzb\">\n\
+             <head>\n\
+               <meta type=\"password\">not-a-real-secret</meta>\n\
+               <meta type=\"indexer\">NZBgeek</meta>\n\
+             </head>\n\
+             <file subject=\"&quot;Ih8n.mkv&quot; yEnc (1/1)\"><segments><segment bytes=\"1\" number=\"1\">{padding}</segment></segments></file></nzb>"
+        );
+        std::fs::write(&geek_path, geek_xml).unwrap();
+        assert_eq!(
+            read_indexer_from_nzb_file(geek_path.to_string_lossy().as_bytes()),
+            Some(b"NZBgeek".to_vec())
+        );
+
+        let finder_path = dir.join("finder.nzb.queued");
+        let finder_xml = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+             <!--NZB Generated by: NZB Finder November 17, 2026, 11:14 am +0100-->\n\
+             <nzb><head><meta type=\"name\">Show</meta></head>\
+             <file subject=\"&quot;a.rar&quot;\">{padding}</file></nzb>"
+        );
+        std::fs::write(&finder_path, finder_xml).unwrap();
+        assert_eq!(
+            read_indexer_from_nzb_file(finder_path.to_string_lossy().as_bytes()),
+            Some(b"NZB Finder".to_vec())
+        );
+
+        let missing_path = dir.join("does_not_exist.nzb.queued");
+        assert_eq!(
+            read_indexer_from_nzb_file(missing_path.to_string_lossy().as_bytes()),
+            None
+        );
+
+        let merged = format!(
+            "{}|{}",
+            missing_path.to_string_lossy(),
+            geek_path.to_string_lossy()
+        );
+        assert_eq!(
+            resolve_indexer_from_queued_filename(merged.as_bytes()),
+            Some(b"NZBgeek".to_vec())
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

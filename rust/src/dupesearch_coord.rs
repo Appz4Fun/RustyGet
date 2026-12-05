@@ -205,6 +205,60 @@ fn fleet_mark_encrypted(host_ctx: *mut c_void, host_cb: DupeHostFn, nzb_id: i32)
     });
 }
 
+/// Combines two authoritative encryption observations: `Some(true)` is sticky
+/// over `Some(false)` / `None`, while `Some(false)` fills `None`.
+fn merge_archive_encrypted(slot: &mut Option<bool>, next: Option<bool>) {
+    match (*slot, next) {
+        (_, Some(true)) => *slot = Some(true),
+        (None, Some(false)) => *slot = Some(false),
+        _ => {}
+    }
+}
+
+/// Persists [`crate::donorkind::ARCHIVE_ENCRYPTED_PARAM`] on an existing queued
+/// or history copy (`"yes"` is sticky; `"no"` only writes when not already `"yes"`).
+fn fleet_mark_archive_encrypted(
+    host_ctx: *mut c_void,
+    host_cb: DupeHostFn,
+    nzb_id: i32,
+    encrypted: bool,
+) {
+    use crate::donorkind::ARCHIVE_ENCRYPTED_PARAM;
+    if nzb_id <= 0 {
+        return;
+    }
+    with_guarded_queue(host_ctx, host_cb, |dq_ptr| {
+        let Some(qh) = crate::ffi::queue_host() else {
+            return;
+        };
+        let Some((nzb_ptr, in_history)) = dq_find_nzb(host_ctx, host_cb, dq_ptr, nzb_id) else {
+            return;
+        };
+        if in_history
+            && inspect_nzb(host_ctx, host_cb, nzb_ptr, false).delete_status != DeleteStatus::Dupe
+        {
+            return;
+        }
+        let cur = qh.nzb_get_param(nzb_ptr, ARCHIVE_ENCRYPTED_PARAM);
+        let cur_trimmed = cur.as_deref().map(|v| v.trim_ascii());
+        let want: &[u8] = if encrypted { b"yes" } else { b"no" };
+        if cur_trimmed.is_some_and(|v| v.eq_ignore_ascii_case(b"yes")) {
+            return;
+        }
+        if !encrypted && cur_trimmed.is_some_and(|v| v.eq_ignore_ascii_case(b"no")) {
+            return;
+        }
+        qh.nzb_set_param(nzb_ptr, ARCHIVE_ENCRYPTED_PARAM, Some(want));
+        qh.nzb_set_int(nzb_ptr, crate::queuesubsys_host::NZB_INT_CHANGED, 1);
+        if in_history {
+            qh.dq_history_changed(dq_ptr);
+            qh.dq_save(dq_ptr);
+        } else {
+            qh.dq_save_changed(dq_ptr);
+        }
+    });
+}
+
 /// For each copy already queued or in history (`id` 0 or not found: `None`):
 /// whether its headers are stored as encrypted, and whether it has a password
 /// now (`*Unpack:Password`, which the user may have set since).
@@ -1890,6 +1944,7 @@ fn pooled_donor_exchange(
     let opts = nntp_rs::FetchOptions {
         timeout: Some(timeout),
         priority,
+        unthrottled: true,
         ..Default::default()
     };
     let mut co = match shared.pool.checkout(idx, work, &opts) {
@@ -1975,9 +2030,10 @@ fn pooled_donor_exchange(
             .into_owned();
             // this server's copy was bad before (a stream repair's or another
             // check's fetch): it still is
-            if shared
-                .server(idx)
-                .is_some_and(|s| crate::articlefetcher::bad_body_servers(id.as_bytes()).contains(&s.id))
+            if shared.pool.is_known_bad_body(&id, idx)
+                || shared
+                    .server(idx)
+                    .is_some_and(|s| crate::articlefetcher::bad_body_servers(id.as_bytes()).contains(&s.id))
             {
                 return Ok(DonorAnswer::BodyBad);
             }
@@ -2000,6 +2056,7 @@ fn pooled_donor_exchange(
             let bad_epoch = crate::articlefetcher::bad_body_epoch();
             let attempts = crate::nntprs_pool::AttemptLog::default();
             let fopts = nntp_rs::FetchOptions {
+                priority,
                 observer: Some(attempts.observer(shared)),
                 pacer: Some(crate::articlefetcher::repair_pace()),
                 ..Default::default()
@@ -3208,12 +3265,17 @@ fn fleet_intake_later(host_ctx: *mut c_void, host_cb: DupeHostFn, job: IntakeLat
             crate::dupeintake::inner_param_value(&fleet, job.samples, job.seed),
         ));
     }
-    for ((id, _, _), p) in job.pending.iter().zip(&prints) {
-        if let Some(p) = p {
-            digests.push((
-                *id,
-                crate::dupeintake::inner_param_value(p, job.samples, job.seed),
-            ));
+    for (((id, _, _), p), verdict) in job.pending.iter().zip(&prints).zip(&verdicts) {
+        if let Some(d) = p.as_ref().and_then(|p| {
+            crate::dupeintake::inner_param_for_member(
+                p,
+                Some(&fleet),
+                *verdict == Verdict::Same,
+                job.samples,
+                job.seed,
+            )
+        }) {
+            digests.push((*id, d));
         }
     }
     #[cfg(unix)]
@@ -3477,16 +3539,38 @@ struct SearchJob {
     score: i32,
 }
 
+const UPKEEP_COOLDOWN_SEC: i64 = 120;
+
+fn upkeep_in_cooldown(last: Option<i64>, now: i64) -> bool {
+    last.is_some_and(|t| now.saturating_sub(t) < UPKEEP_COOLDOWN_SEC)
+}
+
+fn should_skip_upkeep_schedule(
+    upkeep_only: bool,
+    has_dupe_fleet: bool,
+    last: Option<i64>,
+    now: i64,
+) -> bool {
+    upkeep_only && has_dupe_fleet && upkeep_in_cooldown(last, now)
+}
+
 #[derive(Default)]
 struct SearchInner {
     rank_pending: BTreeSet<i32>,
     pending: BTreeMap<i32, i64>,
+    last_upkeep: BTreeMap<i32, i64>,
     searched: BTreeMap<Vec<u8>, SearchedStamp>,
     title_searched: BTreeMap<(Vec<u8>, Vec<u8>), SearchedStamp>,
     sent: BTreeMap<i32, BTreeSet<Vec<u8>>>,
 }
 
 impl SearchInner {
+    fn record_upkeep(&mut self, nzb_id: i32, now: i64) {
+        self.last_upkeep
+            .retain(|_, ts| now.saturating_sub(*ts) < UPKEEP_COOLDOWN_SEC);
+        self.last_upkeep.insert(nzb_id, now);
+    }
+
     fn find_search_mut(&mut self, lower_key: &[u8], title: &[u8]) -> Option<&mut SearchedStamp> {
         let pair = (lower_key.to_vec(), title.to_vec());
         if self.title_searched.contains_key(&pair) {
@@ -3604,7 +3688,18 @@ impl NzbgetRsDupeSearch {
         }
         let added = inspect_nzb(host_ctx, host_cb, added_ptr, false);
         let due = opts.now + i64::from(opts.delay_sec);
-        self.schedule(added.id, due);
+        let skip_added = {
+            let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            should_skip_upkeep_schedule(
+                !opts.dupe_search,
+                added.has_dupe_fleet,
+                g.last_upkeep.get(&added.id).copied(),
+                opts.now,
+            )
+        };
+        if !skip_added {
+            self.schedule(added.id, due);
+        }
 
         // A fleet backup added after the first upkeep pass also wakes the
         // queued primary, so it checks the new backup (and can swap to it);
@@ -3643,12 +3738,20 @@ impl NzbgetRsDupeSearch {
             if let Some((parent_id, _)) = parent {
                 let fresh_now = host_now(host_ctx, host_cb);
                 let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                if !fleet_backup {
-                    g.rank_pending.insert(parent_id);
+                let last_parent = g.last_upkeep.get(&parent_id).copied();
+                if !should_skip_upkeep_schedule(
+                    !opts.dupe_search,
+                    fleet_backup,
+                    last_parent,
+                    fresh_now,
+                ) {
+                    if !fleet_backup {
+                        g.rank_pending.insert(parent_id);
+                    }
+                    g.pending
+                        .insert(parent_id, fresh_now + i64::from(opts.delay_sec));
+                    self.cond.notify_all();
                 }
-                g.pending
-                    .insert(parent_id, fresh_now + i64::from(opts.delay_sec));
-                self.cond.notify_all();
             }
         }
     }
@@ -3798,6 +3901,7 @@ impl NzbgetRsDupeSearch {
         let Some((pick_ptr, history)) = dq_find_nzb(host_ctx, host_cb, dq_ptr, nzb_id) else {
             let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             g.rank_pending.remove(&nzb_id);
+            g.last_upkeep.remove(&nzb_id);
             return false;
         };
         let mut pick = inspect_nzb(host_ctx, host_cb, pick_ptr, false);
@@ -3816,6 +3920,13 @@ impl NzbgetRsDupeSearch {
             let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             g.rank_pending.remove(&nzb_id);
             return false;
+        }
+        if upkeep_only && pick.has_dupe_fleet {
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if upkeep_in_cooldown(g.last_upkeep.get(&nzb_id).copied(), opts.now) {
+                g.rank_pending.remove(&nzb_id);
+                return false;
+            }
         }
         let mut key = effective_key(&pick.dupe_key, &pick.name);
         let mut low_key = lower_key(&key);
@@ -4956,26 +5067,33 @@ impl NzbgetRsDupeSearch {
             } else {
                 None
             };
-        // (twin, kind, archive headers encrypted)
-        let copy_kind = |info: &NzbSummaryData| -> (bool, crate::donorkind::DonorKind, bool) {
-            use crate::donorkind::{DonorKind, Packing};
-            let Some(pick_listed) = pick_listed.as_ref() else {
-                return (false, DonorKind::Unknown, false);
+        // (twin, kind, archive headers encrypted, confirmed encrypted, encrypted 7z)
+        let copy_kind =
+            |info: &NzbSummaryData| -> (bool, crate::donorkind::DonorKind, bool, Option<bool>, bool) {
+                use crate::donorkind::{DonorKind, Packing};
+                let Some(pick_listed) = pick_listed.as_ref() else {
+                    return (false, DonorKind::Unknown, false, None, false);
+                };
+                let (start, deadline) = kind_deadline();
+                let (listed, packing) =
+                    probe_copies(kind_ctx as *mut c_void, host_cb, &[info], deadline)
+                        .pop()
+                        .unwrap_or((crate::twin::Listed::default(), Packing::Unknown));
+                kind_spent(start);
+                let twin = crate::donorkind::twins(
+                    pick_listed,
+                    &listed,
+                    &pick.data_layout,
+                    &info.data_layout,
+                );
+                (
+                    twin,
+                    DonorKind::of(twin, packing),
+                    packing.headers_encrypted(),
+                    packing.confirmed_encrypted(),
+                    packing == Packing::Encrypted7z,
+                )
             };
-            let (start, deadline) = kind_deadline();
-            let (listed, packing) =
-                probe_copies(kind_ctx as *mut c_void, host_cb, &[info], deadline)
-                    .pop()
-                    .unwrap_or((crate::twin::Listed::default(), Packing::Unknown));
-            kind_spent(start);
-            let twin =
-                crate::donorkind::twins(pick_listed, &listed, &pick.data_layout, &info.data_layout);
-            (
-                twin,
-                DonorKind::of(twin, packing),
-                packing.headers_encrypted(),
-            )
-        };
         let alive_of = |h: &DonorHealthResult, s: &NzbSummaryData| -> f64 {
             effective_alive(
                 h.present,
@@ -5006,6 +5124,7 @@ impl NzbgetRsDupeSearch {
             // a member whose probe found its archive headers encrypted: the
             // rescore records it (DupeLocked) for failover and the rescue
             encrypted: bool,
+            archive_encrypted: Option<bool>,
             title: Vec<u8>,
             member: bool,
             valid: bool,
@@ -5185,7 +5304,8 @@ impl NzbgetRsDupeSearch {
 
             let place_one = |st: &mut PlaceMutable, i: usize, alive: f64, how: &[u8]| {
                 let ctx = ctx_addr as *mut c_void;
-                let (twin, kind, encrypted) = copy_kind(&verified[i].info);
+                let (twin, kind, encrypted, archive_encrypted, encrypted_7z) =
+                    copy_kind(&verified[i].info);
                 let locked =
                     crate::donorkind::locked(encrypted, summary_password_known(&verified[i].info));
                 let score = take_rank_set(&mut st.ranks_used, alive, twin);
@@ -5198,6 +5318,9 @@ impl NzbgetRsDupeSearch {
                     base + score,
                     alive,
                     kind,
+                    encrypted,
+                    archive_encrypted,
+                    encrypted_7z,
                 );
                 if id == 0 {
                     st.ranks_used.remove(&score);
@@ -5209,6 +5332,7 @@ impl NzbgetRsDupeSearch {
                     PlacedItem {
                         id,
                         encrypted: false,
+                        archive_encrypted: None,
                         entry: crate::donorscore::Entry {
                             score,
                             alive,
@@ -5554,7 +5678,13 @@ impl NzbgetRsDupeSearch {
                     }
                     let member_title = base_file_name(&job.members[m_idx].1);
                     let old_sc = job.member_scores.get(m_idx).copied().unwrap_or(0);
-                    let (member_twin, member_kind, member_encrypted) = copy_kind(summary);
+                    let (
+                        member_twin,
+                        member_kind,
+                        member_encrypted,
+                        member_archive_encrypted,
+                        _,
+                    ) = copy_kind(summary);
                     let member_password = summary_password_known(summary)
                         || job.member_password.get(m_idx).copied().unwrap_or(false);
                     let member_locked = crate::donorkind::locked(member_encrypted, member_password)
@@ -5562,6 +5692,7 @@ impl NzbgetRsDupeSearch {
                     let item = PlacedItem {
                         id: job.members[m_idx].0,
                         encrypted: member_encrypted,
+                        archive_encrypted: member_archive_encrypted,
                         entry: crate::donorscore::Entry {
                             score: if is_dead {
                                 crate::donorscore::DEAD
@@ -5632,6 +5763,7 @@ impl NzbgetRsDupeSearch {
                         donor_title,
                         donor_kind,
                         donor_encrypted,
+                        donor_archive_encrypted,
                     ) = {
                         let d = &st.placed[&slot_key];
                         (
@@ -5643,6 +5775,7 @@ impl NzbgetRsDupeSearch {
                             d.title.clone(),
                             d.entry.kind,
                             d.encrypted,
+                            d.archive_encrypted,
                         )
                     };
                     if wanted[n] == donor_entry_score && !donor_member {
@@ -5676,6 +5809,11 @@ impl NzbgetRsDupeSearch {
                             let mut lp = crate::donorkind::LOCKED_PARAM.to_vec();
                             lp.extend_from_slice(b"=yes");
                             params.push(lp);
+                        }
+                        if let Some(enc) = donor_archive_encrypted {
+                            let mut ep = crate::donorkind::ARCHIVE_ENCRYPTED_PARAM.to_vec();
+                            ep.extend_from_slice(if enc { b"=yes" } else { b"=no" });
+                            params.push(ep);
                         }
                     }
                     if self.set_score(host_ctx, host_cb, donor_id, score, &params) {
@@ -6253,6 +6391,9 @@ impl NzbgetRsDupeSearch {
         score: i32,
         alive: f64,
         kind: crate::donorkind::DonorKind,
+        headers_encrypted: bool,
+        archive_encrypted: Option<bool>,
+        encrypted_7z: bool,
     ) -> i32 {
         let opts = read_host_opts(host_ctx, host_cb);
         if opts.stopped {
@@ -6322,6 +6463,22 @@ impl NzbgetRsDupeSearch {
         }
         if let Some(av) = alive_str.as_deref() {
             params.push((ALIVE_PARAM, av));
+        }
+        if headers_encrypted {
+            params.push((crate::donorkind::LOCKED_PARAM, b"yes"));
+        }
+        if encrypted_7z {
+            params.push((crate::donorkind::ENCRYPTED_7Z_PARAM, b"yes"));
+        }
+        if let Some(enc) = archive_encrypted {
+            params.push((
+                crate::donorkind::ARCHIVE_ENCRYPTED_PARAM,
+                if enc { b"yes" } else { b"no" },
+            ));
+        }
+        let indexer = crate::nzbfile::sanitize_indexer(&posting.listing.indexer);
+        if !indexer.is_empty() {
+            params.push((crate::nzbfile::INDEXER_PARAM, &indexer));
         }
 
         let name = fleet_ensure_nzb_ext(&posting.listing.title);
@@ -6952,6 +7109,11 @@ impl NzbgetRsDupeSearch {
                         self.mark_searching(host_ctx, host_cb, &job);
                     }
                     self.search(host_ctx, host_cb, &job);
+                    if job.rank_only {
+                        let finish_now = host_now(host_ctx, host_cb);
+                        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                        g.record_upkeep(job.nzb_id, finish_now);
+                    }
                 }
             }
         }
@@ -7645,6 +7807,8 @@ pub unsafe fn fleet_append(
         // password it is locked: never extractable, ranked after every copy
         // that is
         encrypted: bool,
+        // authoritative encryption verdict from header inspection (stored as ArchiveEncrypted)
+        archive_encrypted: Option<bool>,
         // the copy already queued has a password now (*Unpack:Password)
         stored_password: bool,
         // F16: added to the queue held (DupeProbing) before the probe
@@ -7701,6 +7865,7 @@ pub unsafe fn fleet_append(
             video: None,
             video_different: false,
             encrypted: false,
+            archive_encrypted: None,
             stored_password: false,
             pre_added: 0,
             cut: false,
@@ -8014,6 +8179,10 @@ pub unsafe fn fleet_append(
                 .collect();
             for (&i, (listed, packing, salv)) in usable.iter().zip(got) {
                 candidates[i].encrypted |= packing.headers_encrypted();
+                merge_archive_encrypted(
+                    &mut candidates[i].archive_encrypted,
+                    packing.confirmed_encrypted(),
+                );
                 probed[i] = Some((listed, packing));
                 salvaged[i] = salv;
             }
@@ -8121,6 +8290,7 @@ pub unsafe fn fleet_append(
                         // locks the copy is told when it is ranked
                         if why == crate::streamrepair::ContentMapper::SKIP_ENCRYPTED_HEADERS {
                             candidates[i].encrypted = true;
+                            candidates[i].archive_encrypted = Some(true);
                         }
                     }
                 }
@@ -8185,22 +8355,8 @@ pub unsafe fn fleet_append(
                 .map(|c| (c.index, members[c.index].name.clone()))
                 .collect();
             {
-                struct FleetHoldGuard;
-                impl Drop for FleetHoldGuard {
-                    fn drop(&mut self) {
-                        if let Some(ws) = crate::ffi::active_workstate() {
-                            ws.hold_download_for_fleet(false);
-                        }
-                    }
-                }
-                // a grouped fleet probes beside the primary's download, within its
-                // share of the connections (fleetprobe::probe_share)
-                let _hold = (!grouped).then(|| {
-                    if let Some(ws) = crate::ffi::active_workstate() {
-                        ws.hold_download_for_fleet(true);
-                    }
-                    FleetHoldGuard
-                });
+                // Probe beside the active downloads within fleetprobe::probe_share
+                // without stalling the download queue even for !grouped fleets.
                 donor_check_postings(
                     &servers,
                     &postings,
@@ -8704,6 +8860,12 @@ pub unsafe fn fleet_append(
                             if packing == crate::donorkind::Packing::Encrypted7z {
                                 params.push((crate::donorkind::ENCRYPTED_7Z_PARAM, b"yes"));
                             }
+                            if let Some(enc) = packing.confirmed_encrypted() {
+                                params.push((
+                                    crate::donorkind::ARCHIVE_ENCRYPTED_PARAM,
+                                    if enc { b"yes" } else { b"no" },
+                                ));
+                            }
                             let old_id = leader.map_or(0, |(_, _, id)| id);
                             // the leader's own probe now measures it weak, or unrepairable
                             let old_view = leader.and_then(|(li, _, _)| views.iter().find(|v| v.idx == li));
@@ -8757,6 +8919,10 @@ pub unsafe fn fleet_append(
             });
             if let Some(&i) = usable.get(k) {
                 candidates[i].encrypted |= packing.headers_encrypted();
+                merge_archive_encrypted(
+                    &mut candidates[i].archive_encrypted,
+                    packing.confirmed_encrypted(),
+                );
                 probed[i] = Some((listed, packing));
                 salvaged[i] = salv;
                 if key.is_some() {
@@ -8903,6 +9069,7 @@ pub unsafe fn fleet_append(
             candidates[i].dead = candidates[orig].dead;
             candidates[i].kind = candidates[orig].kind;
             candidates[i].encrypted = candidates[orig].encrypted;
+            candidates[i].archive_encrypted = candidates[orig].archive_encrypted;
         }
         cand_kind[i] = candidates[i].kind as u8;
         cand_locked[i] = u8::from(fleet_candidate_locked(
@@ -9162,6 +9329,9 @@ pub unsafe fn fleet_append(
             if cand.existing_id != 0 && cand.encrypted {
                 fleet_mark_encrypted(host_ctx, host_cb, cand.existing_id);
             }
+            if let (true, Some(enc)) = (cand.existing_id != 0, cand.archive_encrypted) {
+                fleet_mark_archive_encrypted(host_ctx, host_cb, cand.existing_id, enc);
+            }
             entry.same_as = if cand.existing_id != 0 {
                 cand.existing_id
             } else {
@@ -9226,10 +9396,22 @@ pub unsafe fn fleet_append(
             if cand.encrypted {
                 params.push((crate::donorkind::LOCKED_PARAM, b"yes"));
             }
+            if let Some(enc) = cand.archive_encrypted {
+                params.push((
+                    crate::donorkind::ARCHIVE_ENCRYPTED_PARAM,
+                    if enc { b"yes" } else { b"no" },
+                ));
+            }
             // the video inside, for TwinCheck to tell an alt from a different video
-            let inner = intake_prints[idx]
-                .as_ref()
-                .map(|p| crate::dupeintake::inner_param_value(p, intake_samples, intake_seed));
+            let inner = intake_prints[idx].as_ref().and_then(|p| {
+                crate::dupeintake::inner_param_for_member(
+                    p,
+                    intake_print.as_ref(),
+                    cand.video == Some(true),
+                    intake_samples,
+                    intake_seed,
+                )
+            });
             if let Some(d) = inner.as_deref() {
                 params.push((crate::dupeintake::INNER_PARAM, d.as_bytes()));
             }
@@ -9294,6 +9476,9 @@ pub unsafe fn fleet_append(
         fleet_upgrade_kind(host_ctx, host_cb, w.nzb_id, kind);
         if w.packing.headers_encrypted() {
             fleet_mark_encrypted(host_ctx, host_cb, w.nzb_id);
+        }
+        if let Some(enc) = w.packing.confirmed_encrypted() {
+            fleet_mark_archive_encrypted(host_ctx, host_cb, w.nzb_id, enc);
         }
     }
 
@@ -10190,6 +10375,57 @@ mod locked_copy_tests {
             donor_exchange_work(false),
             (nntp_rs::Work::Download, nntp_rs::Priority::Ahead)
         );
+    }
+
+    #[test]
+    fn upkeep_cooldown_debounces_back_to_back_fleet_loops() {
+        assert!(!upkeep_in_cooldown(None, 1000));
+        assert!(upkeep_in_cooldown(Some(1000), 1000));
+        assert!(upkeep_in_cooldown(Some(1000), 1000 + UPKEEP_COOLDOWN_SEC - 1));
+        assert!(!upkeep_in_cooldown(Some(1000), 1000 + UPKEEP_COOLDOWN_SEC));
+        assert!(should_skip_upkeep_schedule(true, true, Some(1000), 1050));
+        assert!(!should_skip_upkeep_schedule(false, true, Some(1000), 1050));
+        assert!(!should_skip_upkeep_schedule(true, false, Some(1000), 1050));
+        assert!(!should_skip_upkeep_schedule(true, true, Some(1000), 1200));
+    }
+
+    #[test]
+    fn record_upkeep_prunes_expired_entries() {
+        let mut inner = SearchInner::default();
+        inner.record_upkeep(1, 1000);
+        inner.record_upkeep(2, 1050);
+        inner.record_upkeep(3, 1100);
+        assert_eq!(inner.last_upkeep.len(), 3);
+
+        // At t = 1000 + UPKEEP_COOLDOWN_SEC (1120): id 1 is expired (120 >= 120),
+        // ids 2 (70 < 120) and 3 (20 < 120) remain, and id 4 is inserted.
+        inner.record_upkeep(4, 1000 + UPKEEP_COOLDOWN_SEC);
+        assert!(!inner.last_upkeep.contains_key(&1));
+        assert_eq!(inner.last_upkeep.get(&2), Some(&1050));
+        assert_eq!(inner.last_upkeep.get(&3), Some(&1100));
+        assert_eq!(
+            inner.last_upkeep.get(&4),
+            Some(&(1000 + UPKEEP_COOLDOWN_SEC))
+        );
+
+        // Far in the future, all prior entries are pruned and only the newest remains.
+        inner.record_upkeep(5, 5000);
+        assert_eq!(inner.last_upkeep.len(), 1);
+        assert_eq!(inner.last_upkeep.get(&5), Some(&5000));
+    }
+
+    #[test]
+    fn dated_episodes_are_not_outer_compatible_or_same_key() {
+        let ep_a = b"The.Daily.Show.2026.11.16.Adam.Ad-Rock.Horovitz.1080p.WEB.h264-EDITH";
+        let ep_b = b"The.Daily.Show.2026.11.19.Gemma.Chan.1080p.WEB.h264-EDITH";
+        let ep_a_mixed =
+            b"The.Daily.Show.S31E134.2026.11.16.Adam.Ad-Rock.Horovitz.1080p.WEB.h264-EDITH";
+        assert!(!outer_compatible(ep_a, ep_b));
+        assert!(!outer_compatible(ep_b, ep_a));
+        assert!(!outer_compatible(ep_a, b"The.Daily.Show.2026-11-19.mkv"));
+        assert!(outer_compatible(ep_a, ep_a_mixed));
+        assert!(outer_compatible(ep_a, b"abcdef1234567890.rar"));
+        assert_ne!(effective_key(b"", ep_a), effective_key(b"", ep_b));
     }
 }
 

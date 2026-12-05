@@ -5315,6 +5315,18 @@ mod tests {
         let q5 = build_newznab_queries(b"NoMarkers-GRP", b"", b"");
         assert_eq!(q5.len(), 1);
 
+        let q6 = build_newznab_queries(
+            b"The.Daily.Show.2026.11.16.Adam.Ad-Rock.Horovitz.1080p.WEB.h264-EDITH",
+            b"",
+            b"",
+        );
+        assert_eq!(q6.len(), 3);
+        assert_eq!(describe(&q6[1]), "t=search&q=the daily show 2026 11 16 1080p");
+        assert_eq!(
+            describe(&q6[2]),
+            "t=search&q=the daily show 2026 11 16 1080p edith"
+        );
+
         // NewznabBuildUrlAndMaskTest
         assert_eq!(
             build_newznab_url(

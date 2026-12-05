@@ -488,6 +488,7 @@ body.navfixed.scrolled #Navbar .navbar-inner {
 	min-width: 0;
 	margin: 0;
 	padding: 0;
+	overflow: hidden;
 	border: 0;
 	border-radius: var(--radius-sm);
 	background: transparent;
@@ -516,6 +517,8 @@ body.navfixed.scrolled #Navbar .navbar-inner {
 	width: 18px;
 	height: 18px;
 	margin: 0;
+	overflow: hidden;
+	white-space: nowrap;
 	background: none;
 	opacity: 1;
 }
@@ -660,6 +663,12 @@ body.navfixed.scrolled #Navbar .navbar-inner {
 		padding: 0 6px;
 		font-size: 11px;
 		letter-spacing: 0.02em;
+	}
+}
+
+@media (max-width: 559px) {
+	#Navbar #NavLinks .phone-hide {
+		display: none;
 	}
 }
 
@@ -1429,6 +1438,235 @@ tr.checked:nth-child(odd) .progress-block .progress {
 
 	.progress .bar,
 	.progress.progress-striped .bar {
+		transition: none;
+	}
+}
+
+/* ---------- Dual progress bars (Download + Extraction) ---------- */
+/* Dedicated classes avoid legacy Bootstrap .progress/.bar and style.css
+   .phone .progress .bar { height: 24px } overrides while keeping both
+   stages vertically aligned inside the existing Size/Left column. */
+
+.progress-block.progress-dual {
+	display: flex;
+	flex-direction: column;
+	align-items: stretch;
+	gap: 6px;
+	min-width: 196px;
+	width: 100%;
+	text-align: left;
+}
+
+.phone .progress-block.progress-dual {
+	min-width: 0;
+	width: 100%;
+	margin-top: 2px;
+	gap: 7px;
+	font-size: inherit;
+}
+
+.progress-lane {
+	display: grid;
+	width: 100%;
+	grid-template-columns: auto minmax(0, 1fr);
+	grid-template-areas:
+		"label meta"
+		"track track";
+	align-items: baseline;
+	column-gap: 8px;
+	row-gap: 3px;
+}
+
+.progress-lane.has-eta {
+	grid-template-columns: auto minmax(0, 1fr) auto;
+	grid-template-areas:
+		"label eta meta"
+		"track track track";
+}
+
+.progress-label {
+	grid-area: label;
+	display: inline-flex;
+	align-items: center;
+	gap: 5px;
+	color: var(--label-primary);
+	font-family: var(--font-mono);
+	font-size: 10.5px;
+	line-height: 14px;
+	letter-spacing: 0.01em;
+	font-variant-numeric: tabular-nums;
+	white-space: nowrap;
+}
+
+.progress-lane.is-na .progress-label {
+	color: var(--label-secondary);
+}
+
+.progress-dot {
+	width: 6px;
+	height: 6px;
+	flex: 0 0 auto;
+	border-radius: var(--radius-full);
+	background-color: var(--label-secondary);
+}
+
+.progress-lane.is-dl-active .progress-dot,
+.progress-lane.is-dl-done .progress-dot,
+.details-progress-lane.is-dl-active .progress-dot,
+.details-progress-lane.is-dl-done .progress-dot {
+	background-color: var(--green);
+}
+
+.progress-lane.is-extract-active .progress-dot,
+.progress-lane.is-extract-done .progress-dot,
+.progress-lane.is-extract-waiting .progress-dot,
+.details-progress-lane.is-extract-active .progress-dot,
+.details-progress-lane.is-extract-done .progress-dot,
+.details-progress-lane.is-extract-waiting .progress-dot {
+	background-color: var(--cyan);
+}
+
+.progress-lane.is-paused .progress-dot,
+.details-progress-lane.is-paused .progress-dot {
+	background-color: var(--yellow);
+}
+
+.progress-lane.is-failed .progress-dot,
+.details-progress-lane.is-failed .progress-dot {
+	background-color: var(--red);
+}
+
+.progress-lane.is-na .progress-dot,
+.details-progress-lane.is-na .progress-dot {
+	background-color: transparent;
+	box-shadow: inset 0 0 0 1px var(--label-secondary);
+}
+
+.progress-name {
+	font-weight: 500;
+}
+
+.progress-pct {
+	font-weight: 600;
+	color: var(--label-primary);
+}
+
+.progress-eta {
+	grid-area: eta;
+	color: var(--label-secondary);
+	font-family: var(--font-mono);
+	font-size: 10.5px;
+	line-height: 14px;
+	letter-spacing: 0.01em;
+	font-variant-numeric: tabular-nums;
+	text-align: center;
+	white-space: nowrap;
+}
+
+.progress-meta {
+	grid-area: meta;
+	overflow: hidden;
+	color: var(--label-secondary);
+	font-family: var(--font-mono);
+	font-size: 10.5px;
+	line-height: 14px;
+	letter-spacing: 0.01em;
+	text-align: right;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+	font-variant-numeric: tabular-nums;
+}
+
+.progress-lane.is-extract-active .progress-meta,
+.progress-lane.is-extract-done .progress-meta {
+	color: var(--cyan-text);
+}
+
+.progress-lane.is-paused .progress-meta {
+	color: var(--yellow-text);
+}
+
+.progress-lane.is-failed .progress-meta {
+	color: var(--red-text);
+	font-weight: 500;
+}
+
+.progress-track {
+	grid-area: track;
+	position: relative;
+	width: 100%;
+	height: 6px;
+	overflow: hidden;
+	border-radius: var(--radius-full);
+	background: var(--fill-tertiary);
+}
+
+.progress-lane.is-na .progress-track {
+	background: transparent;
+	box-shadow: inset 0 0 0 1px var(--separator);
+}
+
+.progress-lane.is-failed .progress-track {
+	background: var(--red-soft);
+	box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--red) 35%, transparent);
+}
+
+.progress-fill {
+	display: block;
+	height: 100%;
+	border-radius: inherit;
+	background-color: var(--label-secondary);
+	transition: width 320ms cubic-bezier(0.32, 0.72, 0, 1);
+}
+
+.progress-lane.is-dl-active .progress-fill,
+.progress-lane.is-dl-done .progress-fill {
+	background-color: var(--green);
+}
+
+.progress-lane.is-extract-active .progress-fill,
+.progress-lane.is-extract-done .progress-fill,
+.progress-lane.is-extract-waiting .progress-fill {
+	background-color: var(--cyan);
+}
+
+.progress-lane.is-paused .progress-fill {
+	background-color: var(--yellow);
+}
+
+.progress-lane.is-failed .progress-fill {
+	background-color: var(--red);
+}
+
+.progress-lane.is-dl-active .progress-fill,
+.progress-lane.is-extract-active .progress-fill {
+	background-image: linear-gradient(90deg, rgba(255, 255, 255, 0) 0%, rgba(255, 255, 255, 0.35) 50%, rgba(255, 255, 255, 0) 100%);
+	background-repeat: no-repeat;
+	background-size: 120px 100%;
+	-webkit-animation: nzb-sheen 1.6s linear infinite;
+	animation: nzb-sheen 1.6s linear infinite;
+}
+
+.phone .progress-label,
+.phone .progress-eta,
+.phone .progress-meta {
+	font-size: 11px;
+	line-height: 15px;
+}
+
+.phone .progress-track {
+	height: 6px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+	.progress-lane.is-dl-active .progress-fill,
+	.progress-lane.is-extract-active .progress-fill {
+		background-image: none;
+		-webkit-animation: none;
+		animation: none;
+	}
+
+	.progress-fill {
 		transition: none;
 	}
 }
@@ -2527,6 +2765,15 @@ label,
 	scroll-padding-block: var(--space-2);
 }
 
+@media (max-width: 767px) {
+	#ConfigNav {
+		max-height: min(30vh, 220px);
+		overflow-x: hidden;
+		overflow-y: auto;
+		scroll-padding-block: var(--space-2);
+	}
+}
+
 /* phones: bigger rows to tap (style.css sets 18px text here) */
 .phone #ConfigNav.nav-list > li > a {
 	min-height: 40px;
@@ -3022,6 +3269,21 @@ td:hover span.none-category {
 
 .config-list-name { flex: 1 1 140px; min-width: 0; overflow-wrap: anywhere; }
 .config-list-host { flex: 2 1 180px; min-width: 0; overflow-wrap: anywhere; color: var(--label-secondary); }
+.config-list-backbone {
+	flex: 0 1 auto;
+	max-width: 240px;
+	min-width: 0;
+	padding: 2px 8px;
+	border: 1px solid var(--separator);
+	border-radius: var(--radius-sm, 4px);
+	background: var(--fill-quaternary);
+	color: var(--label-primary);
+	font-size: 12px;
+	line-height: 1.3;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
 .config-list-status,
 .config-list-connections { font-size: 12px; color: var(--label-secondary); }
 .config-list-health { color: var(--yellow-text); font-size: 12px; }
@@ -3030,6 +3292,7 @@ td:hover span.none-category {
 .phone #ConfigContent .config-list-row { gap: 6px 12px; }
 .phone #ConfigContent .config-list-name { flex-basis: calc(100% - 90px); }
 .phone #ConfigContent .config-list-host { flex-basis: 100%; }
+.phone #ConfigContent .config-list-backbone { max-width: 100%; }
 .phone #ConfigContent .config-list-edit { min-height: 40px; }
 .phone #ConfigContent .config-help-toggle { width: 36px; height: 40px; top: 0; }
 .phone #ConfigContent .control-group.config-has-help > .controls { padding-right: 40px; }
@@ -3678,7 +3941,7 @@ body:has(.modal-drawer.in) .modal-backdrop {
 	min-height: 0;
 	max-height: none !important;
 	height: auto !important;
-	padding: 16px 20px;
+	padding: 12px 20px;
 	overflow-y: auto;
 	overscroll-behavior: contain;
 }
@@ -3718,7 +3981,7 @@ body:has(.modal-drawer.in) .modal-backdrop {
 	display: flex;
 	flex-wrap: wrap;
 	gap: var(--space-1) var(--space-2);
-	margin-bottom: var(--space-3);
+	margin-bottom: var(--space-2);
 }
 
 .details-status .label {
@@ -3727,7 +3990,7 @@ body:has(.modal-drawer.in) .modal-backdrop {
 
 /* headline numbers */
 .details-summary {
-	margin-bottom: var(--space-4);
+	margin-bottom: var(--space-3);
 }
 
 .details-tiles {
@@ -3741,7 +4004,7 @@ body:has(.modal-drawer.in) .modal-backdrop {
 	flex-direction: column;
 	gap: 2px;
 	min-width: 0;
-	padding: 10px 12px;
+	padding: 8px 10px;
 	border: 1px solid var(--separator);
 	border-radius: var(--radius-md);
 	background: var(--bg-elevated);
@@ -3804,12 +4067,85 @@ a.details-tile-link:hover {
 .details-tile-value.is-bad,
 .fleet-member-health.is-bad { color: var(--red-text); }
 
+.details-progress-dual {
+	display: grid;
+	grid-template-columns: repeat(2, minmax(0, 1fr));
+	gap: var(--space-3);
+	margin-top: var(--space-2);
+}
+
+.details-progress-lane {
+	min-width: 0;
+}
+
+.details-progress-head {
+	display: flex;
+	align-items: baseline;
+	justify-content: space-between;
+	gap: 6px;
+	margin-bottom: 3px;
+	font-family: var(--font-mono);
+	font-size: 10.5px;
+	line-height: 14px;
+	font-variant-numeric: tabular-nums;
+}
+
+.details-progress-label {
+	display: inline-flex;
+	align-items: center;
+	gap: 5px;
+	color: var(--label-primary);
+	font-weight: 500;
+	white-space: nowrap;
+}
+
+.details-progress-lane.is-na .details-progress-label {
+	color: var(--label-secondary);
+}
+
+.details-progress-val {
+	overflow: hidden;
+	color: var(--label-secondary);
+	text-align: right;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+
+.details-progress-lane.is-extract-active .details-progress-val,
+.details-progress-lane.is-extract-done .details-progress-val {
+	color: var(--cyan-text);
+}
+
+.details-progress-lane.is-paused .details-progress-val {
+	color: var(--yellow-text);
+}
+
+.details-progress-lane.is-failed .details-progress-val {
+	color: var(--red-text);
+	font-weight: 500;
+}
+
 .details-progress {
 	height: 4px;
 	margin-top: var(--space-2);
 	border-radius: var(--radius-full);
 	background: var(--fill-secondary);
 	overflow: hidden;
+}
+
+.details-progress-dual .details-progress {
+	margin-top: 0;
+	background: var(--fill-tertiary);
+}
+
+.details-progress-lane.is-na .details-progress {
+	background: transparent;
+	box-shadow: inset 0 0 0 1px var(--separator);
+}
+
+.details-progress-lane.is-failed .details-progress {
+	background: var(--red-soft);
+	box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--red) 35%, transparent);
 }
 
 .details-progress > span {
@@ -3819,10 +4155,156 @@ a.details-tile-link:hover {
 	background: var(--green);
 }
 
+.details-progress-lane.is-extract-active .details-progress > span,
+.details-progress-lane.is-extract-done .details-progress > span,
+.details-progress-lane.is-extract-waiting .details-progress > span {
+	background: var(--cyan);
+}
+
+.details-progress-lane.is-paused .details-progress > span {
+	background: var(--yellow);
+}
+
+.details-progress-lane.is-failed .details-progress > span {
+	background: var(--red);
+}
+
+.details-progress-lane.is-idle .details-progress > span {
+	background: var(--label-secondary);
+}
+
+/* compact password strip shown whenever *Unpack:Password is set */
+.details-password {
+	display: flex;
+	align-items: center;
+	gap: var(--space-2);
+	min-width: 0;
+	margin-top: 6px;
+	padding: 5px 10px;
+	border: 1px solid var(--separator);
+	border-radius: var(--radius-md);
+	background: var(--bg-elevated);
+}
+
+.details-password-label {
+	display: inline-flex;
+	align-items: center;
+	gap: 4px;
+	flex: 0 0 auto;
+	font-family: var(--font-mono);
+	font-size: 0.68rem;
+	font-weight: 600;
+	letter-spacing: 0.06em;
+	line-height: 1.4;
+	text-transform: uppercase;
+	color: var(--label-secondary);
+	white-space: nowrap;
+}
+
+.details-password-label .material-icon {
+	font-size: 14px;
+	line-height: 1;
+	height: 1em;
+	color: var(--label-secondary);
+}
+
+.details-password.is-encrypted .details-password-label .material-icon {
+	color: var(--cyan-text);
+}
+
+.details-password-value {
+	box-sizing: border-box;
+	flex: 1 1 auto;
+	min-width: 0;
+	padding: 2px 6px;
+	border: 0;
+	border-radius: var(--radius-xs);
+	background: var(--fill-tertiary);
+	color: var(--label-primary);
+	font-family: var(--font-mono);
+	font-size: 11.5px;
+	line-height: 1.4;
+	white-space: nowrap;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	user-select: all;
+}
+
+.details-password-note {
+	flex: 0 0 auto;
+	font-family: var(--font-mono);
+	font-size: 10.5px;
+	line-height: 1.4;
+	color: var(--label-secondary);
+	white-space: nowrap;
+}
+
+.details-password .details-password-copy {
+	display: inline-flex;
+	align-items: center;
+	gap: 3px;
+	flex: 0 0 auto;
+	height: 22px;
+	padding: 0 8px;
+	border: 1px solid var(--separator);
+	border-radius: var(--radius-xs);
+	background: var(--fill-tertiary);
+	color: var(--label-secondary);
+	font-family: var(--font-mono);
+	font-size: 10.5px;
+	font-weight: 500;
+	letter-spacing: 0.05em;
+	line-height: 1;
+	text-transform: uppercase;
+	white-space: nowrap;
+	cursor: pointer;
+}
+
+.details-password .details-password-copy:hover,
+.details-password .details-password-copy:focus-visible {
+	border-color: var(--rule);
+	background: var(--fill-secondary);
+	color: var(--label-primary);
+}
+
+.details-password .details-password-copy:focus-visible {
+	outline: 2px solid var(--focus-ring);
+	outline-offset: 1px;
+}
+
+.details-password .details-password-copy .material-icon {
+	font-size: 13px;
+	line-height: 1;
+}
+
+.details-password .details-password-copy.is-copied {
+	border-color: transparent;
+	background: var(--green-soft);
+	color: var(--green-text);
+}
+
+@media (max-width: 520px) {
+	.details-password {
+		flex-wrap: wrap;
+		row-gap: 4px;
+	}
+	.details-password-label {
+		margin-right: auto;
+	}
+	.details-password-value {
+		order: 3;
+		flex: 1 0 100%;
+		white-space: normal;
+		overflow: visible;
+		text-overflow: clip;
+		overflow-wrap: anywhere;
+	}
+}
+
 /* the dupe fleet: every copy of the release, in donor priority */
 .details-fleet {
-	margin-bottom: var(--space-4);
-	padding: 12px;
+	margin-bottom: var(--space-3);
+	padding: 10px 12px;
 	border: 1px solid var(--separator);
 	border-radius: var(--radius-md);
 	background: var(--fill-quaternary);
@@ -3926,7 +4408,7 @@ a.details-tile-link:hover {
 	grid-template-areas: "role name health" "role status status";
 	align-items: center;
 	column-gap: var(--space-3);
-	padding: 7px 8px;
+	padding: 5px 8px;
 	border-bottom: 1px solid var(--separator);
 	color: var(--label-primary);
 	font-size: 13px;
@@ -3979,6 +4461,14 @@ a.fleet-member:hover {
 }
 
 /* fields take the panel's width */
+.modal-drawer .form-horizontal fieldset {
+	gap: var(--space-2) var(--space-3);
+}
+
+.modal-drawer .form-horizontal .control-label {
+	margin-bottom: var(--space-1);
+}
+
 .modal-drawer .form-horizontal input[type="text"],
 .modal-drawer .form-horizontal select {
 	width: 100%;

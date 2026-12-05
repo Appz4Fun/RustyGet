@@ -39,21 +39,59 @@ const HOSTS = {
       const errors = [], writes = [];
       const opened = { host: 'news.example.org', group: '3' };
       page.on('pageerror', e => errors.push(e.message));
-      await installDetailsFixture(page, base, writes, { patchReply: (method, result) => {
-        if (method === 'config' || method === 'loadconfig') {
-          const set = (name, value) => { const o = result.find(x => x.Name === name); if (o) o.Value = value; else result.push({ Name: name, Value: value }); };
-          // an old config: Group 3, no Backbone
-          set('Server1.Host', opened.host);
-          if (opened.group) set('Server1.Group', opened.group);
+      const liveRpcState = {
+        identifying: false,
+        servers: [],
+        detectedByHost: {}
+      };
+      let reloadCount = 0;
+      await installDetailsFixture(page, base, writes, {
+        answer: (rpc) => {
+          if (rpc.method === 'testserver') {
+            if (rpc.params && rpc.params[0] === 'super.ngd.example') {
+              liveRpcState.detectedByHost['super.ngd.example'] = 'Giganews';
+            }
+            return '';
+          }
+          if (rpc.method === 'tlscipherstart') return { Available: false };
+          if (rpc.method === 'reload') {
+            reloadCount++;
+            return true;
+          }
+          return undefined;
+        },
+        patchReply: (method, result) => {
+          if (method === 'status') {
+            result.UpTimeSec = Math.max(0, 100 - reloadCount * 50);
+          }
+          if (method === 'config' || method === 'loadconfig') {
+            const set = (name, value) => { const o = result.find(x => x.Name === name); if (o) o.Value = value; else result.push({ Name: name, Value: value }); };
+            // an old config: Group 3, no Backbone
+            set('Server1.Host', opened.host);
+            if (opened.group) set('Server1.Group', opened.group);
+            if (opened.backbone !== undefined) set('Server1.Backbone', opened.backbone);
+          }
+          return result;
         }
-        return result;
-      } });
+      });
       await page.route(/\/jsonrpc/, async route => {
         const rpc = route.request().method() === 'POST' ? route.request().postDataJSON() : null;
         if (!rpc || rpc.method !== 'backbones') return route.fallback();
         const host = rpc.params[0];
         const known = HOSTS[host] || (host ? { Match: 'unknown', Provider: null, Matches: [] } : { Match: 'skipped', Provider: null, Matches: [] });
-        return route.fulfill({ contentType: 'application/json', json: { id: rpc.id, result: Object.assign({ Backbones: LIST, Host: host }, known) } });
+        return route.fulfill({
+          contentType: 'application/json',
+          json: {
+            id: rpc.id,
+            result: Object.assign({
+              Backbones: LIST,
+              Identifying: liveRpcState.identifying,
+              Servers: liveRpcState.servers,
+              DetectedBackbone: liveRpcState.detectedByHost[host] || null,
+              Host: host
+            }, known)
+          }
+        });
       });
       const openServer = async () => {
         await page.goto(base.href);
@@ -175,12 +213,111 @@ const HOSTS = {
       await check('opening Settings never fills a backbone left Independent', async () => {
         opened.host = 'news.eweka.nl';
         opened.group = '';
+        opened.backbone = undefined;
         await openServer();
         await page.waitForFunction(() => /reads from Eweka Internet Services\. Use it\?/.test($('#S_Server1_Backbone').siblings('.config-backbone__hint').text()), null, { timeout: 5000 });
         assert.equal(await value(), '');
         assert.equal(await menu.inputValue(), '');
         await hint.locator('button', { hasText: 'Use Eweka Internet Services' }).click();
         assert.equal(await value(), 'Eweka Internet Services');
+      });
+
+      const listBadge = page.locator('.config-list-row.NEWS-SERVERS.multiid1 .config-list-backbone');
+
+      await check('list row shows configured backbone and hides when blank without overflow', async () => {
+        assert.equal(await listBadge.isVisible(), true);
+        assert.equal(await listBadge.textContent(), 'Eweka Internet Services');
+        const fits = await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1);
+        assert.equal(fits, true);
+        await menu.selectOption('');
+        assert.equal(await listBadge.isVisible(), false);
+      });
+
+      await check('persisted live discovery updates blank row and editor without dirtying Settings', async () => {
+        opened.host = 'news.example.org';
+        opened.group = '';
+        opened.backbone = '';
+        liveRpcState.identifying = false;
+        liveRpcState.servers = [{ Id: 1, Host: 'news.example.org', Port: 563, Backbone: 'UsenetExpress', Persisted: true }];
+        await page.goto(base.href);
+        await page.locator('#DownloadsTable tbody tr').first().waitFor();
+        await page.evaluate(() => $('a[href="#ConfigTab"]').first().click());
+        await page.waitForFunction(() => document.querySelector('#ConfigMode'));
+        await page.evaluate(() => Config.showSection('NEWS-SERVERS', false));
+        await page.waitForFunction(() => $('.config-list-row.NEWS-SERVERS.multiid1 .config-list-backbone').text() === 'UsenetExpress', null, { timeout: 5000 });
+        assert.equal(await value(), 'UsenetExpress');
+        assert.equal(await page.locator('#ConfigSaveBar').isVisible(), false, 'Settings should not be marked dirty');
+      });
+
+      await check('non-persisted live discovery shows pill without mutating saved config values', async () => {
+        opened.host = 'news.example.org';
+        opened.group = '';
+        opened.backbone = '';
+        liveRpcState.identifying = false;
+        liveRpcState.servers = [{ Id: 1, Host: 'news.example.org', Port: 563, Backbone: 'Store of server', Persisted: false }];
+        await page.goto(base.href);
+        await page.locator('#DownloadsTable tbody tr').first().waitFor();
+        await page.evaluate(() => $('a[href="#ConfigTab"]').first().click());
+        await page.waitForFunction(() => document.querySelector('#ConfigMode'));
+        await page.evaluate(() => Config.showSection('NEWS-SERVERS', false));
+        await page.waitForFunction(() => $('.config-list-row.NEWS-SERVERS.multiid1 .config-list-backbone').text() === 'Store of server', null, { timeout: 5000 });
+        assert.equal(await value(), '');
+        assert.equal(await page.locator('#ConfigSaveBar').isVisible(), false);
+      });
+
+      await check('testConnection fills greeting-detected backbone and saveServer waits briefly for discovery', async () => {
+        opened.host = 'news.example.org';
+        opened.group = '';
+        opened.backbone = '';
+        liveRpcState.servers = [];
+        liveRpcState.identifying = false;
+        liveRpcState.detectedByHost = {};
+        await openServer();
+        await host.fill('super.ngd.example');
+        await page.waitForFunction(() => /Unknown backbone for super\.ngd\.example/.test($('#S_Server1_Backbone').siblings('.config-backbone__hint').text()), null, { timeout: 5000 });
+        assert.equal(await value(), '');
+        await page.locator('.multiset-toolbar.NEWS-SERVERS.multiid1 button', { hasText: /Test connection/i }).click();
+        await page.waitForFunction(() => Config.getOptionValue(Config.findOptionByName('Server1.Backbone')) === 'Giganews', null, { timeout: 5000 });
+        await menu.selectOption('');
+        liveRpcState.detectedByHost['super.ngd.example'] = null;
+        liveRpcState.identifying = true;
+        liveRpcState.servers = [];
+        const saveCountBefore = writes.filter(w => w.method === 'saveconfig').length;
+        const saveDone = page.evaluate(() => Config.saveServer(1));
+        await page.waitForFunction(() => /Identifying backbone/.test($('.multiset-toolbar.NEWS-SERVERS.multiid1 .config-server-status').text()), null, { timeout: 5000 });
+        const sentSave = writes.filter(w => w.method === 'saveconfig').slice(saveCountBefore).pop();
+        assert.equal(sentSave.params[0].find(o => o.Name === 'Server1.Backbone').Value, '');
+        liveRpcState.identifying = false;
+        liveRpcState.servers = [{ Id: 1, Host: 'super.ngd.example', Port: 563, Backbone: 'Giganews', Persisted: true }];
+        await saveDone;
+        await page.waitForFunction(() => /Saved and applied/.test($('.multiset-toolbar.NEWS-SERVERS.multiid1 .config-server-status').text()), null, { timeout: 5000 });
+        await page.waitForFunction(() => $('.config-list-row.NEWS-SERVERS.multiid1 .config-list-backbone').text() === 'Giganews', null, { timeout: 5000 });
+        assert.equal(await value(), 'Giganews');
+      });
+
+      await check('explicit Independent on confirmed host and Settings reopen sync work', async () => {
+        // Explicit Independent stays blank in saveconfig even for a confirmed host
+        await host.fill('news.eweka.nl');
+        await page.waitForFunction(() => /not the backbone picked here/.test($('#S_Server1_Backbone').siblings('.config-backbone__hint').text()), null, { timeout: 5000 });
+        await menu.selectOption('');
+        liveRpcState.identifying = false;
+        liveRpcState.servers = [];
+        const saveBefore = writes.filter(w => w.method === 'saveconfig').length;
+        await page.evaluate(() => Config.saveServer(1));
+        await page.waitForFunction(() => /Saved and applied/.test($('.multiset-toolbar.NEWS-SERVERS.multiid1 .config-server-status').text()), null, { timeout: 5000 });
+        const explicitSave = writes.filter(w => w.method === 'saveconfig').slice(saveBefore).pop();
+        assert.equal(explicitSave.params[0].find(o => o.Name === 'Server1.Backbone').Value, '');
+
+        // Leaving Settings and reopening syncs persisted live discoveries without touching NEWS-SERVERS tab first
+        opened.host = 'news.example.org';
+        opened.group = '';
+        opened.backbone = '';
+        liveRpcState.servers = [];
+        await page.locator('#DownloadsTabLink').click();
+        await page.locator('#DownloadsTable').waitFor({ state: 'visible', timeout: 5000 });
+        liveRpcState.servers = [{ Id: 1, Host: 'news.example.org', Port: 563, Backbone: 'Abavia', Persisted: true }];
+        await page.locator('#ConfigTabLink').click();
+        await page.waitForFunction(() => Config.config() && Config.findOptionByName('Server1.Backbone') && Config.getOptionValue(Config.findOptionByName('Server1.Backbone')) === 'Abavia', null, { timeout: 5000 });
       });
 
       await check('no page errors', async () => assert.deepEqual(errors, []));

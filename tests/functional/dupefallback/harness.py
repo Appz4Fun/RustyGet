@@ -1457,9 +1457,11 @@ def scenario_backendauto(daemon, t):
     """Backend identification (nntp-rs): Server1 (priority 1) and Server2
     (priority 2) are the same host and port with no Backbone configured;
     Server3 (priority 2) is reached as "localhost" (another endpoint). The
-    daemon identifies Server1 and Server2 as one article store at start and
-    puts them on one backbone, so the 430s from Server1 for the two missing
-    articles are not asked again on Server2: only Server3 is asked."""
+    daemon identifies Server1 and Server2 as one article store at start,
+    puts them on one backbone, persists Server1.Backbone and Server2.Backbone
+    into rustyget.conf (leaving Server3 blank), and exposes the persisted
+    state via the backbones RPC."""
+    import json
     size, seg = 1_000_000, 100_000
     data = _payload(size, 9701)
     pp = _place_copy(t, 'baA', data, 'file.bin')
@@ -1467,6 +1469,33 @@ def scenario_backendauto(daemon, t):
     deadline = time.time() + 60
     while time.time() < deadline and _grep_log(t, 'backbone Store of Server1 (backend identification)') < 2:
         time.sleep(0.2)
+    # Wait briefly for disk persistence right after backend identification logs.
+    conf_text = ''
+    rpc_servers = {}
+    pdeadline = time.time() + 10
+    while time.time() < pdeadline:
+        conf_text = t.read_file(daemon.conf_rel).decode('utf-8', 'replace')
+        rpc_bb = json.loads(api.backbones(''))
+        rpc_servers = {s['Id']: s for s in rpc_bb.get('Servers', [])}
+        if (
+            not rpc_bb.get('Identifying')
+            and 'Server1.Backbone=Store of Server1' in conf_text
+            and 'Server2.Backbone=Store of Server1' in conf_text
+            and 1 in rpc_servers
+            and 2 in rpc_servers
+        ):
+            break
+        time.sleep(0.1)
+    persisted_ok = (
+        'Server1.Backbone=Store of Server1' in conf_text
+        and 'Server2.Backbone=Store of Server1' in conf_text
+        and 'Server3.Backbone=Store of Server1' not in conf_text
+        and rpc_servers.get(1, {}).get('Backbone') == 'Store of Server1'
+        and rpc_servers.get(1, {}).get('Persisted') is True
+        and rpc_servers.get(2, {}).get('Backbone') == 'Store of Server1'
+        and rpc_servers.get(2, {}).get('Persisted') is True
+        and 3 not in rpc_servers
+    )
     grouped = _grep_log(t, 'backbone Store of Server1 (backend identification)')
     daemon.append(api, 'RelBA', build_nzb(pp, 'BA.bin', size, seg, {3, 4}), False, 'ba-key', 100)
     h = daemon.wait_history(api, 'RelBA')
@@ -1474,9 +1503,48 @@ def scenario_backendauto(daemon, t):
     on_server2 = _grep_log(t, '@ Server2 (')
     on_server3 = _grep_log(t, '@ Server3 (')
     shared = _grep_log(t, 'Backend of Server1: store 0 shared with Server2')
-    ok = grouped == 2 and shared >= 1 and skipped >= 2 and on_server2 == 0 and on_server3 >= 2
-    return ('backendauto', ok, 'status=%s grouped=%d shared=%d skipped_logs=%d server2_logs=%d server3_logs=%d'
-            % (h['Status'], grouped, shared, skipped, on_server2, on_server3))
+    ok = persisted_ok and grouped == 2 and shared >= 1 and skipped >= 2 and on_server2 == 0 and on_server3 >= 2
+    return ('backendauto', ok, 'status=%s persisted=%s grouped=%d shared=%d skipped_logs=%d server2_logs=%d server3_logs=%d'
+            % (h['Status'], persisted_ok, grouped, shared, skipped, on_server2, on_server3))
+
+
+def scenario_backendpersistreadonly(daemon, t):
+    """Read-only configuration file: discovered backbone still applies in memory
+    (Persisted=False in backbones RPC) and leaves the file untouched on disk."""
+    import json
+    size, seg = 1_000_000, 100_000
+    data = _payload(size, 9702)
+    pp = _place_copy(t, 'bprA', data, 'file.bin')
+    api = daemon.wait_ready()
+    deadline = time.time() + 60
+    while time.time() < deadline and _grep_log(t, 'backbone Store of Server1 (backend identification)') < 2:
+        time.sleep(0.2)
+    conf_text = ''
+    rpc_servers = {}
+    pdeadline = time.time() + 10
+    while time.time() < pdeadline:
+        conf_text = t.read_file(daemon.conf_rel).decode('utf-8', 'replace')
+        rpc_bb = json.loads(api.backbones(''))
+        rpc_servers = {s['Id']: s for s in rpc_bb.get('Servers', [])}
+        if not rpc_bb.get('Identifying') and 1 in rpc_servers and 2 in rpc_servers:
+            break
+        time.sleep(0.1)
+    ro_ok = (
+        'Server1.Backbone=Store of Server1' not in conf_text
+        and 'Server2.Backbone=Store of Server1' not in conf_text
+        and rpc_servers.get(1, {}).get('Backbone') == 'Store of Server1'
+        and rpc_servers.get(1, {}).get('Persisted') is False
+        and rpc_servers.get(2, {}).get('Backbone') == 'Store of Server1'
+        and rpc_servers.get(2, {}).get('Persisted') is False
+    )
+    daemon.append(api, 'RelBPR', build_nzb(pp, 'BPR.bin', size, seg, {3, 4}), False, 'bpr-key', 100)
+    h = daemon.wait_history(api, 'RelBPR')
+    skipped = _grep_log(t, 'not asking other servers on backbone Store of Server1')
+    on_server2 = _grep_log(t, '@ Server2 (')
+    on_server3 = _grep_log(t, '@ Server3 (')
+    ok = ro_ok and skipped >= 2 and on_server2 == 0 and on_server3 >= 2
+    return ('backendpersistreadonly', ok, 'status=%s ro_ok=%s skipped_logs=%d server2_logs=%d server3_logs=%d'
+            % (h['Status'], ro_ok, skipped, on_server2, on_server3))
 
 
 def scenario_nzbgapborrow(daemon, t):
@@ -2142,7 +2210,9 @@ def scenario_stream(daemon, t):
     recov = int(h.get('DupeRecoveredArticles', 0))
     queued = _grep_log(t, 'Queueing stream repair')
     repaired = _grep_log(t, 'donor article(s)')
-    rejected = _grep_log(t, 'content identity not confirmed')
+    rejected = (_grep_log(t, 'content identity not confirmed')
+                + _grep_log(t, 'DecoyStream is in another container')
+                + _grep_log(t, 'Skipping duplicate DecoyStream'))
     integ = _verify_output(t, data, '.mkv', dirs=(('main', 'dst'), ('main', 'inter')))
     success = 'SUCCESS' in h['Status']
     return ('stream',
@@ -7174,12 +7244,9 @@ def scenario_failcont_aescontainer(daemon, t):
             dead = {p for p in range(2, parts) if (p + i) % 7 == 0} if i < first_dead // 2 else set()
             holes += len(dead)
         members.append((rel, vname, len(data), vseg, dead))
-    if backup not in ('m3htbnone', 'nocrc_bp', 'nocrc_none'):
-        par = generators.par2_index(list(zip(names, vols)))
-        t.write_file(os.path.join('data', '%sA/Show.par2' % tag), par)
-        members.append(('%sA/Show.par2' % tag, 'Show.par2', len(par), seg, set()))
-    else:
-        par = b''
+    par = generators.par2_index(list(zip(names, vols)))
+    t.write_file(os.path.join('data', '%sA/Show.par2' % tag), par)
+    members.append(('%sA/Show.par2' % tag, 'Show.par2', len(par), seg, set()))
     donor_vols = [('DRRut.part%02d.rar' % (i + 1), d) for i, d in enumerate(enc)]
     donor_members = []
     for vname, data in donor_vols:
@@ -9505,6 +9572,36 @@ def scenario_fleetotherkey(daemon, t):
         reply['Members'][0]['Alive'] == -1
     # (never health-checked: it was measured first, and read as dead with Alive 0)
     return ('fleetotherkey', ok, 'first=%s reply=%s' % (first['Status'], reply))
+
+
+def scenario_fleetdatedepisodes(daemon, t):
+    """appendfleet: two different date-named episodes of a daily show must not
+    collide on ALREADY_DOWNLOADED; resending the downloaded episode still
+    answers ALREADY_DOWNLOADED."""
+    ep_a = 'The.Daily.Show.2026.11.16.Adam.Ad-Rock.Horovitz.1080p.WEB.h264-EDITH'
+    ep_b = 'The.Daily.Show.2026.11.19.Gemma.Chan.1080p.WEB.h264-EDITH'
+    ep_a_resend = 'The Daily Show 2026-11-16 Adam Ad-Rock Horovitz 1080p WEB h264-EDITH'
+    daemon.fake_nntp.alive = set(_fleet_ids('da1')) | set(_fleet_ids('db1')) | set(_fleet_ids('da2'))
+    api = daemon.wait_ready()
+    _ds_append(api, ep_a, _fake_nzb_ids(_fleet_ids('da1'), 400_000).decode(), 'tvdb:1001:2026-11-16', 100, paused=False)
+    first = daemon.wait_history(api, ep_a, timeout=120)
+    reply_b = _fleet(daemon, [(ep_b, _fake_nzb_ids(_fleet_ids('db1'), 410_000).decode())],
+                     key='tvdb:1001:2026-11-19')
+    second = daemon.wait_history(api, ep_b, timeout=120) if reply_b.get('Chosen', 0) > 0 else {}
+    reply_a = _fleet(daemon, [(ep_a_resend, _fake_nzb_ids(_fleet_ids('da2'), 405_000).decode())],
+                     key='fleet:daily-resend')
+    time.sleep(1)
+    ok = (first.get('Status', '').startswith('SUCCESS')
+          and reply_b.get('Chosen', 0) > 0
+          and reply_b.get('Reason') != 'ALREADY_DOWNLOADED'
+          and second.get('Status', '').startswith('SUCCESS')
+          and reply_a.get('Chosen') == 0
+          and reply_a.get('Reason') == 'ALREADY_DOWNLOADED'
+          and reply_a.get('Members', [{}])[0].get('Status') == 'SKIPPED'
+          and reply_a.get('Members', [{}])[0].get('Alive') == -1
+          and not api.listgroups())
+    return ('fleetdatedepisodes', ok, 'first=%s reply_b=%s second=%s reply_a=%s' % (
+        first.get('Status'), reply_b, second.get('Status'), reply_a))
 
 
 def scenario_fleetnokey(daemon, t):
@@ -16830,12 +16927,9 @@ def _promoted_backup(daemon, t, name, tag, holes, cut, seg=50_000):
         members.append((rel, vname, len(data), seg, dead))
         base += len(data)
     # an index only: no recovery block, par-repair can fix nothing
-    if backup not in ('m3htbnone', 'nocrc_bp', 'nocrc_none'):
-        par = generators.par2_index(list(zip(names, vols)))
-        t.write_file(os.path.join('data', '%sA/Show.par2' % tag), par)
-        members.append(('%sA/Show.par2' % tag, 'Show.par2', len(par), seg, set()))
-    else:
-        par = b''
+    par = generators.par2_index(list(zip(names, vols)))
+    t.write_file(os.path.join('data', '%sA/Show.par2' % tag), par)
+    members.append(('%sA/Show.par2' % tag, 'Show.par2', len(par), seg, set()))
     with tempfile.TemporaryDirectory(prefix='pb-') as workdir:
         with open(os.path.join(workdir, 'movie.mkv'), 'wb') as f:
             f.write(movie)
@@ -18724,8 +18818,8 @@ def scenario_noconfig(daemon, t):
     elif open(os.path.join(os.path.dirname(conf), backups[0]), 'rb').read() != before:
         problems.append('the backup is not the old file')
     started = out.count('server-mode')
-    _jrpc(port, 'reload', auth=first_auth)
     auth = 'rustyget:example-pass-1'
+    _jrpc(port, 'reload', auth=auth)
     time.sleep(2)
     if not _wait_rpc(port, 30, auth):
         problems.append('not back after reload')
@@ -21772,9 +21866,199 @@ def scenario_corruptpartdurar5(daemon, t):
     return _corrupt_part_run(daemon, t, 'corruptpartdurar5', 'cpd5', rar5=True)
 
 
+def scenario_sequentialpost(daemon, t):
+    """Under PostStrategy=sequential (even with Par/Unpack/ScriptPauseQueue=no),
+    a queued NZB must not start downloading before an earlier NZB finishes both
+    downloading and post-processing, while extra PAR2 recovery files still download."""
+    data1 = _payload(1_500_000, 441122)
+    vols1 = generators.rar3_store_volumes('seqone.bin', data1, 600_000)
+    members1 = []
+    for i, vol in enumerate(vols1, 1):
+        rel = 'seq1/seq1.part%02d.rar' % i
+        t.write_file(os.path.join('data', rel), vol)
+        members1.append((rel, 'Seq1.part%02d.rar' % i, len(vol), 200_000, set()))
+
+    pc_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', 'testdata', 'parchecker')
+    members2 = []
+    for fname in ['testfile.dat', 'testfile.nfo', 'testfile.par2', 'testfile.vol00+1.PAR2']:
+        raw = open(os.path.join(pc_dir, fname), 'rb').read()
+        rel = 'seq2/' + fname
+        t.write_file(os.path.join('data', rel), raw)
+        members2.append((rel, fname, len(raw), 60_000, set()))
+
+    api = daemon.wait_ready()
+    daemon.append(api, 'SeqOne', build_multi_nzb(members1), False, 'seq-one-key', 100)
+    daemon.append(api, 'SeqTwo', build_multi_nzb(members2), False, 'seq-two-key', 100)
+
+    h1 = daemon.wait_history(api, 'SeqOne', timeout=180)
+    h2 = daemon.wait_history(api, 'SeqTwo', timeout=180)
+    log_text = t.read_file('nzbget.log').decode(errors='replace')
+    lines = log_text.splitlines()
+
+    def first_idx(needle):
+        for idx, line in enumerate(lines):
+            if needle in line:
+                return idx
+        return -1
+
+    seq1_pp_done = first_idx('Unpausing download after post-processing')
+    seq1_unpacked = first_idx('Unpack for SeqOne successful')
+    seq2_first_dl = first_idx('Downloading SeqTwo/')
+    pause_logs = log_text.count('Pausing download before post-processing')
+    if not (h1['Status'].startswith('SUCCESS') and h2['Status'].startswith('SUCCESS')
+            and pause_logs >= 1 and seq1_unpacked >= 0 and seq1_pp_done >= 0
+            and seq2_first_dl > seq1_unpacked and seq2_first_dl > seq1_pp_done):
+        return ('sequentialpost', False,
+                'partA status=(%s,%s) pauses=%d seq1_unpacked=%d seq1_pp_done=%d seq2_first_dl=%d' % (
+                    h1['Status'], h2['Status'], pause_logs, seq1_unpacked, seq1_pp_done, seq2_first_dl))
+
+    # Part B: a damaged archive that unpack-fails and pulls extra PAR2 blocks under Sequential
+    pc2_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', 'testdata', 'parchecker2')
+    members_rep = []
+    for fname in ['testfile.7z.001', 'testfile.7z.002', 'testfile.7z.003',
+                  'testfile.7z.par2', 'testfile.7z.vol0+1.PAR2',
+                  'testfile.7z.vol1+2.PAR2', 'testfile.7z.vol3+3.PAR2']:
+        raw = bytearray(open(os.path.join(pc2_dir, fname), 'rb').read())
+        if fname == 'testfile.7z.001':
+            raw[len(raw) // 2] ^= 0xFF
+        rel = 'seqrep/' + fname
+        t.write_file(os.path.join('data', rel), bytes(raw))
+        members_rep.append((rel, fname, len(raw), 25_000 if fname == 'testfile.7z.001' else 500_000, set()))
+    members_after = [m[:5] for m in _rarrenamer_members(t, 'seqafter', ['testfile3'])]
+
+    log_offset = len(lines)
+    daemon.append(api, 'SeqRepair', build_multi_nzb(members_rep), False, 'seq-rep-key', 100)
+    daemon.append(api, 'SeqAfterRepair', build_multi_nzb(members_after), False, 'seq-after-key', 100)
+    h3 = daemon.wait_history(api, 'SeqRepair', timeout=180)
+    h4 = daemon.wait_history(api, 'SeqAfterRepair', timeout=180)
+    lines2 = t.read_file('nzbget.log').decode(errors='replace').splitlines()[log_offset:]
+
+    def first_idx2_after(needle, start=0):
+        if start < 0:
+            return -1
+        for idx in range(start, len(lines2)):
+            if needle in lines2[idx]:
+                return idx
+        return -1
+
+    rep_added = first_idx2_after('Adding collection SeqRepair.nzb to queue', 0)
+    rep_pause = first_idx2_after('Pausing download before post-processing', rep_added)
+    vol_dl = first_idx2_after('Successfully downloaded SeqRepair/testfile.7z.vol', rep_added)
+    rep_unpacked = first_idx2_after('Unpack for SeqRepair successful', rep_pause)
+    rep_unpause = first_idx2_after('Unpausing download after post-processing', rep_pause)
+    after_dl = first_idx2_after('Downloading SeqAfterRepair/', rep_added)
+    repaired = (
+        h3['ParStatus'] == 'SUCCESS'
+        or 'repaired 4 slice(s) live' in '\n'.join(lines2[max(0, rep_added):])
+    )
+    ok = (h3['Status'] == 'SUCCESS/UNPACK' and repaired
+          and h4['Status'] == 'SUCCESS/UNPACK'
+          and rep_added >= 0 and rep_pause > rep_added
+          and vol_dl > rep_added and rep_unpacked > vol_dl
+          and rep_unpacked > rep_pause
+          and rep_unpause > rep_unpacked and after_dl > rep_unpause)
+    return ('sequentialpost', ok,
+            'partB rep=%s(par=%s) after=%s rep_pause=%d vol_dl=%d rep_unpacked=%d rep_unpause=%d after_dl=%d' % (
+                h3['Status'], h3['ParStatus'], h4['Status'], rep_pause, vol_dl, rep_unpacked, rep_unpause, after_dl))
+
+
+def scenario_hotreload(daemon, t):
+    """Quiet live hot-reload for server toggles, speed limit, and DestDir, plus
+    persistent RestartRequired tracking for structural options until full reload."""
+    payload = _payload(300_000, 918273)
+    t.write_file(os.path.join('data', 'hr', 'sample.bin'), payload)
+    nzb = build_nzb('hr/sample.bin', 'sample.bin', len(payload), 100_000, set())
+
+    def save_updates(updates):
+        merged = []
+        seen = set()
+        for opt in api.loadconfig():
+            name = opt.get('Name')
+            seen.add(name)
+            val = updates[name] if name in updates else opt.get('Value', '')
+            merged.append({'Name': name, 'Value': val})
+        for name, val in updates.items():
+            if name not in seen:
+                merged.append({'Name': name, 'Value': val})
+        return api.saveconfig(merged)
+
+    api = daemon.wait_ready()
+    starts0 = _grep_log(t, 'RustyGet runs on')
+    st0 = api.status()
+    gen0 = st0.get('ConfigGeneration')
+    req0 = st0.get('RestartRequired')
+    if gen0 != 1 or req0 != []:
+        return ('hotreload', False, 'initial gen=%r req=%r' % (gen0, req0))
+
+    # 1. Disable Server1 live via saveconfig: no restart, pool flips in place
+    save_updates({'Server1.Active': 'no'})
+    st1 = api.status()
+    starts1 = _grep_log(t, 'RustyGet runs on')
+    live_logs1 = _grep_log(t, 'Configuration applied live')
+    srv1_active = (st1.get('NewsServers') or [{}])[0].get('Active')
+    if not (starts1 == starts0 and st1.get('ConfigGeneration', 0) > gen0
+            and st1.get('RestartRequired') == [] and srv1_active is False
+            and live_logs1 >= 1):
+        return ('hotreload', False, 'toggle-off starts=%d/%d gen=%r req=%r srv_active=%r live=%d' % (
+            starts1, starts0, st1.get('ConfigGeneration'), st1.get('RestartRequired'),
+            srv1_active, live_logs1))
+
+    # 2. Re-enable Server1, set DownloadRate and DestDir live, then download to new DestDir
+    hot_dst = t.makedirs('main', 'hot_dst')
+    save_updates({
+        'Server1.Active': 'yes',
+        'DownloadRate': '512',
+        'DestDir': hot_dst,
+    })
+    st2 = api.status()
+    starts2 = _grep_log(t, 'RustyGet runs on')
+    srv2_active = (st2.get('NewsServers') or [{}])[0].get('Active')
+    if not (starts2 == starts0 and st2.get('ConfigGeneration', 0) > st1.get('ConfigGeneration', 0)
+            and st2.get('RestartRequired') == [] and srv2_active is True
+            and st2.get('DownloadLimit') == 512 * 1024):
+        return ('hotreload', False, 'hot-enable starts=%d/%d gen=%r req=%r srv_active=%r limit=%r' % (
+            starts2, starts0, st2.get('ConfigGeneration'), st2.get('RestartRequired'),
+            srv2_active, st2.get('DownloadLimit')))
+
+    daemon.append(api, 'HotReloadItem', nzb, False, 'hotreload-key', 100)
+    h = daemon.wait_history(api, 'HotReloadItem', timeout=120)
+    hot_files = t.find_files('main', 'hot_dst')
+    if not h['Status'].startswith('SUCCESS') or not any(f.endswith('sample.bin') for f in hot_files):
+        return ('hotreload', False, 'download after hot DestDir status=%s files=%r' % (
+            h['Status'], hot_files))
+    if _grep_log(t, 'RustyGet runs on') != starts0:
+        return ('hotreload', False, 'unexpected restart during hot download')
+
+    # 3. Structural change sets RestartRequired and persists across subsequent hot saves
+    queue2 = t.makedirs('main', 'queue2')
+    save_updates({'QueueDir': queue2})
+    st3 = api.status()
+    if 'QueueDir' not in (st3.get('RestartRequired') or []) or _grep_log(t, 'RustyGet runs on') != starts0:
+        return ('hotreload', False, 'structural req=%r starts=%d/%d' % (
+            st3.get('RestartRequired'), _grep_log(t, 'RustyGet runs on'), starts0))
+
+    save_updates({'DownloadRate': '0'})
+    st4 = api.status()
+    if ('QueueDir' not in (st4.get('RestartRequired') or [])
+            or st4.get('DownloadLimit') != 0
+            or _grep_log(t, 'RustyGet runs on') != starts0):
+        return ('hotreload', False, 'persist req=%r limit=%r' % (
+            st4.get('RestartRequired'), st4.get('DownloadLimit')))
+
+    # 4. Full daemon reload clears RestartRequired and resets ConfigGeneration to 1
+    api = daemon.reload(api)
+    st5 = api.status()
+    if st5.get('RestartRequired') != [] or st5.get('ConfigGeneration') != 1:
+        return ('hotreload', False, 'post-reload gen=%r req=%r' % (
+            st5.get('ConfigGeneration'), st5.get('RestartRequired')))
+    return ('hotreload', True, 'gen=%d->%d->1, hot_files=%r' % (
+        st1.get('ConfigGeneration'), st4.get('ConfigGeneration'), hot_files))
+
+
 SCENARIOS = {
     'corruptpartdu': scenario_corruptpartdu,
     'corruptpartdurar5': scenario_corruptpartdurar5,
+    'sequentialpost': scenario_sequentialpost,
     'dropnzbdir': scenario_dropnzbdir,
     'fleetprimaryease': scenario_fleetprimaryease,
     'dropdune': scenario_dropdune,
@@ -21831,6 +22115,7 @@ SCENARIOS = {
     'rejectnextserver': scenario_rejectnextserver,
     'backbonemiss': scenario_backbonemiss,
     'backendauto': scenario_backendauto,
+    'backendpersistreadonly': scenario_backendpersistreadonly,
     'cutover': scenario_cutover,
     'transientretry': scenario_transientretry,
     'transientexhausted': scenario_transientexhausted,
@@ -22022,6 +22307,7 @@ SCENARIOS = {
     'fleetshutdown': scenario_fleetshutdown,
     'fleetallerror': scenario_fleetallerror,
     'fleetotherkey': scenario_fleetotherkey,
+    'fleetdatedepisodes': scenario_fleetdatedepisodes,
     'fleetnokey': scenario_fleetnokey,
     'fleetresend': scenario_fleetresend,
     'fleetresendslow': scenario_fleetresendslow,
@@ -22343,6 +22629,7 @@ SCENARIOS = {
     'wholefilepartial': scenario_wholefilepartial,
     'wholefiletwo': scenario_wholefiletwo,
     'failoverlive': scenario_failoverlive,
+    'hotreload': scenario_hotreload,
 }
 
 # Scenarios whose download must leave post-processing nothing to par-check, repair, join or
@@ -22522,8 +22809,12 @@ SCENARIO_OPTIONS = {
     'streamdeaddonor': ['DupeArticleFallback=stream', 'ParCheck=auto'],
     'streamtwinheads': ['DupeArticleFallback=stream', 'ParCheck=auto'],
     'rejectnextserver': ['DupeArticleFallback=article', 'ArticleRetries=0'],
+    'sequentialpost': ['PostStrategy=sequential', 'ParPauseQueue=no', 'UnpackPauseQueue=no',
+                       'ScriptPauseQueue=no', 'DirectUnpack=no', 'Unpack=yes', 'ParCheck=auto',
+                       'ParRepair=yes', 'Server1.Connections=4'],
     'backbonemiss': ['DupeCheck=no', 'ArticleRetries=0', 'DetailTarget=log', 'Server1.Backbone=TestBone'],
     'backendauto': ['DupeCheck=no', 'ArticleRetries=0', 'DetailTarget=log'],
+    'backendpersistreadonly': ['DupeCheck=no', 'ArticleRetries=0', 'DetailTarget=log'],
     'nzbgapborrow': ['DupeArticleFallback=article'],
     'sidefilenorepair': ['DupeArticleFallback=stream'],
     'partialnzb': ['DupeArticleFallback=stream'],
@@ -22716,6 +23007,7 @@ SCENARIO_OPTIONS = {
     'fleetshutdown': ['DupeArticleFallback=no', 'HealthCheck=dupe'],
     'fleetallerror': ['DupeArticleFallback=no', 'HealthCheck=dupe'],
     'fleetotherkey': ['DupeArticleFallback=no', 'HealthCheck=dupe'],
+    'fleetdatedepisodes': ['DupeArticleFallback=no', 'HealthCheck=dupe'],
     'fleetnokey': ['DupeArticleFallback=no', 'HealthCheck=dupe'],
     'fleetresend': ['DupeArticleFallback=no', 'HealthCheck=dupe'],
     'fleetresendslow': ['DupeArticleFallback=no', 'HealthCheck=dupe'],
@@ -23160,7 +23452,7 @@ SCENARIO_FIRST_FAIL_PROXY = {'recheckfailed': ((b'?5=', b'?10=', b'?15='),),
 # scenarios with a FakeNewznab indexer (DupeSearchUrl points to it)
 
 # scenarios with a FakeNntp news server in place of nserv
-SCENARIO_FAKE_NNTP = {'watchsearchedkey', 'fleetprimaryease', 'fleetleadlender', 'dropfleetasync', 'droppasswordlogs', 'dropdune', 'fleetnzbpassword', 'fleettimeoutunverified', 'watchfleet', 'watchforcepick', 'watchdeadpick', 'watchswap', 'watchborrow', 'watchswaptwin', 'uucache', 'stallquit', 'renameprobelast', 'joingroupreconnect', 'joingroupnogroups', 'fleetparallel', 'fleetslowurlfirst', 'fleetwide', 'fleetsamekey', 'fleetscoremax', 'fleetmerged', 'fleetslowurl', 'fleetpaused', 'fleetmostlydead', 'fleetlarge', 'fleetcopy', 'fleetbusy', 'fleetdeadtwins', 'fleetfailover', 'fleetaddbackup', 'fleetresendslow', 'fleetresend', 'fleetallerror', 'fleetotherkey', 'fleetnokey', 'fleetdeadfirst', 'fleettwins', 'fleettimeout', 'fleetone', 'fleetnodupecheck', 'fleetkindorder', 'fleetkindsingle', 'fleetkindlater', 'fleetintake', 'fleetintakelater', 'fleetencryptedlast', 'fleetencryptedheadless', 'fleetlockedlast', 'fleetencryptedpassword', 'fleetkindslowcheck', 'fleettwinvolumes', 'fleetalldead', 'fleetshutdown'}
+SCENARIO_FAKE_NNTP = {'watchsearchedkey', 'fleetprimaryease', 'fleetleadlender', 'dropfleetasync', 'droppasswordlogs', 'dropdune', 'fleetnzbpassword', 'fleettimeoutunverified', 'watchfleet', 'watchforcepick', 'watchdeadpick', 'watchswap', 'watchborrow', 'watchswaptwin', 'uucache', 'stallquit', 'renameprobelast', 'joingroupreconnect', 'joingroupnogroups', 'fleetparallel', 'fleetslowurlfirst', 'fleetwide', 'fleetsamekey', 'fleetscoremax', 'fleetmerged', 'fleetslowurl', 'fleetpaused', 'fleetmostlydead', 'fleetlarge', 'fleetcopy', 'fleetbusy', 'fleetdeadtwins', 'fleetfailover', 'fleetaddbackup', 'fleetresendslow', 'fleetresend', 'fleetallerror', 'fleetotherkey', 'fleetdatedepisodes', 'fleetnokey', 'fleetdeadfirst', 'fleettwins', 'fleettimeout', 'fleetone', 'fleetnodupecheck', 'fleetkindorder', 'fleetkindsingle', 'fleetkindlater', 'fleetintake', 'fleetintakelater', 'fleetencryptedlast', 'fleetencryptedheadless', 'fleetlockedlast', 'fleetencryptedpassword', 'fleetkindslowcheck', 'fleettwinvolumes', 'fleetalldead', 'fleetshutdown'}
 
 
 # --------------------------------------------------------------------------- #
@@ -23215,6 +23507,10 @@ def main():
         if args.target == 'adb' and name.startswith('xdecomp_'):
             results.append((name, None, 'SKIP: target-side archive extractor is not provisioned on Android'))
             print('[SKIP] %s  (target-side archive extractor is not provisioned on Android)' % name)
+            continue
+        if args.target == 'adb' and name == 'backendpersistreadonly':
+            results.append((name, None, 'SKIP: read-only config chmod runs on local target'))
+            print('[SKIP] %s  (read-only config chmod runs on local target)' % name)
             continue
         for key in SCENARIO_ENV_KEYS:
             os.environ.pop(key, None)
@@ -23292,7 +23588,7 @@ def main():
                                 'Server%d.Port=%d' % (number, nserv_port), 'Server%d.Connections=1' % number,
                                 'Server%d.Level=1' % number, 'Server%d.Encryption=no' % number,
                                 'Server%d.Backbone=Bone%d' % (number, number)]
-            if name in ('backbonemiss', 'backendauto'):
+            if name in ('backbonemiss', 'backendauto', 'backendpersistreadonly'):
                 bone = 'TestBone' if name == 'backbonemiss' else ''
                 for number, backbone, host in ((2, bone, '127.0.0.1'), (3, '', 'localhost')):
                     options += ['Server%d.Active=yes' % number, 'Server%d.Host=%s' % (number, host),
@@ -23315,6 +23611,8 @@ def main():
                 options += (['ArticleRetries=0', 'ArticleInterval=0'] if name == 'authrejected'
                             else ['ArticleRetries=10', 'ArticleInterval=1'])
             daemon.write_config(options)
+            if name == 'backendpersistreadonly':
+                os.chmod(target.path(daemon.conf_rel), 0o444)
             nserv_proc = None
             if name in SCENARIO_FAKE_NNTP:
                 daemon.fake_nntp = FakeNntp(nserv_port)

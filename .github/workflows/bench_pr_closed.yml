@@ -21,11 +21,26 @@ jobs:
     if: >-
       github.repository == 'Appz4Fun/RustyGet' &&
       github.ref == 'refs/heads/main'
-    runs-on: ubuntu-latest
+    runs-on: home-linux
     timeout-minutes: 5
     outputs:
       pr: ${{ steps.discover.outputs.pr }}
     steps:
+      - name: Ensure gh CLI is installed
+        shell: bash
+        run: |
+          if command -v gh >/dev/null 2>&1; then
+            exit 0
+          fi
+          for attempt in 1 2 3; do
+            if sudo apt-get -o Acquire::Retries=3 update \
+              && sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends gh; then
+              exit 0
+            fi
+            sleep $((attempt * 15))
+          done
+          exit 1
+
       - name: Resolve same-repository closed PR identity
         id: discover
         env:
@@ -53,7 +68,7 @@ jobs:
     name: Archive the closed pull request's branch with Bencher
     needs: discover
     if: needs.discover.outputs.pr != ''
-    runs-on: ubuntu-latest
+    runs-on: home-linux
     timeout-minutes: 5
     # Publication and archival share a lock; publishers also check the PR is open.
     concurrency:

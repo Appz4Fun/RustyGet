@@ -1,50 +1,6 @@
-//! CRC-32 combination (Crc32::Combine): the CRC of A followed by B from the
-//! CRCs of A and B and the length of B.
-//!
-//! The combination itself is par-rs's (`par_rs::crc::crc32_combine`).
+//! CRC-32 combination (Crc32::Combine): delegated to `nntp_rs::crc`.
 
-/// Incremental IEEE 802.3 CRC-32 accumulator matching C++ `Crc32`.
-#[derive(Debug, Clone, Copy)]
-pub struct Crc32 {
-    state: u32,
-}
-
-impl Default for Crc32 {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl Crc32 {
-    pub const fn new() -> Self {
-        Self { state: !0u32 }
-    }
-
-    pub fn append(&mut self, data: &[u8]) {
-        self.state = !crc32_append(data, !self.state);
-    }
-
-    pub const fn finish(&self) -> u32 {
-        !self.state
-    }
-}
-
-/// Hardware-accelerated IEEE 802.3 CRC-32 update matching `rapidyenc_crc`.
-pub fn crc32_append(data: &[u8], init: u32) -> u32 {
-    let mut hasher = crc32fast::Hasher::new_with_initial(init);
-    hasher.update(data);
-    hasher.finalize()
-}
-
-/// Crc32::Combine: the CRC of A then B, given CRC(A), CRC(B) and B's length
-/// (par-rs does the arithmetic). A length of 0 returns `crc1` unchanged, as the
-/// C++ code did.
-pub fn combine(crc1: u32, crc2: u32, len2: u32) -> u32 {
-    if len2 == 0 {
-        return crc1;
-    }
-    par_rs::crc::crc32_combine(crc1, crc2, u64::from(len2))
-}
+pub use nntp_rs::crc::{combine, crc32_append, Crc32};
 
 #[cfg(test)]
 mod tests {

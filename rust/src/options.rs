@@ -790,6 +790,7 @@ Change DestDir in Settings > Paths (or in the config file)."
 
     #[test]
     fn unusable_paths_warn_once_each_and_count_as_config_errors() {
+        let _opt_s = test_options_serial();
         let _turn = super::PATH_WARNING_TESTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let base = std::env::temp_dir().join(format!("rustyget_badpaths_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
@@ -1906,7 +1907,7 @@ pub fn init_defaults_with(disable_curses: bool, mut set_opt: impl FnMut(&CStr, &
         (c"NzbDirArchiveScan", c"yes"),
         (c"NzbDirArchiveAction", c"delete"),
         (c"DiskSpace", c"250"),
-        (c"CrashTrace", c"no"),
+        (c"CrashTrace", c"yes"),
         (c"CrashDump", c"no"),
         (c"ParPauseQueue", c"no"),
         (c"ScriptPauseQueue", c"no"),
@@ -4440,6 +4441,63 @@ impl std::ops::IndexMut<OptStr> for OptStrs {
 }
 
 
+/// A staged news server definition collected while parsing options for hot reload.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct StagedNewsServer {
+    pub id: i32,
+    pub active: bool,
+    pub name: Vec<u8>,
+    pub host: Vec<u8>,
+    pub port: i32,
+    pub ip_version: i32,
+    pub user: Vec<u8>,
+    pub pass: Vec<u8>,
+    pub join_group: bool,
+    pub tls: bool,
+    pub cipher: Vec<u8>,
+    pub max_connections: i32,
+    pub retention: i32,
+    pub level: i32,
+    pub group: i32,
+    pub optional: bool,
+    pub cert_verif_level: u32,
+}
+
+/// A staged RSS feed definition collected while parsing options for hot reload.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct StagedFeed {
+    pub id: i32,
+    pub name: Vec<u8>,
+    pub url: Vec<u8>,
+    pub interval: i32,
+    pub filter: Vec<u8>,
+    pub backlog: bool,
+    pub pause_nzb: bool,
+    pub category: Vec<u8>,
+    pub category_source: i32,
+    pub priority: i32,
+    pub cert_verif_level: u32,
+}
+
+/// A staged scheduler task definition collected while parsing options for hot reload.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct StagedTask {
+    pub id: i32,
+    pub hours: i32,
+    pub minutes: i32,
+    pub week_days_bits: i32,
+    pub command: i32,
+    pub param: Vec<u8>,
+}
+
+/// Server, feed, and scheduler entries staged during [`parse_options_for_reload`].
+#[derive(Default)]
+pub(crate) struct StagedReloadData {
+    pub servers: Vec<StagedNewsServer>,
+    pub feeds: Vec<StagedFeed>,
+    pub tasks: Vec<StagedTask>,
+}
+
 /// Heap-backed daemon `Options` instance (`NzbgetRsOptions`) driving full initialization,
 /// string storage, and runtime scheduler task creation.
 pub struct NzbgetRsOptions {
@@ -4468,12 +4526,18 @@ pub struct NzbgetRsOptions {
     line_reports: usize,
     line_reports_dropped: usize,
     scalars: NzbgetRsParsedOptions,
+    /// Staged subsystem entries when parsing off-thread for hot reload.
+    staged_reload: Option<StagedReloadData>,
     /// the caller listening while the options are built; dropped after
     host: std::sync::Mutex<Option<Box<dyn OptionsListener>>>,
 }
 
 static ACTIVE_OPTIONS: std::sync::RwLock<Option<std::sync::Weak<NzbgetRsOptions>>> =
     std::sync::RwLock::new(None);
+static CONFIG_GENERATION: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(1);
+static RESTART_REQUIRED: std::sync::LazyLock<std::sync::Mutex<Vec<String>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(Vec::new()));
 
 pub(crate) fn active_options() -> Option<std::sync::Arc<NzbgetRsOptions>> {
     ACTIVE_OPTIONS
@@ -4482,10 +4546,52 @@ pub(crate) fn active_options() -> Option<std::sync::Arc<NzbgetRsOptions>> {
         .and_then(|g| g.as_ref().and_then(std::sync::Weak::upgrade))
 }
 
+/// Installs `opts` as the active running configuration.
+pub(crate) fn set_active_options(opts: &std::sync::Arc<NzbgetRsOptions>) {
+    if let Ok(mut g) = ACTIVE_OPTIONS.write() {
+        *g = Some(std::sync::Arc::downgrade(opts));
+    }
+}
+
+/// Monotonic counter incremented every time configuration is hot-reloaded or reset on boot.
+pub(crate) fn config_generation() -> u64 {
+    CONFIG_GENERATION.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Increments the running configuration generation counter and returns the new value.
+pub(crate) fn bump_config_generation() -> u64 {
+    CONFIG_GENERATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1
+}
+
+/// Option names edited on disk since daemon boot that still require a restart to apply.
+pub(crate) fn restart_required_options() -> Vec<String> {
+    RESTART_REQUIRED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+}
+
+/// Replaces the list of options awaiting a restart.
+pub(crate) fn set_restart_required_options(opts: Vec<String>) {
+    *RESTART_REQUIRED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = opts;
+}
+
+/// Resets config generation and restart-required state on daemon startup or full restart.
+pub(crate) fn reset_reload_state() {
+    CONFIG_GENERATION.store(1, std::sync::atomic::Ordering::SeqCst);
+    set_restart_required_options(Vec::new());
+}
+
 impl NzbgetRsOptions {
     /// Started with no disk access (`-n`/test mode): nothing may be written.
     pub fn no_disk_access(&self) -> bool {
         self.no_disk_access
+    }
+
+    pub(crate) fn daemon_subsystems(&self) -> bool {
+        self.daemon_subsystems
     }
 
     pub(crate) fn scalars(&self) -> &NzbgetRsParsedOptions {
@@ -5339,6 +5445,28 @@ impl OptionsHost for NzbgetRsOptions {
         optional: bool,
         cert_verif_level: u32,
     ) {
+        if let Some(staged) = self.staged_reload.as_mut() {
+            staged.servers.push(StagedNewsServer {
+                id,
+                active,
+                name: name.map_or_else(Vec::new, |c| c.to_bytes().to_vec()),
+                host: host.map_or_else(Vec::new, |c| c.to_bytes().to_vec()),
+                port,
+                ip_version,
+                user: user.map_or_else(Vec::new, |c| c.to_bytes().to_vec()),
+                pass: pass.map_or_else(Vec::new, |c| c.to_bytes().to_vec()),
+                join_group,
+                tls,
+                cipher: cipher.map_or_else(Vec::new, |c| c.to_bytes().to_vec()),
+                max_connections,
+                retention,
+                level,
+                group,
+                optional,
+                cert_verif_level,
+            });
+            return;
+        }
         if self.daemon_subsystems {
             #[cfg(unix)]
             if let Some(pool) = crate::net::active_server_pool() {
@@ -5382,6 +5510,22 @@ impl OptionsHost for NzbgetRsOptions {
         priority: i32,
         cert_verif_level: u32,
     ) {
+        if let Some(staged) = self.staged_reload.as_mut() {
+            staged.feeds.push(StagedFeed {
+                id,
+                name: name.map_or_else(Vec::new, |c| c.to_bytes().to_vec()),
+                url: url.map_or_else(Vec::new, |c| c.to_bytes().to_vec()),
+                interval,
+                filter: filter.map_or_else(Vec::new, |c| c.to_bytes().to_vec()),
+                backlog,
+                pause_nzb,
+                category: category.map_or_else(Vec::new, |c| c.to_bytes().to_vec()),
+                category_source,
+                priority,
+                cert_verif_level,
+            });
+            return;
+        }
         if self.daemon_subsystems {
             if let Some(fc) = crate::feed::active_feed_coord() {
                 fc.add_feed_direct(
@@ -5410,6 +5554,17 @@ impl OptionsHost for NzbgetRsOptions {
         command: i32,
         param: Option<&CStr>,
     ) {
+        if let Some(staged) = self.staged_reload.as_mut() {
+            staged.tasks.push(StagedTask {
+                id,
+                hours,
+                minutes,
+                week_days_bits,
+                command,
+                param: param.map_or_else(Vec::new, |c| c.to_bytes().to_vec()),
+            });
+            return;
+        }
         if self.daemon_subsystems {
             if let Some(sched) = crate::scheduler::active_scheduler() {
                 sched.add_task(
@@ -5447,6 +5602,107 @@ pub(crate) fn new_options(
     version: &CStr,
     host: Option<Box<dyn OptionsListener>>,
 ) -> std::sync::Arc<NzbgetRsOptions> {
+    let (arc, _) = build_options(source, no_disk_access, flags, version, host, false);
+    arc
+}
+
+/// Parses current configuration for a hot reload without activating it globally or
+/// mutating live subsystem singletons (`ServerPool`, `FeedCoordinator`, `Scheduler`).
+pub(crate) fn parse_options_for_reload(
+    flags: c_int,
+    version: &CStr,
+) -> (std::sync::Arc<NzbgetRsOptions>, StagedReloadData) {
+    let (arc, staged) = build_options(
+        OptionsSource::DaemonCommandLine,
+        false,
+        flags,
+        version,
+        None,
+        true,
+    );
+    (arc, staged.unwrap_or_default())
+}
+
+/// Option names that differ between boot-time `boot` and reloaded `next` and cannot be
+/// swapped safely without a daemon restart (listener binds, queue/temp/lock paths, OS identity).
+pub(crate) fn diff_restart_required(
+    boot: &NzbgetRsOptions,
+    next: &NzbgetRsOptions,
+) -> Vec<String> {
+    fn check_str(
+        out: &mut Vec<String>,
+        boot: &NzbgetRsOptions,
+        next: &NzbgetRsOptions,
+        name: &str,
+        slot: OptStr,
+    ) {
+        if boot.str_bytes(slot) != next.str_bytes(slot) {
+            out.push(name.to_owned());
+        }
+    }
+    let mut out = Vec::new();
+    let bs = boot.scalars();
+    let ns = next.scalars();
+    check_str(&mut out, boot, next, "ControlIP", OptStr::ControlIp);
+    if bs.control_port != ns.control_port {
+        out.push("ControlPort".to_owned());
+    }
+    if (bs.secure_control != 0) != (ns.secure_control != 0) {
+        out.push("SecureControl".to_owned());
+    }
+    check_str(&mut out, boot, next, "SecureCert", OptStr::SecureCert);
+    check_str(&mut out, boot, next, "SecureKey", OptStr::SecureKey);
+    check_str(&mut out, boot, next, "QueueDir", OptStr::QueueDir);
+    check_str(&mut out, boot, next, "TempDir", OptStr::TempDir);
+    check_str(&mut out, boot, next, "LockFile", OptStr::LockFile);
+    check_str(&mut out, boot, next, "DaemonUsername", OptStr::DaemonUsername);
+    if bs.output_mode != ns.output_mode {
+        out.push("OutputMode".to_owned());
+    }
+    if (bs.crash_trace != 0) != (ns.crash_trace != 0) {
+        out.push("CrashTrace".to_owned());
+    }
+    if (bs.crash_dump != 0) != (ns.crash_dump != 0) {
+        out.push("CrashDump".to_owned());
+    }
+    out
+}
+
+/// Pins structural boot-time runtime fields onto `next` while keeping all hot-reloadable
+/// options and `opt_entries` (for `config` RPC) from `next`.
+pub(crate) fn pin_boot_structural_fields(next: &mut NzbgetRsOptions, boot: &NzbgetRsOptions) {
+    for idx in 0..4usize {
+        let bit = 1u8 << idx;
+        let on = (boot.mode_flags.load(std::sync::atomic::Ordering::Relaxed) & bit) != 0;
+        next.set_mode_flag(idx, on);
+    }
+    for slot in [
+        OptStr::ControlIp,
+        OptStr::SecureCert,
+        OptStr::SecureKey,
+        OptStr::QueueDir,
+        OptStr::TempDir,
+        OptStr::LockFile,
+        OptStr::DaemonUsername,
+    ] {
+        next.strs[slot] = boot.strs[slot].clone();
+    }
+    let bs = boot.scalars();
+    next.scalars.control_port = bs.control_port;
+    next.scalars.secure_control = bs.secure_control;
+    next.scalars.output_mode = bs.output_mode;
+    next.scalars.crash_trace = bs.crash_trace;
+    next.scalars.crash_dump = bs.crash_dump;
+}
+
+fn build_options(
+    source: OptionsSource<'_>,
+    no_disk_access: bool,
+    flags: c_int,
+    version: &CStr,
+    host: Option<Box<dyn OptionsListener>>,
+    for_reload: bool,
+) -> (std::sync::Arc<NzbgetRsOptions>, Option<StagedReloadData>) {
     let daemon_source = matches!(source, OptionsSource::DaemonCommandLine);
     #[cfg(unix)]
     let daemon_snap = if daemon_source {
@@ -5469,10 +5725,10 @@ pub(crate) fn new_options(
             cf_v.as_deref(),
             nc,
             c_list.iter().map(CString::as_c_str).collect(),
-            true,
+            !for_reload,
         )
     } else {
-        let daemon_subsys = (flags & 16) != 0;
+        let daemon_subsys = !for_reload && (flags & 16) != 0;
         match source {
             OptionsSource::Given { exe_name, config_file, no_config, cmd_opts } => {
                 (exe_name, config_file, no_config, cmd_opts.to_vec(), daemon_subsys)
@@ -5494,13 +5750,14 @@ pub(crate) fn new_options(
         other_config_errors: std::sync::atomic::AtomicBool::new(false),
         mode_flags: std::sync::atomic::AtomicU8::new(0),
         config_line: 0,
-        create_missing_config: daemon_snap.is_some() && daemon_server_mode(),
+        create_missing_config: !for_reload && daemon_snap.is_some() && daemon_server_mode(),
         just_created: false,
         created_password: String::new(),
         loading: false,
         line_reports: 0,
         line_reports_dropped: 0,
         scalars: NzbgetRsParsedOptions::with_defaults(),
+        staged_reload: for_reload.then(StagedReloadData::default),
         host: std::sync::Mutex::new(host),
     };
     opts.sync_scalars_to_host();
@@ -5515,18 +5772,21 @@ pub(crate) fn new_options(
     );
     opts.sync_scalars_to_host();
     *opts.host() = None;
+    let staged = opts.staged_reload.take();
     let arc = std::sync::Arc::new(opts);
-    if let Ok(mut g) = ACTIVE_OPTIONS.write() {
-        *g = Some(std::sync::Arc::downgrade(&arc));
+    if !for_reload {
+        if let Ok(mut g) = ACTIVE_OPTIONS.write() {
+            *g = Some(std::sync::Arc::downgrade(&arc));
+        }
+        // "detect" tests the intermediate folder's disk once per process, in the background.
+        if arc.daemon_subsystems && !arc.no_disk_access && par_preset() == crate::parpreset::DETECT {
+            crate::parpreset::start_probe(
+                crate::parpreset::probe_dir(&arc),
+                std::time::Duration::from_secs(u64::MAX / 4),
+            );
+        }
     }
-    // "detect" tests the intermediate folder's disk once per process, in the background.
-    if arc.daemon_subsystems && !arc.no_disk_access && par_preset() == crate::parpreset::DETECT {
-        crate::parpreset::start_probe(
-            crate::parpreset::probe_dir(&arc),
-            std::time::Duration::from_secs(u64::MAX / 4),
-        );
-    }
-    arc
+    (arc, staged)
 }
 
 /// Problems in a configuration file listed one by one, before the rest are
@@ -5575,6 +5835,12 @@ pub(crate) fn release_options(opts: std::sync::Arc<NzbgetRsOptions>) {
         }
     }
     drop(opts);
+}
+
+#[cfg(test)]
+pub(crate) fn test_options_serial() -> std::sync::MutexGuard<'static, ()> {
+    static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 #[cfg(test)]
@@ -6236,6 +6502,7 @@ mod options_full_suite_port_from_cpp {
             }
         }
 
+        let _opt_s = test_options_serial();
         let cap = std::sync::Arc::new(std::sync::Mutex::new(Cap::default()));
         let cmd_opts = [
             c"BogusEarlyOption=1",
@@ -6279,6 +6546,7 @@ mod options_full_suite_port_from_cpp {
 
     #[test]
     fn options_serve_entries_and_categories() {
+        let _opt_s = test_options_serial();
         assert!(option_restricted(c"Server1.Password", true));
         assert!(!option_restricted(c"Server1.Host", true));
 
@@ -6311,4 +6579,129 @@ mod options_full_suite_port_from_cpp {
             .any(|(n, v, r)| n == "Server1.Password" && v == "secret" && *r == 1));
         release_options(opts);
     }
+
+    #[cfg(test)]
+    pub(crate) static RELOAD_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn diff_and_pin_structural_options_for_hot_reload() {
+        let _opt_s = test_options_serial();
+        let _guard = RELOAD_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_reload_state();
+        assert_eq!(config_generation(), 1);
+        assert!(restart_required_options().is_empty());
+
+        let boot = test_options(&[
+            c"ControlIP=127.0.0.1",
+            c"ControlPort=6789",
+            c"SecureControl=no",
+            c"SecureCert=",
+            c"SecureKey=",
+            c"QueueDir=/boot/queue",
+            c"TempDir=/boot/tmp",
+            c"LockFile=/boot/lock",
+            c"DaemonUsername=boot",
+            c"OutputMode=log",
+            c"CrashTrace=no",
+            c"CrashDump=no",
+            c"DestDir=/boot/dst",
+            c"DownloadRate=0",
+        ]);
+        let hot_only = test_options(&[
+            c"ControlIP=127.0.0.1",
+            c"ControlPort=6789",
+            c"SecureControl=no",
+            c"SecureCert=",
+            c"SecureKey=",
+            c"QueueDir=/boot/queue",
+            c"TempDir=/boot/tmp",
+            c"LockFile=/boot/lock",
+            c"DaemonUsername=boot",
+            c"OutputMode=log",
+            c"CrashTrace=no",
+            c"CrashDump=no",
+            c"DestDir=/hot/dst",
+            c"InterDir=/hot/inter",
+            c"NzbDir=/hot/nzb",
+            c"LogFile=/hot/nzbget.log",
+            c"DownloadRate=512",
+            c"UMask=0022",
+            c"Server1.Host=news.example.com",
+            c"Server1.Port=119",
+            c"Server1.Active=no",
+        ]);
+        assert!(diff_restart_required(&boot, &hot_only).is_empty());
+
+        let (mut structural, _) = build_options(
+            OptionsSource::Given {
+                exe_name: b"rustyget",
+                config_file: None,
+                no_config: true,
+                cmd_opts: &[
+                    c"ControlIP=0.0.0.0",
+                    c"ControlPort=6795",
+                    c"SecureControl=yes",
+                    c"SecureCert=/etc/cert.pem",
+                    c"SecureKey=/etc/key.pem",
+                    c"QueueDir=/new/queue",
+                    c"TempDir=/new/tmp",
+                    c"LockFile=/new/lock",
+                    c"DaemonUsername=nobody",
+                    c"OutputMode=ncurses",
+                    c"CrashTrace=yes",
+                    c"CrashDump=yes",
+                    c"DestDir=/hot/dst2",
+                    c"DownloadRate=1024",
+                ],
+            },
+            true,
+            0,
+            c"1.0",
+            None,
+            true,
+        );
+        let req = diff_restart_required(&boot, &structural);
+        assert_eq!(
+            req,
+            vec![
+                "ControlIP",
+                "ControlPort",
+                "SecureControl",
+                "SecureCert",
+                "SecureKey",
+                "QueueDir",
+                "TempDir",
+                "LockFile",
+                "DaemonUsername",
+                "OutputMode",
+                "CrashTrace",
+                "CrashDump",
+            ]
+        );
+
+        let struct_mut = std::sync::Arc::get_mut(&mut structural).unwrap();
+        pin_boot_structural_fields(struct_mut, &boot);
+        assert_eq!(structural.str_bytes(OptStr::ControlIp), b"127.0.0.1");
+        assert_eq!(structural.scalars().control_port, 6789);
+        assert_eq!(structural.scalars().secure_control, 0);
+        assert_eq!(structural.str_bytes(OptStr::QueueDir), b"/boot/queue");
+        assert_eq!(structural.str_bytes(OptStr::TempDir), b"/boot/tmp");
+        assert_eq!(structural.str_bytes(OptStr::DestDir), b"/hot/dst2");
+        assert_eq!(structural.scalars().download_rate, 1024 * 1024);
+
+        assert_eq!(bump_config_generation(), 2);
+        assert_eq!(config_generation(), 2);
+        set_restart_required_options(vec!["ControlPort".to_owned()]);
+        assert_eq!(restart_required_options(), vec!["ControlPort"]);
+        reset_reload_state();
+        assert_eq!(config_generation(), 1);
+        assert!(restart_required_options().is_empty());
+
+        release_options(boot);
+        release_options(hot_only);
+        release_options(structural);
+    }
 }
+
+#[cfg(test)]
+pub(crate) use options_full_suite_port_from_cpp::RELOAD_TEST_LOCK;

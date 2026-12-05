@@ -26,6 +26,7 @@ async function installOfflineModel(page, base) {
         checkpath: { Path: String((rpc.params || [])[0] || ''), State: 'ok', Message: 'This folder exists and RustyGet can write to it.' },
         // a saved example host is looked up when its server editor opens: no addresses offline
         hostlookup: { Host: String((rpc.params || [])[0] || ''), Port: 563, Error: '', GeoIP: false, Addresses: [] },
+        status: { RestartRequired: [], ConfigGeneration: 1 },
         checkconfig: [] }[rpc.method];
       assert.notEqual(result, undefined, 'Offline fixture must account for every read RPC: ' + rpc.method);
       return route.fulfill({ contentType: 'application/json', json: { result, id: rpc.id } });

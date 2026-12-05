@@ -69,8 +69,10 @@ this project. Human instructions and current coordination ownership take priorit
   `(cd rust && CARGO_BUILD_JOBS=3 RUSTFLAGS="-D warnings" cargo test --tests -- --test-threads=3)`,
   `CARGO_BUILD_JOBS=3 just test-daemon 3`, and the functional scenarios that
   cover what you touched (`tests/functional/dupefallback/harness.py`).
-- Those `3`-job / `3`-thread limits remain mandatory on CI and shared remote
-  workers (under `i7-heavy.lock`). On dedicated local Apple silicon dev
+- Those `3`-job / `3`-thread limits remain mandatory on shared remote
+  workers (under `i7-heavy.lock`); GitHub Actions workflows size
+  `CARGO_BUILD_JOBS` and `--test-threads` per runner from `nproc` and
+  `/sys/fs/cgroup/memory.max` (`scripts/ci/jobs.sh`). On dedicated local Apple silicon dev
   machines, higher local concurrency (such as `CARGO_BUILD_JOBS=8`, default
   test threads, and `just test-daemon 8`) is allowed, and
   `(cd rust && RUSTFLAGS="-D warnings" cargo nextest run --retries 1)` is an

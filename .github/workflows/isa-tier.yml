@@ -34,7 +34,6 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: never
-  CARGO_BUILD_JOBS: 3
   CARGO_INCREMENTAL: 0
   CARGO_NET_RETRY: 10
 
@@ -48,6 +47,9 @@ jobs:
         with:
           persist-credentials: false
           clean: true
+
+      - name: Compute build and test parallelism
+        run: sh scripts/ci/jobs.sh --github-env
 
       # Before anything builds: a runner without the tagged flags would pass on
       # the fallback kernels and prove nothing, so this fails rather than skips.
@@ -169,7 +171,16 @@ jobs:
               GIT_CONFIG_VALUE_0=https://github.com/Appz4Fun/
           fi
           unset CRATES_READ_TOKEN
-          scripts/ci/isa-tests.sh "$TIER" 3
+          scripts/ci/isa-tests.sh "$TIER" "$CARGO_BUILD_JOBS"
+
+      - name: Show sccache stats
+        if: always()
+        run: |
+          if [ -n "${RUSTC_WRAPPER:-}" ]; then
+            "$RUSTC_WRAPPER" --show-stats || true
+          else
+            echo "RUSTC_WRAPPER is not set"
+          fi
 
       - name: Remove deploy keys
         if: always()

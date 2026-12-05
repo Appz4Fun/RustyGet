@@ -1539,14 +1539,14 @@ pub fn rebuild(pool: &crate::net::NzbgetRsServerPool) {
     let ready = next.is_some();
     let old = SHARED.write().ok().and_then(|mut g| std::mem::replace(&mut *g, next));
     if let Some(old) = old {
+        // Mark retired BEFORE waking/retiring the pool so any in-flight
+        // fetch_shared() returning because of retire() immediately observes
+        // old.is_retired() == true (and records no bad bodies on the old ids).
+        old.retired.store(true, Ordering::SeqCst);
         // the old pool opens no new connection and closes its idle ones now, so
         // an account never has the old pool's sockets beside the new pool's;
         // requests still running on it finish on their own Arc
         old.pool.retire();
-        // its server ids may name other servers now: a bad body it recorded
-        // goes, and a fetch still on it records none (after this flag, the
-        // forget takes the memo's lock)
-        old.retired.store(true, Ordering::SeqCst);
         crate::articlefetcher::forget_bad_bodies();
     }
     if ready {
@@ -2763,8 +2763,8 @@ mod tests {
         // Tear down process-wide test state cleanly.
         if let Ok(mut g) = SHARED.write() {
             if let Some(old) = g.take() {
-                old.pool.retire();
                 old.retired.store(true, Ordering::SeqCst);
+                old.pool.retire();
             }
         }
         crate::net::release_server_pool(pool);

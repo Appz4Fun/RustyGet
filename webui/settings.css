@@ -5,6 +5,8 @@
 /* ---------------------------------------------------------------- sidebar */
 
 #ConfigNav.nav-list > li.config-nav-group {
+	margin-left: 0;
+	margin-right: 0;
 	padding: var(--space-4) 10px var(--space-1);
 	font: 600 11px/1.4 var(--font-mono);
 	letter-spacing: .08em;

@@ -282,11 +282,18 @@ const { installOfflineModel } = require('./settings-offline-fixture');
           }
           return route.fallback();
         });
+        const cipherMenu = () => page.locator('#S_Server1_Cipher').locator('xpath=..').locator('select.config-cipher__menu');
+        async function setCipher(value) {
+          const menu = cipherMenu();
+          if (await menu.count()) await menu.selectOption(value);
+          else await page.locator('#S_Server1_Cipher').fill(value);
+        }
         async function newsEditor() {
           await page.locator('#ConfigNav a[href="#NEWS-SERVERS"]').press('Enter');
           const edit = page.locator('.NEWS-SERVERS.multiid1 .config-list-edit');
           if (await edit.getAttribute('aria-expanded') !== 'true') await edit.press('Enter');
-          await page.locator('#S_Server1_Cipher').waitFor({ state: 'visible' });
+          await page.locator('#S_Server1_Host').waitFor({ state: 'visible' });
+          await cipherMenu().waitFor({ state: 'visible' });
         }
         await page.goto(base.href);
         await boot({ theme, width });
@@ -305,11 +312,13 @@ const { installOfflineModel } = require('./settings-offline-fixture');
         for (const [id, changed, original] of [['Host', 'edited.example.invalid', 'example.invalid'],
           ['Port', '564', '563'], ['Cipher', other, selected]]) {
           const field = page.locator('#S_Server1_' + id);
-          await field.fill(changed);
+          if (id === 'Cipher') await setCipher(changed);
+          else await field.fill(changed);
           assert.equal(await page.evaluate(({ result, snapshot }) => Config.applyCipherResults(result, snapshot),
             { result, snapshot: loadedSnapshot }), false, 'Unsaved server edits remain conflicts: ' + id);
           assert.equal(await field.inputValue(), changed);
-          await field.fill(original);
+          if (id === 'Cipher') await setCipher(original);
+          else await field.fill(original);
         }
         for (const identity of [{ SavedHost: 'different.example.invalid' }, { SavedPort: '564' }, { SavedPort: 563 }]) {
           const mismatch = { ...result, Servers: [{ ...result.Servers[0], ...identity }] };
@@ -404,10 +413,10 @@ const { installOfflineModel } = require('./settings-offline-fixture');
         const conflictingSnapshot = await page.evaluate(() => Config.cipherSnapshot());
         assert.equal(await page.evaluate(({ result, snapshot }) => Config.applyCipherResults(result, snapshot),
           { result, snapshot: conflictingSnapshot }), false, 'An unrelated persisted cipher is not a completed result');
-        await page.locator('#S_Server1_Cipher').fill(selected);
+        await setCipher(selected);
         assert.equal(await page.evaluate(({ result, snapshot }) => Config.applyCipherResults(result, snapshot),
           { result, snapshot: conflictingSnapshot }), false, 'An unsaved selected cipher must not be accepted as persisted');
-        await page.locator('#S_Server1_Cipher').fill(other);
+        await setCipher(other);
         await page.locator('#Config_OptimizeTls').press('Enter');
         await dialog.waitFor({ state: 'visible' });
         await page.waitForFunction(() => /server editor changed/.test(document.querySelector('#TlsCipherState').textContent));

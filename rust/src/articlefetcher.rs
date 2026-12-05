@@ -1082,6 +1082,7 @@ impl ArticleFetcher {
                 // connection, or paused): wait it out, up to RetryInterval and a bit
                 let blocked_budget = crate::net::active_server_pool().map_or(10, |p| p.retry_interval().max(1)) + 5;
                 let mut blocked_waited = 0;
+                let mut pool_reloads = 0;
                 loop {
                     // a config reload retires the pool this fetch began on: try
                     // again on the current one (a retired pool says Unavailable)
@@ -1091,6 +1092,19 @@ impl ArticleFetcher {
                     let got = self.fetch_pooled(&shared, work, priority, message_id, None);
                     if got.success || !got.transient || self.is_stopped() {
                         return got;
+                    }
+                    if shared.is_retired() && pool_reloads < 16 {
+                        pool_reloads += 1;
+                        if let Some(now) = crate::nntprs_pool::shared() {
+                            if !Arc::ptr_eq(&now, &shared) && !now.is_retired() {
+                                shared = now;
+                                continue;
+                            }
+                        }
+                        if !self.wait_before_retry(1) {
+                            return got;
+                        }
+                        continue;
                     }
                     if got.retry && blocked_waited < blocked_budget {
                         blocked_waited += 1;
@@ -1551,6 +1565,17 @@ impl ArticleFetcher {
         note_bad_bodies(shared, &recs, msg_slice, bad_epoch, b"Stream repair: ", NOT_ASKING_AGAIN, |l| {
             self.host.detail(l);
         });
+        // A hot-reload retired this pool while fetch_shared() was in flight:
+        // treat any non-cancelled error as retryable on the new pool rather
+        // than marking missing or consuming a transient retry budget.
+        if !matches!(got, Ok(_) | Err(nntp_rs::Error::Cancelled))
+            && !self.is_stopped()
+            && shared.is_retired()
+        {
+            result.transient = true;
+            result.retry = true;
+            return result;
+        }
         match got {
             Ok(d) => {
                 if d.format == nntp_rs::Format::Yenc && d.part_end >= d.part_begin && !d.data.is_empty() {
@@ -3071,6 +3096,28 @@ mod tests {
         let direct = ArticleFetcher::new(&MockHost).fetch(id, &[]);
         assert!(!direct.success && direct.not_found_430);
         assert_eq!(miss_bodies.load(Ordering::SeqCst), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn retired_pool_error_marks_fetch_for_retry() {
+        let _held = BAD_BODY_TEST_LOCK.read().unwrap_or_else(|e| e.into_inner());
+        let (miss_port, _miss_bodies) = fake_news_server(FakeCopy::Missing);
+        let shared = crate::nntprs_pool::Shared::for_test(vec![pooled_test_server(9381, miss_port, 0)]);
+        shared.retire_for_test();
+        shared.pool.retire();
+        let fetcher = ArticleFetcher::new(&PooledTestHost);
+        let got = fetcher.fetch_pooled(
+            &shared,
+            nntp_rs::Work::Download,
+            nntp_rs::Priority::Next,
+            b"<retired-pool-9381@test>",
+            None,
+        );
+        assert!(!got.success);
+        assert!(!got.not_found_430);
+        assert!(got.transient);
+        assert!(got.retry);
     }
 
     #[test]

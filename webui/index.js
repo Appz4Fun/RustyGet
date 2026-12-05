@@ -927,13 +927,18 @@ var Refresher = (new function($)
 
 	function refresh()
 	{
+		if (typeof Status === 'undefined' || typeof Downloads === 'undefined' ||
+			typeof Messages === 'undefined' || typeof History === 'undefined')
+		{
+			return;
+		}
 		UISettings.connectionError = false;
 		$('#ErrorAlert').hide();
 		refreshStarted();
 
 		loadQueue = 4;
 		Status.update();
-		Statistics.update();
+		if (typeof Statistics !== 'undefined') Statistics.update();
 		Downloads.update();
 		Messages.update();
 		History.update();

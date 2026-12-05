@@ -4551,15 +4551,8 @@ impl NzbgetRsQueueCoordinator {
             .collect();
         // Under PostStrategy=Sequential (0), finish downloading the active NZB before starting
         // another at equal or lower priority (higher-priority / Force / extra_priority still pass).
-        let seq_active_priority = if opts.post_strategy == 0 {
-            queue
-                .iter()
-                .filter(|e| e.active_downloads > 0)
-                .map(|e| e.priority)
-                .max()
-        } else {
-            None
-        };
+        // Ignore fully-paused NZBs whose already-in-flight articles are merely winding down.
+        let seq_active_priority = sequential_active_priority(opts.post_strategy, &queue);
         // The queue's copies by duplicate key, indexed once per call when first needed (see
         // `has_active_dupe`).
         let mut copies_by_key: Option<CopiesByKey> = None;
@@ -4606,7 +4599,7 @@ impl NzbgetRsQueueCoordinator {
                     }
                 };
 
-                let nzb_paused = (flen as i32) == entry.paused_file_count;
+                let nzb_paused = entry.is_paused();
 
                 if nzb_higher
                     && !nzb_paused
@@ -7325,8 +7318,11 @@ impl NzbgetRsQueueCoordinator {
         } else {
             crate::queuesubsys_host::ASPECT_FILE_DELETED
         };
+        // Read before nzb_remove_file_and_notify: removing the last file of a
+        // deleted collection synchronously frees nzb.ptr inside PrePostProcessor.
+        let was_last_file = host.nzb_file_len(nzb.ptr) <= 1;
         host.nzb_remove_file_and_notify(dq_ptr, nzb.ptr, file.ptr, removed_action);
-        if host.nzb_file_len(nzb.ptr) == 0 {
+        if was_last_file {
             crate::liveorder::clear_hedges(nzb.id);
         }
     }
@@ -10266,6 +10262,17 @@ fn interdir_budget_admits(
         }
     }
 }
+fn sequential_active_priority(post_strategy: i32, queue: &[PickEntry]) -> Option<i32> {
+    if post_strategy != 0 {
+        return None;
+    }
+    queue
+        .iter()
+        .filter(|e| e.active_downloads > 0 && !e.is_paused())
+        .map(|e| e.priority)
+        .max()
+}
+
 fn sequential_blocks_entry(
     post_strategy: i32,
     download_held: bool,
@@ -10318,6 +10325,10 @@ impl PickEntry {
             file_len: host.nzb_file_len(ptr),
             snap: std::cell::OnceCell::new(),
         }
+    }
+
+    fn is_paused(&self) -> bool {
+        (self.file_len as i32) == self.paused_file_count
     }
 
     fn snap(
@@ -11635,6 +11646,43 @@ mod tests {
     }
 
     #[test]
+    fn paused_nzb_with_inflight_articles_does_not_block_sequential_queue() {
+        let mk = |priority: i32, file_len: usize, paused_file_count: i32, active_downloads: i32| {
+            super::PickEntry {
+                ptr: crate::queuesubsys_host::NzbRef::NONE,
+                priority,
+                has_extra_priority: false,
+                paused_file_count,
+                active_downloads,
+                has_post_info: false,
+                index: 0,
+                file_len,
+                snap: std::cell::OnceCell::new(),
+            }
+        };
+        // A paused NZB (all remaining files paused) with an in-flight article winding down
+        // must not gate subsequent NZBs under PostStrategy=Sequential.
+        let paused_active = mk(100, 1, 1, 1);
+        let queued_b = mk(100, 3, 0, 0);
+        assert_eq!(
+            super::sequential_active_priority(0, &[paused_active, queued_b]),
+            None
+        );
+
+        // An unpaused NZB with active downloads still gates equal/lower-priority NZBs.
+        let running_a = mk(100, 2, 1, 1);
+        let queued_b2 = mk(100, 3, 0, 0);
+        assert_eq!(
+            super::sequential_active_priority(0, &[running_a, queued_b2]),
+            Some(100)
+        );
+
+        // Non-sequential never gates.
+        let running_a2 = mk(100, 2, 0, 1);
+        assert_eq!(super::sequential_active_priority(1, &[running_a2]), None);
+    }
+
+    #[test]
     fn reload_clears_live_rearm_done_mark_so_checkpointed_jobs_resume() {
         let _guard = RELOAD_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let id = -40_099;
@@ -11836,6 +11884,80 @@ mod tests {
 
         qc.active_downloads.lock().unwrap().clear();
         crate::liveorder::clear(nzb_id);
+        crate::options::release_options(opts_guard);
+        qqueue::with_current_locked(|dq| {
+            while qqueue::queue_len(dq) > 0 {
+                qqueue::queue_remove(dq, qqueue::queue_at(dq, 0));
+            }
+        });
+        qqueue::daemon_queue_final();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn delete_file_info_clears_hedges_on_last_file_without_post_remove_nzb_read() {
+        use crate::qnzb::{self, ParsedFile};
+        use crate::qqueue;
+        use crate::queuesubsys_host::{NzbRef, QueueSubsysHost};
+
+        let _s = qqueue::tests::serial();
+        qqueue::daemon_queue_init();
+        let opts_guard = crate::options::test_options(&[c"WriteLog=none", c"LogBuffer=100"]);
+        let host = QueueSubsysHost::active();
+        let qc = super::NzbgetRsQueueCoordinator::new();
+
+        let (hn, nzb_addr) = qqueue::new_nzb_handle();
+        let nzb = NzbRef::from_addr(nzb_addr);
+        qqueue::with_current_locked(|dq| unsafe {
+            qqueue::queue_add_handle(dq, hn);
+        });
+        let nzb_id = host.nzb_snap(nzb, false).id;
+
+        let parts = [1i32];
+        let sizes = [100_000i64];
+        let msg_ids_1 = [c"<dfi1@example>".as_ptr()];
+        let msg_ids_2 = [c"<dfi2@example>".as_ptr()];
+        let mk_file = |name: &std::ffi::CStr, msg_ids: &[*const std::ffi::c_char]| {
+            qnzb::add_parsed_file(
+                nzb,
+                &ParsedFile {
+                    id: 0,
+                    subject: name.as_ptr(),
+                    filename: name.as_ptr(),
+                    time: 0,
+                    size: 100_000,
+                    remaining_size: 100_000,
+                    missed_size: 0,
+                    total_articles: 1,
+                    missed_articles: 0,
+                    par_file: false,
+                    groups: &[],
+                    article_parts: &parts,
+                    article_sizes: &sizes,
+                    article_msg_ids: msg_ids,
+                },
+            )
+        };
+        let file1 = mk_file(c"Show.part01.rar", &msg_ids_1);
+        let file2 = mk_file(c"Show.part02.rar", &msg_ids_2);
+        let art1 = host.article_at(file1, 0).ptr;
+        let art2 = host.article_at(file2, 0).ptr;
+        assert!(crate::liveorder::note_straggler_restart(nzb_id, art1, Some(0)));
+        assert!(crate::liveorder::note_straggler_restart(nzb_id, art2, Some(0)));
+
+        // Removing the first of two files keeps the collection's remaining hedges intact.
+        qqueue::with_current_locked(|dq| {
+            qc.delete_file_info(&host, dq, file1, false);
+        });
+        assert!(crate::liveorder::has_straggler_hedge(nzb_id, art2));
+
+        // Removing the last file clears the collection's hedges using the pre-removal count.
+        qqueue::with_current_locked(|dq| {
+            qc.delete_file_info(&host, dq, file2, false);
+        });
+        assert!(!crate::liveorder::has_straggler_hedge(nzb_id, art1));
+        assert!(!crate::liveorder::has_straggler_hedge(nzb_id, art2));
+
         crate::options::release_options(opts_guard);
         qqueue::with_current_locked(|dq| {
             while qqueue::queue_len(dq) > 0 {

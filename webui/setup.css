@@ -253,6 +253,10 @@ body.setup-open { overflow: hidden; }
 	.setup-banner__box--todo .setup-banner__todo { flex: 1 1 auto; }
 	.setup-banner__box--todo .setup-banner__todo[open] { flex-basis: 100%; }
 	.setup-banner__todo > summary { margin: 0; }
+	/* compact password hint on phones so Settings lists stay in the first screen */
+	.setup-banner__box--hint { padding: var(--space-2) var(--space-3); margin-bottom: var(--space-2); }
+	.setup-banner__box--hint .setup-banner__title { font-size: 14px; line-height: 1.3; margin-bottom: 2px; }
+	.setup-banner__box--hint p { margin: 0 0 var(--space-2); font-size: 13px; line-height: 1.35; }
 }
 
 /* the lines a Settings save would drop: long ones wrap */

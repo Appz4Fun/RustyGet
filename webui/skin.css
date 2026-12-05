@@ -488,6 +488,7 @@ body.navfixed.scrolled #Navbar .navbar-inner {
 	min-width: 0;
 	margin: 0;
 	padding: 0;
+	overflow: hidden;
 	border: 0;
 	border-radius: var(--radius-sm);
 	background: transparent;
@@ -516,6 +517,8 @@ body.navfixed.scrolled #Navbar .navbar-inner {
 	width: 18px;
 	height: 18px;
 	margin: 0;
+	overflow: hidden;
+	white-space: nowrap;
 	background: none;
 	opacity: 1;
 }
@@ -660,6 +663,12 @@ body.navfixed.scrolled #Navbar .navbar-inner {
 		padding: 0 6px;
 		font-size: 11px;
 		letter-spacing: 0.02em;
+	}
+}
+
+@media (max-width: 559px) {
+	#Navbar #NavLinks .phone-hide {
+		display: none;
 	}
 }
 
@@ -2754,6 +2763,15 @@ label,
 	max-height: min(30vh, 220px);
 	overflow-y: auto;
 	scroll-padding-block: var(--space-2);
+}
+
+@media (max-width: 767px) {
+	#ConfigNav {
+		max-height: min(30vh, 220px);
+		overflow-x: hidden;
+		overflow-y: auto;
+		scroll-padding-block: var(--space-2);
+	}
 }
 
 /* phones: bigger rows to tap (style.css sets 18px text here) */

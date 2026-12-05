@@ -4812,6 +4812,7 @@ impl NzbgetRsArticleDownloader {
             if stopped
                 || (paused_or_quota && !job.force)
                 || (dl_held && !job.extra_priority)
+                || shared.is_retired()
                 || generation != job.server_config_gen
             {
                 return AD_RETRY;
@@ -4937,6 +4938,17 @@ impl NzbgetRsArticleDownloader {
                 }
             };
             let recs = attempts.take();
+            // A hot-reload replaced and retired this pool while fetch_shared() was in
+            // flight: requeue immediately on the new pool instead of counting a transient
+            // failure, logging "all servers failed", or marking the article missing.
+            if got.is_err()
+                && !self.side_file_aborted.load(Ordering::SeqCst)
+                && (shared.is_retired()
+                    || crate::net::active_server_pool().map_or(0, |p| p.generation())
+                        != job.server_config_gen)
+            {
+                return AD_RETRY;
+            }
             self.log_attempts(w, host, shared, posted, &recs, &mut noted_backbones);
             // a body that did not decode: stream repair and the dupe fetches
             // do not ask that server for this article again
@@ -5663,7 +5675,10 @@ impl NzbgetRsArticleDownloader {
                     &join_c_slices(&[b"Not fetching ", &self.info_name, b": its download is cut at its frontier, the alt lends the rest"]),
                 );
                 status = AD_NOT_FOUND;
-            } else if pooled.as_ref().is_some_and(|s| s.generation() != server_config_gen) {
+            } else if pooled
+                .as_ref()
+                .is_some_and(|s| s.is_retired() || s.generation() != server_config_gen)
+            {
                 status = AD_RETRY;
             } else if let Some(shared) = pooled {
                 status = self.download_pooled(

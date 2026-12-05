@@ -25,7 +25,7 @@ zipfast = { git = "https://github.com/Appz4Fun/zipfast", rev = "fa031ee751ee294d
 vidmatch = { git = "https://github.com/Appz4Fun/vidmatch", rev = "819206601b780f314081225d8156843787ea082d" }
 zipview = { git = "https://github.com/xbmc4lyfe/zipview", rev = "2c3d73a06b29987cea1510e903e437a482076745" }
 # nntp-rs v0.4.4+ (one-pass yEnc decode)
-nntp-rs = { git = "https://github.com/Appz4Fun/nntp-rs", rev = "2b76f22f5f175a66ae1c57c36e8bbb9964c4c50b", default-features = false, features = ["blocking", "openssl"] }
+nntp-rs = { git = "https://github.com/Appz4Fun/nntp-rs", rev = "cf5df57ac49c6709ddde86f3f7eeff49e032821d", default-features = false, features = ["blocking", "openssl"] }
 crc32fast = "1.5"
 flate2 = { version = "1.1", features = ["zlib-rs"] }
 bzip2 = "0.6"

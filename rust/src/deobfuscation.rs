@@ -367,6 +367,29 @@ fn excluded_multipart(s: &[u8]) -> bool {
     false
 }
 
+/// Stylized release-group tags at the end of a multi-token release name
+/// (such as `-FraMeSToR`, `-DePraveD`, `-LaB0RaToRY`) mix case intentionally
+/// without being random hashes. Keep 8+ char pure hex strings, high digit
+/// alternation, and vowel-poor blobs rejected.
+fn is_stylized_group_token(tok: &[u8]) -> bool {
+    const MIN_GROUP_LEN: usize = 2;
+    const MAX_GROUP_LEN: usize = 12;
+    const MIN_HEX_REJECT_LEN: usize = 8;
+    const MAX_DIGIT_TRANSITIONS: usize = 2;
+    if !(MIN_GROUP_LEN..=MAX_GROUP_LEN).contains(&tok.len()) || !tok.iter().all(|&c| alnum(c)) {
+        return false;
+    }
+    if tok.len() >= MIN_HEX_REJECT_LEN && tok.iter().all(|&c| c.is_ascii_hexdigit()) {
+        return false;
+    }
+    let digit_transitions = tok
+        .windows(2)
+        .filter(|w| digit(w[0]) != digit(w[1]))
+        .count();
+    digit_transitions <= MAX_DIGIT_TRANSITIONS
+        && count_vowels(tok) * MIN_VOWEL_RATIO_DIVISOR >= tok.len()
+}
+
 /// Deobfuscation::IsExcessivelyObfuscated.
 pub fn is_excessively_obfuscated(s: &[u8]) -> bool {
     if s.is_empty() {
@@ -409,11 +432,30 @@ pub fn is_excessively_obfuscated(s: &[u8]) -> bool {
         // a Capitalized word ("Show", "Movie") is not a hash fragment
         uppers > 0 && lowers > 0 && !(uppers == 1 && upper(t[0]))
     };
+    let mut tokens = Vec::new();
+    let mut i = 0;
+    while i < stem.len() {
+        if b"._- []()".contains(&stem[i]) {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < stem.len() && !b"._- []()".contains(&stem[i]) {
+            i += 1;
+        }
+        tokens.push((start, &stem[start..i]));
+    }
     let mut prev: &[u8] = &[];
-    for tok in stem
-        .split(|c| b"._- []()".contains(c))
-        .filter(|t| !t.is_empty())
-    {
+    for (idx, &(start, tok)) in tokens.iter().enumerate() {
+        if idx >= 2
+            && idx + 2 >= tokens.len()
+            && start > 0
+            && stem[start - 1] == b'-'
+            && is_stylized_group_token(tok)
+        {
+            prev = &[];
+            continue;
+        }
         if looks_like_hash_blob(tok) {
             return true;
         }
@@ -655,6 +697,41 @@ mod tests {
                 "MissionImpossibleIII.mkv",
             ],
             false,
+        );
+    }
+
+    #[test]
+    fn stylized_release_group_suffixes_stay() {
+        obfuscated(
+            &[
+                "Noël.Fête.Hivernale.1992.BD.Remux.1080p.Custom.MULTi.FR-EN.x264.DTS-HD.E-AC3.5.1-FraMeSToR",
+                "Noël.Fête.Hivernale.1992.BD.Remux.1080p.Custom.MULTi.FR-EN.x264.DTS-HD.E-AC3.5.1-FraMeSToR.mkv",
+                "Feature.1992.BluRay-FraMeSToR",
+                "Feature.1992.BluRay-FraMeSToR.mkv",
+                "Feature.2024.1080p.WEB-DL.x264-DePraveD.mkv",
+                "Feature.2024.1080p.WEB-DL.x264-MaGNeTiKo.mkv",
+                "Feature.2024.1080p.BluRay.x264-BlUeBiRd.mkv",
+                "Feature.2024.1080p.BluRay.x264-CrEwSaDe.mkv",
+                "Feature.2024.1080p.WEB.x264-RoCKSTaR.mkv",
+                "Feature.2024.2160p.UHD.x265-SpArTaCuS.mkv",
+                "Feature.2024.1080p.WEB-DL.x264-LaB0RaToRY.mkv",
+                "Feature.1992.BluRay-FraMeSToR.1.mkv",
+                "Feature.1992.BluRay-FraMeSToR.[xpost].mkv",
+            ],
+            false,
+        );
+        obfuscated(
+            &[
+                "Feature.2024-0123456789ab.mkv",
+                "Feature.2024-deadbeefcafe1234.mkv",
+                "Feature.2024-xK1RT5Ervcw.mkv",
+                "Feature.2024-xKRTvErc.mkv",
+                "Feature.2024-BCDFGHJKLMNP.mkv",
+                "File-0123456789ab.cafe",
+                "xKRTvErc.mkv",
+                "MQHeRbSCIoPs",
+            ],
+            true,
         );
     }
 

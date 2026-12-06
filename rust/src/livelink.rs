@@ -90,6 +90,13 @@ pub(crate) fn expose(
             rel.display()
         )));
     };
+    // The marker holds one name per line: a name with a line break is not shown early.
+    if name.to_string_lossy().contains(['\n', '\r']) {
+        return Some(Err(format!(
+            "Stream while unpacking: {} has a line break in its name, shown once it is done",
+            rel.display()
+        )));
+    }
     let link = final_dir.join(name);
     // Only a link of ours is replaced: one the marker lists or one into a stage.
     if let Ok(m) = std::fs::symlink_metadata(&link) {
@@ -401,6 +408,7 @@ mod tests {
         let out2 = stage(t.path(), &unpack, "b.mkv", b"z");
         expose(&unpack, Path::new("b.mkv"), &out2);
         assert!(expose(&unpack, Path::new("sub/c.mkv"), &out2).unwrap().unwrap_err().contains("subfolder"));
+        assert!(expose(&unpack, Path::new("x\nkeep.mkv"), &out2).unwrap().unwrap_err().contains("line break"));
         // A file that happens to look like a temporary link name is never touched.
         let decoy = fin.join(".b.mkv.rustyget-link-1-0");
         std::fs::write(&decoy, b"user").unwrap();

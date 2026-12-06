@@ -181,6 +181,7 @@ where
     };
     let written = run.written;
     let spliced = run.spliced;
+    let deferred = run.deferred;
     #[cfg(test)]
     let (verify_calls, verify_skips) = (run.verify_calls, run.verify_skips);
     drop(run);
@@ -212,6 +213,12 @@ where
             // job removes it with the direct-unpack cleanup (unpack::direct_unpack_cleanup).
             if !matches!(f, Failure::Canceled) {
                 plan.remove_roots();
+            } else if deferred {
+                // Kept to resume from: synced now (a shutdown), so a machine restart before the
+                // next start does not throw it away.
+                if crate::deferred_sync::sync_tree(&plan.stage) {
+                    crate::deferred_sync::remove_marker(&plan.meta_root);
+                }
             }
             Outcome::Done(Err(Error::Failed(f)))
         }
@@ -915,6 +922,9 @@ struct Run<'a> {
     verify_skips: usize,
     /// Cancellation control shared with `PartialOptions` / `PartialFile`.
     control: SessionControl,
+    /// zipfast skips the output fsync (`defer_output_sync`): the marker in `meta_root` stands
+    /// until the outputs are synced, and published outputs go to `deferred_sync`.
+    deferred: bool,
 }
 
 /// The holes of a running session whose volumes have not been repaired yet. Each one is read
@@ -1484,6 +1494,7 @@ impl<'a> Run<'a> {
             #[cfg(test)]
             verify_skips: 0,
             control: SessionControl::default(),
+            deferred: false,
         }
     }
 
@@ -1499,6 +1510,26 @@ impl<'a> Run<'a> {
         // anchored and resumes the one that was mid-extraction from its committed output.
         let state_dir = self.plan.meta_root.join("state");
         let anchor_dir = self.plan.meta_root.join("anchors");
+        // State an earlier run anchored without syncing its outputs (`defer_output_sync`): true
+        // once synced if this machine kept running (the page cache held the bytes), worthless
+        // after the machine restarted, when it may claim bytes the disk never got.
+        match crate::deferred_sync::marker_state(&self.plan.meta_root) {
+            crate::deferred_sync::MarkerState::Absent => {}
+            crate::deferred_sync::MarkerState::SameBoot => {
+                if crate::deferred_sync::sync_tree(&self.plan.stage) {
+                    crate::deferred_sync::remove_marker(&self.plan.meta_root);
+                } else {
+                    self.plan.remove_roots();
+                }
+            }
+            crate::deferred_sync::MarkerState::Untrusted => {
+                log_cb(
+                    2,
+                    "Unrar: the machine restarted before the last run's output reached the disk; extracting again",
+                );
+                self.plan.remove_roots();
+            }
+        }
         // Provision `stage` (`dest/.rustyget-partial/<hash>/out`) BEFORE split `meta_root`
         // (`<QueueDir>/partial/<hash>/{state,anchors}`) so a crash mid-provisioning can never
         // leave an undiscoverable `<hash>` under `QueueDir/partial` without its stage marker.
@@ -1511,6 +1542,10 @@ impl<'a> Run<'a> {
                 .map_err(|e| Step::Fallback(format!("anchor store: {e:?}")))?,
         );
         self.anchors = Some(anchors.clone());
+        // Written before the first unsynced byte: a restart that finds it trusts the state only
+        // on the same boot. Without it, zipfast syncs as before.
+        self.deferred = crate::deferred_sync::enabled()
+            && crate::deferred_sync::write_marker(&self.plan.meta_root).is_ok();
         self.remember_pending_repair(log_cb);
         let volumes = self.plan.names.len() as u64;
         let pending: PendingWait = Arc::new(Mutex::new(None));
@@ -1595,6 +1630,7 @@ impl<'a> Run<'a> {
         // adopted members read them back.
         limits.group_holes = !legacy();
         limits.group_refills = !legacy() && group_refills();
+        limits.defer_output_sync = self.deferred;
         self.inline.plain = self.req.password.is_empty() && !legacy();
         let popts = PartialOptions {
             binding: self.plan.binding.clone(),
@@ -2582,6 +2618,7 @@ impl<'a> Run<'a> {
         let members: Vec<Member> = self.handles.drain(..).map(|(_, _, m)| m).collect();
         self.anchors = None;
         let stage = self.plan.stage.clone();
+        let mut published = Vec::new();
         let mut files = Vec::new();
         let mut staged_dirs = Vec::new();
         let mut stack = vec![stage.clone()];
@@ -2620,6 +2657,12 @@ impl<'a> Run<'a> {
                 None => self.req.dest.join(rel),
             };
             std::fs::rename(&from, &to).map_err(|e| format!("{}: {e}", to.display()))?;
+            published.push(to);
+        }
+        // Synced off the job: recorded durably first, so the marker (removed with the roots
+        // below) is never the only trace of unsynced output.
+        if self.deferred {
+            crate::deferred_sync::submit(self.req.dest, published);
         }
         // Directory entries, as the progressive path places them: the ones this run passed
         // with their stored mode, then their stored times once their children are in place.

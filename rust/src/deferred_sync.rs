@@ -1,0 +1,892 @@
+//! Makes unpacked output durable off the job's critical path.
+//!
+//! Direct unpack used to `fsync` each finished output before renaming it into place. With the
+//! download writing faster than the disk drains, that one call waited for the whole dirty
+//! backlog: 24 s on a 2.1 GB file over bcache, after extraction had kept pace with the download
+//! and finished 2 s after the last article. unrar never syncs its output. Now the output is
+//! published as soon as it is extracted and verified, and this module syncs it on its own
+//! thread. The job carries on with post-processing meanwhile.
+//!
+//! What still has to wait for the data to be on disk waits here instead:
+//!
+//! * **Source volumes.** `unpack_controller_cleanup` passes the archive files it would delete
+//!   to [`defer_deletes`]. They are deleted only after the outputs of the same unpack folder
+//!   were synced. The move stage first waits for those deletions ([`wait_for_dir`]), so the
+//!   volumes are never carried into the final folder.
+//! * **A restart.** Each batch has a small record in `<QueueDir>/unsynced/`, written durably
+//!   before the batch is queued and removed once it is synced and its deletions are done.
+//!   [`recover_on_start`] reads what the last process left:
+//!   - Same boot (a crash or kill of the process): the page cache still held the bytes. The
+//!     files are synced (the whole filesystem when one was moved since) and the deletions done.
+//!   - Another boot (power loss, kernel crash) or a boot id that cannot be read: the outputs
+//!     may have lost data. Nothing is deleted. The record is kept until the unpack folder's
+//!     cleanup asks for the deletions, and then those archive files are kept with a warning.
+//!     Post-processing the job again extracts it once more.
+//! * **Persistent partial state.** zipfast runs with `defer_output_sync` (see
+//!   `progressive_unpack::persistent`): its anchored state may claim bytes still in the page
+//!   cache. A marker file in the set's metadata root covers that until the outputs are
+//!   published (see [`write_marker`] and [`marker_trusted`]).
+//!
+//! `RUSTYGET_DEFER_UNPACK_SYNC=0` restores the old order: sync, then rename.
+
+use std::collections::VecDeque;
+use std::fs::File;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+/// Folder under `QueueDir` holding one record per batch not yet synced.
+pub const JOURNAL_DIR: &str = "unsynced";
+/// File in a persistent set's metadata root while its outputs may not be on disk.
+pub const MARKER: &str = "unsynced";
+const RECORD_MAGIC: &str = "rustyget-unsynced 1";
+
+/// Whether outputs are synced in the background (the default) or before they are renamed into
+/// place. `RUSTYGET_DEFER_UNPACK_SYNC`: 0/false/off/no for the old order.
+pub fn enabled() -> bool {
+    #[cfg(test)]
+    if let Some(v) = TEST_ENABLED.with(std::cell::Cell::get) {
+        return v;
+    }
+    let value = std::env::var("RUSTYGET_DEFER_UNPACK_SYNC").unwrap_or_default();
+    !matches!(
+        value.trim().to_ascii_lowercase().as_str(),
+        "0" | "false" | "off" | "no"
+    )
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: overrides [`enabled`] on this thread.
+    pub(crate) static TEST_ENABLED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// Tests: overrides [`boot_id`] on this thread.
+    pub(crate) static TEST_BOOT_ID: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Called with each file before the worker syncs it: tests block or slow the worker with it.
+type SyncHook = Arc<dyn Fn(&Path) + Send + Sync>;
+static SYNC_HOOK: Mutex<Option<SyncHook>> = Mutex::new(None);
+
+/// Tests and benchmarks: runs `hook` before each background sync (process-wide).
+#[doc(hidden)]
+pub fn set_sync_hook(hook: Option<SyncHook>) {
+    *SYNC_HOOK.lock().unwrap_or_else(|e| e.into_inner()) = hook;
+}
+
+/// Functional tests: `RUSTYGET_TEST_UNPACK_SYNC_DELAY_MS` holds each background sync that
+/// long, standing in for a disk that drains slowly.
+fn test_delay() -> Option<Duration> {
+    static DELAY: std::sync::OnceLock<Option<Duration>> = std::sync::OnceLock::new();
+    *DELAY.get_or_init(|| {
+        std::env::var("RUSTYGET_TEST_UNPACK_SYNC_DELAY_MS")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .filter(|&ms: &u64| ms > 0)
+            .map(Duration::from_millis)
+    })
+}
+
+/// One unpack's outputs waiting for their sync.
+struct Batch {
+    id: u64,
+    /// The unpack folder the outputs were published into.
+    key: PathBuf,
+    /// Paths as published, with a handle opened then (it follows a later rename).
+    files: Vec<(PathBuf, Option<File>)>,
+    /// Archive files to delete once the outputs are synced.
+    deletes: Vec<PathBuf>,
+    /// Folders to remove (with what is left in them) after those deletions: an intermediate
+    /// folder the move stage left because these archive files were still in it.
+    remove_dirs: Vec<PathBuf>,
+    record: Option<PathBuf>,
+    /// Read back from a record of the last process on this boot: no handles.
+    recovered: bool,
+}
+
+/// A record from another boot: its outputs may have lost data.
+struct Held {
+    key: PathBuf,
+    record: PathBuf,
+    files: Vec<PathBuf>,
+}
+
+#[derive(Default)]
+struct State {
+    queue: VecDeque<Batch>,
+    /// The batch being synced (its handles are with the worker).
+    running: Option<Batch>,
+    held: Vec<Held>,
+    worker: bool,
+    next_id: u64,
+}
+
+static STATE: Mutex<State> = Mutex::new(State {
+    queue: VecDeque::new(),
+    running: None,
+    held: Vec::new(),
+    worker: false,
+    next_id: 0,
+});
+static CHANGED: Condvar = Condvar::new();
+
+fn state() -> MutexGuard<'static, State> {
+    STATE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn log(kind: i32, msg: &str) {
+    crate::log::log_active_bytes(kind, msg.as_bytes());
+}
+
+/// `<QueueDir>/unsynced`, when a queue folder is configured.
+fn journal_dir() -> Option<PathBuf> {
+    let opts = crate::options::active_options()?;
+    let q = crate::cstr::until_nul(opts.str_bytes(crate::options::OptStr::QueueDir));
+    (!q.is_empty()).then(|| crate::fsops::path(q).join(JOURNAL_DIR))
+}
+
+/// Queues `files`, just published into `key`, for a background sync. Without the deferral
+/// ([`enabled`] false) they are synced here before it returns.
+pub fn submit(key: &Path, files: Vec<PathBuf>) {
+    submit_with_journal(key, files, journal_dir().as_deref());
+}
+
+/// [`submit`] with the record written into `journal` (none: in memory only).
+pub(crate) fn submit_with_journal(key: &Path, files: Vec<PathBuf>, journal: Option<&Path>) {
+    if files.is_empty() {
+        return;
+    }
+    if !enabled() {
+        for path in &files {
+            if let Ok(f) = File::open(path) {
+                sync_file(path, &f);
+            }
+        }
+        sync_parents(files.iter().map(PathBuf::as_path));
+        return;
+    }
+    let files: Vec<(PathBuf, Option<File>)> = files
+        .into_iter()
+        .map(|p| {
+            let f = File::open(&p).ok();
+            (p, f)
+        })
+        .collect();
+    let mut st = state();
+    st.next_id += 1;
+    let mut batch = Batch {
+        id: st.next_id,
+        key: key.to_path_buf(),
+        files,
+        deletes: Vec::new(),
+        remove_dirs: Vec::new(),
+        record: None,
+        recovered: false,
+    };
+    if let Some(dir) = journal {
+        let name = format!(
+            "{}-{}-{}.rec",
+            std::process::id(),
+            batch.id,
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        );
+        let record = dir.join(name);
+        match write_record(&record, &batch) {
+            Ok(()) => batch.record = Some(record),
+            // Without its record a restart cannot see the batch: sync now, as before.
+            Err(e) => {
+                drop(st);
+                log(
+                    crate::log::MK_WARNING,
+                    &format!(
+                        "Could not record unsynced unpack output in {}: {e}; syncing it now",
+                        dir.display()
+                    ),
+                );
+                for (p, f) in &batch.files {
+                    if let Some(f) = f {
+                        sync_file(p, f);
+                    }
+                }
+                sync_parents(batch.files.iter().map(|(p, _)| p.as_path()));
+                return;
+            }
+        }
+    }
+    st.queue.push_back(batch);
+    start_worker(&mut st);
+    CHANGED.notify_all();
+}
+
+/// What became of archive files handed to [`defer_deletes`].
+#[derive(Debug, PartialEq, Eq)]
+pub enum Deferral {
+    /// No sync pending for that folder: delete them now.
+    NotPending,
+    /// Deleted once the folder's outputs are synced.
+    Deferred,
+    /// The outputs may have lost data in a restart: keep them.
+    Kept,
+}
+
+fn matches(key: &Path, dirs: &[&Path]) -> bool {
+    dirs.iter()
+        .any(|d| !d.as_os_str().is_empty() && (key == *d || key.starts_with(d)))
+}
+
+/// Hands `paths` (archive files of an unpack whose outputs went into one of `dirs` or a folder
+/// under them) over to be deleted once those outputs are synced.
+pub fn defer_deletes(dirs: &[&Path], paths: Vec<PathBuf>) -> Deferral {
+    let mut st = state();
+    let State {
+        queue,
+        running,
+        held,
+        ..
+    } = &mut *st;
+    let pending = queue
+        .iter_mut()
+        .rev()
+        .find(|b| matches(&b.key, dirs))
+        .or_else(|| running.as_mut().filter(|b| matches(&b.key, dirs)));
+    if let Some(batch) = pending {
+        batch.deletes.extend(paths);
+        if let Some(record) = &batch.record {
+            if let Err(e) = write_record(record, batch) {
+                // The deletions are lost if the process stops before the sync: the volumes
+                // stay behind, never the reverse.
+                log(
+                    crate::log::MK_WARNING,
+                    &format!("Could not update {}: {e}", record.display()),
+                );
+            }
+        }
+        return Deferral::Deferred;
+    }
+    if let Some(i) = held.iter().position(|h| matches(&h.key, dirs)) {
+        let h = held.remove(i);
+        let _ = std::fs::remove_file(&h.record);
+        let names: Vec<String> = h.files.iter().map(|p| p.display().to_string()).collect();
+        log(
+            crate::log::MK_WARNING,
+            &format!(
+                "Keeping the archive files: {} may have lost data when the machine restarted before it reached the disk; post-process again to unpack it once more",
+                names.join(", ")
+            ),
+        );
+        return Deferral::Kept;
+    }
+    Deferral::NotPending
+}
+
+/// Whether outputs published into `dir` (or a folder under it) still wait for their sync.
+pub fn pending(dir: &Path) -> bool {
+    let st = state();
+    st.queue
+        .iter()
+        .chain(st.running.iter())
+        .any(|b| matches(&b.key, &[dir]))
+}
+
+/// Waits until no queued deletion lies in `dir` (the move stage, before it moves `dir`).
+pub fn wait_for_dir(dir: &Path) {
+    let mut st = state();
+    let busy = |st: &State| {
+        st.queue
+            .iter()
+            .chain(st.running.iter())
+            .any(|b| b.key.starts_with(dir) || b.deletes.iter().any(|d| d.starts_with(dir)))
+    };
+    while busy(&st) {
+        st = CHANGED
+            .wait_timeout(st, Duration::from_millis(500))
+            .unwrap_or_else(|e| e.into_inner())
+            .0;
+    }
+}
+
+/// Whether `path` is an archive file waiting for its deletion (the move stage leaves it where
+/// it is: it is deleted there once the outputs are synced).
+pub fn delete_pending(path: &Path) -> bool {
+    let st = state();
+    st.queue
+        .iter()
+        .chain(st.running.iter())
+        .any(|b| b.deletes.iter().any(|d| d == path))
+}
+
+/// Hands `dir` (an intermediate folder the move stage would remove now) over to be removed
+/// after the deletions queued in it, when there are any. False: remove it now.
+pub fn defer_remove_dir(dir: &Path) -> bool {
+    let mut st = state();
+    let State { queue, running, .. } = &mut *st;
+    let pending = queue
+        .iter_mut()
+        .rev()
+        .chain(running.iter_mut())
+        .find(|b| b.deletes.iter().any(|d| d.starts_with(dir)));
+    let Some(batch) = pending else {
+        return false;
+    };
+    batch.remove_dirs.push(dir.to_path_buf());
+    if let Some(record) = &batch.record {
+        if let Err(e) = write_record(record, batch) {
+            log(
+                crate::log::MK_WARNING,
+                &format!("Could not update {}: {e}", record.display()),
+            );
+        }
+    }
+    true
+}
+
+/// Waits up to `limit` for every queued batch (daemon shutdown). Returns whether all finished;
+/// what is left is finished from its record on the next start.
+pub fn drain(limit: Duration) -> bool {
+    let until = Instant::now() + limit;
+    let mut st = state();
+    while !st.queue.is_empty() || st.running.is_some() {
+        let now = Instant::now();
+        if now >= until {
+            return false;
+        }
+        st = CHANGED
+            .wait_timeout(st, until - now)
+            .unwrap_or_else(|e| e.into_inner())
+            .0;
+    }
+    true
+}
+
+fn start_worker(st: &mut State) {
+    if st.worker {
+        return;
+    }
+    let spawned = std::thread::Builder::new()
+        .name("unpack-sync".into())
+        .spawn(worker);
+    match spawned {
+        Ok(_) => st.worker = true,
+        Err(e) => log(
+            crate::log::MK_ERROR,
+            &format!("Could not start the unpack sync thread: {e}"),
+        ),
+    }
+}
+
+fn worker() {
+    loop {
+        let mut st = state();
+        let mut batch = loop {
+            if let Some(b) = st.queue.pop_front() {
+                break b;
+            }
+            st = CHANGED
+                .wait_timeout(st, Duration::from_secs(60))
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+            if st.queue.is_empty() {
+                // Idle: let the thread go; the next submit starts another.
+                st.worker = false;
+                return;
+            }
+        };
+        let files = std::mem::take(&mut batch.files);
+        let key = batch.key.clone();
+        let recovered = batch.recovered;
+        st.running = Some(batch);
+        drop(st);
+
+        let ok = sync_batch(&key, &files, recovered);
+        drop(files);
+
+        let mut st = state();
+        let batch = st.running.take().expect("running batch");
+        drop(st);
+        finish(batch, ok);
+        CHANGED.notify_all();
+    }
+}
+
+/// Syncs a batch's files; false when one could not be synced.
+fn sync_batch(key: &Path, files: &[(PathBuf, Option<File>)], recovered: bool) -> bool {
+    let started = Instant::now();
+    let hook = SYNC_HOOK.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let mut ok = true;
+    let mut moved = false;
+    for (path, handle) in files {
+        if let Some(hook) = &hook {
+            hook(path);
+        }
+        #[cfg(test)]
+        test_gate::wait(path);
+        if let Some(delay) = test_delay() {
+            std::thread::sleep(delay);
+        }
+        let reopened;
+        let file = match handle {
+            Some(f) => f,
+            None => match File::open(path) {
+                Ok(f) => {
+                    reopened = f;
+                    &reopened
+                }
+                Err(_) => {
+                    // Moved or deleted since: a recovered batch syncs the filesystem below.
+                    moved = true;
+                    continue;
+                }
+            },
+        };
+        ok &= sync_file(path, file);
+    }
+    if recovered && moved {
+        ok &= sync_filesystem(key);
+    }
+    sync_parents(files.iter().map(|(p, _)| p.as_path()));
+    let bytes: u64 = files
+        .iter()
+        .filter_map(|(p, f)| {
+            f.as_ref()
+                .and_then(|f| f.metadata().ok())
+                .or_else(|| std::fs::metadata(p).ok())
+        })
+        .map(|m| m.len())
+        .sum();
+    log(
+        crate::log::MK_DETAIL,
+        &format!(
+            "Unpacked output of {} on disk: {} file(s), {bytes} bytes synced in {:.1} s off the job",
+            key.display(),
+            files.len(),
+            started.elapsed().as_secs_f64()
+        ),
+    );
+    ok
+}
+
+/// Deletes a synced batch's archive files and drops its record.
+fn finish(batch: Batch, synced: bool) {
+    if synced {
+        for path in &batch.deletes {
+            match std::fs::remove_file(path) {
+                Ok(()) => log(
+                    crate::log::MK_DETAIL,
+                    &format!("Deleted archive file {} (output on disk)", path.display()),
+                ),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => log(
+                    crate::log::MK_ERROR,
+                    &format!("Could not delete file {}: {e}", path.display()),
+                ),
+            }
+        }
+        for dir in &batch.remove_dirs {
+            match std::fs::remove_dir_all(dir) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => log(
+                    crate::log::MK_WARNING,
+                    &format!(
+                        "Could not delete intermediate directory {}: {e}",
+                        dir.display()
+                    ),
+                ),
+            }
+        }
+    } else if !batch.deletes.is_empty() {
+        log(
+            crate::log::MK_ERROR,
+            &format!(
+                "Keeping {} archive file(s) of {}: its unpacked output could not be synced",
+                batch.deletes.len(),
+                batch.key.display()
+            ),
+        );
+    }
+    if let Some(record) = &batch.record {
+        let _ = std::fs::remove_file(record);
+    }
+}
+
+fn sync_file(path: &Path, file: &File) -> bool {
+    use std::os::fd::AsRawFd;
+    let mut errmsg = Vec::new();
+    if crate::fsops::flush_file_buffers(file.as_raw_fd(), &mut errmsg) {
+        return true;
+    }
+    log(
+        crate::log::MK_ERROR,
+        &format!(
+            "Could not sync {}: {}",
+            path.display(),
+            String::from_utf8_lossy(&errmsg)
+        ),
+    );
+    false
+}
+
+/// Syncs the folders holding `paths` (their renames), once each.
+fn sync_parents<'a>(paths: impl Iterator<Item = &'a Path>) {
+    let mut done: Vec<&Path> = Vec::new();
+    for p in paths {
+        let Some(parent) = p.parent() else { continue };
+        if done.contains(&parent) {
+            continue;
+        }
+        done.push(parent);
+        if let Ok(d) = File::open(parent) {
+            let _ = d.sync_all();
+        }
+    }
+}
+
+/// Syncs the filesystem holding `dir` (or its nearest existing ancestor).
+fn sync_filesystem(dir: &Path) -> bool {
+    let mut at = Some(dir);
+    while let Some(d) = at {
+        if let Ok(f) = File::open(d) {
+            #[cfg(target_os = "linux")]
+            {
+                use std::os::fd::AsRawFd;
+                // SAFETY: `f` is an open descriptor for the duration of the call.
+                return unsafe { libc::syncfs(f.as_raw_fd()) } == 0;
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                drop(f);
+                // SAFETY: no arguments; flushes every filesystem.
+                unsafe { libc::sync() };
+                return true;
+            }
+        }
+        at = d.parent();
+    }
+    false
+}
+
+/// This boot's identity: a restart of the machine (not only of the process) changes it.
+pub(crate) fn boot_id() -> Option<String> {
+    #[cfg(test)]
+    if let Some(id) = TEST_BOOT_ID.with(|b| b.borrow().clone()) {
+        return Some(id);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
+        let id = id.trim();
+        (!id.is_empty()).then(|| id.to_string())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let mut tv = libc::timeval {
+            tv_sec: 0,
+            tv_usec: 0,
+        };
+        let mut len = std::mem::size_of::<libc::timeval>();
+        // SAFETY: the name is NUL-terminated and `tv`/`len` describe a valid buffer.
+        let rc = unsafe {
+            libc::sysctlbyname(
+                c"kern.boottime".as_ptr(),
+                (&raw mut tv).cast(),
+                &mut len,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        (rc == 0 && tv.tv_sec > 0).then(|| format!("boottime-{}.{}", tv.tv_sec, tv.tv_usec))
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    None
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn unhex(s: &str) -> Option<Vec<u8>> {
+    if s.len() % 2 != 0 {
+        return None;
+    }
+    (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(s.get(i..i + 2)?, 16).ok())
+        .collect()
+}
+
+fn path_hex(p: &Path) -> String {
+    use std::os::unix::ffi::OsStrExt;
+    hex(p.as_os_str().as_bytes())
+}
+
+fn hex_path(s: &str) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStringExt;
+    Some(PathBuf::from(std::ffi::OsString::from_vec(unhex(s)?)))
+}
+
+/// Writes `contents` to `path` durably: a temporary file synced, renamed over, the folder synced.
+fn write_durably(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+    let dir = path.parent().unwrap_or(Path::new("."));
+    std::fs::create_dir_all(dir)?;
+    let tmp = path.with_extension("tmp");
+    {
+        let mut f = File::create(&tmp)?;
+        f.write_all(contents)?;
+        f.sync_all()?;
+    }
+    std::fs::rename(&tmp, path)?;
+    File::open(dir)?.sync_all()
+}
+
+fn write_record(path: &Path, batch: &Batch) -> std::io::Result<()> {
+    let mut s = format!(
+        "{RECORD_MAGIC}\nboot {}\nkey {}\n",
+        boot_id().unwrap_or_default(),
+        path_hex(&batch.key)
+    );
+    for (p, _) in &batch.files {
+        s.push_str(&format!("file {}\n", path_hex(p)));
+    }
+    for p in &batch.deletes {
+        s.push_str(&format!("delete {}\n", path_hex(p)));
+    }
+    for p in &batch.remove_dirs {
+        s.push_str(&format!("rmdir {}\n", path_hex(p)));
+    }
+    write_durably(path, s.as_bytes())
+}
+
+/// A record read back.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct Record {
+    pub boot: String,
+    pub key: PathBuf,
+    pub files: Vec<PathBuf>,
+    pub deletes: Vec<PathBuf>,
+    pub remove_dirs: Vec<PathBuf>,
+}
+
+pub(crate) fn read_record(path: &Path) -> Option<Record> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let mut lines = text.lines();
+    if lines.next()? != RECORD_MAGIC {
+        return None;
+    }
+    let mut r = Record::default();
+    let mut key = None;
+    for line in lines {
+        let (tag, value) = line.split_once(' ').unwrap_or((line, ""));
+        match tag {
+            "boot" => r.boot = value.to_string(),
+            "key" => key = Some(hex_path(value)?),
+            "file" => r.files.push(hex_path(value)?),
+            "delete" => r.deletes.push(hex_path(value)?),
+            "rmdir" => r.remove_dirs.push(hex_path(value)?),
+            _ => {}
+        }
+    }
+    r.key = key?;
+    Some(r)
+}
+
+/// Reads the records the last process left in `<QueueDir>/unsynced` (see the module docs).
+/// Call once at daemon start, before post-processing resumes.
+pub fn recover_on_start() {
+    if let Some(dir) = journal_dir() {
+        recover_from(&dir, boot_id().as_deref());
+    }
+}
+
+/// [`recover_on_start`] for `dir`, as on a machine whose boot id is `boot`.
+pub(crate) fn recover_from(dir: &Path, boot: Option<&str>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut st = state();
+    let owned: Vec<PathBuf> = st
+        .queue
+        .iter()
+        .chain(st.running.iter())
+        .filter_map(|b| b.record.clone())
+        .chain(st.held.iter().map(|h| h.record.clone()))
+        .collect();
+    let mut found = false;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        match path.extension().and_then(|e| e.to_str()) {
+            Some("rec") => {}
+            Some("tmp") => {
+                // A record that was never renamed into place: its batch was synced inline.
+                let _ = std::fs::remove_file(&path);
+                continue;
+            }
+            _ => continue,
+        }
+        if owned.contains(&path) {
+            continue;
+        }
+        let Some(record) = read_record(&path) else {
+            log(
+                crate::log::MK_WARNING,
+                &format!(
+                    "Ignoring unreadable unsynced-output record {}",
+                    path.display()
+                ),
+            );
+            let _ = std::fs::remove_file(&path);
+            continue;
+        };
+        let same_boot = boot.is_some_and(|b| !b.is_empty() && b == record.boot);
+        if same_boot {
+            log(
+                crate::log::MK_INFO,
+                &format!(
+                    "Syncing {} unpacked file(s) of {} left unsynced by the last run",
+                    record.files.len(),
+                    record.key.display()
+                ),
+            );
+            st.next_id += 1;
+            let id = st.next_id;
+            st.queue.push_back(Batch {
+                id,
+                key: record.key,
+                files: record.files.into_iter().map(|p| (p, None)).collect(),
+                deletes: record.deletes,
+                remove_dirs: record.remove_dirs,
+                record: Some(path),
+                recovered: true,
+            });
+            found = true;
+        } else {
+            log(
+                crate::log::MK_WARNING,
+                &format!(
+                    "The machine restarted before {} unpacked file(s) of {} were synced; keeping its archive files",
+                    record.files.len(),
+                    record.key.display()
+                ),
+            );
+            st.held.push(Held {
+                key: record.key,
+                record: path,
+                files: record.files,
+            });
+        }
+    }
+    if found {
+        start_worker(&mut st);
+        CHANGED.notify_all();
+    }
+}
+
+/// Writes the persistent set's marker into `meta_root` durably, with this boot's id.
+pub(crate) fn write_marker(meta_root: &Path) -> std::io::Result<()> {
+    write_durably(
+        &meta_root.join(MARKER),
+        format!("{}\n", boot_id().unwrap_or_default()).as_bytes(),
+    )
+}
+
+/// What a marker left in a persistent set's metadata root says about its state.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum MarkerState {
+    /// No marker: the state's outputs were synced.
+    Absent,
+    /// Written on this boot: sync the outputs and the state is true.
+    SameBoot,
+    /// Written on another boot (or unreadable): the state may claim lost bytes.
+    Untrusted,
+}
+
+pub(crate) fn marker_state(meta_root: &Path) -> MarkerState {
+    let path = meta_root.join(MARKER);
+    match std::fs::read_to_string(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => MarkerState::Absent,
+        Err(_) => MarkerState::Untrusted,
+        Ok(text) => {
+            let written = text.trim();
+            match boot_id() {
+                Some(b) if !written.is_empty() && b == written => MarkerState::SameBoot,
+                _ => MarkerState::Untrusted,
+            }
+        }
+    }
+}
+
+/// Syncs every regular file under `dir` (a persistent stage), then the folders. False when
+/// one could not be synced.
+pub(crate) fn sync_tree(dir: &Path) -> bool {
+    let mut ok = true;
+    let mut stack = vec![dir.to_path_buf()];
+    let mut dirs = Vec::new();
+    while let Some(d) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&d) else {
+            continue;
+        };
+        for e in entries.flatten() {
+            let Ok(ty) = e.file_type() else { continue };
+            if ty.is_dir() {
+                stack.push(e.path());
+            } else if ty.is_file() {
+                match File::open(e.path()) {
+                    Ok(f) => ok &= sync_file(&e.path(), &f),
+                    Err(_) => ok = false,
+                }
+            }
+        }
+        dirs.push(d);
+    }
+    for d in dirs {
+        if let Ok(f) = File::open(&d) {
+            let _ = f.sync_all();
+        }
+    }
+    ok
+}
+
+/// Removes the marker once the outputs it covered are synced (or gone).
+pub(crate) fn remove_marker(meta_root: &Path) {
+    let _ = std::fs::remove_file(meta_root.join(MARKER));
+    if let Ok(d) = File::open(meta_root) {
+        let _ = d.sync_all();
+    }
+}
+
+/// Tests: holds the worker before syncing a file under a blocked folder.
+#[cfg(test)]
+pub(crate) mod test_gate {
+    use std::path::{Path, PathBuf};
+    use std::sync::{Condvar, Mutex};
+    static BLOCKED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+    static OPENED: Condvar = Condvar::new();
+    pub(crate) fn wait(path: &Path) {
+        let mut b = BLOCKED.lock().unwrap_or_else(|e| e.into_inner());
+        while b.iter().any(|d| path.starts_with(d)) {
+            b = OPENED.wait(b).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+    /// Blocks syncs under `dir` until the guard drops.
+    pub(crate) fn block(dir: &Path) -> Guard {
+        BLOCKED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(dir.to_path_buf());
+        Guard(dir.to_path_buf())
+    }
+    pub(crate) struct Guard(PathBuf);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            BLOCKED
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .retain(|d| *d != self.0);
+            OPENED.notify_all();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

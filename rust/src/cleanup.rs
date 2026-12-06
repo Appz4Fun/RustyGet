@@ -238,6 +238,11 @@ where
                 }
             }
         } else {
+            // An archive file deleted once direct unpack's output is on disk (`deferred_sync`):
+            // left where it is, not carried into the final folder.
+            if crate::deferred_sync::delete_pending(&entry_path) {
+                continue;
+            }
             let filename_bytes = entry_path.file_name().map(os_str_to_bytes).unwrap_or(b"");
             let is_dot_file = filename_bytes.starts_with(b".");
 
@@ -276,6 +281,13 @@ where
                     if move_single_file(&entry_path, &dst_path).is_err() {
                         return false;
                     }
+                }
+                // Deleted meanwhile (an archive file whose deferred deletion just ran).
+                Err(MoveFileError::Io(e))
+                    if e.kind() == io::ErrorKind::NotFound
+                        && std::fs::symlink_metadata(&entry_path).is_err() =>
+                {
+                    continue;
                 }
                 Err(MoveFileError::Io(e)) => {
                     let mut msg = b"Could not move file ".to_vec();
@@ -341,7 +353,9 @@ where
         return false;
     }
 
-    if std::fs::metadata(inter_dir).is_ok() {
+    // Archive files whose deletion waits for direct unpack's output to reach the disk
+    // (`deferred_sync`) were left here: the folder goes with them once they are deleted.
+    if std::fs::metadata(inter_dir).is_ok() && !crate::deferred_sync::defer_remove_dir(inter_dir) {
         if let Err(e) = std::fs::remove_dir_all(inter_dir) {
             let mut msg = b"Could not delete intermediate directory ".to_vec();
             msg.extend_from_slice(os_str_to_bytes(inter_dir.as_os_str()));

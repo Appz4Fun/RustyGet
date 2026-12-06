@@ -2568,6 +2568,7 @@ pub fn unpack_controller_cleanup(
 
     if unpack_ok && ok && unpack_cleanup_disk {
         log_cb(0, b"Deleting archive files");
+        let mut to_delete: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
 
         for filename in crate::fsops::list_dir_entries(dest_dir) {
             let full = [dest_dir, &[sep], &filename].concat();
@@ -2596,22 +2597,61 @@ pub fn unpack_controller_cleanup(
             if cleanup_kind == 1
                 || (cleanup_kind == 2 && file_has_rar_signature(crate::fsops::path(&full)))
             {
-                let del_msg = [b"Deleting file ", filename.as_slice()].concat();
-                log_cb(0, &del_msg);
-                let deleted = std::ffi::CString::new(full.clone())
-                    .map(|c| crate::fsops::delete_file(&c))
-                    .unwrap_or(false);
-                if !deleted {
-                    let err_msg = crate::fsops::error_message(crate::fsops::last_errno());
-                    let msg = [
-                        b"Could not delete file ",
-                        full.as_slice(),
-                        b": ",
-                        err_msg.as_slice(),
-                    ]
-                    .concat();
-                    log_cb(1, &msg);
+                to_delete.push((filename, full));
+            }
+        }
+
+        // Direct unpack's outputs may still be on their way to the disk (`deferred_sync`):
+        // the archive files are deleted once they are there, without holding the job here.
+        let dirs: Vec<&std::path::Path> = [dest_dir, unpack_dir, final_dir]
+            .into_iter()
+            .filter(|d| !d.is_empty())
+            .map(crate::fsops::path)
+            .collect();
+        let deferral = if to_delete.is_empty() {
+            crate::deferred_sync::Deferral::NotPending
+        } else {
+            crate::deferred_sync::defer_deletes(
+                &dirs,
+                to_delete
+                    .iter()
+                    .map(|(_, full)| crate::fsops::path(full).to_path_buf())
+                    .collect(),
+            )
+        };
+        match deferral {
+            crate::deferred_sync::Deferral::NotPending => {
+                for (filename, full) in &to_delete {
+                    let del_msg = [b"Deleting file ", filename.as_slice()].concat();
+                    log_cb(0, &del_msg);
+                    let deleted = std::ffi::CString::new(full.clone())
+                        .map(|c| crate::fsops::delete_file(&c))
+                        .unwrap_or(false);
+                    if !deleted {
+                        let err_msg = crate::fsops::error_message(crate::fsops::last_errno());
+                        let msg = [
+                            b"Could not delete file ",
+                            full.as_slice(),
+                            b": ",
+                            err_msg.as_slice(),
+                        ]
+                        .concat();
+                        log_cb(1, &msg);
+                    }
                 }
+            }
+            crate::deferred_sync::Deferral::Deferred => {
+                let msg = format!(
+                    "Deleting {} archive file(s) once the unpacked files are on disk",
+                    to_delete.len()
+                );
+                log_cb(0, msg.as_bytes());
+            }
+            crate::deferred_sync::Deferral::Kept => {
+                log_cb(
+                    2,
+                    b"Keeping the archive files: the unpacked files may have lost data in a machine restart",
+                );
             }
         }
 

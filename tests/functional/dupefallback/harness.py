@@ -8415,6 +8415,58 @@ def scenario_persistrestart(daemon, t):
     return ('persistrestart', good, detail)
 
 
+def _unsynced_records(t):
+    """Records of direct-unpack output not synced yet (QueueDir/unsynced)."""
+    d = t.path('main', 'queue', 'unsynced')
+    return sorted(n for n in os.listdir(d) if n.endswith('.rec')) if os.path.isdir(d) else []
+
+
+def scenario_deferredsync(daemon, t):
+    """The job reaches success before its unpacked file is synced, and the
+    volumes stay until it is. The daemon runs with each background sync held
+    6 s (RUSTYGET_TEST_UNPACK_SYNC_DELAY_MS, a slow disk): at the history entry
+    the movie is in place, a record of the pending sync is in QueueDir/unsynced
+    and UnpackCleanupDisk has not deleted a volume yet. The daemon is then
+    killed (no shutdown) and started again on the same machine: the record is
+    finished from where it was left (sync, then delete the volumes) and
+    removed."""
+    seg = 300_000
+    movie = _payload(12_000_000, 5151)
+    vols = generators.rar3_store_volumes_valid('movie.mkv', movie, 1_400_000)
+    names = ['Rel.part%02d.rar' % (i + 1) for i in range(len(vols))]
+    for name, data in zip(names, vols):
+        t.write_file(os.path.join('data', 'DSY', name), data)
+    members = [('DSY/%s' % n, n, len(d), seg, set()) for n, d in zip(names, vols)]
+    api = daemon.wait_ready()
+    daemon.append(api, 'RelDS', build_multi_nzb(members), False, 'ds-key', 100)
+    h = daemon.wait_history(api, 'RelDS', timeout=180)
+    in_place = _verify_output(t, movie, '.mkv', dirs=(('main', 'dst'), ('main', 'inter')))
+    records_at_success = len(_unsynced_records(t))
+    left_at_success = len(_left_volumes(t, names, settle=False))
+    deferred = _grep_log(t, 'once the unpacked files are on disk')
+    persistent = _grep_log(t, 'direct unpack into persistent partial files')
+    # A kill, not a shutdown (which would finish the sync first).
+    t.procs[-1].kill()
+    t.procs[-1].wait(timeout=30)
+    os.environ.pop('RUSTYGET_TEST_UNPACK_SYNC_DELAY_MS', None)
+    daemon.start()
+    daemon.wait_ready()
+    deadline = time.time() + 60
+    while time.time() < deadline and (_unsynced_records(t) or _left_volumes(t, names, settle=False)):
+        time.sleep(0.2)
+    recovered = _grep_log(t, 'left unsynced by the last run')
+    left_after = _left_volumes(t, names, settle=False)
+    still = _unsynced_records(t)
+    ok = (h['Status'].startswith('SUCCESS') and in_place and persistent >= 1 and deferred >= 1 and
+          records_at_success == 1 and left_at_success == len(names) and recovered == 1 and
+          not left_after and not still and
+          _verify_output(t, movie, '.mkv', dirs=(('main', 'dst'), ('main', 'inter'))))
+    return ('deferredsync', ok, 'status=%s in_place=%s persistent=%d deferred=%d records_at_success=%d '
+            'volumes_at_success=%d/%d recovered=%d volumes_after=%s records_after=%s' % (
+                h['Status'], in_place, persistent, deferred, records_at_success, left_at_success,
+                len(names), recovered, left_after, still))
+
+
 def scenario_persistrestartdamaged(daemon, t):
     """As persistrestart, with the second volume losing an article before the
     restart and only par2 recovery data to repair it. The restart comes before
@@ -10898,8 +10950,13 @@ def _live_release(daemon, t, name, tag, volumes, seg, extra=(), needles=()):
     return h, clock
 
 
-def _left_volumes(t, names):
-    """Volumes still on disk after post-processing (UnpackCleanupDisk deletes them)."""
+def _left_volumes(t, names, settle=True):
+    """Volumes still on disk after post-processing (UnpackCleanupDisk deletes them).
+    Direct unpack's volumes go once its output is synced, just after the history
+    entry (QueueDir/unsynced): with `settle`, wait for that first."""
+    deadline = time.time() + 30
+    while settle and _unsynced_records(t) and time.time() < deadline:
+        time.sleep(0.1)
     left = set(os.path.basename(rel) for rel in t.find_files('main'))
     return sorted(n for n in names if n in left)
 
@@ -22667,6 +22724,7 @@ SCENARIOS = {
     'fleetleadlender': scenario_fleetleadlender,
     'persistdeadprimary': scenario_persistdeadprimary,
     'persistrestart': scenario_persistrestart,
+    'deferredsync': scenario_deferredsync,
     'persistrestartdamaged': scenario_persistrestartdamaged,
     'rar4lzdirect': scenario_rar4lzdirect,
     'skipholepar': scenario_skipholepar,
@@ -22748,6 +22806,7 @@ SCENARIO_ENV = {
     'failcont_lentonce': {'RUSTYGET_TEST_BODY_CACHE_BYTES': '1'},
     'failcont_splicepastnp': {'RUSTYGET_PERSISTENT_UNPACK': '0'},
     'persistrestart': {'RUSTYGET_PERSISTENT_UNPACK': '1'},
+    'deferredsync': {'RUSTYGET_PERSISTENT_UNPACK': '1', 'RUSTYGET_TEST_UNPACK_SYNC_DELAY_MS': '6000'},
     'persistrestartdamaged': {'RUSTYGET_PERSISTENT_UNPACK': '1'},
     'corruptpartdu': {'RUSTYGET_PERSISTENT_UNPACK': '1'},
     'corruptpartdurar5': {'RUSTYGET_PERSISTENT_UNPACK': '1'},
@@ -23365,6 +23424,7 @@ SCENARIO_OPTIONS = {
     'failcont_repairprio': PROD_OPTIONS + ['DupeStreamTimeout=20', 'Server1.Connections=1', 'LightConnections=0'],
     'persistdeadprimary': PROD_OPTIONS + ['DownloadRate=1500'],
     'persistrestart': PROD_OPTIONS + ['DownloadRate=1500'],
+    'deferredsync': PROD_OPTIONS + ['UnpackCleanupDisk=yes', 'KeepHistory=1'],
     'persistrestartdamaged': PROD_OPTIONS + ['DownloadRate=1500'],
     'wholefileonly': ['DupeArticleFallback=stream', 'ParCheck=auto'],
     'wholefilewrongdonor': ['DupeArticleFallback=stream', 'ParCheck=auto'],

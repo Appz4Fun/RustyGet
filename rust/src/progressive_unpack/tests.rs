@@ -8837,3 +8837,173 @@ fn multi_member_stored_rar_patches_both_members_without_reextracting() {
         "smaller member must patch via ContentMap without re-extraction: {log:?}"
     );
 }
+
+/// The job reaches success before the output is on disk: `extract` returns with the output in
+/// place while the background sync is held, and the volumes the cleanup hands over stay until
+/// that sync is done.
+#[test]
+fn a_persistent_output_is_published_before_its_background_sync() {
+    let t = TestDir::new("persist_deferred_sync");
+    let data = pattern(600_000);
+    let vols = rar5_volumes("movie.mkv", &data, 100_000);
+    let first = write_set(&t.dl(), &vols);
+    let gate = crate::deferred_sync::test_gate::block(&t.out());
+    let damaged = Damaged {
+        holes: Vec::new(),
+        repair: Vec::new(),
+        handed: false,
+    };
+    let (r, log) = run_downloading(&first, &t.out(), damaged, vols.len() as u64);
+    expect_ok(r, &log);
+    assert!(persistent(&log), "{log:?}");
+    assert_eq!(std::fs::read(t.out().join("movie.mkv")).unwrap(), data);
+    assert!(!t.out().join(persistent::STATE_DIR).exists());
+    assert!(crate::deferred_sync::pending(&t.out()), "sync not deferred");
+    let volumes: Vec<PathBuf> = std::fs::read_dir(t.dl())
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .collect();
+    assert!(!volumes.is_empty());
+    assert_eq!(
+        crate::deferred_sync::defer_deletes(&[&t.out()], volumes.clone()),
+        crate::deferred_sync::Deferral::Deferred
+    );
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    assert!(volumes.iter().all(|v| v.exists()), "volumes deleted before the sync");
+    drop(gate);
+    crate::deferred_sync::wait_for_dir(&t.out());
+    assert!(volumes.iter().all(|v| !v.exists()), "volumes kept after the sync");
+    assert_eq!(std::fs::read(t.out().join("movie.mkv")).unwrap(), data);
+}
+
+/// Runs the set until its fourth volume was read and cancels (a daemon stop), state kept.
+/// Returns the set's metadata root.
+fn cancel_persistent_midway(t: &TestDir, first: &Path, volumes: u64) -> PathBuf {
+    let req = Request {
+        first_volume: first,
+        dest: &t.out(),
+        password: "",
+        overwrite: Overwrite::Always,
+        on_wait: None,
+        on_boundary: None,
+        on_progress: None,
+        meta_parent: None,
+    };
+    let feed = Downloading {
+        damaged: Damaged {
+            holes: Vec::new(),
+            repair: Vec::new(),
+            handed: false,
+        },
+        volumes,
+    };
+    let seen = std::cell::Cell::new(0);
+    let mut log1 = Vec::new();
+    let r1 = extract(
+        &req,
+        Box::new(feed),
+        &mut |_, m: &str| {
+            if m.starts_with("Unrar: Extracting from ") {
+                seen.set(seen.get() + 1);
+            }
+            log1.push(m.to_string())
+        },
+        &mut || seen.get() >= 4,
+    );
+    assert!(matches!(r1, Err(Error::Failed(Failure::Canceled))), "{log1:?}");
+    let meta = t
+        .out()
+        .join(persistent::STATE_DIR)
+        .join(persistent::set_id_for_test(&req));
+    assert!(meta.join("state").exists(), "{log1:?}");
+    // A stop syncs what it keeps, so nothing marks it unsynced.
+    assert_eq!(
+        crate::deferred_sync::marker_state(&meta),
+        crate::deferred_sync::MarkerState::Absent
+    );
+    meta
+}
+
+/// A process killed mid-extraction on a running machine: the state is trusted once synced and
+/// the extraction resumes. After a machine restart it is thrown away and extracted again.
+#[test]
+fn a_restart_trusts_unsynced_persistent_state_only_on_the_same_boot() {
+    for same_boot in [true, false] {
+        let t = TestDir::new(if same_boot {
+            "persist_marker_same"
+        } else {
+            "persist_marker_other"
+        });
+        let data = pattern(3_000_000);
+        let vols = rar5_volumes("movie.mkv", &data, 500_000);
+        let first = write_set(&t.dl(), &vols);
+        let meta = cancel_persistent_midway(&t, &first, vols.len() as u64);
+        // What a kill (no stop) leaves: the marker written at the start of the run.
+        crate::deferred_sync::TEST_BOOT_ID.with(|b| *b.borrow_mut() = Some("boot-a".into()));
+        crate::deferred_sync::write_marker(&meta).unwrap();
+        let now = if same_boot { "boot-a" } else { "boot-b" };
+        crate::deferred_sync::TEST_BOOT_ID.with(|b| *b.borrow_mut() = Some(now.into()));
+        let damaged = Damaged {
+            holes: Vec::new(),
+            repair: Vec::new(),
+            handed: false,
+        };
+        let (r2, log2) = run_downloading(&first, &t.out(), damaged, vols.len() as u64);
+        crate::deferred_sync::TEST_BOOT_ID.with(|b| *b.borrow_mut() = None);
+        expect_ok(r2, &log2);
+        let resumed = log2.iter().any(|l| l.contains("resuming movie.mkv"));
+        let redone = log2.iter().any(|l| l.contains("extracting again"));
+        assert_eq!((resumed, redone), (same_boot, !same_boot), "{log2:?}");
+        assert_eq!(std::fs::read(t.out().join("movie.mkv")).unwrap(), data);
+        assert!(!t.out().join(persistent::STATE_DIR).exists());
+    }
+}
+
+/// Before/after for the unpack tail: how long a clean stored set takes until `extract` returns
+/// (the job can carry on) and until its output is on disk, with the output sync inline in
+/// zipfast's last commit (`RUSTYGET_DEFER_UNPACK_SYNC=0`, the old order) or deferred. Run on a
+/// slow or throttled device to see the backlog: `RG_BENCH_DIR` (on that device),
+/// `RG_BENCH_MIB` (default 2048), `RG_BENCH_ROUNDS` (default 1).
+#[test]
+#[ignore = "benchmark: run by hand"]
+fn deferred_sync_tail() {
+    let env = |k: &str, d: u64| {
+        std::env::var(k)
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(d)
+    };
+    let root = std::env::var("RG_BENCH_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| std::env::temp_dir().join("rg-deferred-bench"));
+    let total = env("RG_BENCH_MIB", 2048) << 20;
+    let vol = 100 << 20;
+    let dir = root.join(format!("stored-{}-{}", total >> 20, vol >> 20));
+    let (first, count) = bench_set(&dir, total, vol, None);
+    for round in 0..env("RG_BENCH_ROUNDS", 1) {
+        for deferred in [false, true] {
+            let out = root.join("out");
+            let _ = std::fs::remove_dir_all(&out);
+            std::fs::create_dir_all(&out).unwrap();
+            // The volumes (and the last round's output) written back first: each run starts
+            // with the same clean page cache.
+            crate::deferred_sync::sync_tree(&root);
+            crate::deferred_sync::TEST_ENABLED.with(|e| e.set(Some(deferred)));
+            let t0 = std::time::Instant::now();
+            let (r, log) = run_pw(&first, &out, "", Box::new(LiveComplete(count as u64)));
+            let extracted = t0.elapsed().as_secs_f64();
+            crate::deferred_sync::TEST_ENABLED.with(|e| e.set(None));
+            expect_ok(r, &log);
+            assert!(persistent(&log), "{log:#?}");
+            crate::deferred_sync::wait_for_dir(&out);
+            let durable = t0.elapsed().as_secs_f64();
+            assert_eq!(std::fs::metadata(out.join("movie.mkv")).unwrap().len(), total);
+            println!(
+                "round {round} {:<8} {} MiB: job carries on after {extracted:.2} s, output on disk after {durable:.2} s",
+                if deferred { "deferred" } else { "inline" },
+                total >> 20
+            );
+        }
+    }
+}

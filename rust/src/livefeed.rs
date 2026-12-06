@@ -1012,7 +1012,10 @@ struct CloseTask {
 
 fn finish_close_task(task: CloseTask) -> Result<(), String> {
     let io = |e: std::io::Error| format!("cannot write {}: {e}", task.target.display());
-    task.file.sync_all().map_err(io)?;
+    // Synced off the job once the set is done (`deferred_sync`), unless that is turned off.
+    if !crate::deferred_sync::enabled() {
+        task.file.sync_all().map_err(io)?;
+    }
     apply_meta(&task.file, task.unix_mode, task.mtime);
     drop(task.file);
     std::fs::rename(&task.tmp, &task.target).map_err(io)
@@ -1473,6 +1476,10 @@ fn feed_members(
     }
     remove_temp_dir(&dest);
     set_directory_times(dirs);
+    if crate::deferred_sync::enabled() {
+        let published = members.iter().map(|m| m.target.clone()).collect();
+        crate::deferred_sync::submit(&dest, published);
+    }
     Outcome::Done {
         files: summary.0,
         dirs: summary.1,
@@ -1847,7 +1854,9 @@ fn join_live(
     let size = piece_len.unwrap_or(0) * (n as u64 - 1) + last_len;
     let finish = || -> std::io::Result<()> {
         out.set_len(size)?;
-        out.sync_all()?;
+        if !crate::deferred_sync::enabled() {
+            out.sync_all()?;
+        }
         apply_meta(&out, None, None);
         std::fs::rename(&tmp, &target)
     };
@@ -1855,6 +1864,9 @@ fn join_live(
         return fail(format!("cannot write {}: {e}", target.display()));
     }
     remove_temp_dir(&dest);
+    if crate::deferred_sync::enabled() {
+        crate::deferred_sync::submit(&dest, vec![target.clone()]);
+    }
     log(
         0,
         &format!(

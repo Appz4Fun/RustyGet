@@ -1,0 +1,270 @@
+use super::*;
+
+struct TempDir(PathBuf);
+impl TempDir {
+    fn new() -> Self {
+        static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let p = std::env::temp_dir().join(format!(
+            "rg-deferred-sync-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&p);
+        std::fs::create_dir_all(&p).unwrap();
+        // Canonical: the worker compares paths by prefix.
+        Self(p.canonicalize().unwrap())
+    }
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn block_under(dir: &Path) -> test_gate::Guard {
+    test_gate::block(dir)
+}
+
+fn wait_not_pending(dir: &Path) {
+    let until = Instant::now() + Duration::from_secs(20);
+    while pending(dir) {
+        assert!(
+            Instant::now() < until,
+            "sync of {} never finished",
+            dir.display()
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // `pending` clears before the deletions run; `wait_for_dir` covers them.
+    wait_for_dir(dir);
+}
+
+fn file(path: &Path, bytes: &[u8]) -> PathBuf {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, bytes).unwrap();
+    path.to_path_buf()
+}
+
+#[test]
+fn archives_are_deleted_only_after_the_outputs_are_synced() {
+    let tmp = TempDir::new();
+    let job = tmp.path().join("job");
+    let unpack = job.join("_unpack");
+    let out = file(&unpack.join("movie.mkv"), b"video");
+    let vol = file(&job.join("movie.part01.rar"), b"rar");
+    let journal = tmp.path().join("queue").join(JOURNAL_DIR);
+    let release = block_under(&unpack);
+
+    submit_with_journal(&unpack, vec![out.clone()], Some(&journal));
+    assert!(pending(&unpack));
+    assert!(pending(&job), "the job folder covers its unpack folder");
+    let records: Vec<_> = std::fs::read_dir(&journal).unwrap().flatten().collect();
+    assert_eq!(
+        records.len(),
+        1,
+        "one durable record while the sync is pending"
+    );
+    let record = read_record(&records[0].path()).unwrap();
+    assert_eq!(record.files, vec![out.clone()]);
+
+    // The cleanup moves the output on (the handle follows it) and hands the volume over.
+    let moved = job.join("movie.mkv");
+    std::fs::rename(&out, &moved).unwrap();
+    assert_eq!(
+        defer_deletes(&[&job, &unpack], vec![vol.clone()]),
+        Deferral::Deferred
+    );
+    assert_eq!(
+        read_record(&records[0].path()).unwrap().deletes,
+        vec![vol.clone()]
+    );
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(vol.exists(), "volume deleted before the output was synced");
+
+    drop(release);
+    wait_not_pending(&job);
+    assert!(!vol.exists(), "volume kept after the sync");
+    assert!(moved.exists());
+    assert_eq!(
+        std::fs::read_dir(&journal).unwrap().count(),
+        0,
+        "record left"
+    );
+    // Nothing pending any more: the next cleanup deletes inline.
+    assert_eq!(defer_deletes(&[&job], vec![vol]), Deferral::NotPending);
+}
+
+#[test]
+fn the_move_stage_leaves_archives_waiting_for_their_deletion() {
+    let tmp = TempDir::new();
+    let inter = tmp.path().join("inter").join("job");
+    let dest = tmp.path().join("dst").join("job");
+    let unpack = inter.join("_unpack");
+    let out = file(&inter.join("a.mkv"), b"a");
+    let nfo = file(&inter.join("a.nfo"), b"n");
+    let vol = file(&inter.join("a.rar"), b"r");
+    let release = block_under(&inter);
+    submit_with_journal(&unpack, vec![out], None);
+    assert_eq!(
+        defer_deletes(&[&inter, &unpack], vec![vol.clone()]),
+        Deferral::Deferred
+    );
+    assert!(crate::cleanup::move_files(
+        &inter,
+        &dest,
+        || false,
+        |_, _| {},
+        |_, _| {}
+    ));
+    // The output and the nfo moved on; the volume waits where it was, and so does its folder.
+    assert!(dest.join("a.mkv").exists() && dest.join("a.nfo").exists());
+    assert!(!nfo.exists());
+    assert!(vol.exists(), "volume moved or deleted before the sync");
+    assert!(
+        !dest.join("a.rar").exists(),
+        "volume carried into the final folder"
+    );
+    drop(release);
+    wait_not_pending(&inter);
+    assert!(!vol.exists());
+    assert!(!inter.exists(), "intermediate folder left behind");
+    assert!(dest.join("a.mkv").exists());
+}
+
+#[test]
+fn without_the_deferral_files_are_synced_before_submit_returns() {
+    TEST_ENABLED.with(|e| e.set(Some(false)));
+    let tmp = TempDir::new();
+    let out = file(&tmp.path().join("u").join("a.bin"), b"x");
+    submit_with_journal(
+        &tmp.path().join("u"),
+        vec![out],
+        Some(&tmp.path().join("j")),
+    );
+    TEST_ENABLED.with(|e| e.set(None));
+    assert!(!pending(tmp.path()));
+    assert!(
+        !tmp.path().join("j").exists(),
+        "no record for an inline sync"
+    );
+}
+
+#[test]
+fn a_restart_on_the_same_boot_syncs_and_finishes_the_deletions() {
+    let tmp = TempDir::new();
+    let job = tmp.path().join("job");
+    let unpack = job.join("_unpack");
+    let out = file(&job.join("movie.mkv"), b"video");
+    let vol = file(&job.join("movie.rar"), b"rar");
+    let journal = tmp.path().join(JOURNAL_DIR);
+    // What a process killed mid-sync left: a record naming the output where it was published
+    // (moved since) and the volume to delete.
+    let batch = Batch {
+        id: 0,
+        key: unpack.clone(),
+        files: vec![(unpack.join("movie.mkv"), None)],
+        deletes: vec![vol.clone()],
+        remove_dirs: Vec::new(),
+        record: None,
+        recovered: false,
+    };
+    let rec = journal.join("1-1-1.rec");
+    TEST_BOOT_ID.with(|b| *b.borrow_mut() = Some("boot-a".into()));
+    write_record(&rec, &batch).unwrap();
+    std::fs::write(journal.join("2-2-2.tmp"), b"half").unwrap();
+    recover_from(&journal, Some("boot-a"));
+    TEST_BOOT_ID.with(|b| *b.borrow_mut() = None);
+    wait_not_pending(&job);
+    assert!(!vol.exists(), "the deferred deletion was finished");
+    assert!(out.exists());
+    assert_eq!(std::fs::read_dir(&journal).unwrap().count(), 0);
+}
+
+#[test]
+fn a_restart_of_the_machine_keeps_the_archives() {
+    let tmp = TempDir::new();
+    let job = tmp.path().join("job");
+    let unpack = job.join("_unpack");
+    let vol = file(&job.join("movie.rar"), b"rar");
+    let journal = tmp.path().join(JOURNAL_DIR);
+    let batch = Batch {
+        id: 0,
+        key: unpack.clone(),
+        files: vec![(unpack.join("movie.mkv"), None)],
+        deletes: vec![vol.clone()],
+        remove_dirs: Vec::new(),
+        record: None,
+        recovered: false,
+    };
+    let rec = journal.join("1-1-1.rec");
+    TEST_BOOT_ID.with(|b| *b.borrow_mut() = Some("boot-a".into()));
+    write_record(&rec, &batch).unwrap();
+    TEST_BOOT_ID.with(|b| *b.borrow_mut() = None);
+    recover_from(&journal, Some("boot-b"));
+    assert!(vol.exists(), "nothing deleted after a machine restart");
+    assert!(rec.exists(), "record kept until the cleanup asks");
+    // The restarted job's cleanup asks to delete the volumes: they are kept.
+    assert_eq!(
+        defer_deletes(&[&job, &unpack], vec![vol.clone()]),
+        Deferral::Kept
+    );
+    assert!(vol.exists());
+    assert!(!rec.exists());
+    assert_eq!(defer_deletes(&[&job], vec![vol]), Deferral::NotPending);
+}
+
+#[test]
+fn records_round_trip_any_path_bytes() {
+    use std::os::unix::ffi::OsStrExt;
+    let tmp = TempDir::new();
+    let odd = tmp
+        .path()
+        .join(std::ffi::OsStr::from_bytes(b"a\nb \xff.mkv"));
+    let batch = Batch {
+        id: 0,
+        key: tmp.path().to_path_buf(),
+        files: vec![(odd.clone(), None)],
+        deletes: vec![odd.clone()],
+        remove_dirs: vec![odd.clone()],
+        record: None,
+        recovered: false,
+    };
+    let rec = tmp.path().join("x.rec");
+    write_record(&rec, &batch).unwrap();
+    let r = read_record(&rec).unwrap();
+    assert_eq!(r.key, tmp.path());
+    assert_eq!(r.files, vec![odd.clone()]);
+    assert_eq!(r.deletes, vec![odd.clone()]);
+    assert_eq!(r.remove_dirs, vec![odd]);
+    std::fs::write(&rec, b"garbage").unwrap();
+    assert!(read_record(&rec).is_none());
+}
+
+#[test]
+fn the_marker_tells_a_process_restart_from_a_machine_restart() {
+    let tmp = TempDir::new();
+    assert_eq!(marker_state(tmp.path()), MarkerState::Absent);
+    TEST_BOOT_ID.with(|b| *b.borrow_mut() = Some("boot-a".into()));
+    write_marker(tmp.path()).unwrap();
+    assert_eq!(marker_state(tmp.path()), MarkerState::SameBoot);
+    TEST_BOOT_ID.with(|b| *b.borrow_mut() = Some("boot-b".into()));
+    assert_eq!(marker_state(tmp.path()), MarkerState::Untrusted);
+    TEST_BOOT_ID.with(|b| *b.borrow_mut() = None);
+    remove_marker(tmp.path());
+    assert_eq!(marker_state(tmp.path()), MarkerState::Absent);
+}
+
+#[test]
+fn this_machine_has_a_boot_id() {
+    if cfg!(any(target_os = "linux", target_os = "macos")) {
+        let id = boot_id().expect("boot id");
+        assert_eq!(
+            boot_id().as_deref(),
+            Some(id.as_str()),
+            "stable within a boot"
+        );
+    }
+}

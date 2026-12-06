@@ -155,8 +155,19 @@ pub(crate) fn clear(final_dir: &Path) {
         if std::fs::symlink_metadata(&link).is_ok_and(|m| m.file_type().is_symlink()) {
             let _ = std::fs::remove_file(&link);
         }
-        // A link being placed when the process died.
-        let _ = std::fs::remove_file(temp_link(&link));
+    }
+    // Links being placed when the process died: only symlinks with our temporary names.
+    if let Ok(entries) = std::fs::read_dir(final_dir) {
+        for e in entries.flatten() {
+            let name = e.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with('.')
+                && name.contains(TEMP_TAG)
+                && e.file_type().is_ok_and(|t| t.is_symlink())
+            {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
     }
     let _ = std::fs::remove_file(final_dir.join(MARKER));
 }
@@ -194,11 +205,8 @@ fn note(final_dir: &Path, name: &str) {
     }
 }
 
-/// Where `place_link` makes a link before renaming it into place.
-fn temp_link(link: &Path) -> PathBuf {
-    let name = link.file_name().unwrap_or_default().to_string_lossy();
-    link.with_file_name(format!(".{name}.rustyget-link"))
-}
+/// Marks the temporary names `place_link` makes before renaming a link into place.
+const TEMP_TAG: &str = ".rustyget-link-";
 
 /// Whether a link target goes through a direct-unpack stage.
 fn into_stage(target: &Path) -> bool {
@@ -210,9 +218,19 @@ fn into_stage(target: &Path) -> bool {
 /// Makes `link` a symlink to `target`, replacing a symlink already there in one rename.
 #[cfg(unix)]
 fn place_link(target: &Path, link: &Path) -> std::io::Result<()> {
-    let tmp = temp_link(link);
-    let _ = std::fs::remove_file(&tmp);
-    std::os::unix::fs::symlink(target, &tmp)?;
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let name = link.file_name().unwrap_or_default().to_string_lossy();
+    // A fresh name each try: symlink() never replaces what is there, so nothing else is lost.
+    let mut tries = 0;
+    let tmp = loop {
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = link.with_file_name(format!(".{name}{TEMP_TAG}{}-{n}", std::process::id()));
+        match std::os::unix::fs::symlink(target, &tmp) {
+            Ok(()) => break tmp,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && tries < 8 => tries += 1,
+            Err(e) => return Err(e),
+        }
+    };
     std::fs::rename(&tmp, link).inspect_err(|_| {
         let _ = std::fs::remove_file(&tmp);
     })
@@ -383,6 +401,9 @@ mod tests {
         let out2 = stage(t.path(), &unpack, "b.mkv", b"z");
         expose(&unpack, Path::new("b.mkv"), &out2);
         assert!(expose(&unpack, Path::new("sub/c.mkv"), &out2).unwrap().unwrap_err().contains("subfolder"));
+        // A file that happens to look like a temporary link name is never touched.
+        let decoy = fin.join(".b.mkv.rustyget-link-1-0");
+        std::fs::write(&decoy, b"user").unwrap();
         // Someone else's symlink with a member's name stays.
         std::os::unix::fs::symlink("/elsewhere/d.mkv", fin.join("d.mkv")).unwrap();
         assert!(expose(&unpack, Path::new("d.mkv"), &out2).unwrap().unwrap_err().contains("already exists"));
@@ -393,6 +414,7 @@ mod tests {
         assert!(std::fs::symlink_metadata(fin.join("b.mkv")).is_err());
         clear(&fin);
         assert_eq!(std::fs::read(fin.join("keep.mkv")).unwrap(), b"mine");
+        assert_eq!(std::fs::read(&decoy).unwrap(), b"user");
         unregister(&unpack);
         configure(false);
     }

@@ -2249,9 +2249,15 @@ impl NzbgetRsUnpackController {
         };
         st.unpack_dir_created =
             !crate::fsops::directory_exists(&st.unpack_dir, &crate::fsops::posix_stat);
-        // Links a direct unpack left (a crash before it ran again) point at a stage that is no
-        // more; this unpack writes the real files under those names.
-        crate::livelink::clear(crate::fsops::path(base_dest));
+        // Links a direct unpack left: unpacking straight into the folder, all go (this unpack
+        // writes the real files under those names, never through a link); with a separate
+        // unpack folder only the ones that lead nowhere (a crash) go, and playable ones stay
+        // until the files are moved over them.
+        if st.use_temp_unpack_dir {
+            crate::livelink::prune(crate::fsops::path(base_dest));
+        } else {
+            crate::livelink::clear(crate::fsops::path(base_dest));
+        }
 
         q.log(
             MK_DETAIL,

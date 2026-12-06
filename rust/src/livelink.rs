@@ -163,20 +163,66 @@ pub(crate) fn clear(final_dir: &Path) {
             let _ = std::fs::remove_file(&link);
         }
     }
-    // Links being placed when the process died: only symlinks with our temporary names.
-    if let Ok(entries) = std::fs::read_dir(final_dir) {
-        for e in entries.flatten() {
-            let name = e.file_name();
-            let name = name.to_string_lossy();
-            if name.starts_with('.')
-                && name.contains(TEMP_TAG)
-                && e.file_type().is_ok_and(|t| t.is_symlink())
-            {
-                let _ = std::fs::remove_file(e.path());
-            }
+    remove_temp_links(final_dir);
+    let _ = std::fs::remove_file(final_dir.join(MARKER));
+}
+
+/// Removes the listed links that no longer lead anywhere (their stage is gone) and keeps the
+/// rest, with the marker listing what is kept: a post-processing unpack that starts after a
+/// direct unpack must not take a still playable video away before it moves the file in.
+pub(crate) fn prune(final_dir: &Path) {
+    if final_dir.as_os_str().is_empty() {
+        return;
+    }
+    let names = listed(final_dir);
+    if names.is_empty() {
+        return;
+    }
+    remove_temp_links(final_dir);
+    let mut kept = String::new();
+    for name in names {
+        let link = final_dir.join(&name);
+        if !std::fs::symlink_metadata(&link).is_ok_and(|m| m.file_type().is_symlink()) {
+            continue;
+        }
+        if std::fs::metadata(&link).is_ok() {
+            kept.push_str(&name);
+            kept.push('\n');
+        } else {
+            let _ = std::fs::remove_file(&link);
         }
     }
-    let _ = std::fs::remove_file(final_dir.join(MARKER));
+    let marker = final_dir.join(MARKER);
+    if kept.is_empty() {
+        let _ = std::fs::remove_file(marker);
+    } else {
+        let _ = std::fs::write(marker, kept);
+    }
+}
+
+/// Links being placed when the process died: temporary names of listed links only, and only
+/// symlinks into a stage.
+fn remove_temp_links(final_dir: &Path) {
+    let prefixes: Vec<String> = listed(final_dir)
+        .iter()
+        .map(|n| format!(".{n}{TEMP_TAG}"))
+        .collect();
+    if prefixes.is_empty() {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(final_dir) else {
+        return;
+    };
+    for e in entries.flatten() {
+        let name = e.file_name();
+        let name = name.to_string_lossy();
+        if prefixes.iter().any(|p| name.starts_with(p.as_str()))
+            && e.file_type().is_ok_and(|t| t.is_symlink())
+            && std::fs::read_link(e.path()).is_ok_and(|t| into_stage(&t))
+        {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
 }
 
 /// The names in `final_dir`'s marker (plain names only).
@@ -412,6 +458,7 @@ mod tests {
         // A file that happens to look like a temporary link name is never touched.
         let decoy = fin.join(".b.mkv.rustyget-link-1-0");
         std::fs::write(&decoy, b"user").unwrap();
+        std::os::unix::fs::symlink("/x", fin.join(".backup.rustyget-link-old")).unwrap();
         // Someone else's symlink with a member's name stays.
         std::os::unix::fs::symlink("/elsewhere/d.mkv", fin.join("d.mkv")).unwrap();
         assert!(expose(&unpack, Path::new("d.mkv"), &out2).unwrap().unwrap_err().contains("already exists"));
@@ -423,8 +470,35 @@ mod tests {
         clear(&fin);
         assert_eq!(std::fs::read(fin.join("keep.mkv")).unwrap(), b"mine");
         assert_eq!(std::fs::read(&decoy).unwrap(), b"user");
+        assert!(std::fs::symlink_metadata(fin.join(".backup.rustyget-link-old")).is_ok());
         unregister(&unpack);
         configure(false);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prune_keeps_playable_links_and_drops_dead_ones() {
+        let _s = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        configure(true);
+        let t = TempDir::new();
+        let fin = t.path().join("Job");
+        let unpack = fin.join("_unpack");
+        std::fs::create_dir_all(&unpack).unwrap();
+        register(&unpack, &fin);
+        let a = stage(t.path(), &unpack, "a.mkv", b"a");
+        let b = stage(t.path(), &unpack, "b.mkv", b"b");
+        expose(&unpack, Path::new("a.mkv"), &a);
+        expose(&unpack, Path::new("b.mkv"), &b);
+        std::fs::remove_file(&b).unwrap();
+        unregister(&unpack);
+        configure(false);
+        prune(&fin);
+        assert_eq!(std::fs::read(fin.join("a.mkv")).unwrap(), b"a");
+        assert!(std::fs::symlink_metadata(fin.join("b.mkv")).is_err());
+        assert_eq!(std::fs::read_to_string(fin.join(MARKER)).unwrap(), "a.mkv\n");
+        std::fs::remove_file(&a).unwrap();
+        prune(&fin);
+        assert!(!fin.join(MARKER).exists());
     }
 
     #[test]

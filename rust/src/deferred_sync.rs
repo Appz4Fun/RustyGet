@@ -323,7 +323,7 @@ pub fn defer_deletes(dirs: &[&Path], paths: Vec<PathBuf>) -> Deferral {
         log(
             crate::log::MK_WARNING,
             &format!(
-                "Keeping the archive files: {} may have lost data when the machine restarted before it reached the disk; post-process again to unpack it once more",
+                "Keeping the archive files: {} may not be on disk (the machine restarted before its sync, or the sync failed); post-process again to unpack it once more",
                 names.join(", ")
             ),
         );
@@ -445,7 +445,13 @@ fn worker() {
                 return;
             }
         };
-        let files = std::mem::take(&mut batch.files);
+        // The handles go to the worker; the paths stay, so a record rewritten meanwhile
+        // (`defer_deletes`) still names every output.
+        let files: Vec<(PathBuf, Option<File>)> = batch
+            .files
+            .iter_mut()
+            .map(|(p, f)| (p.clone(), f.take()))
+            .collect();
         let key = batch.key.clone();
         st.running = Some(batch);
         drop(st);
@@ -470,20 +476,40 @@ fn finish_running(synced: bool) {
         let dirs = batch.remove_dirs[done_dirs..].to_vec();
         if deletes.is_empty() && dirs.is_empty() {
             let batch = st.running.take().expect("running batch");
-            drop(st);
-            if !synced && !batch.deletes.is_empty() {
-                log(
-                    crate::log::MK_ERROR,
-                    &format!(
-                        "Keeping {} archive file(s) of {}: its unpacked output could not be synced",
-                        batch.deletes.len(),
-                        batch.key.display()
-                    ),
-                );
+            if synced {
+                drop(st);
+                if let Some(record) = &batch.record {
+                    let _ = std::fs::remove_file(record);
+                }
+                return;
             }
-            if let Some(record) = &batch.record {
-                let _ = std::fs::remove_file(record);
+            log(
+                crate::log::MK_ERROR,
+                &format!(
+                    "Keeping the archive files of {}: its unpacked output could not be synced",
+                    batch.key.display()
+                ),
+            );
+            if !batch.deletes.is_empty() {
+                // The cleanup already handed its deletions over: they were skipped.
+                drop(st);
+                if let Some(record) = &batch.record {
+                    let _ = std::fs::remove_file(record);
+                }
+                return;
             }
+            // The cleanup is still to come: hold the folder so it keeps the archive files. A
+            // retried sync can report success after a write error, so the record is marked
+            // failed and a restart holds it as well instead of syncing again.
+            let record = batch.record.clone().unwrap_or_default();
+            if batch.record.is_some() {
+                let _ = write_record_as(&record, &batch, FAILED_BOOT);
+            }
+            st.held.push(Held {
+                key: batch.key,
+                record,
+                files: batch.files.into_iter().map(|(p, _)| p).collect(),
+            });
             return;
         }
         drop(st);
@@ -526,6 +552,10 @@ fn sync_batch(key: &Path, files: &[(PathBuf, Option<File>)]) -> bool {
             },
         };
         ok &= sync_file(path, file);
+        #[cfg(test)]
+        if test_gate::failing(path) {
+            ok = false;
+        }
     }
     if moved {
         ok &= sync_filesystem(key);
@@ -741,9 +771,15 @@ fn write_durably(path: &Path, contents: &[u8]) -> std::io::Result<()> {
 }
 
 fn write_record(path: &Path, batch: &Batch) -> std::io::Result<()> {
+    write_record_as(path, batch, &boot_id().unwrap_or_default())
+}
+
+/// Boot id of a record whose sync failed: never this boot, so a restart holds it.
+const FAILED_BOOT: &str = "sync-failed";
+
+fn write_record_as(path: &Path, batch: &Batch, boot: &str) -> std::io::Result<()> {
     let mut s = format!(
-        "{RECORD_MAGIC}\nboot {}\nkey {}\n",
-        boot_id().unwrap_or_default(),
+        "{RECORD_MAGIC}\nboot {boot}\nkey {}\n",
         path_hex(&batch.key)
     );
     for (p, _) in &batch.files {
@@ -984,6 +1020,22 @@ pub(crate) mod test_gate {
             .unwrap_or_else(|e| e.into_inner())
             .push(dir.to_path_buf());
         Guard(dir.to_path_buf())
+    }
+    static FAILING: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+    /// Whether the sync of `path` is to report a failure.
+    pub(crate) fn failing(path: &Path) -> bool {
+        FAILING
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|d| path.starts_with(d))
+    }
+    /// Makes syncs under `dir` fail from now on (each test has its own folder).
+    pub(crate) fn fail(dir: &Path) {
+        FAILING
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(dir.to_path_buf());
     }
     pub(crate) struct Guard(PathBuf);
     impl Drop for Guard {

@@ -440,7 +440,9 @@ where
         }
 
         let ascii_lower = crate::wildmask::Lower::Ascii;
+        // An archive file waiting for its unpacked output's sync is deleted then, not here.
         let delete_it = !is_dir
+            && !crate::deferred_sync::delete_pending(&full_path)
             && crate::util::match_file_ext(
                 filename_bytes,
                 ext_cleanup_disk,

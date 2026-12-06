@@ -347,3 +347,81 @@ fn this_machine_has_a_boot_id() {
         );
     }
 }
+
+#[test]
+fn a_record_rewritten_during_the_sync_still_names_the_outputs() {
+    let tmp = TempDir::new();
+    let job = tmp.path().join("job");
+    let out = file(&job.join("movie.mkv"), b"video");
+    let vol = file(&job.join("movie.rar"), b"rar");
+    let journal = tmp.path().join(JOURNAL_DIR);
+    let release = block_under(&job);
+    submit_with_journal(&job, vec![out.clone()], Some(&journal));
+    // Wait until the worker holds the batch, then hand the deletions over.
+    let until = Instant::now() + Duration::from_secs(20);
+    while state().running.as_ref().is_none_or(|b| b.key != job) {
+        assert!(Instant::now() < until, "worker never took the batch");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(
+        defer_deletes(&[&job], vec![vol.clone()]),
+        Deferral::Deferred
+    );
+    let rec = std::fs::read_dir(&journal)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let record = read_record(&rec).unwrap();
+    assert_eq!(
+        record.files,
+        vec![out.clone()],
+        "outputs kept in the rewritten record"
+    );
+    assert_eq!(record.deletes, vec![vol.clone()]);
+    drop(release);
+    wait_not_pending(&job);
+    assert!(!vol.exists());
+}
+
+#[test]
+fn a_failed_sync_keeps_the_archives_of_the_later_cleanup() {
+    let tmp = TempDir::new();
+    let job = tmp.path().join("job");
+    let out = file(&job.join("movie.mkv"), b"video");
+    let vol = file(&job.join("movie.rar"), b"rar");
+    let journal = tmp.path().join(JOURNAL_DIR);
+    test_gate::fail(&job);
+    submit_with_journal(&job, vec![out.clone()], Some(&journal));
+    wait_not_pending(&job);
+    // The sync failed before the cleanup: the cleanup keeps the volumes.
+    assert_eq!(defer_deletes(&[&job], vec![vol.clone()]), Deferral::Kept);
+    assert!(vol.exists());
+    assert_eq!(std::fs::read_dir(&journal).unwrap().count(), 0);
+}
+
+#[test]
+fn a_restart_after_a_failed_sync_does_not_sync_again() {
+    let tmp = TempDir::new();
+    let job = tmp.path().join("job");
+    let out = file(&job.join("movie.mkv"), b"video");
+    let journal = tmp.path().join(JOURNAL_DIR);
+    test_gate::fail(&job);
+    submit_with_journal(&job, vec![out.clone()], Some(&journal));
+    wait_not_pending(&job);
+    let rec = std::fs::read_dir(&journal)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    assert_eq!(read_record(&rec).unwrap().boot, FAILED_BOOT);
+    // Forget it in memory, as a restart does, and recover on this boot: it is held.
+    state().held.retain(|h| h.key != job);
+    TEST_BOOT_ID.with(|b| *b.borrow_mut() = Some("boot-a".into()));
+    recover_from(&journal, Some("boot-a"));
+    TEST_BOOT_ID.with(|b| *b.borrow_mut() = None);
+    assert!(!pending(&job), "not queued for another sync");
+    assert_eq!(defer_deletes(&[&job], vec![]), Deferral::Kept);
+}

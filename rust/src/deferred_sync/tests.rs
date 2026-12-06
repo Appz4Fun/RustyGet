@@ -265,7 +265,9 @@ fn a_restart_of_the_machine_keeps_the_archives() {
     assert_eq!(defer_deletes(&[&job], vec![vol.clone()]), Deferral::Kept);
     assert!(rec.exists());
     // "Post-process again" releases the hold; the cleanup of that unpack decides.
+    assert!(has_holds(&job));
     release_holds(&job);
+    assert!(!has_holds(&job));
     assert_eq!(
         defer_deletes(&[&job], vec![vol.clone()]),
         Deferral::NotPending

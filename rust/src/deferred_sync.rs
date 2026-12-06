@@ -415,6 +415,16 @@ pub fn defer_deletes(dirs: &[&Path], paths: Vec<PathBuf>) -> Deferral {
     Deferral::NotPending
 }
 
+/// Whether outputs of the job in `dir` are held (a failed sync, or a machine restart): its
+/// archive files are still there.
+pub fn has_holds(dir: &Path) -> bool {
+    !dir.as_os_str().is_empty() && state().held.iter().any(|h| hold_of(h, dir))
+}
+
+fn hold_of(h: &Held, dir: &Path) -> bool {
+    matches(&h.key, &[dir]) || h.files.iter().chain(&h.kept).any(|f| f.starts_with(dir))
+}
+
 /// Releases the holds of a job going back to the queue ("post-process again"): it extracts
 /// again, and the cleanup of that unpack decides about the archive files. `dir` is the job's
 /// folder.
@@ -424,8 +434,7 @@ pub fn release_holds(dir: &Path) {
     }
     let mut st = state();
     st.held.retain(|h| {
-        let of_job =
-            matches(&h.key, &[dir]) || h.files.iter().chain(&h.kept).any(|f| f.starts_with(dir));
+        let of_job = hold_of(h, dir);
         if of_job {
             if !h.record.as_os_str().is_empty() {
                 let _ = std::fs::remove_file(&h.record);

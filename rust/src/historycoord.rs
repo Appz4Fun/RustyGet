@@ -1989,7 +1989,9 @@ mod native {
         fn requeue_info(&self, job: NzbRef) -> RequeueInfo {
             let nzb = self.nzb_snap(job, false);
             RequeueInfo {
-                unpack_cleaned_up_disk: nzb.unpack_cleaned_up_disk,
+                // Archive files held for unsynced outputs are still there: not cleaned up.
+                unpack_cleaned_up_disk: nzb.unpack_cleaned_up_disk
+                    && !crate::deferred_sync::has_holds(crate::fsops::path(&nzb.dest_dir)),
                 post_total_sec: nzb.post_total_sec,
                 unpack_sec: nzb.unpack_sec,
                 par_sec: nzb.par_sec,
@@ -2022,10 +2024,14 @@ mod native {
             // Live work that ended after the job reached history is no part of it.
             crate::postproc::live_par_time_discard(nzb.id);
             crate::unpack_progress::clear(nzb.id);
-            if !nzb.unpack_cleaned_up_disk {
-                // It extracts again: archive files kept for its unsynced outputs are its
-                // cleanup's to decide about again.
+            // Archive files held for unsynced outputs (a failed sync, or a machine restart,
+            // after a cleanup that only deferred their deletion) are still there: the job is
+            // not cleaned up, and it extracts again.
+            let held = crate::deferred_sync::has_holds(crate::fsops::path(&nzb.dest_dir));
+            if !nzb.unpack_cleaned_up_disk || held {
+                // Its cleanup decides about the archive files again.
                 crate::deferred_sync::release_holds(crate::fsops::path(&nzb.dest_dir));
+                self.nzb_set_int(nzb_ptr, NZB_INT_UNPACK_CLEANED_UP_DISK, 0);
                 self.nzb_set_unpack_status(nzb_ptr, UnpackStatus::None);
                 self.nzb_set_direct_unpack_status(nzb_ptr, DirectUnpackStatus::None);
                 self.nzb_set_int(nzb_ptr, NZB_INT_PAR_REPAIRED, 0);

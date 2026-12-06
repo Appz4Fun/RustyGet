@@ -1469,6 +1469,9 @@ pub(crate) fn run_daemon(host: &'static dyn DaemonHost) {
         }
 
         dm_log(0, b"Entering main program loop");
+        // Unpacked output the last run published but had not synced yet: before
+        // post-processing resumes, so its archive files are not deleted early.
+        crate::deferred_sync::recover_on_start();
         crate::queuecoord::start_daemon_queue_coord();
         host.start_prepost();
         start_daemon_services();
@@ -1585,6 +1588,14 @@ pub(crate) fn stop_daemon(reload: bool, host: &dyn DaemonHost) {
     host.stop_prepost(remote_mode);
     if !remote_mode {
         stop_daemon_services();
+        // Unpacked output still syncing: finished here when it can be, else from its record on
+        // the next start.
+        if !crate::deferred_sync::drain(Duration::from_secs(30)) {
+            dm_log(
+                2,
+                b"Unpacked files are still being written to disk; finishing them on the next start",
+            );
+        }
     }
 
     let mut wg = DAEMON_INSTANCE

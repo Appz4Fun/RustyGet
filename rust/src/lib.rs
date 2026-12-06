@@ -22,6 +22,7 @@ pub mod firstrun;
 pub mod crc;
 pub mod decode;
 pub(crate) mod deadvolume;
+pub mod deferred_sync;
 pub mod decoder;
 pub mod deobfuscation;
 pub(crate) mod directrenamer;

@@ -216,8 +216,12 @@ where
             } else if deferred {
                 // Kept to resume from: synced now (a shutdown), so a machine restart before the
                 // next start does not throw it away.
+                // A failed sync is not retried (a retry can report success after a write
+                // error): the state is dropped and the next start extracts again.
                 if crate::deferred_sync::sync_tree(&plan.stage) {
                     crate::deferred_sync::remove_marker(&plan.meta_root);
+                } else {
+                    plan.remove_roots();
                 }
             }
             Outcome::Done(Err(Error::Failed(f)))

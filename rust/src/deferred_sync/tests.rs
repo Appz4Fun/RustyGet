@@ -261,7 +261,12 @@ fn a_restart_of_the_machine_keeps_the_archives() {
     assert!(vol.exists());
     assert!(delete_pending(&vol));
     assert_eq!(read_record(&rec).unwrap().deletes, vec![vol.clone()]);
-    // "Post-process again" hands them over again: that cleanup decides.
+    // A cleanup resumed without extracting again keeps them once more.
+    assert_eq!(defer_deletes(&[&job], vec![vol.clone()]), Deferral::Kept);
+    assert!(rec.exists());
+    // "Post-process again" extracts again, then hands them over: that cleanup decides.
+    std::thread::sleep(Duration::from_millis(20));
+    file(&unpack.join("movie.mkv"), b"video again");
     assert_eq!(
         defer_deletes(&[&job], vec![vol.clone()]),
         Deferral::NotPending
@@ -513,7 +518,9 @@ fn archives_a_failed_sync_kept_stay_out_of_the_move_and_its_folder() {
     assert!(vol.exists());
     assert!(delete_pending(&vol), "still left out of the move");
     assert!(defer_remove_dir(&inter), "its folder is not removed");
-    // A new cleanup handing it over again decides afresh.
+    // A new cleanup handing it over again, after extracting again, decides afresh.
+    std::thread::sleep(Duration::from_millis(20));
+    file(&out, b"video again");
     assert_eq!(
         defer_deletes(&[&inter], vec![vol.clone()]),
         Deferral::NotPending
@@ -605,4 +612,26 @@ fn a_stage_walk_that_cannot_read_a_folder_is_not_a_sync() {
     if unreadable {
         assert!(!ok);
     }
+}
+
+#[test]
+fn a_failed_inline_sync_keeps_its_record_as_a_hold() {
+    let tmp = TempDir::new();
+    let job = tmp.path().join("job");
+    let gone = job.join("gone.mkv");
+    let journal = tmp.path().join(JOURNAL_DIR);
+    let rec = journal.join("1-1-1.rec");
+    let batch = Batch {
+        id: 0,
+        key: job.clone(),
+        files: vec![(gone.clone(), None)],
+        deletes: Vec::new(),
+        remove_dirs: Vec::new(),
+        record: None,
+    };
+    write_record(&rec, &batch).unwrap();
+    // The file cannot be opened: the inline sync fails.
+    sync_now(&job, vec![(gone, None)], Some(rec.clone()));
+    assert_eq!(read_record(&rec).unwrap().boot, FAILED_BOOT);
+    assert_eq!(defer_deletes(&[&job], vec![]), Deferral::Kept);
 }

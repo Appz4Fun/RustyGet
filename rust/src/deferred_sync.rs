@@ -131,6 +131,21 @@ struct Held {
     /// Archive files kept for it: the move stage, ExtCleanupDisk and the intermediate
     /// folder's removal leave them alone, until a later cleanup hands them over again.
     kept: Vec<PathBuf>,
+    /// When it was created or last took archive files: a cleanup handing the same files over
+    /// again releases it only when every output was written after this (extracted again).
+    since: std::time::SystemTime,
+}
+
+impl Held {
+    /// Whether its outputs were all written again since it took its archive files.
+    fn extracted_again(&self) -> bool {
+        !self.files.is_empty()
+            && self.files.iter().all(|f| {
+                std::fs::metadata(f)
+                    .and_then(|m| m.modified())
+                    .is_ok_and(|t| t > self.since)
+            })
+    }
 }
 
 impl Held {
@@ -279,7 +294,7 @@ pub(crate) fn submit_with_journal(key: &Path, files: Vec<PathBuf>, journal: Opti
                         dir.display()
                     ),
                 );
-                sync_now(&batch.key, batch.files);
+                sync_now(&batch.key, batch.files, None);
                 return;
             }
         }
@@ -301,14 +316,10 @@ pub(crate) fn submit_with_journal(key: &Path, files: Vec<PathBuf>, journal: Opti
     st.queue.push_back(batch);
     if !start_worker(&mut st) {
         // No worker to sync it later: sync it now, as before.
-        let mut batch = st.queue.pop_back().expect("just queued");
+        let batch = st.queue.pop_back().expect("just queued");
         st.handles -= batch.files.iter().filter(|(_, f)| f.is_some()).count();
         drop(st);
-        let record = batch.record.take();
-        sync_now(&batch.key, batch.files);
-        if let Some(record) = &record {
-            let _ = std::fs::remove_file(record);
-        }
+        sync_now(&batch.key, batch.files, batch.record);
         return;
     }
     CHANGED.notify_all();
@@ -316,7 +327,7 @@ pub(crate) fn submit_with_journal(key: &Path, files: Vec<PathBuf>, journal: Opti
 
 /// Syncs `files` on this thread (the background sync is not available). A failure holds `key`
 /// like a failed background sync: its archive files are kept.
-fn sync_now(key: &Path, files: Vec<(PathBuf, Option<File>)>) {
+fn sync_now(key: &Path, files: Vec<(PathBuf, Option<File>)>, record: Option<PathBuf>) {
     let mut ok = true;
     for (p, f) in &files {
         ok &= match f {
@@ -325,16 +336,24 @@ fn sync_now(key: &Path, files: Vec<(PathBuf, Option<File>)>) {
         };
     }
     sync_parents(files.iter().map(|(p, _)| p.as_path()));
-    if !ok {
-        state().held.push(Held {
-            key: key.to_path_buf(),
-            record: PathBuf::new(),
-            boot: FAILED_BOOT.to_string(),
-            files: files.into_iter().map(|(p, _)| p).collect(),
-            failed: true,
-            kept: Vec::new(),
-        });
+    if ok {
+        if let Some(record) = &record {
+            let _ = std::fs::remove_file(record);
+        }
+        return;
     }
+    // Its record (if any) is rewritten as failed, so a restart holds it as well.
+    let hold = Held {
+        key: key.to_path_buf(),
+        record: record.unwrap_or_default(),
+        boot: FAILED_BOOT.to_string(),
+        files: files.into_iter().map(|(p, _)| p).collect(),
+        failed: true,
+        kept: Vec::new(),
+        since: std::time::SystemTime::now(),
+    };
+    hold.save();
+    state().held.push(hold);
 }
 
 /// What became of archive files handed to [`defer_deletes`].
@@ -357,10 +376,11 @@ fn matches(key: &Path, dirs: &[&Path]) -> bool {
 /// under them) over to be deleted once those outputs are synced.
 pub fn defer_deletes(dirs: &[&Path], paths: Vec<PathBuf>) -> Deferral {
     let mut st = state();
-    // A hold whose archive files are handed over again (the cleanup of a new unpack, after
-    // "post-process again"): that cleanup decides now.
+    // A hold whose archive files are handed over again by the cleanup of a new unpack ("post-
+    // process again": its outputs were written again since): that cleanup decides now. A
+    // cleanup resumed without extracting again (after a restart) gets Kept once more.
     st.held.retain(|h| {
-        let again = h.kept.iter().any(|k| paths.contains(k));
+        let again = h.kept.iter().any(|k| paths.contains(k)) && h.extracted_again();
         if again && !h.record.as_os_str().is_empty() {
             let _ = std::fs::remove_file(&h.record);
         }
@@ -397,7 +417,12 @@ pub fn defer_deletes(dirs: &[&Path], paths: Vec<PathBuf>) -> Deferral {
     }
     if let Some(h) = held.iter_mut().find(|h| matches(&h.key, dirs)) {
         // Kept, and protected from the later stages, across a restart too.
-        h.kept.extend(paths);
+        for p in paths {
+            if !h.kept.contains(&p) {
+                h.kept.push(p);
+            }
+        }
+        h.since = std::time::SystemTime::now();
         h.save();
         let names: Vec<String> = held
             .iter()
@@ -620,6 +645,7 @@ fn finish_running(synced: bool) {
                 files: batch.files.into_iter().map(|(p, _)| p).collect(),
                 failed: true,
                 kept: batch.deletes,
+                since: std::time::SystemTime::now(),
             };
             hold.save();
             st.held.push(hold);
@@ -1069,6 +1095,9 @@ pub(crate) fn recover_from(dir: &Path, boot: Option<&str>) {
                 continue;
             }
             // Its archive files (the ones a cleanup handed over already) stay protected.
+            let since = std::fs::metadata(&path)
+                .and_then(|m| m.modified())
+                .unwrap_or_else(|_| std::time::SystemTime::now());
             st.held.push(Held {
                 failed: record.boot == FAILED_BOOT,
                 boot: record.boot,
@@ -1076,6 +1105,7 @@ pub(crate) fn recover_from(dir: &Path, boot: Option<&str>) {
                 record: path,
                 files: record.files,
                 kept: record.deletes,
+                since,
             });
         }
     }

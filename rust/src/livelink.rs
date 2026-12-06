@@ -39,7 +39,17 @@ pub(crate) static TEST_SERIAL: Mutex<()> = Mutex::new(());
 /// Unpack folder of a running direct unpack -> the final folder its links go into.
 static DIRS: Mutex<Option<HashMap<PathBuf, PathBuf>>> = Mutex::new(None);
 
-/// Applies option `StreamWhileUnpacking`.
+/// Applies option `StreamWhileUnpacking` when the options load or reload.
+/// Unit tests load options concurrently with the tests that switch this,
+/// so there only those tests (holding `TEST_SERIAL`) change it.
+pub(crate) fn apply_option(enabled: bool) {
+    #[cfg(not(test))]
+    configure(enabled);
+    #[cfg(test)]
+    let _ = enabled;
+}
+
+/// Sets the switch behind option `StreamWhileUnpacking`.
 pub(crate) fn configure(enabled: bool) {
     ENABLED.store(enabled, Ordering::Release);
 }
@@ -72,6 +82,12 @@ pub(crate) fn unregister(unpack_dir: &Path) -> Option<PathBuf> {
 
 fn final_dir_for(unpack_dir: &Path) -> Option<PathBuf> {
     dirs().as_ref().and_then(|m| m.get(unpack_dir).cloned())
+}
+
+/// Whether members unpacked into `unpack_dir` are shown early: the option is on and a direct
+/// unpack registered this folder. Checked before touching the partial file at all.
+pub(crate) fn shows(unpack_dir: &Path) -> bool {
+    enabled() && final_dir_for(unpack_dir).is_some()
 }
 
 /// A member's partial file exists at `output`; `rel` is the path it gets under `unpack_dir`

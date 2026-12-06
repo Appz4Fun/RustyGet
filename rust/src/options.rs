@@ -4575,7 +4575,7 @@ pub(crate) fn set_active_options(opts: &std::sync::Arc<NzbgetRsOptions>) {
     }
     let sc = opts.scalars();
     crate::liveorder::configure_unpack_pacing(sc.unpack_pacing, i64::from(sc.unpack_pacing_lag));
-    crate::livelink::configure(sc.stream_while_unpacking);
+    crate::livelink::apply_option(sc.stream_while_unpacking);
 }
 
 /// Monotonic counter incremented every time configuration is hot-reloaded or reset on boot.
@@ -5807,7 +5807,7 @@ fn build_options(
             arc.scalars.unpack_pacing,
             i64::from(arc.scalars.unpack_pacing_lag),
         );
-        crate::livelink::configure(arc.scalars.stream_while_unpacking);
+        crate::livelink::apply_option(arc.scalars.stream_while_unpacking);
         // "detect" tests the intermediate folder's disk once per process, in the background.
         if arc.daemon_subsystems && !arc.no_disk_access && par_preset() == crate::parpreset::DETECT {
             crate::parpreset::start_probe(

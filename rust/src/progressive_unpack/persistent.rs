@@ -2631,7 +2631,8 @@ impl<'a> Run<'a> {
     where
         F: FnMut(i32, &str),
     {
-        if !crate::livelink::enabled() {
+        // held_output() flushes the open commit group, so only call it for a registered folder.
+        if !crate::livelink::shows(self.req.dest) {
             return;
         }
         let Ok(rel) = zipfast::path::sanitize(

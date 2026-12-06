@@ -20,7 +20,7 @@ bench = false
 doctest = false
 
 [dependencies]
-par-rs = { git = "https://github.com/Appz4Fun/par-rs", rev = "e471c49a29f9ee40af9bd0bf60b7dec63cf74a4b" }
+par-rs = { git = "https://github.com/Appz4Fun/par-rs", rev = "63f856da8cca56b0e0a1674fc2f2e7842f8be692" }
 zipfast = { git = "https://github.com/Appz4Fun/zipfast", rev = "8c238ed9454bdc859bffea0b6e89c7c30392c5f2", features = ["persistent-partials"] }
 vidmatch = { git = "https://github.com/Appz4Fun/vidmatch", rev = "819206601b780f314081225d8156843787ea082d" }
 # nntp-rs v0.4.4+ (one-pass yEnc decode)

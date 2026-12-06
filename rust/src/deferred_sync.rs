@@ -21,11 +21,11 @@
 //!     files are synced (on Linux the whole filesystem when one was moved since; elsewhere a
 //!     moved file keeps the volumes) and the deletions done.
 //!   - Another boot (power loss, kernel crash) or a boot id that cannot be read: the outputs
-//!     may have lost data. Nothing is deleted. A record whose cleanup already ran is dropped
-//!     with a warning (its archive files stay). Otherwise it is held until that cleanup asks
-//!     for the deletions, which then keep the archive files with a warning, until a new unpack
-//!     into the same folder replaces it, or for [`HELD_MAX_AGE`]. Post-processing the job
-//!     again extracts it once more.
+//!     may have lost data. Nothing is deleted: the record becomes a hold, as does a failed
+//!     sync. A hold keeps its folder's archive files (those a cleanup handed over already
+//!     stay out of the move stage and ExtCleanupDisk) until a new unpack of the same outputs
+//!     replaces it, a later cleanup hands the same files over again ("post-process again"),
+//!     or [`HELD_MAX_AGE`] passes. Post-processing the job again extracts it once more.
 //! * **Handles.** A batch keeps an open handle on its largest files (it follows the move out
 //!   of a temporary unpack folder), at most [`HANDLES_PER_BATCH`] per batch and
 //!   [`HANDLES_TOTAL`] in all. A file without one is reopened by its path; when that fails,
@@ -116,14 +116,43 @@ struct Batch {
     record: Option<PathBuf>,
 }
 
-/// A record from another boot: its outputs may have lost data.
+/// Outputs that may not be on disk (a record from another boot, or a failed sync): the
+/// archive files of their folder are kept.
 struct Held {
     key: PathBuf,
+    /// Its record (empty: none), kept on disk while the hold lasts.
     record: PathBuf,
+    /// Boot id the record carries ([`FAILED_BOOT`] for a failed sync).
+    boot: String,
     files: Vec<PathBuf>,
     /// The sync itself failed (not a machine restart): another unpack into the folder does
     /// not replace it, and the folder's other batches keep their archive files too.
     failed: bool,
+    /// Archive files kept for it: the move stage, ExtCleanupDisk and the intermediate
+    /// folder's removal leave them alone, until a later cleanup hands them over again.
+    kept: Vec<PathBuf>,
+}
+
+impl Held {
+    /// Rewrites its record (with what it keeps now).
+    fn save(&self) {
+        if self.record.as_os_str().is_empty() {
+            return;
+        }
+        let r = Record {
+            boot: self.boot.clone(),
+            key: self.key.clone(),
+            files: self.files.clone(),
+            deletes: self.kept.clone(),
+            remove_dirs: Vec::new(),
+        };
+        if let Err(e) = write_record_parts(&self.record, &r) {
+            log(
+                crate::log::MK_WARNING,
+                &format!("Could not update {}: {e}", self.record.display()),
+            );
+        }
+    }
 }
 
 /// Whether a failed sync holds the folder `key` (or one inside or around it).
@@ -142,9 +171,6 @@ struct State {
     next_id: u64,
     /// Handles kept by queued and running batches.
     handles: usize,
-    /// Archive files whose deletion a failed sync skipped: the move stage, ExtCleanupDisk and
-    /// the intermediate folder's removal leave them alone too.
-    kept: Vec<PathBuf>,
 }
 
 static STATE: Mutex<State> = Mutex::new(State {
@@ -154,7 +180,6 @@ static STATE: Mutex<State> = Mutex::new(State {
     worker: false,
     next_id: 0,
     handles: 0,
-    kept: Vec::new(),
 });
 static CHANGED: Condvar = Condvar::new();
 
@@ -304,8 +329,10 @@ fn sync_now(key: &Path, files: Vec<(PathBuf, Option<File>)>) {
         state().held.push(Held {
             key: key.to_path_buf(),
             record: PathBuf::new(),
+            boot: FAILED_BOOT.to_string(),
             files: files.into_iter().map(|(p, _)| p).collect(),
             failed: true,
+            kept: Vec::new(),
         });
     }
 }
@@ -330,8 +357,15 @@ fn matches(key: &Path, dirs: &[&Path]) -> bool {
 /// under them) over to be deleted once those outputs are synced.
 pub fn defer_deletes(dirs: &[&Path], paths: Vec<PathBuf>) -> Deferral {
     let mut st = state();
-    // Handed over again (a new unpack's cleanup): that cleanup decides now.
-    st.kept.retain(|k| !paths.contains(k));
+    // A hold whose archive files are handed over again (the cleanup of a new unpack, after
+    // "post-process again"): that cleanup decides now.
+    st.held.retain(|h| {
+        let again = h.kept.iter().any(|k| paths.contains(k));
+        if again && !h.record.as_os_str().is_empty() {
+            let _ = std::fs::remove_file(&h.record);
+        }
+        !again
+    });
     let State {
         queue,
         running,
@@ -361,16 +395,13 @@ pub fn defer_deletes(dirs: &[&Path], paths: Vec<PathBuf>) -> Deferral {
         }
         return Deferral::Deferred;
     }
-    if held.iter().any(|h| matches(&h.key, dirs)) {
-        let (gone, kept): (Vec<Held>, Vec<Held>) = std::mem::take(held)
-            .into_iter()
-            .partition(|h| matches(&h.key, dirs));
-        *held = kept;
-        for h in &gone {
-            let _ = std::fs::remove_file(&h.record);
-        }
-        let names: Vec<String> = gone
+    if let Some(h) = held.iter_mut().find(|h| matches(&h.key, dirs)) {
+        // Kept, and protected from the later stages, across a restart too.
+        h.kept.extend(paths);
+        h.save();
+        let names: Vec<String> = held
             .iter()
+            .filter(|h| matches(&h.key, dirs))
             .flat_map(|h| &h.files)
             .map(|p| p.display().to_string())
             .collect();
@@ -417,7 +448,7 @@ pub(crate) fn wait_synced(dir: &Path) {
 /// it is: it is deleted there once the outputs are synced).
 pub fn delete_pending(path: &Path) -> bool {
     let st = state();
-    st.kept.iter().any(|d| d == path)
+    st.held.iter().flat_map(|h| &h.kept).any(|d| d == path)
         || st
             .queue
             .iter()
@@ -429,8 +460,13 @@ pub fn delete_pending(path: &Path) -> bool {
 /// after the deletions queued in it, when there are any. False: remove it now.
 pub fn defer_remove_dir(dir: &Path) -> bool {
     let mut st = state();
-    if st.kept.iter().any(|d| d.starts_with(dir)) {
-        // A failed sync kept archive files in it: the folder stays.
+    if st
+        .held
+        .iter()
+        .flat_map(|h| &h.kept)
+        .any(|d| d.starts_with(dir))
+    {
+        // Archive files are kept in it: the folder stays.
         return true;
     }
     let State { queue, running, .. } = &mut *st;
@@ -560,35 +596,33 @@ fn finish_running(synced: bool) {
                 ),
             );
             if !batch.deletes.is_empty() {
-                // The cleanup already handed its deletions over: they were skipped, and what
-                // an earlier batch's failure held for that cleanup is done with.
+                // The cleanup handed its deletions over: what an earlier batch's failure held
+                // for that cleanup is covered by this hold.
                 let key = batch.key.clone();
                 st.held.retain(|h| {
-                    let done = h.failed && (h.key.starts_with(&key) || key.starts_with(&h.key));
-                    if done {
+                    let done = h.failed
+                        && h.kept.is_empty()
+                        && (h.key.starts_with(&key) || key.starts_with(&h.key));
+                    if done && !h.record.as_os_str().is_empty() {
                         let _ = std::fs::remove_file(&h.record);
                     }
                     !done
                 });
-                st.kept.extend(batch.deletes.iter().cloned());
-                if let Some(record) = &batch.record {
-                    let _ = std::fs::remove_file(record);
-                }
-                return;
             }
-            // The cleanup is still to come: hold the folder so it keeps the archive files. A
-            // retried sync can report success after a write error, so the record is marked
-            // failed and a restart holds it as well instead of syncing again.
-            let record = batch.record.clone().unwrap_or_default();
-            if batch.record.is_some() {
-                let _ = write_record_as(&record, &batch, FAILED_BOOT);
-            }
-            st.held.push(Held {
+            // Hold the folder: its archive files are kept (the ones handed over already, and
+            // the cleanup's if it is still to come). A retried sync can report success after
+            // a write error, so the record is marked failed and a restart holds it as well
+            // instead of syncing again.
+            let hold = Held {
                 key: batch.key,
-                record,
+                record: batch.record.unwrap_or_default(),
+                boot: FAILED_BOOT.to_string(),
                 files: batch.files.into_iter().map(|(p, _)| p).collect(),
                 failed: true,
-            });
+                kept: batch.deletes,
+            };
+            hold.save();
+            st.held.push(hold);
             return;
         }
         drop(st);
@@ -850,7 +884,13 @@ fn hex_path(s: &str) -> Option<PathBuf> {
 /// Writes `contents` to `path` durably: a temporary file synced, renamed over, the folder synced.
 fn write_durably(path: &Path, contents: &[u8]) -> std::io::Result<()> {
     let dir = path.parent().unwrap_or(Path::new("."));
-    std::fs::create_dir_all(dir)?;
+    if !dir.exists() {
+        std::fs::create_dir_all(dir)?;
+        // The new folder's own entry has to be on disk too.
+        if let Some(parent) = dir.parent() {
+            File::open(parent)?.sync_all()?;
+        }
+    }
     let tmp = path.with_extension("tmp");
     {
         let mut f = File::create(&tmp)?;
@@ -869,17 +909,31 @@ fn write_record(path: &Path, batch: &Batch) -> std::io::Result<()> {
 const FAILED_BOOT: &str = "sync-failed";
 
 fn write_record_as(path: &Path, batch: &Batch, boot: &str) -> std::io::Result<()> {
+    write_record_parts(
+        path,
+        &Record {
+            boot: boot.to_string(),
+            key: batch.key.clone(),
+            files: batch.files.iter().map(|(p, _)| p.clone()).collect(),
+            deletes: batch.deletes.clone(),
+            remove_dirs: batch.remove_dirs.clone(),
+        },
+    )
+}
+
+fn write_record_parts(path: &Path, r: &Record) -> std::io::Result<()> {
     let mut s = format!(
-        "{RECORD_MAGIC}\nboot {boot}\nkey {}\n",
-        path_hex(&batch.key)
+        "{RECORD_MAGIC}\nboot {}\nkey {}\n",
+        r.boot,
+        path_hex(&r.key)
     );
-    for (p, _) in &batch.files {
+    for p in &r.files {
         s.push_str(&format!("file {}\n", path_hex(p)));
     }
-    for p in &batch.deletes {
+    for p in &r.deletes {
         s.push_str(&format!("delete {}\n", path_hex(p)));
     }
-    for p in &batch.remove_dirs {
+    for p in &r.remove_dirs {
         s.push_str(&format!("rmdir {}\n", path_hex(p)));
     }
     write_durably(path, s.as_bytes())
@@ -940,8 +994,18 @@ pub(crate) fn recover_from(dir: &Path, boot: Option<&str>) {
         .chain(st.held.iter().map(|h| h.record.clone()))
         .collect();
     let mut found = false;
-    for entry in entries.flatten() {
-        let path = entry.path();
+    // In the order they were written (`<pid>-<id>-<nanos>.rec`): a folder's deletions go with
+    // its newest batch, which must run after the older ones.
+    let created = |p: &Path| -> u128 {
+        p.file_stem()
+            .and_then(|s| s.to_str())
+            .and_then(|s| s.rsplit('-').next())
+            .and_then(|n| n.parse().ok())
+            .unwrap_or(0)
+    };
+    let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    paths.sort_by_key(|p| created(p));
+    for path in paths {
         match path.extension().and_then(|e| e.to_str()) {
             Some("rec") => {}
             Some("tmp") => {
@@ -1000,16 +1064,18 @@ pub(crate) fn recover_from(dir: &Path, boot: Option<&str>) {
                 .ok()
                 .and_then(|t| t.elapsed().ok())
                 .is_some_and(|age| age > HELD_MAX_AGE);
-            if !record.deletes.is_empty() || old {
-                // Its cleanup already ran (or never will): nothing is left to hold back.
+            if old {
                 let _ = std::fs::remove_file(&path);
                 continue;
             }
+            // Its archive files (the ones a cleanup handed over already) stay protected.
             st.held.push(Held {
                 failed: record.boot == FAILED_BOOT,
+                boot: record.boot,
                 key: record.key,
                 record: path,
                 files: record.files,
+                kept: record.deletes,
             });
         }
     }
@@ -1060,11 +1126,25 @@ pub(crate) fn sync_tree(dir: &Path) -> bool {
     let mut stack = vec![dir.to_path_buf()];
     let mut dirs = Vec::new();
     while let Some(d) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&d) else {
-            continue;
+        let entries = match std::fs::read_dir(&d) {
+            Ok(entries) => entries,
+            // No stage at all: nothing to sync.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && d == dir => continue,
+            // A walk that misses part of the stage cannot vouch for it.
+            Err(_) => {
+                ok = false;
+                continue;
+            }
         };
-        for e in entries.flatten() {
-            let Ok(ty) = e.file_type() else { continue };
+        for e in entries {
+            let Ok(e) = e else {
+                ok = false;
+                continue;
+            };
+            let Ok(ty) = e.file_type() else {
+                ok = false;
+                continue;
+            };
             if ty.is_dir() {
                 stack.push(e.path());
             } else if ty.is_file() {

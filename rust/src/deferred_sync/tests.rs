@@ -179,7 +179,10 @@ fn a_restart_on_the_same_boot_syncs_and_finishes_the_deletions() {
     // deletion; elsewhere nothing can vouch for the moved file, so the volume stays.
     assert_eq!(!vol.exists(), cfg!(target_os = "linux"));
     assert!(out.exists());
-    assert_eq!(std::fs::read_dir(&journal).unwrap().count(), 0);
+    // Elsewhere the failure holds the volume, across a restart too.
+    let held = usize::from(!cfg!(target_os = "linux"));
+    assert_eq!(std::fs::read_dir(&journal).unwrap().count(), held);
+    assert_eq!(delete_pending(&vol), held == 1);
 }
 
 #[test]
@@ -245,21 +248,26 @@ fn a_restart_of_the_machine_keeps_the_archives() {
         vol.exists() && other_vol.exists(),
         "nothing deleted after a machine restart"
     );
-    assert!(
-        !cleaned_rec.exists(),
-        "a record whose cleanup ran is not held"
-    );
+    // A record whose cleanup ran already keeps its volumes out of the later stages.
+    assert!(cleaned_rec.exists());
     assert!(!pending(&other));
+    assert!(delete_pending(&other_vol));
     assert!(rec.exists(), "record kept until the cleanup asks");
-    // The restarted job's cleanup asks to delete the volumes: they are kept.
+    // The restarted job's cleanup asks to delete the volumes: they are kept, and protected.
     assert_eq!(
         defer_deletes(&[&job, &unpack], vec![vol.clone()]),
         Deferral::Kept
     );
     assert!(vol.exists());
+    assert!(delete_pending(&vol));
+    assert_eq!(read_record(&rec).unwrap().deletes, vec![vol.clone()]);
+    // "Post-process again" hands them over again: that cleanup decides.
+    assert_eq!(
+        defer_deletes(&[&job], vec![vol.clone()]),
+        Deferral::NotPending
+    );
     assert!(!rec.exists());
-    // Released: a later job in that folder is not held back.
-    assert_eq!(defer_deletes(&[&job], vec![]), Deferral::NotPending);
+    assert!(!delete_pending(&vol));
 }
 
 #[test]
@@ -398,7 +406,18 @@ fn a_failed_sync_keeps_the_archives_of_the_later_cleanup() {
     // The sync failed before the cleanup: the cleanup keeps the volumes.
     assert_eq!(defer_deletes(&[&job], vec![vol.clone()]), Deferral::Kept);
     assert!(vol.exists());
-    assert_eq!(std::fs::read_dir(&journal).unwrap().count(), 0);
+    assert!(delete_pending(&vol), "kept out of the later stages");
+    let rec = std::fs::read_dir(&journal)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let record = read_record(&rec).unwrap();
+    assert_eq!(
+        (record.boot.as_str(), record.deletes),
+        (FAILED_BOOT, vec![vol.clone()])
+    );
 }
 
 #[test]
@@ -451,10 +470,14 @@ fn a_failed_set_keeps_the_archives_of_its_folder() {
         "a failed set keeps the folder's archive files"
     );
     assert!(
-        !failed_in(&state().held, &job),
-        "released with that cleanup"
+        delete_pending(&vol),
+        "and keeps them out of the later stages"
     );
-    assert_eq!(std::fs::read_dir(&journal).unwrap().count(), 0);
+    assert_eq!(
+        std::fs::read_dir(&journal).unwrap().count(),
+        1,
+        "one hold for the folder"
+    );
 
     // The same, with the cleanup after the failure and a second set submitted in between.
     let job2 = tmp.path().join("job2");
@@ -527,4 +550,59 @@ fn another_set_of_the_folder_does_not_release_a_record_from_another_boot() {
     drop(release);
     wait_not_pending(&job);
     assert!(vol.exists());
+}
+
+#[test]
+fn a_restart_replays_records_in_the_order_they_were_written() {
+    let tmp = TempDir::new();
+    let job = tmp.path().join("job");
+    let a = file(&job.join("a").join("a.mkv"), b"video a");
+    let b = file(&job.join("b.mkv"), b"video b");
+    let vol = file(&job.join("set.rar"), b"rar");
+    let journal = tmp.path().join(JOURNAL_DIR);
+    let batch = |files: Vec<PathBuf>, deletes: Vec<PathBuf>| Batch {
+        id: 0,
+        key: job.clone(),
+        files: files.into_iter().map(|p| (p, None)).collect(),
+        deletes,
+        remove_dirs: Vec::new(),
+        record: None,
+    };
+    // The older batch's name sorts after the newer one's: only the creation time orders them.
+    TEST_BOOT_ID.with(|x| *x.borrow_mut() = Some("boot-a".into()));
+    write_record(&journal.join("9-1-100.rec"), &batch(vec![a], Vec::new())).unwrap();
+    write_record(
+        &journal.join("1-2-200.rec"),
+        &batch(vec![b], vec![vol.clone()]),
+    )
+    .unwrap();
+    test_gate::fail(&job.join("a"));
+    recover_from(&journal, Some("boot-a"));
+    TEST_BOOT_ID.with(|x| *x.borrow_mut() = None);
+    wait_not_pending(&job);
+    assert!(
+        vol.exists(),
+        "the older batch failed first and holds the folder"
+    );
+}
+
+#[test]
+fn a_stage_walk_that_cannot_read_a_folder_is_not_a_sync() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = TempDir::new();
+    let stage = tmp.path().join("stage");
+    file(&stage.join("sub").join("x.bin"), b"x");
+    assert!(sync_tree(&stage));
+    assert!(
+        sync_tree(&tmp.path().join("none")),
+        "no stage: nothing to sync"
+    );
+    let sub = stage.join("sub");
+    std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let unreadable = std::fs::read_dir(&sub).is_err();
+    let ok = sync_tree(&stage);
+    std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o755)).unwrap();
+    if unreadable {
+        assert!(!ok);
+    }
 }

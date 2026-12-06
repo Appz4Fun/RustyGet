@@ -282,13 +282,6 @@ where
                         return false;
                     }
                 }
-                // Deleted meanwhile (an archive file whose deferred deletion just ran).
-                Err(MoveFileError::Io(e))
-                    if e.kind() == io::ErrorKind::NotFound
-                        && std::fs::symlink_metadata(&entry_path).is_err() =>
-                {
-                    continue;
-                }
                 Err(MoveFileError::Io(e)) => {
                     let mut msg = b"Could not move file ".to_vec();
                     msg.extend_from_slice(filename_bytes);

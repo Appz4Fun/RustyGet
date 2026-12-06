@@ -121,6 +121,15 @@ struct Held {
     key: PathBuf,
     record: PathBuf,
     files: Vec<PathBuf>,
+    /// The sync itself failed (not a machine restart): another unpack into the folder does
+    /// not replace it, and the folder's other batches keep their archive files too.
+    failed: bool,
+}
+
+/// Whether a failed sync holds the folder `key` (or one inside or around it).
+fn failed_in(held: &[Held], key: &Path) -> bool {
+    held.iter()
+        .any(|h| h.failed && (h.key.starts_with(key) || key.starts_with(&h.key)))
 }
 
 #[derive(Default)]
@@ -211,7 +220,7 @@ pub(crate) fn submit_with_journal(key: &Path, files: Vec<PathBuf>, journal: Opti
     st.handles -= budget - opened;
     // A new unpack into this folder replaces what a record from another boot held for it.
     st.held.retain(|h| {
-        let stale = h.key == key;
+        let stale = !h.failed && h.key == key;
         if stale {
             let _ = std::fs::remove_file(&h.record);
         }
@@ -297,11 +306,13 @@ pub fn defer_deletes(dirs: &[&Path], paths: Vec<PathBuf>) -> Deferral {
         held,
         ..
     } = &mut *st;
+    let failed = held.iter().any(|h| h.failed && matches(&h.key, dirs));
     let pending = queue
         .iter_mut()
         .rev()
         .find(|b| matches(&b.key, dirs))
-        .or_else(|| running.as_mut().filter(|b| matches(&b.key, dirs)));
+        .or_else(|| running.as_mut().filter(|b| matches(&b.key, dirs)))
+        .filter(|_| !failed);
     if let Some(batch) = pending {
         batch.deletes.extend(paths);
         if let Some(record) = &batch.record {
@@ -316,10 +327,19 @@ pub fn defer_deletes(dirs: &[&Path], paths: Vec<PathBuf>) -> Deferral {
         }
         return Deferral::Deferred;
     }
-    if let Some(i) = held.iter().position(|h| matches(&h.key, dirs)) {
-        let h = held.remove(i);
-        let _ = std::fs::remove_file(&h.record);
-        let names: Vec<String> = h.files.iter().map(|p| p.display().to_string()).collect();
+    if held.iter().any(|h| matches(&h.key, dirs)) {
+        let (gone, kept): (Vec<Held>, Vec<Held>) = std::mem::take(held)
+            .into_iter()
+            .partition(|h| matches(&h.key, dirs));
+        *held = kept;
+        for h in &gone {
+            let _ = std::fs::remove_file(&h.record);
+        }
+        let names: Vec<String> = gone
+            .iter()
+            .flat_map(|h| &h.files)
+            .map(|p| p.display().to_string())
+            .collect();
         log(
             crate::log::MK_WARNING,
             &format!(
@@ -468,6 +488,13 @@ fn worker() {
 /// Does the running batch's deletions, leaving it `running` meanwhile so the move stage keeps
 /// seeing them as pending; deletions handed over while it runs are done too.
 fn finish_running(synced: bool) {
+    // Batches of one folder run in order: a failure of an earlier one is known here, and it
+    // keeps the archive files of the whole folder.
+    let synced = synced && {
+        let st = state();
+        let key = &st.running.as_ref().expect("running batch").key;
+        !failed_in(&st.held, key)
+    };
     let (mut done_deletes, mut done_dirs) = (0, 0);
     loop {
         let mut st = state();
@@ -491,7 +518,16 @@ fn finish_running(synced: bool) {
                 ),
             );
             if !batch.deletes.is_empty() {
-                // The cleanup already handed its deletions over: they were skipped.
+                // The cleanup already handed its deletions over: they were skipped, and what
+                // an earlier batch's failure held for that cleanup is done with.
+                let key = batch.key.clone();
+                st.held.retain(|h| {
+                    let done = h.failed && (h.key.starts_with(&key) || key.starts_with(&h.key));
+                    if done {
+                        let _ = std::fs::remove_file(&h.record);
+                    }
+                    !done
+                });
                 drop(st);
                 if let Some(record) = &batch.record {
                     let _ = std::fs::remove_file(record);
@@ -509,6 +545,7 @@ fn finish_running(synced: bool) {
                 key: batch.key,
                 record,
                 files: batch.files.into_iter().map(|(p, _)| p).collect(),
+                failed: true,
             });
             return;
         }
@@ -915,6 +952,7 @@ pub(crate) fn recover_from(dir: &Path, boot: Option<&str>) {
                 continue;
             }
             st.held.push(Held {
+                failed: record.boot == FAILED_BOOT,
                 key: record.key,
                 record: path,
                 files: record.files,

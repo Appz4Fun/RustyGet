@@ -425,3 +425,47 @@ fn a_restart_after_a_failed_sync_does_not_sync_again() {
     assert!(!pending(&job), "not queued for another sync");
     assert_eq!(defer_deletes(&[&job], vec![]), Deferral::Kept);
 }
+
+#[test]
+fn a_failed_set_keeps_the_archives_of_its_folder() {
+    let tmp = TempDir::new();
+    let job = tmp.path().join("job");
+    let bad = file(&job.join("bad").join("a.mkv"), b"video a");
+    let good = file(&job.join("b.mkv"), b"video b");
+    let vol = file(&job.join("set.rar"), b"rar");
+    let journal = tmp.path().join(JOURNAL_DIR);
+    // Two sets of one job publish into the same folder; the first one's sync fails.
+    test_gate::fail(&job.join("bad"));
+    let release = block_under(&job);
+    submit_with_journal(&job, vec![bad.clone()], Some(&journal));
+    submit_with_journal(&job, vec![good.clone()], Some(&journal));
+    // The cleanup comes while both are queued: the deletions go with the newest batch.
+    assert_eq!(
+        defer_deletes(&[&job], vec![vol.clone()]),
+        Deferral::Deferred
+    );
+    drop(release);
+    wait_not_pending(&job);
+    assert!(
+        vol.exists(),
+        "a failed set keeps the folder's archive files"
+    );
+    assert!(
+        !failed_in(&state().held, &job),
+        "released with that cleanup"
+    );
+    assert_eq!(std::fs::read_dir(&journal).unwrap().count(), 0);
+
+    // The same, with the cleanup after the failure and a second set submitted in between.
+    let job2 = tmp.path().join("job2");
+    let bad2 = file(&job2.join("bad").join("a.mkv"), b"video a");
+    let good2 = file(&job2.join("b.mkv"), b"video b");
+    let vol2 = file(&job2.join("set.rar"), b"rar");
+    test_gate::fail(&job2.join("bad"));
+    submit_with_journal(&job2, vec![bad2], Some(&journal));
+    wait_not_pending(&job2);
+    submit_with_journal(&job2, vec![good2], Some(&journal));
+    assert_eq!(defer_deletes(&[&job2], vec![vol2.clone()]), Deferral::Kept);
+    wait_not_pending(&job2);
+    assert!(vol2.exists());
+}

@@ -497,3 +497,34 @@ fn archives_a_failed_sync_kept_stay_out_of_the_move_and_its_folder() {
     );
     assert!(!delete_pending(&vol));
 }
+
+#[test]
+fn another_set_of_the_folder_does_not_release_a_record_from_another_boot() {
+    let tmp = TempDir::new();
+    let job = tmp.path().join("job");
+    let a = file(&job.join("a.mkv"), b"video a");
+    let b = file(&job.join("b.mkv"), b"video b");
+    let vol = file(&job.join("a.rar"), b"rar");
+    let journal = tmp.path().join(JOURNAL_DIR);
+    let old = Batch {
+        id: 0,
+        key: job.clone(),
+        files: vec![(a.clone(), None)],
+        deletes: Vec::new(),
+        remove_dirs: Vec::new(),
+        record: None,
+    };
+    let rec = journal.join("1-1-1.rec");
+    TEST_BOOT_ID.with(|x| *x.borrow_mut() = Some("boot-a".into()));
+    write_record(&rec, &old).unwrap();
+    TEST_BOOT_ID.with(|x| *x.borrow_mut() = None);
+    recover_from(&journal, Some("boot-b"));
+    // Set B is extracted again into the same folder; set A is not.
+    let release = block_under(&job);
+    submit_with_journal(&job, vec![b.clone()], Some(&journal));
+    assert!(rec.exists(), "A's record is still held");
+    assert_eq!(defer_deletes(&[&job], vec![vol.clone()]), Deferral::Kept);
+    drop(release);
+    wait_not_pending(&job);
+    assert!(vol.exists());
+}

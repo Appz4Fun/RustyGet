@@ -222,9 +222,11 @@ pub(crate) fn submit_with_journal(key: &Path, files: Vec<PathBuf>, journal: Opti
     // Give back what was reserved and not opened.
     let opened = files.iter().filter(|(_, f)| f.is_some()).count();
     st.handles -= budget - opened;
-    // A new unpack into this folder replaces what a record from another boot held for it.
+    // A new unpack of the same outputs replaces what a record from another boot held for
+    // them (another set unpacked into the folder does not).
     st.held.retain(|h| {
-        let stale = !h.failed && h.key == key;
+        let stale =
+            !h.failed && h.key == key && h.files.iter().all(|f| files.iter().any(|(p, _)| p == f));
         if stale {
             let _ = std::fs::remove_file(&h.record);
         }
@@ -334,7 +336,9 @@ pub fn defer_deletes(dirs: &[&Path], paths: Vec<PathBuf>) -> Deferral {
         held,
         ..
     } = &mut *st;
-    let failed = held.iter().any(|h| h.failed && matches(&h.key, dirs));
+    // A hold (failed sync, or outputs a machine restart may have lost) wins over a pending
+    // batch of the folder, whatever the timing.
+    let failed = held.iter().any(|h| matches(&h.key, dirs));
     let pending = queue
         .iter_mut()
         .rev()
@@ -672,19 +676,31 @@ fn delete_now(deletes: &[PathBuf], remove_dirs: &[PathBuf]) {
             }
         }
         for dir in remove_dirs {
-            match std::fs::remove_dir_all(dir) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => log(
+            // Only what is empty now: a new job may have reused the folder's name meanwhile.
+            remove_empty_tree(dir);
+            if dir.exists() {
+                log(
                     crate::log::MK_WARNING,
                     &format!(
-                        "Could not delete intermediate directory {}: {e}",
+                        "Could not delete intermediate directory {}: not empty",
                         dir.display()
                     ),
-                ),
+                );
             }
         }
     }
+}
+
+/// Removes `dir` and the folders under it that hold no files.
+fn remove_empty_tree(dir: &Path) {
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                remove_empty_tree(&entry.path());
+            }
+        }
+    }
+    let _ = std::fs::remove_dir(dir);
 }
 
 fn sync_file(path: &Path, file: &File) -> bool {
@@ -927,7 +943,7 @@ pub(crate) fn recover_from(dir: &Path, boot: Option<&str>) {
         match path.extension().and_then(|e| e.to_str()) {
             Some("rec") => {}
             Some("tmp") => {
-                // A record that was never renamed into place: its batch was synced inline.
+                // A write that never reached its rename: a new record (synced inline) or a rewrite whose older .rec still stands (the volumes stay).
                 let _ = std::fs::remove_file(&path);
                 continue;
             }

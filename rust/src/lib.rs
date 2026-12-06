@@ -74,6 +74,7 @@ pub mod postproc;
 pub(crate) mod prepost;
 pub(crate) mod progressive_unpack;
 pub(crate) mod livefeed;
+pub(crate) mod livelink;
 pub(crate) mod liveorder;
 #[cfg(feature = "fuzzing")]
 pub mod fuzz_entry;

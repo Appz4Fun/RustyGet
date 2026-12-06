@@ -1784,7 +1784,7 @@ var Config = (new function($)
 		],
 		UNPACK: [
 			{ key: 'unpack', title: 'Unpack', options: ['Unpack', 'DirectUnpack', 'UnpackPassFile', 'UseTempUnpackDir', 'UnpackPauseQueue'],
-				advanced: ['UnpackSlots', 'FeedThreads', 'UnpackPacing', 'UnpackPacingLag', 'UnpackMaxFiles', 'UnpackMaxDepth', 'UnpackMaxFolders'] },
+				advanced: ['UnpackSlots', 'FeedThreads', 'UnpackPacing', 'UnpackPacingLag', 'StreamWhileUnpacking', 'UnpackMaxFiles', 'UnpackMaxDepth', 'UnpackMaxFolders'] },
 			{ key: 'cleanup', title: 'Cleanup', options: ['UnpackCleanupDisk', 'ExtCleanupDisk', 'UnpackIgnoreExt'] }
 		],
 		PATHS: [
@@ -3366,6 +3366,7 @@ var Config = (new function($)
 		{ option: 'FeedThreads', when: { name: 'DirectUnpack', values: ['yes'] } },
 		{ option: 'UnpackPacing', when: { name: 'DirectUnpack', values: ['yes'] } },
 		{ option: 'UnpackPacingLag', when: { name: 'UnpackPacing', values: ['yes'] } },
+		{ option: 'StreamWhileUnpacking', when: { name: 'DirectUnpack', values: ['yes'] } },
 		{ option: 'UnpackSlots', when: { name: 'Unpack', values: ['yes'], orCategory: 'Unpack' } },
 		{ option: 'UnpackMaxFiles', when: { name: 'Unpack', values: ['yes'], orCategory: 'Unpack' } },
 		{ option: 'UnpackMaxDepth', when: { name: 'Unpack', values: ['yes'], orCategory: 'Unpack' } },

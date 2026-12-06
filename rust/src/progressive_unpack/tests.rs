@@ -9007,3 +9007,94 @@ fn deferred_sync_tail() {
         }
     }
 }
+
+/// Option StreamWhileUnpacking: while the set still downloads, the member is already linked
+/// into the final folder at its full size with the bytes extracted so far readable through
+/// the link; once published into `_unpack` the link follows it.
+#[cfg(unix)]
+#[test]
+fn stream_while_unpacking_links_the_growing_member_into_the_final_folder() {
+    struct Peek {
+        inner: Downloading,
+        last: PathBuf,
+        link: PathBuf,
+        head: Vec<u8>,
+        parks: u32,
+        seen: Arc<Mutex<Option<(bool, u64, bool)>>>,
+    }
+    impl VolumeFeed for Peek {
+        fn volume(&mut self, path: &Path) -> VolumeView {
+            if path == self.last && self.parks < 3 {
+                self.parks += 1;
+                let is_link = std::fs::symlink_metadata(&self.link)
+                    .is_ok_and(|m| m.file_type().is_symlink());
+                let len = std::fs::metadata(&self.link).map_or(0, |m| m.len());
+                let head_ok = std::fs::read(&self.link)
+                    .is_ok_and(|b| b.len() >= self.head.len() && b[..self.head.len()] == self.head[..]);
+                *self.seen.lock().unwrap() = Some((is_link, len, head_ok));
+                return VolumeView::NotYet;
+            }
+            self.inner.volume(path)
+        }
+        fn wait_repaired(&mut self, c: &mut dyn FnMut() -> bool) -> bool {
+            self.inner.wait_repaired(c)
+        }
+        fn expected_volumes(&self) -> u64 {
+            self.inner.expected_volumes()
+        }
+    }
+    let _serial = crate::livelink::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    crate::livelink::configure(true);
+    let t = TestDir::new("stream_live");
+    let data = pattern(600_000);
+    let vols = rar5_volumes("movie.mkv", &data, 100_000);
+    let first = write_set(&t.dl(), &vols);
+    let fin = t.out();
+    let unpack = fin.join("_unpack");
+    std::fs::create_dir_all(&unpack).unwrap();
+    crate::livelink::register(&unpack, &fin);
+    let link = fin.join("movie.mkv");
+    let seen = Arc::new(Mutex::new(None));
+    let feed = Peek {
+        inner: Downloading {
+            damaged: Damaged {
+                holes: Vec::new(),
+                repair: Vec::new(),
+                handed: false,
+            },
+            volumes: vols.len() as u64,
+        },
+        last: t.dl().join(volume_name(vols.len() - 1, vols.len())),
+        link: link.clone(),
+        head: data[..200_000].to_vec(),
+        parks: 0,
+        seen: seen.clone(),
+    };
+    let mut log = Vec::new();
+    let req = Request {
+        first_volume: &first,
+        dest: &unpack,
+        password: "",
+        overwrite: Overwrite::Always,
+        on_wait: None,
+        on_boundary: None,
+        on_progress: None,
+        meta_parent: None,
+    };
+    let r = extract(&req, Box::new(feed), &mut |_, m: &str| log.push(m.to_string()), &mut || false);
+    crate::livelink::unregister(&unpack);
+    crate::livelink::configure(false);
+    expect_ok(r, &log);
+    assert!(persistent(&log), "{log:?}");
+    assert!(log.iter().any(|l| l.contains("can be played while it is extracted")), "{log:?}");
+    let (is_link, len, head_ok) = seen.lock().unwrap().expect("parked on the last volume");
+    assert!(is_link, "{log:?}");
+    assert_eq!(len, data.len() as u64, "full size from the start");
+    assert!(head_ok, "extracted bytes readable through the link");
+    // Published into _unpack: the link points there until post-processing moves it over.
+    assert_eq!(std::fs::read_link(&link).unwrap(), PathBuf::from("_unpack/movie.mkv"));
+    assert_eq!(std::fs::read(&link).unwrap(), data);
+    assert_eq!(std::fs::read_to_string(fin.join(crate::livelink::MARKER)).unwrap(), "movie.mkv\n");
+    crate::livelink::clear(&fin);
+    assert!(!fin.join(crate::livelink::MARKER).exists());
+}

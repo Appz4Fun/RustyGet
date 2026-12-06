@@ -2249,6 +2249,15 @@ impl NzbgetRsUnpackController {
         };
         st.unpack_dir_created =
             !crate::fsops::directory_exists(&st.unpack_dir, &crate::fsops::posix_stat);
+        // Links a direct unpack left: unpacking straight into the folder, all go (this unpack
+        // writes the real files under those names, never through a link); with a separate
+        // unpack folder only the ones that lead nowhere (a crash) go, and playable ones stay
+        // until the files are moved over them.
+        if st.use_temp_unpack_dir {
+            crate::livelink::prune(crate::fsops::path(base_dest));
+        } else {
+            crate::livelink::clear(crate::fsops::path(base_dest));
+        }
 
         q.log(
             MK_DETAIL,
@@ -6604,6 +6613,11 @@ impl NzbgetRsDirectUnpack {
             MK_DETAIL,
             &[b"Unpacking into ", local.unpack_dir.as_slice()].concat(),
         );
+        // Option StreamWhileUnpacking: a video shows up in the final folder as it is written.
+        crate::livelink::register(
+            crate::fsops::path(&local.unpack_dir),
+            crate::fsops::path(dest_dir),
+        );
 
         let mut errmsg = Vec::new();
         if !crate::fsops::force_directories(
@@ -6629,6 +6643,12 @@ impl NzbgetRsDirectUnpack {
         );
         let use_temp = local.use_temp_unpack_dir;
         let unpack_dir = local.unpack_dir.clone();
+        // Links to the videos this run was writing go with it (option StreamWhileUnpacking).
+        if !unpack_dir.is_empty() {
+            if let Some(final_dir) = crate::livelink::unregister(crate::fsops::path(&unpack_dir)) {
+                crate::livelink::clear(&final_dir);
+            }
+        }
         let fin_created = local.final_dir_created;
         let final_dir = local.final_dir.clone();
 
@@ -7236,6 +7256,17 @@ impl NzbgetRsDirectUnpack {
         }
         if (!local.unpack_ok && !interrupted) || cancelled {
             self.cleanup(host, &mut local);
+        }
+        // Links already made into a separate unpack folder stay until post-processing moves the
+        // files over them. Unpacked in place, the files have replaced them: only the marker is
+        // left to go.
+        if !local.unpack_dir.is_empty() {
+            let final_dir = crate::livelink::unregister(crate::fsops::path(&local.unpack_dir));
+            if let Some(final_dir) = final_dir {
+                if local.unpack_ok && !local.use_temp_unpack_dir && !interrupted && !cancelled {
+                    crate::livelink::clear(&final_dir);
+                }
+            }
         }
 
         let mut extracted = false;

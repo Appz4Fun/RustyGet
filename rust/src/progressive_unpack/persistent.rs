@@ -196,6 +196,21 @@ where
         feed.lock().unwrap_or_else(|e| e.into_inner()).splice_placed(outcome.is_ok());
     }
     log_cb(3, &meter.line(written));
+    let done = finish(outcome, &plan, feed, damaged, deferred, log_cb);
+    // Links made while it ran (option StreamWhileUnpacking) follow what became of the files,
+    // once the stage is published, kept or removed.
+    crate::livelink::settle(req.dest);
+    done
+}
+
+fn finish(
+    outcome: Result<zipfast::extract::Summary, Step>,
+    plan: &Plan,
+    feed: Arc<Mutex<Box<dyn VolumeFeed>>>,
+    damaged: HandedHoles,
+    deferred: bool,
+    log_cb: &mut dyn FnMut(i32, &str),
+) -> Outcome {
     match outcome {
         Ok(summary) => {
             log_cb(4, "Unrar: All OK");
@@ -1753,6 +1768,7 @@ impl<'a> Run<'a> {
                             .session
                             .partial_file(&member)
                             .map_err(|e| Step::Fallback(format!("partial handle: {e:?}")))?;
+                        self.show_live(&file, &current_member, log_cb);
                         self.handles.push((member, file, current_member.clone()));
                     }
                     Ok(Some(ProgressiveEvent::PartialAdopted {
@@ -1780,6 +1796,7 @@ impl<'a> Run<'a> {
                         if let Some(cb) = self.req.on_progress {
                             cb(Progress::Adopted(produced));
                         }
+                        self.show_live(&file, &current_member, log_cb);
                         self.handles.push((member, file, current_member.clone()));
                     }
                     Ok(Some(ProgressiveEvent::Hole(report))) => {
@@ -2606,6 +2623,32 @@ impl<'a> Run<'a> {
             }
         }
         self.publish_where(Some(&keep))
+    }
+
+    /// Option StreamWhileUnpacking: links the member's partial file into the final folder so
+    /// it can be played while it is written (`livelink`).
+    fn show_live<F>(&self, file: &PartialFile, member: &Member, log_cb: &mut F)
+    where
+        F: FnMut(i32, &str),
+    {
+        // held_output() flushes the open commit group, so only call it for a registered folder.
+        if !crate::livelink::shows(self.req.dest) {
+            return;
+        }
+        let Ok(rel) = zipfast::path::sanitize(
+            &String::from_utf8_lossy(&member.name),
+            member.meta.windows_names,
+        ) else {
+            return;
+        };
+        let Ok(held) = file.held_output() else {
+            return;
+        };
+        match crate::livelink::expose(self.req.dest, &rel, &held.output_path) {
+            Some(Ok(line)) => log_cb(0, &line),
+            Some(Err(line)) => log_cb(3, &line),
+            None => {}
+        }
     }
 
     /// Every member verified: moves the outputs from the stage into the destination (with the

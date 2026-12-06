@@ -90,8 +90,16 @@ pub(crate) fn expose(
             rel.display()
         )));
     };
-    // The marker holds one name per line: a name with a line break is not shown early.
-    if name.to_string_lossy().contains(['\n', '\r']) {
+    // The marker holds one name per line: a name with a line break is not shown early, nor
+    // one in RustyGet's own namespace (the marker itself, temporary links).
+    let shown = name.to_string_lossy();
+    if shown.starts_with(".rustyget-") {
+        return Some(Err(format!(
+            "Stream while unpacking: {} has a reserved name, shown once it is done",
+            rel.display()
+        )));
+    }
+    if shown.contains(['\n', '\r']) {
         return Some(Err(format!(
             "Stream while unpacking: {} has a line break in its name, shown once it is done",
             rel.display()
@@ -164,7 +172,9 @@ pub(crate) fn clear(final_dir: &Path) {
         }
     }
     remove_temp_links(final_dir);
-    let _ = std::fs::remove_file(final_dir.join(MARKER));
+    if let Some(m) = marker(final_dir) {
+        let _ = std::fs::remove_file(m);
+    }
 }
 
 /// Removes the listed links that no longer lead anywhere (their stage is gone) and keeps the
@@ -192,11 +202,12 @@ pub(crate) fn prune(final_dir: &Path) {
             let _ = std::fs::remove_file(&link);
         }
     }
-    let marker = final_dir.join(MARKER);
-    if kept.is_empty() {
-        let _ = std::fs::remove_file(marker);
-    } else {
-        let _ = std::fs::write(marker, kept);
+    if let Some(m) = marker(final_dir) {
+        if kept.is_empty() {
+            let _ = std::fs::remove_file(m);
+        } else {
+            let _ = std::fs::write(m, kept);
+        }
     }
 }
 
@@ -225,9 +236,20 @@ fn remove_temp_links(final_dir: &Path) {
     }
 }
 
+/// The marker, when it is a regular file (never anything a link or an archive put there).
+fn marker(final_dir: &Path) -> Option<PathBuf> {
+    let path = final_dir.join(MARKER);
+    std::fs::symlink_metadata(&path)
+        .is_ok_and(|m| m.is_file())
+        .then_some(path)
+}
+
 /// The names in `final_dir`'s marker (plain names only).
 fn listed(final_dir: &Path) -> Vec<String> {
-    let Ok(text) = std::fs::read_to_string(final_dir.join(MARKER)) else {
+    let Some(path) = marker(final_dir) else {
+        return Vec::new();
+    };
+    let Ok(text) = std::fs::read_to_string(path) else {
         return Vec::new();
     };
     let mut names: Vec<String> = Vec::new();
@@ -249,11 +271,18 @@ fn note(final_dir: &Path, name: &str) {
         return;
     }
     use std::io::Write;
-    if let Ok(mut f) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(final_dir.join(MARKER))
+    let path = final_dir.join(MARKER);
+    if std::fs::symlink_metadata(&path).is_ok_and(|m| !m.is_file()) {
+        return;
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
     {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    if let Ok(mut f) = opts.open(&path) {
         let _ = writeln!(f, "{name}");
     }
 }
@@ -455,6 +484,7 @@ mod tests {
         expose(&unpack, Path::new("b.mkv"), &out2);
         assert!(expose(&unpack, Path::new("sub/c.mkv"), &out2).unwrap().unwrap_err().contains("subfolder"));
         assert!(expose(&unpack, Path::new("x\nkeep.mkv"), &out2).unwrap().unwrap_err().contains("line break"));
+        assert!(expose(&unpack, Path::new(MARKER), &out2).unwrap().unwrap_err().contains("reserved"));
         // A file that happens to look like a temporary link name is never touched.
         let decoy = fin.join(".b.mkv.rustyget-link-1-0");
         std::fs::write(&decoy, b"user").unwrap();

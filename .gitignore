@@ -28,6 +28,7 @@
 
 # RustyGet specific
 rustyget
+!/deploy/helm/rustyget/
 nzbget
 build
 *.temp

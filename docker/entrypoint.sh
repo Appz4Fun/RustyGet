@@ -34,6 +34,8 @@ if [ ! -f /config/rustyget.conf ]; then
 fi
 
 # parse env vars to options
+# Any arguments given to the container (for example "-o QueueDir=/config/queue")
+# are passed on to rustyget after these.
 OPTIONS=""
 if [ ! -z "${RUSTYGET_USER:-${NZBGET_USER}}" ]; then
     OPTIONS="${OPTIONS}-o ControlUsername=${RUSTYGET_USER:-${NZBGET_USER}} "
@@ -55,7 +57,7 @@ if [ "$(id -u)" -eq 0 ]; then
         echo "*** Could not set permissions on /downloads ; this container may not work as expected ***"
     fi
 
-    exec su-exec user:users /app/rustyget/rustyget -s -c /config/rustyget.conf -o OutputMode=log ${OPTIONS}
+    exec su-exec user:users /app/rustyget/rustyget -s -c /config/rustyget.conf -o OutputMode=log ${OPTIONS} "$@"
 else
-    exec /app/rustyget/rustyget -s -c /config/rustyget.conf -o OutputMode=log ${OPTIONS}
+    exec /app/rustyget/rustyget -s -c /config/rustyget.conf -o OutputMode=log ${OPTIONS} "$@"
 fi

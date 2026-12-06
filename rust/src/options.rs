@@ -1804,7 +1804,7 @@ pub(crate) fn known_enum_names(option: &str) -> Option<&'static [&'static CStr]>
 /// Emits all default option `(name, value)` pairs for `Options::InitDefaults`.
 pub fn init_defaults_with(disable_curses: bool, mut set_opt: impl FnMut(&CStr, &CStr)) {
     let output_mode = if disable_curses { c"color" } else { c"curses" };
-    let defaults: [(&CStr, &CStr); 138] = [
+    let defaults: [(&CStr, &CStr); 139] = [
         (c"MainDir", c"~/downloads"),
         (c"WebDir", c""),
         (c"ConfigTemplate", c""),
@@ -1920,6 +1920,7 @@ pub fn init_defaults_with(disable_curses: bool, mut set_opt: impl FnMut(&CStr, &
         (c"UnpackSlots", c"0"),
         (c"UnpackPacing", c"yes"),
         (c"UnpackPacingLag", c"1536"),
+        (c"StreamWhileUnpacking", c"no"),
         (c"UseTempUnpackDir", c"yes"),
         (c"UnpackCleanupDisk", c"yes"),
         (c"UnrarCmd", c""),
@@ -2226,6 +2227,9 @@ pub struct NzbgetRsParsedOptions {
     pub unpack_pacing: bool,
     /// Option `UnpackPacingLag` (MB): the lead past which pacing starts.
     pub unpack_pacing_lag: i32,
+    /// Option `StreamWhileUnpacking`: link a video into its final folder while direct unpack
+    /// writes it (`livelink`).
+    pub stream_while_unpacking: bool,
 }
 
 impl NzbgetRsParsedOptions {
@@ -2758,6 +2762,7 @@ pub fn init_scalar_options_host<H: OptionsHost>(
     s.feed_threads = host.parse_int_value(c"FeedThreads", 10).clamp(0, 64);
     s.unpack_slots = host.parse_int_value(c"UnpackSlots", 10).clamp(0, 64);
     s.unpack_pacing = host.parse_bool_value(c"UnpackPacing");
+    s.stream_while_unpacking = host.parse_bool_value(c"StreamWhileUnpacking");
     s.unpack_pacing_lag = host.parse_int_value(c"UnpackPacingLag", 10).clamp(
         crate::liveorder::UNPACK_PACING_LAG_MIN_MB as i32,
         crate::liveorder::UNPACK_PACING_LAG_MAX_MB as i32,
@@ -4570,6 +4575,7 @@ pub(crate) fn set_active_options(opts: &std::sync::Arc<NzbgetRsOptions>) {
     }
     let sc = opts.scalars();
     crate::liveorder::configure_unpack_pacing(sc.unpack_pacing, i64::from(sc.unpack_pacing_lag));
+    crate::livelink::configure(sc.stream_while_unpacking);
 }
 
 /// Monotonic counter incremented every time configuration is hot-reloaded or reset on boot.
@@ -5801,6 +5807,7 @@ fn build_options(
             arc.scalars.unpack_pacing,
             i64::from(arc.scalars.unpack_pacing_lag),
         );
+        crate::livelink::configure(arc.scalars.stream_while_unpacking);
         // "detect" tests the intermediate folder's disk once per process, in the background.
         if arc.daemon_subsystems && !arc.no_disk_access && par_preset() == crate::parpreset::DETECT {
             crate::parpreset::start_probe(

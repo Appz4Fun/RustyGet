@@ -1,0 +1,387 @@
+//! Option `StreamWhileUnpacking`: a video can be played from the download's final folder while
+//! direct unpack is still writing it.
+//!
+//! Direct unpack writes each stored member as a persistent partial file in a private stage
+//! (`<unpack dir>/.rustyget-partial/<set>/out/<name>`) and moves it into place only once every
+//! member verified (`progressive_unpack::persistent`). zipfast sizes that file to the member's
+//! full length when it creates it and fills it in order as the volumes arrive, so a player
+//! that reads behind the extraction sees the real bytes.
+//!
+//! With the option on, as soon as a member's partial file exists a symlink with the member's
+//! name is made in the download's final folder, pointing at it (a relative target, so it
+//! resolves the same over NFS or SMB and from inside a container). zipfast refuses a partial
+//! file with a second hard link, and treats any change to its metadata (a chmod changes its
+//! ctime) as the output having been tampered with, so a symlink is the only way to show it and
+//! the file keeps the mode zipfast gave it (0600 until it is published) while it is written.
+//!
+//! The finished file takes the link's place by rename: zipfast's publish, then post-processing's
+//! move out of `_unpack`, replace the link (a reader that already opened it keeps reading the
+//! same file, which is only renamed). If the extraction falls back, fails or is cancelled the
+//! links go. A marker file `.rustyget-live` in the final folder lists the links while any
+//! exist, so a tool that moves finished downloads elsewhere can leave the folder alone.
+//!
+//! Only members at the top of the archive are shown (nothing is created in subfolders of the
+//! final folder, where post-processing's move would find it in the way). Compressed members
+//! and 7z/ZIP sets are extracted through other paths and are not shown early.
+
+use std::collections::HashMap;
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
+
+/// The marker that lists the links in a final folder, one file name per line.
+pub(crate) const MARKER: &str = ".rustyget-live";
+
+static ENABLED: AtomicBool = AtomicBool::new(false);
+/// Tests that switch the option hold this: the switch and table are process-wide.
+#[cfg(test)]
+pub(crate) static TEST_SERIAL: Mutex<()> = Mutex::new(());
+/// Unpack folder of a running direct unpack -> the final folder its links go into.
+static DIRS: Mutex<Option<HashMap<PathBuf, PathBuf>>> = Mutex::new(None);
+
+/// Applies option `StreamWhileUnpacking`.
+pub(crate) fn configure(enabled: bool) {
+    ENABLED.store(enabled, Ordering::Release);
+}
+
+/// Whether option `StreamWhileUnpacking` is on.
+pub(crate) fn enabled() -> bool {
+    ENABLED.load(Ordering::Acquire)
+}
+
+fn dirs() -> std::sync::MutexGuard<'static, Option<HashMap<PathBuf, PathBuf>>> {
+    DIRS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// A direct unpack into `unpack_dir` starts; its files end up in `final_dir`. Links left by
+/// an earlier run (a crash) are removed first. Nothing is registered with the option off.
+pub(crate) fn register(unpack_dir: &Path, final_dir: &Path) {
+    clear(final_dir);
+    if !enabled() {
+        return;
+    }
+    dirs()
+        .get_or_insert_with(HashMap::new)
+        .insert(unpack_dir.to_path_buf(), final_dir.to_path_buf());
+}
+
+/// The direct unpack into `unpack_dir` is over; returns the final folder it had.
+pub(crate) fn unregister(unpack_dir: &Path) -> Option<PathBuf> {
+    dirs().as_mut().and_then(|m| m.remove(unpack_dir))
+}
+
+fn final_dir_for(unpack_dir: &Path) -> Option<PathBuf> {
+    dirs().as_ref().and_then(|m| m.get(unpack_dir).cloned())
+}
+
+/// A member's partial file exists at `output`; `rel` is the path it gets under `unpack_dir`
+/// once published. Makes the link in the final folder. Returns a line for the log: `Ok` when
+/// linked, `Err` when the member is not shown early. `None` when the option is off.
+pub(crate) fn expose(
+    unpack_dir: &Path,
+    rel: &Path,
+    output: &Path,
+) -> Option<Result<String, String>> {
+    let final_dir = final_dir_for(unpack_dir)?;
+    let mut parts = rel.components();
+    let (Some(Component::Normal(name)), None) = (parts.next(), parts.next()) else {
+        return Some(Err(format!(
+            "Stream while unpacking: {} is in a subfolder, shown once it is done",
+            rel.display()
+        )));
+    };
+    let link = final_dir.join(name);
+    match std::fs::symlink_metadata(&link) {
+        Ok(m) if !m.file_type().is_symlink() => {
+            return Some(Err(format!(
+                "Stream while unpacking: {} already exists, not linked",
+                link.display()
+            )));
+        }
+        _ => {}
+    }
+    let target = relative_target(&final_dir, output);
+    if let Err(e) = place_link(&target, &link) {
+        return Some(Err(format!(
+            "Stream while unpacking: could not link {}: {e}",
+            link.display()
+        )));
+    }
+    note(&final_dir, name.to_string_lossy().as_ref());
+    Some(Ok(format!(
+        "Stream while unpacking: {} can be played while it is extracted",
+        link.display()
+    )))
+}
+
+/// After the persistent extraction into `unpack_dir` ended (published, fallen back, given up
+/// or cancelled): a link whose partial file is still there stays (a cancel keeps it to resume
+/// from); one whose member was published into a separate unpack folder points at the published
+/// file until post-processing moves it over the link; any other link goes.
+pub(crate) fn settle(unpack_dir: &Path) {
+    let Some(final_dir) = final_dir_for(unpack_dir) else {
+        return;
+    };
+    for name in listed(&final_dir) {
+        let link = final_dir.join(&name);
+        let Ok(meta) = std::fs::symlink_metadata(&link) else {
+            continue;
+        };
+        if !meta.file_type().is_symlink() || std::fs::metadata(&link).is_ok() {
+            continue;
+        }
+        let published = unpack_dir.join(&name);
+        let is_file = std::fs::symlink_metadata(&published).is_ok_and(|m| m.is_file());
+        if is_file && unpack_dir != final_dir {
+            let _ = place_link(&relative_target(&final_dir, &published), &link);
+        } else {
+            let _ = std::fs::remove_file(&link);
+        }
+    }
+}
+
+/// Removes the links listed in `final_dir`'s marker that are still symlinks, and the marker.
+/// A file that has taken a link's place is left alone.
+pub(crate) fn clear(final_dir: &Path) {
+    if final_dir.as_os_str().is_empty() {
+        return;
+    }
+    for name in listed(final_dir) {
+        let link = final_dir.join(&name);
+        if std::fs::symlink_metadata(&link).is_ok_and(|m| m.file_type().is_symlink()) {
+            let _ = std::fs::remove_file(&link);
+        }
+    }
+    let _ = std::fs::remove_file(final_dir.join(MARKER));
+}
+
+/// The names in `final_dir`'s marker (plain names only).
+fn listed(final_dir: &Path) -> Vec<String> {
+    let Ok(text) = std::fs::read_to_string(final_dir.join(MARKER)) else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = Vec::new();
+    for line in text.lines() {
+        let plain = !line.is_empty()
+            && line != "."
+            && line != ".."
+            && !line.contains('/')
+            && !line.contains('\\');
+        if plain && !names.iter().any(|n| n == line) {
+            names.push(line.to_string());
+        }
+    }
+    names
+}
+
+fn note(final_dir: &Path, name: &str) {
+    if listed(final_dir).iter().any(|n| n == name) {
+        return;
+    }
+    use std::io::Write;
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(final_dir.join(MARKER))
+    {
+        let _ = writeln!(f, "{name}");
+    }
+}
+
+/// Makes `link` a symlink to `target`, replacing a symlink already there in one rename.
+#[cfg(unix)]
+fn place_link(target: &Path, link: &Path) -> std::io::Result<()> {
+    let name = link.file_name().unwrap_or_default().to_string_lossy();
+    let tmp = link.with_file_name(format!(".{name}.rustyget-link"));
+    let _ = std::fs::remove_file(&tmp);
+    std::os::unix::fs::symlink(target, &tmp)?;
+    std::fs::rename(&tmp, link).inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })
+}
+
+#[cfg(not(unix))]
+fn place_link(_target: &Path, _link: &Path) -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "symlinks are not supported here",
+    ))
+}
+
+/// `target` written relative to the folder `from` (lexically), or as given when they share
+/// no root.
+fn relative_target(from: &Path, target: &Path) -> PathBuf {
+    let a: Vec<Component> = from.components().filter(|c| *c != Component::CurDir).collect();
+    let b: Vec<Component> = target.components().filter(|c| *c != Component::CurDir).collect();
+    let common = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
+    let rooted = |c: &[Component]| matches!(c.first(), Some(Component::RootDir | Component::Prefix(_)));
+    if common == 0 && (rooted(&a) || rooted(&b)) {
+        return target.to_path_buf();
+    }
+    if a[common..].iter().any(|c| *c == Component::ParentDir) {
+        return target.to_path_buf();
+    }
+    let mut out = PathBuf::new();
+    for _ in common..a.len() {
+        out.push("..");
+    }
+    for c in &b[common..] {
+        out.push(c.as_os_str());
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use super::TEST_SERIAL as SERIAL;
+
+    struct TempDir(PathBuf);
+    impl TempDir {
+        fn new() -> Self {
+            static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let p = std::env::temp_dir().join(format!(
+                "rg-livelink-{}-{}",
+                std::process::id(),
+                SEQ.fetch_add(1, Ordering::Relaxed)
+            ));
+            let _ = std::fs::remove_dir_all(&p);
+            std::fs::create_dir_all(&p).unwrap();
+            Self(p)
+        }
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn relative_targets() {
+        assert_eq!(
+            relative_target(Path::new("/d/job"), Path::new("/d/job/_unpack/.rustyget-partial/1/out/a.mkv")),
+            PathBuf::from("_unpack/.rustyget-partial/1/out/a.mkv")
+        );
+        assert_eq!(
+            relative_target(Path::new("/d/job/"), Path::new("/d/other/a.mkv")),
+            PathBuf::from("../other/a.mkv")
+        );
+        assert_eq!(relative_target(Path::new("rel"), Path::new("/abs/a")), PathBuf::from("/abs/a"));
+    }
+
+    #[cfg(unix)]
+    fn stage(t: &Path, unpack: &Path, name: &str, body: &[u8]) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let out_dir = unpack.join(".rustyget-partial/abc/out");
+        std::fs::create_dir_all(&out_dir).unwrap();
+        let out = out_dir.join(name);
+        std::fs::write(&out, body).unwrap();
+        std::fs::set_permissions(&out, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let _ = t;
+        out
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn temp_unpack_dir_link_follows_the_file_into_place() {
+        let _s = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        configure(true);
+        let t = TempDir::new();
+        let fin = t.path().join("Show.S01E01");
+        let unpack = fin.join("_unpack");
+        std::fs::create_dir_all(&unpack).unwrap();
+        register(&unpack, &fin);
+        let out = stage(t.path(), &unpack, "a.mkv", b"growing");
+        assert!(expose(&unpack, Path::new("a.mkv"), &out).unwrap().unwrap().contains("can be played"));
+        let link = fin.join("a.mkv");
+        assert_eq!(std::fs::read(&link).unwrap(), b"growing");
+        assert_eq!(
+            std::fs::read_link(&link).unwrap(),
+            PathBuf::from("_unpack/.rustyget-partial/abc/out/a.mkv")
+        );
+        assert_eq!(std::fs::read_to_string(fin.join(MARKER)).unwrap(), "a.mkv\n");
+        // Exposing again (a resumed run) keeps one line.
+        expose(&unpack, Path::new("a.mkv"), &out);
+        assert_eq!(std::fs::read_to_string(fin.join(MARKER)).unwrap(), "a.mkv\n");
+
+        // Published into _unpack: the link follows it.
+        std::fs::rename(&out, unpack.join("a.mkv")).unwrap();
+        std::fs::remove_dir_all(unpack.join(".rustyget-partial")).unwrap();
+        settle(&unpack);
+        assert_eq!(std::fs::read_link(&link).unwrap(), PathBuf::from("_unpack/a.mkv"));
+        assert_eq!(std::fs::read(&link).unwrap(), b"growing");
+
+        // Post-processing's move replaces it; clear leaves the file and drops the marker.
+        std::fs::remove_file(&link).unwrap();
+        std::fs::rename(unpack.join("a.mkv"), &link).unwrap();
+        clear(&fin);
+        assert_eq!(std::fs::read(&link).unwrap(), b"growing");
+        assert!(!fin.join(MARKER).exists());
+        assert_eq!(unregister(&unpack), Some(fin.clone()));
+        configure(false);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unpack_into_final_dir_publish_replaces_link() {
+        let _s = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        configure(true);
+        let t = TempDir::new();
+        let fin = t.path().join("Movie");
+        std::fs::create_dir_all(&fin).unwrap();
+        register(&fin, &fin);
+        let out = stage(t.path(), &fin, "m.mkv", b"x");
+        expose(&fin, Path::new("m.mkv"), &out);
+        let link = fin.join("m.mkv");
+        assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+        // zipfast's publish is a rename over the link.
+        std::fs::rename(&out, &link).unwrap();
+        settle(&fin);
+        assert!(std::fs::symlink_metadata(&link).unwrap().is_file());
+        clear(&fin);
+        assert_eq!(std::fs::read(&link).unwrap(), b"x");
+        unregister(&fin);
+        configure(false);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fallback_removes_link_and_never_touches_real_files() {
+        let _s = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        configure(true);
+        let t = TempDir::new();
+        let fin = t.path().join("Job");
+        let unpack = fin.join("_unpack");
+        std::fs::create_dir_all(&unpack).unwrap();
+        std::fs::write(fin.join("keep.mkv"), b"mine").unwrap();
+        register(&unpack, &fin);
+        let out = stage(t.path(), &unpack, "keep.mkv", b"y");
+        assert!(expose(&unpack, Path::new("keep.mkv"), &out).unwrap().unwrap_err().contains("already exists"));
+        assert_eq!(std::fs::read(fin.join("keep.mkv")).unwrap(), b"mine");
+        let out2 = stage(t.path(), &unpack, "b.mkv", b"z");
+        expose(&unpack, Path::new("b.mkv"), &out2);
+        assert!(expose(&unpack, Path::new("sub/c.mkv"), &out2).unwrap().unwrap_err().contains("subfolder"));
+        // The stage was removed (fallback): the dangling link goes.
+        std::fs::remove_dir_all(unpack.join(".rustyget-partial")).unwrap();
+        settle(&unpack);
+        assert!(std::fs::symlink_metadata(fin.join("b.mkv")).is_err());
+        clear(&fin);
+        assert_eq!(std::fs::read(fin.join("keep.mkv")).unwrap(), b"mine");
+        unregister(&unpack);
+        configure(false);
+    }
+
+    #[test]
+    fn off_registers_nothing() {
+        let _s = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        configure(false);
+        let t = TempDir::new();
+        register(t.path(), t.path());
+        assert!(expose(t.path(), Path::new("a.mkv"), &t.path().join("x")).is_none());
+        assert_eq!(unregister(t.path()), None);
+    }
+}

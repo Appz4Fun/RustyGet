@@ -185,6 +185,8 @@ where
     #[cfg(test)]
     let (verify_calls, verify_skips) = (run.verify_calls, run.verify_skips);
     drop(run);
+    // Links made while it ran (option StreamWhileUnpacking) follow what became of the files.
+    crate::livelink::settle(req.dest);
     #[cfg(test)]
     LAST_RUN_STATS.with(|s| {
         let anchor_syncs = anchors_for_stats
@@ -1753,6 +1755,7 @@ impl<'a> Run<'a> {
                             .session
                             .partial_file(&member)
                             .map_err(|e| Step::Fallback(format!("partial handle: {e:?}")))?;
+                        self.show_live(&file, &current_member, log_cb);
                         self.handles.push((member, file, current_member.clone()));
                     }
                     Ok(Some(ProgressiveEvent::PartialAdopted {
@@ -1780,6 +1783,7 @@ impl<'a> Run<'a> {
                         if let Some(cb) = self.req.on_progress {
                             cb(Progress::Adopted(produced));
                         }
+                        self.show_live(&file, &current_member, log_cb);
                         self.handles.push((member, file, current_member.clone()));
                     }
                     Ok(Some(ProgressiveEvent::Hole(report))) => {
@@ -2606,6 +2610,31 @@ impl<'a> Run<'a> {
             }
         }
         self.publish_where(Some(&keep))
+    }
+
+    /// Option StreamWhileUnpacking: links the member's partial file into the final folder so
+    /// it can be played while it is written (`livelink`).
+    fn show_live<F>(&self, file: &PartialFile, member: &Member, log_cb: &mut F)
+    where
+        F: FnMut(i32, &str),
+    {
+        if !crate::livelink::enabled() {
+            return;
+        }
+        let Ok(rel) = zipfast::path::sanitize(
+            &String::from_utf8_lossy(&member.name),
+            member.meta.windows_names,
+        ) else {
+            return;
+        };
+        let Ok(held) = file.held_output() else {
+            return;
+        };
+        match crate::livelink::expose(self.req.dest, &rel, &held.output_path) {
+            Some(Ok(line)) => log_cb(0, &line),
+            Some(Err(line)) => log_cb(3, &line),
+            None => {}
+        }
     }
 
     /// Every member verified: moves the outputs from the stage into the destination (with the

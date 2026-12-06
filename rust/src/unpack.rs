@@ -2542,6 +2542,8 @@ pub fn unpack_controller_cleanup(
         }
 
         let _ = crate::fsops::restore_dir_permissions(target_dest_dir, umask);
+        // The files have taken the place of the links shown while they were extracted.
+        crate::livelink::clear(crate::fsops::path(target_dest_dir));
     }
 
     if ok && use_temp_unpack_dir {
@@ -2561,6 +2563,11 @@ pub fn unpack_controller_cleanup(
         }
     }
 
+    if !unpack_ok {
+        // Links into an unpack that failed (option StreamWhileUnpacking).
+        let shown_in = if final_dir.is_empty() { dest_dir } else { final_dir };
+        crate::livelink::clear(crate::fsops::path(shown_in));
+    }
     if !unpack_ok && final_dir_created && !final_dir.is_empty() {
         let mut ops = crate::fsops::PosixFsOps;
         let _ = crate::fsdelete::delete_directory(&mut ops, final_dir, sep);

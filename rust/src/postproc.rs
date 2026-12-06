@@ -6604,6 +6604,11 @@ impl NzbgetRsDirectUnpack {
             MK_DETAIL,
             &[b"Unpacking into ", local.unpack_dir.as_slice()].concat(),
         );
+        // Option StreamWhileUnpacking: a video shows up in the final folder as it is written.
+        crate::livelink::register(
+            crate::fsops::path(&local.unpack_dir),
+            crate::fsops::path(dest_dir),
+        );
 
         let mut errmsg = Vec::new();
         if !crate::fsops::force_directories(
@@ -6629,6 +6634,12 @@ impl NzbgetRsDirectUnpack {
         );
         let use_temp = local.use_temp_unpack_dir;
         let unpack_dir = local.unpack_dir.clone();
+        // Links to the videos this run was writing go with it (option StreamWhileUnpacking).
+        if !unpack_dir.is_empty() {
+            if let Some(final_dir) = crate::livelink::unregister(crate::fsops::path(&unpack_dir)) {
+                crate::livelink::clear(&final_dir);
+            }
+        }
         let fin_created = local.final_dir_created;
         let final_dir = local.final_dir.clone();
 
@@ -7236,6 +7247,10 @@ impl NzbgetRsDirectUnpack {
         }
         if (!local.unpack_ok && !interrupted) || cancelled {
             self.cleanup(host, &mut local);
+        }
+        // Links already made stay until post-processing moves the files over them.
+        if !local.unpack_dir.is_empty() {
+            crate::livelink::unregister(crate::fsops::path(&local.unpack_dir));
         }
 
         let mut extracted = false;

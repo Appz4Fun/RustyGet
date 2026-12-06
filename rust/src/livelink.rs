@@ -91,23 +91,27 @@ pub(crate) fn expose(
         )));
     };
     let link = final_dir.join(name);
-    match std::fs::symlink_metadata(&link) {
-        Ok(m) if !m.file_type().is_symlink() => {
+    // Only a link of ours is replaced: one the marker lists or one into a stage.
+    if let Ok(m) = std::fs::symlink_metadata(&link) {
+        let ours = m.file_type().is_symlink()
+            && (listed(&final_dir).iter().any(|n| std::ffi::OsStr::new(n) == name)
+                || std::fs::read_link(&link).is_ok_and(|t| into_stage(&t)));
+        if !ours {
             return Some(Err(format!(
                 "Stream while unpacking: {} already exists, not linked",
                 link.display()
             )));
         }
-        _ => {}
     }
     let target = relative_target(&final_dir, output);
+    // Listed first, so a crash while placing it still leaves it for `clear`.
+    note(&final_dir, name.to_string_lossy().as_ref());
     if let Err(e) = place_link(&target, &link) {
         return Some(Err(format!(
             "Stream while unpacking: could not link {}: {e}",
             link.display()
         )));
     }
-    note(&final_dir, name.to_string_lossy().as_ref());
     Some(Ok(format!(
         "Stream while unpacking: {} can be played while it is extracted",
         link.display()
@@ -151,6 +155,8 @@ pub(crate) fn clear(final_dir: &Path) {
         if std::fs::symlink_metadata(&link).is_ok_and(|m| m.file_type().is_symlink()) {
             let _ = std::fs::remove_file(&link);
         }
+        // A link being placed when the process died.
+        let _ = std::fs::remove_file(temp_link(&link));
     }
     let _ = std::fs::remove_file(final_dir.join(MARKER));
 }
@@ -188,11 +194,23 @@ fn note(final_dir: &Path, name: &str) {
     }
 }
 
+/// Where `place_link` makes a link before renaming it into place.
+fn temp_link(link: &Path) -> PathBuf {
+    let name = link.file_name().unwrap_or_default().to_string_lossy();
+    link.with_file_name(format!(".{name}.rustyget-link"))
+}
+
+/// Whether a link target goes through a direct-unpack stage.
+fn into_stage(target: &Path) -> bool {
+    target
+        .components()
+        .any(|c| c.as_os_str() == crate::progressive_unpack::PERSISTENT_STATE_DIR)
+}
+
 /// Makes `link` a symlink to `target`, replacing a symlink already there in one rename.
 #[cfg(unix)]
 fn place_link(target: &Path, link: &Path) -> std::io::Result<()> {
-    let name = link.file_name().unwrap_or_default().to_string_lossy();
-    let tmp = link.with_file_name(format!(".{name}.rustyget-link"));
+    let tmp = temp_link(link);
     let _ = std::fs::remove_file(&tmp);
     std::os::unix::fs::symlink(target, &tmp)?;
     std::fs::rename(&tmp, link).inspect_err(|_| {
@@ -365,6 +383,10 @@ mod tests {
         let out2 = stage(t.path(), &unpack, "b.mkv", b"z");
         expose(&unpack, Path::new("b.mkv"), &out2);
         assert!(expose(&unpack, Path::new("sub/c.mkv"), &out2).unwrap().unwrap_err().contains("subfolder"));
+        // Someone else's symlink with a member's name stays.
+        std::os::unix::fs::symlink("/elsewhere/d.mkv", fin.join("d.mkv")).unwrap();
+        assert!(expose(&unpack, Path::new("d.mkv"), &out2).unwrap().unwrap_err().contains("already exists"));
+        assert_eq!(std::fs::read_link(fin.join("d.mkv")).unwrap(), PathBuf::from("/elsewhere/d.mkv"));
         // The stage was removed (fallback): the dangling link goes.
         std::fs::remove_dir_all(unpack.join(".rustyget-partial")).unwrap();
         settle(&unpack);

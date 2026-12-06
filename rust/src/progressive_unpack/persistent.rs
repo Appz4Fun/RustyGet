@@ -185,8 +185,6 @@ where
     #[cfg(test)]
     let (verify_calls, verify_skips) = (run.verify_calls, run.verify_skips);
     drop(run);
-    // Links made while it ran (option StreamWhileUnpacking) follow what became of the files.
-    crate::livelink::settle(req.dest);
     #[cfg(test)]
     LAST_RUN_STATS.with(|s| {
         let anchor_syncs = anchors_for_stats
@@ -198,6 +196,21 @@ where
         feed.lock().unwrap_or_else(|e| e.into_inner()).splice_placed(outcome.is_ok());
     }
     log_cb(3, &meter.line(written));
+    let done = finish(outcome, &plan, feed, damaged, deferred, log_cb);
+    // Links made while it ran (option StreamWhileUnpacking) follow what became of the files,
+    // once the stage is published, kept or removed.
+    crate::livelink::settle(req.dest);
+    done
+}
+
+fn finish(
+    outcome: Result<zipfast::extract::Summary, Step>,
+    plan: &Plan,
+    feed: Arc<Mutex<Box<dyn VolumeFeed>>>,
+    damaged: HandedHoles,
+    deferred: bool,
+    log_cb: &mut dyn FnMut(i32, &str),
+) -> Outcome {
     match outcome {
         Ok(summary) => {
             log_cb(4, "Unrar: All OK");

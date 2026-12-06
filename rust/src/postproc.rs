@@ -2249,6 +2249,9 @@ impl NzbgetRsUnpackController {
         };
         st.unpack_dir_created =
             !crate::fsops::directory_exists(&st.unpack_dir, &crate::fsops::posix_stat);
+        // Links a direct unpack left (a crash before it ran again) point at a stage that is no
+        // more; this unpack writes the real files under those names.
+        crate::livelink::clear(crate::fsops::path(base_dest));
 
         q.log(
             MK_DETAIL,
@@ -7248,9 +7251,16 @@ impl NzbgetRsDirectUnpack {
         if (!local.unpack_ok && !interrupted) || cancelled {
             self.cleanup(host, &mut local);
         }
-        // Links already made stay until post-processing moves the files over them.
+        // Links already made into a separate unpack folder stay until post-processing moves the
+        // files over them. Unpacked in place, the files have replaced them: only the marker is
+        // left to go.
         if !local.unpack_dir.is_empty() {
-            crate::livelink::unregister(crate::fsops::path(&local.unpack_dir));
+            let final_dir = crate::livelink::unregister(crate::fsops::path(&local.unpack_dir));
+            if let Some(final_dir) = final_dir {
+                if local.unpack_ok && !local.use_temp_unpack_dir && !interrupted && !cancelled {
+                    crate::livelink::clear(&final_dir);
+                }
+            }
         }
 
         let mut extracted = false;

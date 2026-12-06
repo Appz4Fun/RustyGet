@@ -11,21 +11,29 @@
 //!
 //! * **Source volumes.** `unpack_controller_cleanup` passes the archive files it would delete
 //!   to [`defer_deletes`]. They are deleted only after the outputs of the same unpack folder
-//!   were synced. The move stage first waits for those deletions ([`wait_for_dir`]), so the
-//!   volumes are never carried into the final folder.
+//!   were synced. The move stage leaves them where they are ([`delete_pending`]) and hands an
+//!   intermediate folder holding them over ([`defer_remove_dir`]), so the volumes are never
+//!   carried into the final folder and the job does not wait for the sync.
 //! * **A restart.** Each batch has a small record in `<QueueDir>/unsynced/`, written durably
 //!   before the batch is queued and removed once it is synced and its deletions are done.
 //!   [`recover_on_start`] reads what the last process left:
 //!   - Same boot (a crash or kill of the process): the page cache still held the bytes. The
-//!     files are synced (the whole filesystem when one was moved since) and the deletions done.
+//!     files are synced (on Linux the whole filesystem when one was moved since; elsewhere a
+//!     moved file keeps the volumes) and the deletions done.
 //!   - Another boot (power loss, kernel crash) or a boot id that cannot be read: the outputs
-//!     may have lost data. Nothing is deleted. The record is kept until the unpack folder's
-//!     cleanup asks for the deletions, and then those archive files are kept with a warning.
-//!     Post-processing the job again extracts it once more.
+//!     may have lost data. Nothing is deleted. A record whose cleanup already ran is dropped
+//!     with a warning (its archive files stay). Otherwise it is held until that cleanup asks
+//!     for the deletions, which then keep the archive files with a warning, until a new unpack
+//!     into the same folder replaces it, or for [`HELD_MAX_AGE`]. Post-processing the job
+//!     again extracts it once more.
+//! * **Handles.** A batch keeps an open handle on its largest files (it follows the move out
+//!   of a temporary unpack folder), at most [`HANDLES_PER_BATCH`] per batch and
+//!   [`HANDLES_TOTAL`] in all. A file without one is reopened by its path; when that fails,
+//!   Linux syncs the whole filesystem and other systems keep the archive files.
 //! * **Persistent partial state.** zipfast runs with `defer_output_sync` (see
 //!   `progressive_unpack::persistent`): its anchored state may claim bytes still in the page
 //!   cache. A marker file in the set's metadata root covers that until the outputs are
-//!   published (see [`write_marker`] and [`marker_trusted`]).
+//!   published (see [`write_marker`] and [`marker_state`]).
 //!
 //! `RUSTYGET_DEFER_UNPACK_SYNC=0` restores the old order: sync, then rename.
 
@@ -41,6 +49,12 @@ pub const JOURNAL_DIR: &str = "unsynced";
 /// File in a persistent set's metadata root while its outputs may not be on disk.
 pub const MARKER: &str = "unsynced";
 const RECORD_MAGIC: &str = "rustyget-unsynced 1";
+/// Open handles one batch keeps (its largest files).
+pub const HANDLES_PER_BATCH: usize = 64;
+/// Open handles all pending batches keep together.
+pub const HANDLES_TOTAL: usize = 256;
+/// How long a record from another boot is held for its cleanup.
+pub const HELD_MAX_AGE: Duration = Duration::from_secs(7 * 24 * 3600);
 
 /// Whether outputs are synced in the background (the default) or before they are renamed into
 /// place. `RUSTYGET_DEFER_UNPACK_SYNC`: 0/false/off/no for the old order.
@@ -100,8 +114,6 @@ struct Batch {
     /// folder the move stage left because these archive files were still in it.
     remove_dirs: Vec<PathBuf>,
     record: Option<PathBuf>,
-    /// Read back from a record of the last process on this boot: no handles.
-    recovered: bool,
 }
 
 /// A record from another boot: its outputs may have lost data.
@@ -119,6 +131,8 @@ struct State {
     held: Vec<Held>,
     worker: bool,
     next_id: u64,
+    /// Handles kept by queued and running batches.
+    handles: usize,
 }
 
 static STATE: Mutex<State> = Mutex::new(State {
@@ -127,6 +141,7 @@ static STATE: Mutex<State> = Mutex::new(State {
     held: Vec::new(),
     worker: false,
     next_id: 0,
+    handles: 0,
 });
 static CHANGED: Condvar = Condvar::new();
 
@@ -165,14 +180,43 @@ pub(crate) fn submit_with_journal(key: &Path, files: Vec<PathBuf>, journal: Opti
         sync_parents(files.iter().map(PathBuf::as_path));
         return;
     }
+    let budget = {
+        let mut st = state();
+        let n = HANDLES_PER_BATCH.min(HANDLES_TOTAL.saturating_sub(st.handles));
+        st.handles += n;
+        n
+    };
+    // The largest files get the handles: a reopen by path is what may fail later.
+    let mut by_size: Vec<(usize, u64)> = files
+        .iter()
+        .enumerate()
+        .map(|(i, p)| (i, std::fs::metadata(p).map_or(0, |m| m.len())))
+        .collect();
+    by_size.sort_by(|a, b| b.1.cmp(&a.1));
+    let mut gets_handle = vec![false; files.len()];
+    for &(i, _) in by_size.iter().take(budget) {
+        gets_handle[i] = true;
+    }
     let files: Vec<(PathBuf, Option<File>)> = files
         .into_iter()
-        .map(|p| {
-            let f = File::open(&p).ok();
+        .zip(gets_handle)
+        .map(|(p, h)| {
+            let f = h.then(|| File::open(&p).ok()).flatten();
             (p, f)
         })
         .collect();
     let mut st = state();
+    // Give back what was reserved and not opened.
+    let opened = files.iter().filter(|(_, f)| f.is_some()).count();
+    st.handles -= budget - opened;
+    // A new unpack into this folder replaces what a record from another boot held for it.
+    st.held.retain(|h| {
+        let stale = h.key == key;
+        if stale {
+            let _ = std::fs::remove_file(&h.record);
+        }
+        !stale
+    });
     st.next_id += 1;
     let mut batch = Batch {
         id: st.next_id,
@@ -181,7 +225,6 @@ pub(crate) fn submit_with_journal(key: &Path, files: Vec<PathBuf>, journal: Opti
         deletes: Vec::new(),
         remove_dirs: Vec::new(),
         record: None,
-        recovered: false,
     };
     if let Some(dir) = journal {
         let name = format!(
@@ -197,6 +240,7 @@ pub(crate) fn submit_with_journal(key: &Path, files: Vec<PathBuf>, journal: Opti
             Ok(()) => batch.record = Some(record),
             // Without its record a restart cannot see the batch: sync now, as before.
             Err(e) => {
+                st.handles -= opened;
                 drop(st);
                 log(
                     crate::log::MK_WARNING,
@@ -206,8 +250,15 @@ pub(crate) fn submit_with_journal(key: &Path, files: Vec<PathBuf>, journal: Opti
                     ),
                 );
                 for (p, f) in &batch.files {
-                    if let Some(f) = f {
-                        sync_file(p, f);
+                    match f {
+                        Some(f) => {
+                            sync_file(p, f);
+                        }
+                        None => {
+                            if let Ok(f) = File::open(p) {
+                                sync_file(p, &f);
+                            }
+                        }
                     }
                 }
                 sync_parents(batch.files.iter().map(|(p, _)| p.as_path()));
@@ -290,14 +341,15 @@ pub fn pending(dir: &Path) -> bool {
         .any(|b| matches(&b.key, &[dir]))
 }
 
-/// Waits until no queued deletion lies in `dir` (the move stage, before it moves `dir`).
-pub fn wait_for_dir(dir: &Path) {
+/// Waits until outputs published into `dir` (or under it) are synced and their deletions done.
+#[cfg(test)]
+pub(crate) fn wait_synced(dir: &Path) {
     let mut st = state();
     let busy = |st: &State| {
         st.queue
             .iter()
             .chain(st.running.iter())
-            .any(|b| b.key.starts_with(dir) || b.deletes.iter().any(|d| d.starts_with(dir)))
+            .any(|b| matches(&b.key, &[dir]))
     };
     while busy(&st) {
         st = CHANGED
@@ -395,23 +447,56 @@ fn worker() {
         };
         let files = std::mem::take(&mut batch.files);
         let key = batch.key.clone();
-        let recovered = batch.recovered;
         st.running = Some(batch);
         drop(st);
 
-        let ok = sync_batch(&key, &files, recovered);
+        let ok = sync_batch(&key, &files);
+        let handles = files.iter().filter(|(_, f)| f.is_some()).count();
         drop(files);
-
-        let mut st = state();
-        let batch = st.running.take().expect("running batch");
-        drop(st);
-        finish(batch, ok);
+        state().handles -= handles;
+        finish_running(ok);
         CHANGED.notify_all();
     }
 }
 
+/// Does the running batch's deletions, leaving it `running` meanwhile so the move stage keeps
+/// seeing them as pending; deletions handed over while it runs are done too.
+fn finish_running(synced: bool) {
+    let (mut done_deletes, mut done_dirs) = (0, 0);
+    loop {
+        let mut st = state();
+        let batch = st.running.as_ref().expect("running batch");
+        let deletes = batch.deletes[done_deletes..].to_vec();
+        let dirs = batch.remove_dirs[done_dirs..].to_vec();
+        if deletes.is_empty() && dirs.is_empty() {
+            let batch = st.running.take().expect("running batch");
+            drop(st);
+            if !synced && !batch.deletes.is_empty() {
+                log(
+                    crate::log::MK_ERROR,
+                    &format!(
+                        "Keeping {} archive file(s) of {}: its unpacked output could not be synced",
+                        batch.deletes.len(),
+                        batch.key.display()
+                    ),
+                );
+            }
+            if let Some(record) = &batch.record {
+                let _ = std::fs::remove_file(record);
+            }
+            return;
+        }
+        drop(st);
+        done_deletes += deletes.len();
+        done_dirs += dirs.len();
+        if synced {
+            delete_now(&deletes, &dirs);
+        }
+    }
+}
+
 /// Syncs a batch's files; false when one could not be synced.
-fn sync_batch(key: &Path, files: &[(PathBuf, Option<File>)], recovered: bool) -> bool {
+fn sync_batch(key: &Path, files: &[(PathBuf, Option<File>)]) -> bool {
     let started = Instant::now();
     let hook = SYNC_HOOK.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let mut ok = true;
@@ -434,7 +519,7 @@ fn sync_batch(key: &Path, files: &[(PathBuf, Option<File>)], recovered: bool) ->
                     &reopened
                 }
                 Err(_) => {
-                    // Moved or deleted since: a recovered batch syncs the filesystem below.
+                    // Moved or deleted since: synced with the whole filesystem below.
                     moved = true;
                     continue;
                 }
@@ -442,7 +527,7 @@ fn sync_batch(key: &Path, files: &[(PathBuf, Option<File>)], recovered: bool) ->
         };
         ok &= sync_file(path, file);
     }
-    if recovered && moved {
+    if moved {
         ok &= sync_filesystem(key);
     }
     sync_parents(files.iter().map(|(p, _)| p.as_path()));
@@ -467,10 +552,10 @@ fn sync_batch(key: &Path, files: &[(PathBuf, Option<File>)], recovered: bool) ->
     ok
 }
 
-/// Deletes a synced batch's archive files and drops its record.
-fn finish(batch: Batch, synced: bool) {
-    if synced {
-        for path in &batch.deletes {
+/// Deletes a synced batch's archive files and the folders handed over with them.
+fn delete_now(deletes: &[PathBuf], remove_dirs: &[PathBuf]) {
+    {
+        for path in deletes {
             match std::fs::remove_file(path) {
                 Ok(()) => log(
                     crate::log::MK_DETAIL,
@@ -483,7 +568,7 @@ fn finish(batch: Batch, synced: bool) {
                 ),
             }
         }
-        for dir in &batch.remove_dirs {
+        for dir in remove_dirs {
             match std::fs::remove_dir_all(dir) {
                 Ok(()) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -496,18 +581,6 @@ fn finish(batch: Batch, synced: bool) {
                 ),
             }
         }
-    } else if !batch.deletes.is_empty() {
-        log(
-            crate::log::MK_ERROR,
-            &format!(
-                "Keeping {} archive file(s) of {}: its unpacked output could not be synced",
-                batch.deletes.len(),
-                batch.key.display()
-            ),
-        );
-    }
-    if let Some(record) = &batch.record {
-        let _ = std::fs::remove_file(record);
     }
 }
 
@@ -556,10 +629,17 @@ fn sync_filesystem(dir: &Path) -> bool {
             }
             #[cfg(not(target_os = "linux"))]
             {
+                // `sync` only schedules the writes here and does not flush the drive's cache:
+                // it cannot vouch for the data, so the archive files stay.
                 drop(f);
-                // SAFETY: no arguments; flushes every filesystem.
-                unsafe { libc::sync() };
-                return true;
+                log(
+                    crate::log::MK_WARNING,
+                    &format!(
+                        "An unpacked file of {} was moved before its sync; keeping its archive files",
+                        dir.display()
+                    ),
+                );
+                return false;
             }
         }
         at = d.parent();
@@ -581,6 +661,26 @@ pub(crate) fn boot_id() -> Option<String> {
     }
     #[cfg(target_os = "macos")]
     {
+        // A UUID per boot; `kern.boottime` can shift within a boot after a clock step.
+        let mut buf = [0u8; 64];
+        let mut len = buf.len();
+        // SAFETY: the name is NUL-terminated and `buf`/`len` describe a valid buffer.
+        let rc = unsafe {
+            libc::sysctlbyname(
+                c"kern.bootsessionuuid".as_ptr(),
+                buf.as_mut_ptr().cast(),
+                &mut len,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if rc == 0 {
+            let id = crate::cstr::until_nul(&buf[..len.min(buf.len())]);
+            let id = String::from_utf8_lossy(id).trim().to_string();
+            if !id.is_empty() {
+                return Some(id);
+            }
+        }
         let mut tv = libc::timeval {
             tv_sec: 0,
             tv_usec: 0,
@@ -757,7 +857,6 @@ pub(crate) fn recover_from(dir: &Path, boot: Option<&str>) {
                 deletes: record.deletes,
                 remove_dirs: record.remove_dirs,
                 record: Some(path),
-                recovered: true,
             });
             found = true;
         } else {
@@ -769,6 +868,16 @@ pub(crate) fn recover_from(dir: &Path, boot: Option<&str>) {
                     record.key.display()
                 ),
             );
+            let old = std::fs::metadata(&path)
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.elapsed().ok())
+                .is_some_and(|age| age > HELD_MAX_AGE);
+            if !record.deletes.is_empty() || old {
+                // Its cleanup already ran (or never will): nothing is left to hold back.
+                let _ = std::fs::remove_file(&path);
+                continue;
+            }
             st.held.push(Held {
                 key: record.key,
                 record: path,

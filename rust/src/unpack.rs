@@ -2619,6 +2619,8 @@ pub fn unpack_controller_cleanup(
                     .collect(),
             )
         };
+        // Kept archive files are still on disk: the job is not cleaned up.
+        cleaned_up_disk = deferral != crate::deferred_sync::Deferral::Kept;
         match deferral {
             crate::deferred_sync::Deferral::NotPending => {
                 for (filename, full) in &to_delete {
@@ -2654,8 +2656,6 @@ pub fn unpack_controller_cleanup(
                 );
             }
         }
-
-        cleaned_up_disk = true;
     }
 
     (ok, cleaned_up_disk)

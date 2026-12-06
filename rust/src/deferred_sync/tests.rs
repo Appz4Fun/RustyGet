@@ -38,8 +38,6 @@ fn wait_not_pending(dir: &Path) {
         );
         std::thread::sleep(Duration::from_millis(5));
     }
-    // `pending` clears before the deletions run; `wait_for_dir` covers them.
-    wait_for_dir(dir);
 }
 
 fn file(path: &Path, bytes: &[u8]) -> PathBuf {
@@ -169,7 +167,6 @@ fn a_restart_on_the_same_boot_syncs_and_finishes_the_deletions() {
         deletes: vec![vol.clone()],
         remove_dirs: Vec::new(),
         record: None,
-        recovered: false,
     };
     let rec = journal.join("1-1-1.rec");
     TEST_BOOT_ID.with(|b| *b.borrow_mut() = Some("boot-a".into()));
@@ -178,7 +175,34 @@ fn a_restart_on_the_same_boot_syncs_and_finishes_the_deletions() {
     recover_from(&journal, Some("boot-a"));
     TEST_BOOT_ID.with(|b| *b.borrow_mut() = None);
     wait_not_pending(&job);
-    assert!(!vol.exists(), "the deferred deletion was finished");
+    // The output was moved since its publish: Linux syncs the filesystem and finishes the
+    // deletion; elsewhere nothing can vouch for the moved file, so the volume stays.
+    assert_eq!(!vol.exists(), cfg!(target_os = "linux"));
+    assert!(out.exists());
+    assert_eq!(std::fs::read_dir(&journal).unwrap().count(), 0);
+}
+
+#[test]
+fn a_restart_on_the_same_boot_finishes_the_deletions_of_files_still_in_place() {
+    let tmp = TempDir::new();
+    let job = tmp.path().join("job");
+    let out = file(&job.join("movie.mkv"), b"video");
+    let vol = file(&job.join("movie.rar"), b"rar");
+    let journal = tmp.path().join(JOURNAL_DIR);
+    let batch = Batch {
+        id: 0,
+        key: job.clone(),
+        files: vec![(out.clone(), None)],
+        deletes: vec![vol.clone()],
+        remove_dirs: Vec::new(),
+        record: None,
+    };
+    TEST_BOOT_ID.with(|b| *b.borrow_mut() = Some("boot-a".into()));
+    write_record(&journal.join("1-1-1.rec"), &batch).unwrap();
+    recover_from(&journal, Some("boot-a"));
+    TEST_BOOT_ID.with(|b| *b.borrow_mut() = None);
+    wait_not_pending(&job);
+    assert!(!vol.exists(), "synced by its path, then deleted");
     assert!(out.exists());
     assert_eq!(std::fs::read_dir(&journal).unwrap().count(), 0);
 }
@@ -190,21 +214,42 @@ fn a_restart_of_the_machine_keeps_the_archives() {
     let unpack = job.join("_unpack");
     let vol = file(&job.join("movie.rar"), b"rar");
     let journal = tmp.path().join(JOURNAL_DIR);
-    let batch = Batch {
+    // Published, cleanup not run yet: held for the cleanup.
+    let waiting = Batch {
         id: 0,
         key: unpack.clone(),
         files: vec![(unpack.join("movie.mkv"), None)],
-        deletes: vec![vol.clone()],
+        deletes: Vec::new(),
         remove_dirs: Vec::new(),
         record: None,
-        recovered: false,
+    };
+    // Another job whose cleanup already ran: nothing left to hold.
+    let other = tmp.path().join("other");
+    let other_vol = file(&other.join("show.rar"), b"rar");
+    let cleaned = Batch {
+        id: 0,
+        key: other.clone(),
+        files: vec![(other.join("show.mkv"), None)],
+        deletes: vec![other_vol.clone()],
+        remove_dirs: Vec::new(),
+        record: None,
     };
     let rec = journal.join("1-1-1.rec");
+    let cleaned_rec = journal.join("1-2-1.rec");
     TEST_BOOT_ID.with(|b| *b.borrow_mut() = Some("boot-a".into()));
-    write_record(&rec, &batch).unwrap();
+    write_record(&rec, &waiting).unwrap();
+    write_record(&cleaned_rec, &cleaned).unwrap();
     TEST_BOOT_ID.with(|b| *b.borrow_mut() = None);
     recover_from(&journal, Some("boot-b"));
-    assert!(vol.exists(), "nothing deleted after a machine restart");
+    assert!(
+        vol.exists() && other_vol.exists(),
+        "nothing deleted after a machine restart"
+    );
+    assert!(
+        !cleaned_rec.exists(),
+        "a record whose cleanup ran is not held"
+    );
+    assert!(!pending(&other));
     assert!(rec.exists(), "record kept until the cleanup asks");
     // The restarted job's cleanup asks to delete the volumes: they are kept.
     assert_eq!(
@@ -213,7 +258,42 @@ fn a_restart_of_the_machine_keeps_the_archives() {
     );
     assert!(vol.exists());
     assert!(!rec.exists());
-    assert_eq!(defer_deletes(&[&job], vec![vol]), Deferral::NotPending);
+    // Released: a later job in that folder is not held back.
+    assert_eq!(defer_deletes(&[&job], vec![]), Deferral::NotPending);
+}
+
+#[test]
+fn a_new_unpack_replaces_a_record_from_another_boot() {
+    let tmp = TempDir::new();
+    let job = tmp.path().join("job");
+    let out = file(&job.join("movie.mkv"), b"video");
+    let vol = file(&job.join("movie.rar"), b"rar");
+    let journal = tmp.path().join(JOURNAL_DIR);
+    let old = Batch {
+        id: 0,
+        key: job.clone(),
+        files: vec![(out.clone(), None)],
+        deletes: Vec::new(),
+        remove_dirs: Vec::new(),
+        record: None,
+    };
+    let rec = journal.join("1-1-1.rec");
+    TEST_BOOT_ID.with(|b| *b.borrow_mut() = Some("boot-a".into()));
+    write_record(&rec, &old).unwrap();
+    TEST_BOOT_ID.with(|b| *b.borrow_mut() = None);
+    recover_from(&journal, Some("boot-b"));
+    assert!(rec.exists());
+    // Extracted again into the same folder: its sync decides now.
+    let release = block_under(&job);
+    submit_with_journal(&job, vec![out.clone()], Some(&journal));
+    assert!(!rec.exists(), "the old record was replaced");
+    assert_eq!(
+        defer_deletes(&[&job], vec![vol.clone()]),
+        Deferral::Deferred
+    );
+    drop(release);
+    wait_not_pending(&job);
+    assert!(!vol.exists());
 }
 
 #[test]
@@ -230,7 +310,6 @@ fn records_round_trip_any_path_bytes() {
         deletes: vec![odd.clone()],
         remove_dirs: vec![odd.clone()],
         record: None,
-        recovered: false,
     };
     let rec = tmp.path().join("x.rec");
     write_record(&rec, &batch).unwrap();

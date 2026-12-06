@@ -8872,7 +8872,7 @@ fn a_persistent_output_is_published_before_its_background_sync() {
     std::thread::sleep(std::time::Duration::from_millis(50));
     assert!(volumes.iter().all(|v| v.exists()), "volumes deleted before the sync");
     drop(gate);
-    crate::deferred_sync::wait_for_dir(&t.out());
+    crate::deferred_sync::wait_synced(&t.out());
     assert!(volumes.iter().all(|v| !v.exists()), "volumes kept after the sync");
     assert_eq!(std::fs::read(t.out().join("movie.mkv")).unwrap(), data);
 }
@@ -8996,7 +8996,7 @@ fn deferred_sync_tail() {
             crate::deferred_sync::TEST_ENABLED.with(|e| e.set(None));
             expect_ok(r, &log);
             assert!(persistent(&log), "{log:#?}");
-            crate::deferred_sync::wait_for_dir(&out);
+            crate::deferred_sync::wait_synced(&out);
             let durable = t0.elapsed().as_secs_f64();
             assert_eq!(std::fs::metadata(out.join("movie.mkv")).unwrap().len(), total);
             println!(

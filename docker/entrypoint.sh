@@ -33,15 +33,17 @@ if [ ! -f /config/rustyget.conf ]; then
     fi
 fi
 
-# parse env vars to options
+# parse env vars to options (prepended to any container arguments, quoted, so
+# values with spaces or glob characters reach rustyget intact)
 # Any arguments given to the container (for example "-o QueueDir=/config/queue")
 # are passed on to rustyget after these.
-OPTIONS=""
-if [ ! -z "${RUSTYGET_USER:-${NZBGET_USER}}" ]; then
-    OPTIONS="${OPTIONS}-o ControlUsername=${RUSTYGET_USER:-${NZBGET_USER}} "
+CONTROL_USER="${RUSTYGET_USER:-${NZBGET_USER}}"
+CONTROL_PASS="${RUSTYGET_PASS:-${NZBGET_PASS}}"
+if [ -n "${CONTROL_PASS}" ]; then
+    set -- -o "ControlPassword=${CONTROL_PASS}" "$@"
 fi
-if [ ! -z "${RUSTYGET_PASS:-${NZBGET_PASS}}" ]; then
-    OPTIONS="${OPTIONS}-o ControlPassword=${RUSTYGET_PASS:-${NZBGET_PASS}} "
+if [ -n "${CONTROL_USER}" ]; then
+    set -- -o "ControlUsername=${CONTROL_USER}" "$@"
 fi
 
 if [ "$(id -u)" -eq 0 ]; then
@@ -57,7 +59,7 @@ if [ "$(id -u)" -eq 0 ]; then
         echo "*** Could not set permissions on /downloads ; this container may not work as expected ***"
     fi
 
-    exec su-exec user:users /app/rustyget/rustyget -s -c /config/rustyget.conf -o OutputMode=log ${OPTIONS} "$@"
+    exec su-exec user:users /app/rustyget/rustyget -s -c /config/rustyget.conf -o OutputMode=log "$@"
 else
-    exec /app/rustyget/rustyget -s -c /config/rustyget.conf -o OutputMode=log ${OPTIONS} "$@"
+    exec /app/rustyget/rustyget -s -c /config/rustyget.conf -o OutputMode=log "$@"
 fi

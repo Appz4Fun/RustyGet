@@ -1,4 +1,6 @@
 {{- if .Values.httpRoute.enabled }}
+{{- if not .Values.httpRoute.parentRefs }}{{ fail "httpRoute.parentRefs is required when httpRoute.enabled" }}{{ end }}
+{{- if and .Values.httpRoute.httpsRedirect.enabled (not .Values.httpRoute.httpsRedirect.parentRefs) }}{{ fail "httpRoute.httpsRedirect.parentRefs is required when httpsRedirect.enabled" }}{{ end }}
 apiVersion: gateway.networking.k8s.io/v1
 kind: HTTPRoute
 metadata:
@@ -11,7 +13,7 @@ metadata:
   {{- end }}
 spec:
   parentRefs:
-    {{- toYaml (required "httpRoute.parentRefs" .Values.httpRoute.parentRefs) | nindent 4 }}
+    {{- toYaml .Values.httpRoute.parentRefs | nindent 4 }}
   {{- with .Values.httpRoute.hostnames }}
   hostnames:
     {{- toYaml . | nindent 4 }}
@@ -38,7 +40,7 @@ metadata:
     {{- include "rustyget.labels" . | nindent 4 }}
 spec:
   parentRefs:
-    {{- toYaml (required "httpRoute.httpsRedirect.parentRefs" .Values.httpRoute.httpsRedirect.parentRefs) | nindent 4 }}
+    {{- toYaml .Values.httpRoute.httpsRedirect.parentRefs | nindent 4 }}
   {{- with .Values.httpRoute.hostnames }}
   hostnames:
     {{- toYaml . | nindent 4 }}

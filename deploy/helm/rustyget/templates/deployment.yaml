@@ -44,8 +44,13 @@ spec:
             - |
               conf=/config/rustyget.conf
               if [ ! -f "$conf" ]; then
-                cp /app/rustyget/share/rustyget/rustyget.conf "$conf"
-                echo "created $conf from the template"
+                if [ -f /config/nzbget.conf ]; then
+                  cp /config/nzbget.conf "$conf"
+                  echo "created $conf from /config/nzbget.conf"
+                else
+                  cp /app/rustyget/share/rustyget/rustyget.conf "$conf"
+                  echo "created $conf from the template"
+                fi
               fi
               if [ -f /servers/servers.conf ]; then
                 grep -vE '^Server[0-9]+\.' "$conf" > "$conf.new" || true
@@ -55,8 +60,8 @@ spec:
                 mv "$conf.new" "$conf"
                 echo "news servers set from the Secret ($(grep -cE '^Server[0-9]+\.Host=' "$conf") servers)"
               fi
-              chown {{ .Values.puid }}:{{ .Values.pgid }} "$conf" /config
-              chmod 600 "$conf"
+              chown {{ .Values.puid }}:{{ .Values.pgid }} "$conf" /config || echo "warning: could not chown /config"
+              chmod 600 "$conf" || true
           volumeMounts:
             - name: config
               mountPath: /config
@@ -76,7 +81,11 @@ spec:
           {{- $args := list }}
           {{- range $k, $v := .Values.options }}
           {{- $args = append $args "-o" }}
+          {{- if kindIs "float64" $v }}
+          {{- $args = append $args (printf "%s=%d" $k (int64 $v)) }}
+          {{- else }}
           {{- $args = append $args (printf "%s=%v" $k $v) }}
+          {{- end }}
           {{- end }}
           {{- $args = concat $args .Values.extraArgs }}
           {{- with $args }}

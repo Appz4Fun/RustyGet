@@ -2831,12 +2831,18 @@ mod tests {
     fn test_zip_cancel_is_seen_while_a_large_aes_member_spools() {
         // While zipfast spools and authenticates a large AES member nothing reaches the
         // output, so cancellation has to be polled beside the read, not in the output sink.
-        let plain = vec![0x33u8; 48 << 20];
+        // The cancel below is asked for on the third 10 ms poll, so it can't come back in much
+        // under 20-30 ms however fast the read is: the member is big enough (112 MiB, under the
+        // 128 MiB in-memory limit) that a full extraction takes several times that even with
+        // VAES, so a cancel seen only after the spool still fails the comparison.
+        let plain = vec![0x33u8; 112 << 20];
+        let plain_len = plain.len() as u32;
         let password = "pw";
         let salt = [0x44u8; 16];
         let key_len = 32usize;
         let derived = zipfast::crypto::aes_derive(password.as_bytes(), &salt, key_len).unwrap();
         let ct = zipfast::crypto::decrypt_winzip_ctr(&derived[..key_len], &plain).unwrap();
+        drop(plain);
         let auth = {
             let key = openssl::pkey::PKey::hmac(&derived[key_len..key_len * 2]).unwrap();
             let mut signer =
@@ -2858,7 +2864,7 @@ mod tests {
         extra.push(3);
         extra.extend_from_slice(&0u16.to_le_bytes());
         let zip =
-            build_single_entry_zip(b"big.bin", 1, 99, 0, plain.len() as u32, &extra, &payload);
+            build_single_entry_zip(b"big.bin", 1, 99, 0, plain_len, &extra, &payload);
         drop(payload);
         let dir = TempTestDir::new("aes_cancel");
         let zip_path = dir.path().join("big.zip");

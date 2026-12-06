@@ -469,3 +469,31 @@ fn a_failed_set_keeps_the_archives_of_its_folder() {
     wait_not_pending(&job2);
     assert!(vol2.exists());
 }
+
+#[test]
+fn archives_a_failed_sync_kept_stay_out_of_the_move_and_its_folder() {
+    let tmp = TempDir::new();
+    let inter = tmp.path().join("inter").join("job");
+    let out = file(&inter.join("movie.mkv"), b"video");
+    let vol = file(&inter.join("movie.rar"), b"rar");
+    test_gate::fail(&inter);
+    let release = block_under(&inter);
+    submit_with_journal(&inter, vec![out.clone()], None);
+    assert_eq!(
+        defer_deletes(&[&inter], vec![vol.clone()]),
+        Deferral::Deferred
+    );
+    // The move stage skips the volume while the sync runs; then the sync fails.
+    assert!(delete_pending(&vol));
+    drop(release);
+    wait_not_pending(&inter);
+    assert!(vol.exists());
+    assert!(delete_pending(&vol), "still left out of the move");
+    assert!(defer_remove_dir(&inter), "its folder is not removed");
+    // A new cleanup handing it over again decides afresh.
+    assert_eq!(
+        defer_deletes(&[&inter], vec![vol.clone()]),
+        Deferral::NotPending
+    );
+    assert!(!delete_pending(&vol));
+}

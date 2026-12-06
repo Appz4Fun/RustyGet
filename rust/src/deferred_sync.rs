@@ -142,6 +142,9 @@ struct State {
     next_id: u64,
     /// Handles kept by queued and running batches.
     handles: usize,
+    /// Archive files whose deletion a failed sync skipped: the move stage, ExtCleanupDisk and
+    /// the intermediate folder's removal leave them alone too.
+    kept: Vec<PathBuf>,
 }
 
 static STATE: Mutex<State> = Mutex::new(State {
@@ -151,6 +154,7 @@ static STATE: Mutex<State> = Mutex::new(State {
     worker: false,
     next_id: 0,
     handles: 0,
+    kept: Vec::new(),
 });
 static CHANGED: Condvar = Condvar::new();
 
@@ -276,7 +280,29 @@ pub(crate) fn submit_with_journal(key: &Path, files: Vec<PathBuf>, journal: Opti
         }
     }
     st.queue.push_back(batch);
-    start_worker(&mut st);
+    if !start_worker(&mut st) {
+        // No worker to sync it later: sync it now, as before.
+        let batch = st.queue.pop_back().expect("just queued");
+        st.handles -= batch.files.iter().filter(|(_, f)| f.is_some()).count();
+        drop(st);
+        for (p, f) in &batch.files {
+            match f {
+                Some(f) => {
+                    sync_file(p, f);
+                }
+                None => {
+                    if let Ok(f) = File::open(p) {
+                        sync_file(p, &f);
+                    }
+                }
+            }
+        }
+        sync_parents(batch.files.iter().map(|(p, _)| p.as_path()));
+        if let Some(record) = &batch.record {
+            let _ = std::fs::remove_file(record);
+        }
+        return;
+    }
     CHANGED.notify_all();
 }
 
@@ -300,6 +326,8 @@ fn matches(key: &Path, dirs: &[&Path]) -> bool {
 /// under them) over to be deleted once those outputs are synced.
 pub fn defer_deletes(dirs: &[&Path], paths: Vec<PathBuf>) -> Deferral {
     let mut st = state();
+    // Handed over again (a new unpack's cleanup): that cleanup decides now.
+    st.kept.retain(|k| !paths.contains(k));
     let State {
         queue,
         running,
@@ -383,16 +411,22 @@ pub(crate) fn wait_synced(dir: &Path) {
 /// it is: it is deleted there once the outputs are synced).
 pub fn delete_pending(path: &Path) -> bool {
     let st = state();
-    st.queue
-        .iter()
-        .chain(st.running.iter())
-        .any(|b| b.deletes.iter().any(|d| d == path))
+    st.kept.iter().any(|d| d == path)
+        || st
+            .queue
+            .iter()
+            .chain(st.running.iter())
+            .any(|b| b.deletes.iter().any(|d| d == path))
 }
 
 /// Hands `dir` (an intermediate folder the move stage would remove now) over to be removed
 /// after the deletions queued in it, when there are any. False: remove it now.
 pub fn defer_remove_dir(dir: &Path) -> bool {
     let mut st = state();
+    if st.kept.iter().any(|d| d.starts_with(dir)) {
+        // A failed sync kept archive files in it: the folder stays.
+        return true;
+    }
     let State { queue, running, .. } = &mut *st;
     let pending = queue
         .iter_mut()
@@ -432,9 +466,10 @@ pub fn drain(limit: Duration) -> bool {
     true
 }
 
-fn start_worker(st: &mut State) {
+/// Starts the worker unless it runs; false when it could not be started.
+fn start_worker(st: &mut State) -> bool {
     if st.worker {
-        return;
+        return true;
     }
     let spawned = std::thread::Builder::new()
         .name("unpack-sync".into())
@@ -446,6 +481,7 @@ fn start_worker(st: &mut State) {
             &format!("Could not start the unpack sync thread: {e}"),
         ),
     }
+    st.worker
 }
 
 fn worker() {
@@ -504,7 +540,7 @@ fn finish_running(synced: bool) {
         if deletes.is_empty() && dirs.is_empty() {
             let batch = st.running.take().expect("running batch");
             if synced {
-                drop(st);
+                // Under the lock: a reload's `recover_from` must not see the record unowned.
                 if let Some(record) = &batch.record {
                     let _ = std::fs::remove_file(record);
                 }
@@ -528,7 +564,7 @@ fn finish_running(synced: bool) {
                     }
                     !done
                 });
-                drop(st);
+                st.kept.extend(batch.deletes.iter().cloned());
                 if let Some(record) = &batch.record {
                     let _ = std::fs::remove_file(record);
                 }

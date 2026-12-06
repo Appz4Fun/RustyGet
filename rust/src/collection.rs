@@ -380,4 +380,21 @@ mod tests {
         assert!(analyze(&files).ambiguous);
         assert_eq!(stem_ext(b".bashrc"), (&b".bashrc"[..], &b""[..]));
     }
+
+    #[test]
+    fn stylized_group_tag_with_utf8_release_renames_obfuscated_video() {
+        let target = "Noël.Fête.Hivernale.1992.BD.Remux.1080p.Custom.MULTi.FR-EN.x264.DTS-HD.E-AC3.5.1-FraMeSToR";
+        let files = [entry(
+            "/d/16ffaa4fb9bf2f173c0fd7f721690cb5.mkv",
+            25_000_000_000,
+        )];
+        let plan = build_plan(&files, false, target.as_bytes(), &mut NoDisk);
+        assert!(plan.can_rename);
+        assert!(!plan.target_name_obfuscated);
+        assert_eq!(plan.actions.len(), 1);
+        assert_eq!(
+            plan.actions[0].new_filename,
+            format!("{target}.mkv").as_bytes()
+        );
+    }
 }

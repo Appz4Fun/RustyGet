@@ -9201,6 +9201,7 @@ fn plan_dead_fills(
             original_inner_holes: inner_holes.clone(),
             inner_holes,
             skip_reason: DEAD_VOLUME_SET.to_string(),
+            window: None,
         };
         match existing {
             Some(e) if repair_sets[e].map.is_none() => repair_sets[e] = data,

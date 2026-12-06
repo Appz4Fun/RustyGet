@@ -222,16 +222,6 @@ pub(crate) fn submit_with_journal(key: &Path, files: Vec<PathBuf>, journal: Opti
     // Give back what was reserved and not opened.
     let opened = files.iter().filter(|(_, f)| f.is_some()).count();
     st.handles -= budget - opened;
-    // A new unpack of the same outputs replaces what a record from another boot held for
-    // them (another set unpacked into the folder does not).
-    st.held.retain(|h| {
-        let stale =
-            !h.failed && h.key == key && h.files.iter().all(|f| files.iter().any(|(p, _)| p == f));
-        if stale {
-            let _ = std::fs::remove_file(&h.record);
-        }
-        !stale
-    });
     st.next_id += 1;
     let mut batch = Batch {
         id: st.next_id,
@@ -264,48 +254,60 @@ pub(crate) fn submit_with_journal(key: &Path, files: Vec<PathBuf>, journal: Opti
                         dir.display()
                     ),
                 );
-                for (p, f) in &batch.files {
-                    match f {
-                        Some(f) => {
-                            sync_file(p, f);
-                        }
-                        None => {
-                            if let Ok(f) = File::open(p) {
-                                sync_file(p, &f);
-                            }
-                        }
-                    }
-                }
-                sync_parents(batch.files.iter().map(|(p, _)| p.as_path()));
+                sync_now(&batch.key, batch.files);
                 return;
             }
         }
     }
+    // A new unpack of the same outputs replaces what a record from another boot held for
+    // them (another set unpacked into the folder does not). Only once the new record is down:
+    // a crash in between leaves one of the two.
+    st.held.retain(|h| {
+        let stale = !h.failed
+            && h.key == batch.key
+            && h.files
+                .iter()
+                .all(|f| batch.files.iter().any(|(p, _)| p == f));
+        if stale {
+            let _ = std::fs::remove_file(&h.record);
+        }
+        !stale
+    });
     st.queue.push_back(batch);
     if !start_worker(&mut st) {
         // No worker to sync it later: sync it now, as before.
-        let batch = st.queue.pop_back().expect("just queued");
+        let mut batch = st.queue.pop_back().expect("just queued");
         st.handles -= batch.files.iter().filter(|(_, f)| f.is_some()).count();
         drop(st);
-        for (p, f) in &batch.files {
-            match f {
-                Some(f) => {
-                    sync_file(p, f);
-                }
-                None => {
-                    if let Ok(f) = File::open(p) {
-                        sync_file(p, &f);
-                    }
-                }
-            }
-        }
-        sync_parents(batch.files.iter().map(|(p, _)| p.as_path()));
-        if let Some(record) = &batch.record {
+        let record = batch.record.take();
+        sync_now(&batch.key, batch.files);
+        if let Some(record) = &record {
             let _ = std::fs::remove_file(record);
         }
         return;
     }
     CHANGED.notify_all();
+}
+
+/// Syncs `files` on this thread (the background sync is not available). A failure holds `key`
+/// like a failed background sync: its archive files are kept.
+fn sync_now(key: &Path, files: Vec<(PathBuf, Option<File>)>) {
+    let mut ok = true;
+    for (p, f) in &files {
+        ok &= match f {
+            Some(f) => sync_file(p, f),
+            None => File::open(p).is_ok_and(|f| sync_file(p, &f)),
+        };
+    }
+    sync_parents(files.iter().map(|(p, _)| p.as_path()));
+    if !ok {
+        state().held.push(Held {
+            key: key.to_path_buf(),
+            record: PathBuf::new(),
+            files: files.into_iter().map(|(p, _)| p).collect(),
+            failed: true,
+        });
+    }
 }
 
 /// What became of archive files handed to [`defer_deletes`].

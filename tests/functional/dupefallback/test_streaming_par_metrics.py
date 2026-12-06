@@ -2,7 +2,7 @@
 import json
 import unittest
 import zlib
-from streaming_par_test import callback_report, live_metric_reports
+from streaming_par_test import callback_report, histogram_percentiles, live_metric_reports
 
 ROWS = [
     'ArticleCompleted bin {"version":1,"report_id":7,"index":0,"rows":2,"lower_ns":1000,"upper_ns":1003,"count":99}',
@@ -24,6 +24,29 @@ class CallbackTransportTest(unittest.TestCase):
         self.assertEqual(report['histogram'], [[1000, 1003, 99], [999424, 1003519, 1]])
         self.assertEqual((report['p99_lower_ns'], report['p99_upper_ns']), (1000, 1003))
         self.assertEqual(report['callbacks'], 100)
+        self.assertEqual(report['percentiles'], {
+            'p50': [1000, 1003],
+            'p90': [1000, 1003],
+            'p95': [1000, 1003],
+            'p99': [1000, 1003],
+            'max': [999424, 1003519],
+        })
+
+    def test_histogram_percentiles_rank_boundaries(self):
+        hist = [
+            [1000, 1003, 50],
+            [2000, 2007, 40],
+            [4000, 4015, 5],
+            [8000, 8031, 4],
+            [16000, 16063, 1],
+        ]
+        pct = histogram_percentiles(hist, 100)
+        self.assertEqual(pct['p50'], [1000, 1003])
+        self.assertEqual(pct['p90'], [2000, 2007])
+        self.assertEqual(pct['p95'], [4000, 4015])
+        self.assertEqual(pct['p99'], [8000, 8031])
+        self.assertEqual(pct['max'], [16000, 16063])
+        self.assertEqual(histogram_percentiles([], 0), {})
 
     def test_missing_duplicate_and_foreign_rows_are_not_dropped(self):
         for rows in [ROWS[:1], [ROWS[0], ROWS[0]], ROWS + [ROWS[0]],

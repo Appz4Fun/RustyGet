@@ -674,18 +674,52 @@ impl NzbgetRsParChecker {
                 }
                 self.stage.store(PAR_STAGE_REPAIRING, Ordering::Release);
                 hooks.update_progress();
-                let (to_repair, available) = {
-                    let r = repairer.as_ref().expect("repairer initialized");
-                    (r.missing_block_count() as u64, r.recovery_block_count() as u64)
-                };
-
-                res = self.process_repairer(
-                    repairer.as_mut().expect("repairer initialized"),
-                    true,
-                    threads_to_use,
-                    mem_to_use,
-                    hooks,
-                );
+                let mut to_repair;
+                let mut available;
+                loop {
+                    {
+                        let r = repairer.as_ref().expect("repairer initialized");
+                        to_repair = r.missing_block_count() as u64;
+                        available = r.recovery_block_count() as u64;
+                    }
+                    res = self.process_repairer(
+                        repairer.as_mut().expect("repairer initialized"),
+                        true,
+                        threads_to_use,
+                        mem_to_use,
+                        hooks,
+                    );
+                    let after_drop = repairer
+                        .as_ref()
+                        .expect("repairer initialized")
+                        .recovery_block_count() as u64;
+                    // `load_par2_file` indexes RecvSlic headers lazily; if repair() dropped
+                    // corrupt recovery slices below `to_repair`, fetch additional `.par2` volumes
+                    // before declaring par-check failure.
+                    if res == ParResult::RepairNotPossible
+                        && !hooks.is_stopped()
+                        && after_drop < to_repair
+                    {
+                        res = self.process_more_pars(
+                            repairer.as_mut().expect("repairer initialized"),
+                            threads_to_use,
+                            mem_to_use,
+                            hooks,
+                        );
+                        let after_more = repairer
+                            .as_ref()
+                            .expect("repairer initialized")
+                            .recovery_block_count() as u64;
+                        if res == ParResult::RepairPossible && after_more > after_drop {
+                            self.lock_meta().progress_label =
+                                [b"Repairing ", info_name.as_slice()].concat();
+                            self.stage.store(PAR_STAGE_REPAIRING, Ordering::Release);
+                            hooks.update_progress();
+                            continue;
+                        }
+                    }
+                    break;
+                }
                 if res == ParResult::Success {
                     hooks.print_message(
                         MK_INFO,
@@ -1559,7 +1593,7 @@ pub(crate) fn quick_info_from_status(
 struct UnpackRunState {
     /// "Waiting for an unpack slot" was logged for this job.
     slot_wait_told: bool,
-    /// The download's id (a post job's own nzb id is 0).
+    /// The download's id.
     nzb_id: i32,
     name: Vec<u8>,
     info_name: Vec<u8>,
@@ -9365,6 +9399,143 @@ mod live_end_repair_tests {
             assert!(!super::live_repair_should_defer_post_inner(id, false, true));
             assert!(!super::live_repair_should_defer_post_inner(id, true, false));
         });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod corrupt_recovery_fallback_tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    struct FallbackHooks {
+        checker: Arc<NzbgetRsParChecker>,
+        staged_vol: PathBuf,
+        dest_vol: PathBuf,
+        requested: AtomicUsize,
+        noted: Mutex<Option<(u64, u64)>>,
+    }
+
+    impl ParCheckerHooks for FallbackHooks {
+        fn read_options(&self) -> ParCheckerOptions {
+            ParCheckerOptions {
+                par_repair: true,
+                par_threads: 1,
+                par_buffer_mb: 16,
+                ..Default::default()
+            }
+        }
+
+        fn request_more_pars(&self, block_needed: i32) -> (bool, i32) {
+            if self.requested.fetch_add(1, Ordering::SeqCst) == 0 && block_needed == 1 {
+                std::fs::rename(&self.staged_vol, &self.dest_vol).unwrap();
+                self.checker
+                    .add_par_file(self.dest_vol.as_os_str().as_encoded_bytes().to_vec());
+                (true, 1)
+            } else {
+                (false, 0)
+            }
+        }
+
+        fn note_repaired(&self, repaired: u64, available: u64) {
+            *self.noted.lock().unwrap() = Some((repaired, available));
+        }
+    }
+
+    fn corrupt_first_recv_slice(path: &std::path::Path) {
+        let mut data = std::fs::read(path).unwrap();
+        let mut offset = 0usize;
+        let mut changed = 0usize;
+        while offset + 64 <= data.len() {
+            assert_eq!(&data[offset..offset + 8], b"PAR2\0PKT");
+            let length = u64::from_le_bytes(data[offset + 8..offset + 16].try_into().unwrap())
+                as usize;
+            assert!(length >= 64 && offset + length <= data.len());
+            if &data[offset + 48..offset + 64] == b"PAR 2.0\0RecvSlic" {
+                assert!(length > 68);
+                data[offset + 68] ^= 1;
+                changed += 1;
+            }
+            offset += length;
+        }
+        assert_eq!(changed, 1);
+        std::fs::write(path, data).unwrap();
+    }
+
+    #[test]
+    fn corrupt_on_disk_recovery_requests_more_pars_and_repairs() {
+        let _opt_s = crate::options::test_options_serial();
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "rg-corrupt-rec-{}-{nonce}",
+            std::process::id()
+        ));
+        let stage = dir.join("stage");
+        std::fs::create_dir_all(&stage).unwrap();
+
+        let source = dir.join("only.rar");
+        std::fs::write(&source, [0x63u8; 512]).unwrap();
+        let options = par_rs::create::CreateOptions {
+            slice_size: 512,
+            recovery_blocks: 2,
+            volumes: par_rs::create::VolumeScheme::Uniform(1),
+            engine: par_rs::EngineConfig {
+                num_threads: 1,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let created = par_rs::create::create(
+            &[par_rs::create::SourceFile::new(source.clone())],
+            &dir,
+            "ready",
+            &options,
+            None,
+            &mut |_, _, _| {},
+        )
+        .unwrap();
+        let mut vols: Vec<PathBuf> = created
+            .files
+            .iter()
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.contains(".vol"))
+            })
+            .cloned()
+            .collect();
+        vols.sort();
+        assert_eq!(vols.len(), 2, "{vols:?}");
+
+        corrupt_first_recv_slice(&vols[0]);
+        let staged_vol = stage.join("zzz_fallback.vol1+1.par2");
+        let dest_vol = dir.join("zzz_fallback.vol1+1.par2");
+        std::fs::rename(&vols[1], &staged_vol).unwrap();
+        std::fs::write(&source, [0x00u8; 512]).unwrap();
+
+        let checker = Arc::new(NzbgetRsParChecker::new());
+        checker.set_dest_dir(dir.as_os_str().as_encoded_bytes().to_vec());
+        checker.set_nzb_name(b"TestJob".to_vec());
+        let hooks = FallbackHooks {
+            checker: Arc::clone(&checker),
+            staged_vol,
+            dest_vol,
+            requested: AtomicUsize::new(0),
+            noted: Mutex::new(None),
+        };
+
+        checker.execute(&hooks);
+
+        assert_eq!(checker.status(), ParCheckerStatus::Repaired);
+        assert_eq!(hooks.requested.load(Ordering::SeqCst), 1);
+        assert_eq!(*hooks.noted.lock().unwrap(), Some((1, 1)));
+        assert_eq!(std::fs::read(&source).unwrap(), vec![0x63u8; 512]);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

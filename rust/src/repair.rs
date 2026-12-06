@@ -1462,7 +1462,18 @@ impl crate::postproc::ParCheckerHooks for RepairParHooks<'_> {
     }
 
     fn note_repaired(&self, repaired: u64, available: u64) {
-        crate::repairsummary::note_post(self.q.nzb_id(), repaired, available);
+        let mut id = self.q.nzb_id();
+        if id <= 0 && self.q.post_ptr().is_some() {
+            id = self.q.host.with_locked_queue(|_| {
+                let nzb_ptr = self.q.host.post_snap(self.q.post_ptr()).nzb_ptr;
+                if nzb_ptr.is_none() {
+                    0
+                } else {
+                    self.q.host.nzb_snap(nzb_ptr, false).id
+                }
+            });
+        }
+        crate::repairsummary::note_post(id, repaired, available);
     }
 
     fn request_twin_index(&self) -> Vec<u8> {

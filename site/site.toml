@@ -31,7 +31,7 @@ pages = ["features", "duplicates", "duplicate-fleets", "twins-and-alts", "kodi",
 
 [[nav]]
 title = "Reference"
-pages = ["options", "api", "rust-port", "design-system"]
+pages = ["options", "api", "benchmarks", "rust-port", "design-system"]
 
 [[nav]]
 title = "Project"

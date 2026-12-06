@@ -10,11 +10,13 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import platform
 import re
 import shutil
 import stat
 import struct
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -24,10 +26,79 @@ import generators
 import harness
 from par_first_test import LoggedDaemon, inspect_parity, verify_named_outputs
 
-CASES = ('ram_part40', 'manual', 'repair_off', 'live_off')
+CASES = ('ram_part40', 'live_fallback', 'manual', 'repair_off', 'live_off')
 LATE_CASES = ('late_par_hole_patch', 'late_par_hole_manual',
               'late_par_hole_repair_off', 'late_par_hole_corrupt',
               'late_par_hole_healthy', 'late_par_hole_zero_pool')
+
+CASE_DESCRIPTIONS = {
+    'ram_part40': {
+        'title': 'Live PAR RAM repair + DirectUnpack patch',
+        'policy_guard': False,
+        'expected_status': 'SUCCESS/UNPACK',
+        'summary': 'Live PAR repairs the damaged volume in RAM while downloading, releases the DirectUnpack hold, and verifies zero disk reads.',
+    },
+    'live_fallback': {
+        'title': 'Live PAR failure fallback -> post-download PAR + DirectUnpack resume',
+        'policy_guard': False,
+        'expected_status': 'SUCCESS/UNPACK',
+        'summary': 'Live PAR starts with a corrupt primary recovery volume, DirectUnpack pauses, post-download ParChecker unpauses zzz_fallback.vol1+1.par2 to heal part040, and DirectUnpack resumes.',
+    },
+    'live_off': {
+        'title': 'LiveParRepair=no -> post-download PAR + DirectUnpack resume',
+        'policy_guard': False,
+        'expected_status': 'SUCCESS/UNPACK',
+        'summary': 'With LiveParRepair=no, DirectUnpack pauses for damage, post-download ParChecker repairs part040, DirectUnpack resumes and refills the hole, and Repair summary logs post slices.',
+    },
+    'manual': {
+        'title': 'Policy guard: ParCheck=manual',
+        'policy_guard': True,
+        'expected_status': 'WARNING/DAMAGED',
+        'summary': 'Intentional policy guard: ParCheck=manual fetches all parity files without running repair and leaves damaged volumes untouched.',
+    },
+    'repair_off': {
+        'title': 'Policy guard: ParRepair=no',
+        'policy_guard': True,
+        'expected_status': 'WARNING/REPAIRABLE',
+        'summary': 'Intentional policy guard: ParRepair=no verifies repairability without writing repairs and skips DirectUnpack resume.',
+    },
+    'late_par_hole_patch': {
+        'title': 'Late PAR hole patch while extracting',
+        'policy_guard': False,
+        'expected_status': 'SUCCESS/UNPACK',
+        'summary': 'DirectUnpack extracts past damage while recovery is held behind a barrier proxy, then live repair patches the hole.',
+    },
+    'late_par_hole_manual': {
+        'title': 'Late PAR hole policy guard: ParCheck=manual',
+        'policy_guard': True,
+        'expected_status': 'WARNING/DAMAGED',
+        'summary': 'Intentional policy guard: ParCheck=manual does not repair a late hole.',
+    },
+    'late_par_hole_repair_off': {
+        'title': 'Late PAR hole policy guard: ParRepair=no',
+        'policy_guard': True,
+        'expected_status': 'WARNING/REPAIRABLE',
+        'summary': 'Intentional policy guard: ParRepair=no checks repairability for a late hole without repairing.',
+    },
+    'late_par_hole_corrupt': {
+        'title': 'Corrupt recovery slice safety rejection',
+        'policy_guard': True,
+        'expected_status': 'FAILURE',
+        'summary': 'Intentional failure guard: corrupt parity must not publish a partial output.',
+    },
+    'late_par_hole_healthy': {
+        'title': 'Healthy download with Live PAR',
+        'policy_guard': False,
+        'expected_status': 'SUCCESS/UNPACK',
+        'summary': 'Undamaged download fetches zero recovery slices and succeeds.',
+    },
+    'late_par_hole_zero_pool': {
+        'title': 'Zero ParBuffer skips live PAR session',
+        'policy_guard': False,
+        'expected_status': 'SUCCESS/UNPACK',
+        'summary': 'ParBuffer=0 disables the live session cleanly while healthy extraction succeeds.',
+    },
+}
 
 
 class RecoveryBarrierProxy(harness.RewritingNntpProxy):
@@ -251,6 +322,23 @@ def live_metric_reports(log, strict=True):
     return records
 
 
+def histogram_percentiles(histogram, total_callbacks):
+    """Compute conservative [lower_ns, upper_ns] bounds for p50/p90/p95/p99/max."""
+    if not histogram or total_callbacks <= 0:
+        return {}
+    targets = [('p50', 50), ('p90', 90), ('p95', 95), ('p99', 99)]
+    ranks = {name: (total_callbacks * pct + 99) // 100 for name, pct in targets}
+    out = {}
+    running = 0
+    for lower, upper, count in histogram:
+        running += count
+        for name, _ in targets:
+            if name not in out and running >= ranks[name]:
+                out[name] = [lower, upper]
+    out['max'] = [histogram[-1][0], histogram[-1][1]]
+    return out
+
+
 def callback_report(log, expected_min):
     """Validate the complete framed, quiescent callback report or fail closed."""
     def require(condition, message):
@@ -325,7 +413,8 @@ def callback_report(log, expected_min):
     require(total == callbacks and bounds is not None, 'inconsistent callback total')
     reported_bounds = (uint(summary.get('p99_lower_ns')), uint(summary.get('p99_upper_ns')))
     require(bounds == reported_bounds, 'inconsistent p99 bounds')
-    return dict(summary, histogram=histogram)
+    percentiles = histogram_percentiles(histogram, callbacks)
+    return dict(summary, histogram=histogram, percentiles=percentiles)
 
 
 def wait_until(predicate, description, timeout=30):
@@ -392,14 +481,17 @@ def make_fixture(target, par2, case):
     golden = {'rel.part%03d.rar' % (i + 1): data for i, data in enumerate(volumes)}
     for name, data in golden.items():
         (root / name).write_bytes(data)
-    create = [par2, 'create', '-q', '-q', '-s' + str(slice_size), '-c1', '-n1',
+    recovery_count = 2 if case == 'live_fallback' else 1
+    par2_args = ['-u', '-c2', '-n2'] if case == 'live_fallback' else ['-c1', '-n1']
+    create = [par2, 'create', '-q', '-q', '-s' + str(slice_size), *par2_args,
               'rel.par2', *golden]
     with open(target.path('par2-create.log'), 'xb') as output:
         subprocess.run(create, cwd=root, stdout=output, stderr=subprocess.STDOUT,
                        timeout=60, check=True)
     parity = sorted(root.glob('*.par2'))
-    assert len(parity) == 2, [p.name for p in parity]
-    assert inspect_parity(parity) == (slice_size, 1)
+    expected_parity_files = 3 if case == 'live_fallback' else 2
+    assert len(parity) == expected_parity_files, [p.name for p in parity]
+    assert inspect_parity(parity) == (slice_size, recovery_count)
     geometry = inspect_source_geometry(parity, golden, slice_size)
     with open(target.path('par2-verify.log'), 'xb') as output:
         subprocess.run([par2, 'verify', '-q', '-q', 'rel.par2'], cwd=root,
@@ -408,8 +500,9 @@ def make_fixture(target, par2, case):
     if late:
         damaged_size = len(golden['rel.part040.rar'])
         assert 98304 >= 65536 and 131072 <= damaged_size - 4096
-    if case == 'late_par_hole_corrupt':
-        recovery = next(p for p in parity if '.vol' in p.name.lower())
+    corrupt_first_recovery = case in ('late_par_hole_corrupt', 'live_fallback')
+    if corrupt_first_recovery:
+        recovery = sorted(p for p in parity if '.vol' in p.name.lower())[0]
         data = bytearray(recovery.read_bytes())
         offset = 0
         changed = 0
@@ -424,6 +517,11 @@ def make_fixture(target, par2, case):
             offset += length
         assert changed == 1
         recovery.write_bytes(data)
+        if case == 'live_fallback':
+            second = sorted(p for p in parity if '.vol' in p.name.lower())[1]
+            renamed = second.with_name('zzz_fallback.' + second.name.split('.', 1)[1])
+            second.rename(renamed)
+            parity = sorted(root.glob('*.par2'))
     members = []
     for name, content in golden.items():
         members.append(('streaming-primary/' + name, name, len(content), 32768,
@@ -438,10 +536,10 @@ def make_fixture(target, par2, case):
                'parity_sha256': {p.name: digest_regular(p) for p in parity},
                'original_parity_sha256': original_parity_sha256,
                'par2_binary_sha256': digest_regular(par2), 'par2_create': create,
-               'source_geometry': geometry, 'slice_size': slice_size, 'recovery_slices': 1,
+               'source_geometry': geometry, 'slice_size': slice_size, 'recovery_slices': recovery_count,
                'damaged_volume': 'rel.part040.rar', 'missing_article': missing_article,
                'late_hole_range': [98304, 131072] if late else None,
-               'corrupt_recovery': case == 'late_par_hole_corrupt'}
+               'corrupt_recovery': corrupt_first_recovery}
     Path(target.path('fixture.json')).write_text(json.dumps(fixture, indent=2) + '\n')
     return payload, golden, members
 
@@ -449,8 +547,11 @@ def make_fixture(target, par2, case):
 def run_case(binary, par2, case):
     work = tempfile.mkdtemp(prefix='rustyget-streaming-par-' + case + '-')
     target = harness.LocalTarget(binary, work)
+    case_meta = CASE_DESCRIPTIONS.get(case, {})
     result = {'case': case, 'work': work, 'passed': False,
-              'binary_sha256': digest_regular(binary)}
+              'binary_sha256': digest_regular(binary),
+              'policy_guard': bool(case_meta.get('policy_guard', False)),
+              'case_meta': case_meta}
     daemon = None
     proxy = None
     try:
@@ -488,12 +589,13 @@ def run_case(binary, par2, case):
                                True, 'streaming-par-' + case, 100)
         assert nzb_id > 0
         files = wait_until(lambda: api.listfiles(0, 0, nzb_id), 'queued fixture files')
-        assert len(files) == 102, len(files)
+        expected_files = 103 if case == 'live_fallback' else 102
+        assert len(files) == expected_files, len(files)
         index_id = next(f['ID'] for f in files if f['Filename'] == 'rel.par2')
         sources = [f['ID'] for f in files if f['Filename'].endswith('.rar')]
         assert len(sources) == 100
         assert api.editqueue('FileResume', '', [index_id])
-        if case in ('ram_part40', 'late_par_hole_patch', 'late_par_hole_corrupt', 'late_par_hole_healthy'):
+        if case in ('ram_part40', 'live_fallback', 'late_par_hole_patch', 'late_par_hole_corrupt', 'late_par_hole_healthy'):
             wait_until(lambda: any(m['event'] == 'started' and m['nzb_id'] == nzb_id
                                    for m in metrics(target)), 'bounded PAR startup before source bytes')
         else:
@@ -527,7 +629,10 @@ def run_case(binary, par2, case):
                               target.read_file('nserv.log').decode(errors='replace'))
         assert requests, 'empty provider capture cannot prove fetch policy'
         recovery_requests = [line for line in requests if '.vol' in line.lower()]
+        summary_match = re.findall(r'Repair summary for ' + re.escape(name) + r': [^\r\n]+', log)
+        repair_summary = summary_match[-1].split(': ', 1)[1].strip() if summary_match else None
         result.update(status=history.get('Status'), par_status=history.get('ParStatus'),
+                      repair_summary=repair_summary,
                       metrics=events, recovery_requests=recovery_requests)
         if case == 'late_par_hole_patch':
             result['barrier_events'] = proxy.events
@@ -562,18 +667,52 @@ def run_case(binary, par2, case):
             assert not history.get('Status', '').startswith('SUCCESS'), history
             assert not any(os.path.basename(p) == 'payload.bin'
                            for p in target.find_files('main', 'dst')), 'corrupt parity produced a complete output or left partial behind'
+        elif case == 'live_fallback':
+            assert any(event['event'] == 'started' for event in events), events
+            assert any(event['event'] == 'disposed' for event in events), events
+            assert not any(event['event'] == 'repair_complete' for event in events), events
+            assert 'paused volume(s) released' not in log, 'corrupt live recovery released hold'
+            assert ('Direct unpack for ' + name + ' waits for the repair of its damaged volumes') in log, \
+                'DirectUnpack did not pause waiting for repair'
+            assert ('Repairing ' + name) in log, 'ordinary post-download repair did not run'
+            assert ('Successfully repaired ' + name + '/rel') in log, 'post-download repair did not succeed'
+            assert ('Unpausing ' + name + '/zzz_fallback.vol1+1.par2 for par-recovery') in log, \
+                'post-download request_more_pars did not unpause fallback recovery volume'
+            assert any('rel.vol0+1.par2' in req.lower() for req in recovery_requests), recovery_requests
+            assert any('zzz_fallback.vol1+1.par2' in req.lower() for req in recovery_requests), recovery_requests
+            assert ('Resuming direct unpack for ' + name + ' after repair') in log, \
+                'DirectUnpack did not resume after repair'
+            assert ('Direct unpack for ' + name + ' successful') in log, \
+                'DirectUnpack did not succeed after resuming'
+            assert history.get('Status', '').startswith('SUCCESS'), history
+            assert history.get('ParStatus') == 'SUCCESS', history
+            integrity = verify_named_outputs(target, dict(golden, **{'payload.bin': payload}))
+            result['integrity'] = integrity
+            assert all(integrity.values()), integrity
+            assert re.search(
+                r'Repair summary for ' + re.escape(name) + r': repaired 1 slice\(s\) after download \(1 of [123] recovery blocks\)',
+                log,
+            ), repair_summary
+            assert 'not repaired:' not in log, repair_summary
         elif case == 'live_off':
             # No live session: no Live PAR frames, no live hold release; the
             # recovery volume is still fetched and the ordinary repair heals
             # part040 right after the download.
             assert not events, 'LiveParRepair=no created a live session'
             assert 'paused volume(s) released' not in log, 'live repair ran with LiveParRepair=no'
+            assert ('Resuming direct unpack for ' + name + ' after repair') in log, \
+                'DirectUnpack did not resume after repair'
+            assert ('Direct unpack for ' + name + ' successful') in log, \
+                'DirectUnpack did not succeed after resuming'
             assert history.get('Status', '').startswith('SUCCESS'), history
             integrity = verify_named_outputs(target, dict(golden, **{'payload.bin': payload}))
             result['integrity'] = integrity
             assert all(integrity.values()), integrity
             assert recovery_requests, 'recovery slice never fetched'
             assert 'Repairing ' + name in log, 'ordinary repair did not run'
+            assert ('Repair summary for ' + name + ': repaired 1 slice(s) after download (1 of 1 recovery blocks)') in log, \
+                repair_summary
+            assert 'not repaired:' not in log, repair_summary
         elif case == 'ram_part40':
             complete = [event for event in events if event['event'] == 'repair_complete']
             assert complete, 'no guarded live repair publication'
@@ -665,7 +804,75 @@ def run_case(binary, par2, case):
         Path(target.path('result.json')).write_text(json.dumps(result, indent=2) + '\n')
         print(json.dumps(result, sort_keys=True), flush=True)
         print('Artifacts: ' + work, flush=True)
-    return result['passed']
+    return result
+
+
+def compact_case_record(result):
+    cb = result.get('callback_metrics')
+    compact_cb = None
+    if isinstance(cb, dict):
+        compact_cb = {k: v for k, v in cb.items() if k != 'histogram'}
+    return {
+        'case': result.get('case'),
+        'passed': bool(result.get('passed')),
+        'status': result.get('status'),
+        'par_status': result.get('par_status'),
+        'repair_summary': result.get('repair_summary'),
+        'policy_guard': bool(result.get('policy_guard')),
+        'case_meta': result.get('case_meta') or {},
+        'graceful_daemon_exit': result.get('graceful_daemon_exit'),
+        'binary_sha256': result.get('binary_sha256'),
+        'recovery_requests_count': len(result.get('recovery_requests') or []),
+        'metrics': result.get('metrics') or [],
+        'callback_metrics': compact_cb,
+        'callbacks_expected_min': result.get('callbacks_expected_min'),
+        'error': result.get('error'),
+    }
+
+
+def _fmt_ns(ns):
+    if ns is None:
+        return '-'
+    if ns >= 1_000_000:
+        return f'{ns / 1_000_000:.2f} ms'
+    if ns >= 1_000:
+        return f'{ns / 1_000:.1f} us'
+    return f'{ns} ns'
+
+
+def write_summary_outputs(outcomes):
+    compact_cases = [compact_case_record(r) for r in outcomes]
+    payload = {
+        'schema_version': 1,
+        'platform': sys.platform,
+        'machine': platform.machine(),
+        'all_passed': all(r.get('passed') for r in outcomes),
+        'cases': compact_cases,
+    }
+    summary_path = Path(tempfile.gettempdir()) / 'rustyget-streaming-par-summary.json'
+    summary_path.write_text(json.dumps(payload, indent=2) + '\n', encoding='utf-8')
+    step_summary = os.environ.get('GITHUB_STEP_SUMMARY')
+    if step_summary:
+        lines = [
+            f'### Streaming PAR & DirectUnpack Benchmarks ({sys.platform} / {platform.machine()})',
+            '',
+            '| Scenario | Role | Status | PAR Status | Callback p50 (<=) | Callback p99 (<=) | Repair Summary | Result |',
+            '|---|---|---|---|---:|---:|---|---|',
+        ]
+        for row in compact_cases:
+            role = 'policy guard' if row['policy_guard'] else 'repair'
+            cb = row.get('callback_metrics') or {}
+            pct = cb.get('percentiles') or {}
+            p50 = _fmt_ns(pct['p50'][1]) if 'p50' in pct else '-'
+            p99 = _fmt_ns(cb.get('p99_upper_ns'))
+            res = 'PASS' if row['passed'] else f"FAIL ({row.get('error') or 'unknown'})"
+            summary_txt = row.get('repair_summary') or '-'
+            lines.append(
+                f"| `{row['case']}` | {role} | `{row.get('status') or '-'}` | `{row.get('par_status') or '-'}` | {p50} | {p99} | {summary_txt} | {res} |"
+            )
+        lines.append('')
+        with open(step_summary, 'a', encoding='utf-8') as fh:
+            fh.write('\n'.join(lines))
 
 
 def main():
@@ -678,7 +885,8 @@ def main():
     binary, par2 = str(Path(args.nzbget).resolve()), str(Path(args.par2).resolve())
     cases = CASES if args.case == 'all' else (args.case,)
     outcomes = [run_case(binary, par2, case) for case in cases]
-    return 0 if all(outcomes) else 1
+    write_summary_outputs(outcomes)
+    return 0 if all(r['passed'] for r in outcomes) else 1
 
 
 if __name__ == '__main__':

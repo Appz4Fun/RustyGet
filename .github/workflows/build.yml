@@ -220,6 +220,15 @@ jobs:
           if-no-files-found: warn
           retention-days: 30
 
+      - name: Upload compact streaming PAR benchmark summary
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: streaming-par-metrics-${{ matrix.os }}
+          path: ${{ runner.temp }}/rustyget-streaming-par-summary.json
+          if-no-files-found: ignore
+          retention-days: 90
+
       - name: Show sccache stats
         if: always()
         run: |

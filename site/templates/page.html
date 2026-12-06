@@ -1,6 +1,6 @@
 {% extends "base.html" %}
 {% block main %}
-<article class="content">
+<article class="content{% if page.meta.get('wide') %} content-wide{% endif %}">
   <p class="path"><a href="{{ root }}index.html">{{ site.crate }}</a>::<a href="{{ root }}index.html">docs</a>::<b>{{ page.slug | replace("-", "_") }}</b></p>
   <header class="page-head">
     {% if page.meta.get("eyebrow") %}<p class="eyebrow">{{ page.meta.eyebrow }}</p>{% endif %}

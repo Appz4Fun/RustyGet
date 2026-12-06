@@ -1698,7 +1698,12 @@ pub(crate) unsafe fn host_post_job_op(
             if a2 == 9 && !nzb.is_null() && unsafe { (*nzb).skipScriptProcessing } {
                 return 0;
             }
-            let job = JobHandle::new_post(a2, PostRef::from_addr(p1), 0, false);
+            let nzb_id = if nzb.is_null() {
+                0
+            } else {
+                unsafe { (*nzb).id }
+            };
+            let job = JobHandle::new_post(a2, PostRef::from_addr(p1), nzb_id, false);
             post_set(post, PostField::Thread, job.addr() as i64);
             if !job.start() {
                 // no worker will finish this stage: let the scheduler clean up and retry it

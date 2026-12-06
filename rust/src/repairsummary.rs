@@ -954,4 +954,43 @@ mod tests {
         assert_eq!(live_counts(id), (0, 0));
         discard(id);
     }
+
+    #[test]
+    fn post_repair_counts_record_par_method_and_drop_zero_id() {
+        note_post(0, 1, 1);
+        assert!(take(0, true).0.is_empty());
+
+        let id = 987_658;
+        note_post(id, 1, 1);
+        let (counts, _, _) = take(id, true);
+        assert_eq!((counts.post_slices, counts.post_available), (1, 1));
+        assert_eq!(method(&counts, 32768, 0), "par");
+
+        let mut r = Record {
+            counts,
+            failed_data: 32768,
+            ..Record::default()
+        };
+        r.method = method(&r.counts, r.failed_data, r.failed_par);
+        assert_eq!(
+            summary_line(&r),
+            "repaired 1 slice(s) after download (1 of 1 recovery blocks)"
+        );
+
+        let id2 = 987_659;
+        note_post(id2, 1, 2);
+        let (counts2, _, _) = take(id2, true);
+        let mut r2 = Record {
+            counts: counts2,
+            failed_data: 32768,
+            ..Record::default()
+        };
+        r2.method = method(&r2.counts, r2.failed_data, r2.failed_par);
+        assert_eq!(
+            summary_line(&r2),
+            "repaired 1 slice(s) after download (1 of 2 recovery blocks)"
+        );
+        discard(id);
+        discard(id2);
+    }
 }

@@ -24,7 +24,7 @@
 //!     may have lost data. Nothing is deleted: the record becomes a hold, as does a failed
 //!     sync. A hold keeps its folder's archive files (those a cleanup handed over already
 //!     stay out of the move stage and ExtCleanupDisk) until a new unpack of the same outputs
-//!     replaces it, a later cleanup hands the same files over again ("post-process again"),
+//!     replaces it, the job goes back to the queue ("post-process again", [`release_holds`]),
 //!     or [`HELD_MAX_AGE`] passes. Post-processing the job again extracts it once more.
 //! * **Handles.** A batch keeps an open handle on its largest files (it follows the move out
 //!   of a temporary unpack folder), at most [`HANDLES_PER_BATCH`] per batch and
@@ -131,21 +131,6 @@ struct Held {
     /// Archive files kept for it: the move stage, ExtCleanupDisk and the intermediate
     /// folder's removal leave them alone, until a later cleanup hands them over again.
     kept: Vec<PathBuf>,
-    /// When it was created or last took archive files: a cleanup handing the same files over
-    /// again releases it only when every output was written after this (extracted again).
-    since: std::time::SystemTime,
-}
-
-impl Held {
-    /// Whether its outputs were all written again since it took its archive files.
-    fn extracted_again(&self) -> bool {
-        !self.files.is_empty()
-            && self.files.iter().all(|f| {
-                std::fs::metadata(f)
-                    .and_then(|m| m.modified())
-                    .is_ok_and(|t| t > self.since)
-            })
-    }
 }
 
 impl Held {
@@ -350,7 +335,6 @@ fn sync_now(key: &Path, files: Vec<(PathBuf, Option<File>)>, record: Option<Path
         files: files.into_iter().map(|(p, _)| p).collect(),
         failed: true,
         kept: Vec::new(),
-        since: std::time::SystemTime::now(),
     };
     hold.save();
     state().held.push(hold);
@@ -376,16 +360,6 @@ fn matches(key: &Path, dirs: &[&Path]) -> bool {
 /// under them) over to be deleted once those outputs are synced.
 pub fn defer_deletes(dirs: &[&Path], paths: Vec<PathBuf>) -> Deferral {
     let mut st = state();
-    // A hold whose archive files are handed over again by the cleanup of a new unpack ("post-
-    // process again": its outputs were written again since): that cleanup decides now. A
-    // cleanup resumed without extracting again (after a restart) gets Kept once more.
-    st.held.retain(|h| {
-        let again = h.kept.iter().any(|k| paths.contains(k)) && h.extracted_again();
-        if again && !h.record.as_os_str().is_empty() {
-            let _ = std::fs::remove_file(&h.record);
-        }
-        !again
-    });
     let State {
         queue,
         running,
@@ -422,7 +396,6 @@ pub fn defer_deletes(dirs: &[&Path], paths: Vec<PathBuf>) -> Deferral {
                 h.kept.push(p);
             }
         }
-        h.since = std::time::SystemTime::now();
         h.save();
         let names: Vec<String> = held
             .iter()
@@ -440,6 +413,33 @@ pub fn defer_deletes(dirs: &[&Path], paths: Vec<PathBuf>) -> Deferral {
         return Deferral::Kept;
     }
     Deferral::NotPending
+}
+
+/// Releases the holds of a job going back to the queue ("post-process again"): it extracts
+/// again, and the cleanup of that unpack decides about the archive files. `dir` is the job's
+/// folder.
+pub fn release_holds(dir: &Path) {
+    if dir.as_os_str().is_empty() {
+        return;
+    }
+    let mut st = state();
+    st.held.retain(|h| {
+        let of_job =
+            matches(&h.key, &[dir]) || h.files.iter().chain(&h.kept).any(|f| f.starts_with(dir));
+        if of_job {
+            if !h.record.as_os_str().is_empty() {
+                let _ = std::fs::remove_file(&h.record);
+            }
+            log(
+                crate::log::MK_INFO,
+                &format!(
+                    "Archive files kept for {} are released: the job is post-processed again",
+                    h.key.display()
+                ),
+            );
+        }
+        !of_job
+    });
 }
 
 /// Whether outputs published into `dir` (or a folder under it) still wait for their sync.
@@ -645,7 +645,6 @@ fn finish_running(synced: bool) {
                 files: batch.files.into_iter().map(|(p, _)| p).collect(),
                 failed: true,
                 kept: batch.deletes,
-                since: std::time::SystemTime::now(),
             };
             hold.save();
             st.held.push(hold);
@@ -1095,9 +1094,6 @@ pub(crate) fn recover_from(dir: &Path, boot: Option<&str>) {
                 continue;
             }
             // Its archive files (the ones a cleanup handed over already) stay protected.
-            let since = std::fs::metadata(&path)
-                .and_then(|m| m.modified())
-                .unwrap_or_else(|_| std::time::SystemTime::now());
             st.held.push(Held {
                 failed: record.boot == FAILED_BOOT,
                 boot: record.boot,
@@ -1105,7 +1101,6 @@ pub(crate) fn recover_from(dir: &Path, boot: Option<&str>) {
                 record: path,
                 files: record.files,
                 kept: record.deletes,
-                since,
             });
         }
     }

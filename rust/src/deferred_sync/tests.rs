@@ -264,9 +264,8 @@ fn a_restart_of_the_machine_keeps_the_archives() {
     // A cleanup resumed without extracting again keeps them once more.
     assert_eq!(defer_deletes(&[&job], vec![vol.clone()]), Deferral::Kept);
     assert!(rec.exists());
-    // "Post-process again" extracts again, then hands them over: that cleanup decides.
-    std::thread::sleep(Duration::from_millis(20));
-    file(&unpack.join("movie.mkv"), b"video again");
+    // "Post-process again" releases the hold; the cleanup of that unpack decides.
+    release_holds(&job);
     assert_eq!(
         defer_deletes(&[&job], vec![vol.clone()]),
         Deferral::NotPending
@@ -518,9 +517,10 @@ fn archives_a_failed_sync_kept_stay_out_of_the_move_and_its_folder() {
     assert!(vol.exists());
     assert!(delete_pending(&vol), "still left out of the move");
     assert!(defer_remove_dir(&inter), "its folder is not removed");
-    // A new cleanup handing it over again, after extracting again, decides afresh.
-    std::thread::sleep(Duration::from_millis(20));
-    file(&out, b"video again");
+    // Handed over again without a release: still kept.
+    assert_eq!(defer_deletes(&[&inter], vec![vol.clone()]), Deferral::Kept);
+    // "Post-process again" releases it: the next cleanup decides afresh.
+    release_holds(&inter);
     assert_eq!(
         defer_deletes(&[&inter], vec![vol.clone()]),
         Deferral::NotPending

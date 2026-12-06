@@ -282,6 +282,14 @@ where
                         return false;
                     }
                 }
+                // An archive file whose deferred deletion ran after this folder was listed.
+                Err(MoveFileError::Io(e))
+                    if e.kind() == io::ErrorKind::NotFound
+                        && crate::deferred_sync::enabled()
+                        && std::fs::symlink_metadata(&entry_path).is_err() =>
+                {
+                    continue;
+                }
                 Err(MoveFileError::Io(e)) => {
                     let mut msg = b"Could not move file ".to_vec();
                     msg.extend_from_slice(filename_bytes);

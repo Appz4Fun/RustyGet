@@ -2023,6 +2023,9 @@ mod native {
             crate::postproc::live_par_time_discard(nzb.id);
             crate::unpack_progress::clear(nzb.id);
             if !nzb.unpack_cleaned_up_disk {
+                // It extracts again: archive files kept for its unsynced outputs are its
+                // cleanup's to decide about again.
+                crate::deferred_sync::release_holds(crate::fsops::path(&nzb.dest_dir));
                 self.nzb_set_unpack_status(nzb_ptr, UnpackStatus::None);
                 self.nzb_set_direct_unpack_status(nzb_ptr, DirectUnpackStatus::None);
                 self.nzb_set_int(nzb_ptr, NZB_INT_PAR_REPAIRED, 0);

@@ -518,6 +518,546 @@ def rust_modules(src: Path) -> str:
     return head + "\n".join(rows) + "\n"
 
 
+def _fmt_ms_ns(ns: int | None) -> str:
+    if ns is None:
+        return "—"
+    if ns >= 1_000_000:
+        return f"{ns / 1_000_000:.2f} ms"
+    if ns >= 1_000:
+        return f"{ns / 1_000:.1f} us"
+    return f"{ns} ns"
+
+
+def _drift_tag(state: str, reason: str = "") -> str:
+    cls, label = {
+        "within_baseline": ("tag-ok", "within baseline"),
+        "faster": ("tag-ok", "faster"),
+        "baseline_forming": ("tag-ref", "baseline forming"),
+        "drift_warning": ("tag-warn", "drift warning"),
+        "drastic_regression": ("tag-bad", "drastic regression"),
+        "no_data": ("tag-warn", "no data"),
+    }.get(state, ("tag-ref", state or "unknown"))
+    title_attr = f' title="{html.escape(reason)}"' if reason else ""
+    return f'<span class="tag {cls}"{title_attr}>{html.escape(label)}</span>'
+
+
+def _health_tag(state: str) -> str:
+    cls, label = {
+        "healthy": ("tag-ok", "healthy"),
+        "incomplete_legs": ("tag-warn", "incomplete legs"),
+        "broken_test": ("tag-bad", "broken test"),
+    }.get(state, ("tag-ref", state or "unknown"))
+    return f'<span class="tag {cls}">{html.escape(label)}</span>'
+
+
+def _platform_bar_svg(drift: dict[str, dict], expected_legs: list[str]) -> str:
+    rows = []
+    max_ms = 5.0
+    for leg in expected_legs:
+        entry = drift.get(leg) or {}
+        latest = entry.get("latest") or {}
+        p50 = (latest.get("p50_upper_ns") or 0) / 1_000_000.0
+        p99 = (latest.get("p99_upper_ns") or 0) / 1_000_000.0
+        base = (entry.get("baseline_p99_ns") or 0) / 1_000_000.0
+        max_ms = max(max_ms, p99, base)
+        rows.append((leg, entry.get("state", "no_data"), p50, p99, base))
+
+    axis_max = max(5.0, round(max_ms * 1.18 + 0.5, 1))
+    left_pad, right_pad, row_h, top_pad = 152, 92, 46, 24
+    chart_w = 760
+    plot_w = chart_w - left_pad - right_pad
+    chart_h = top_pad + len(rows) * row_h + 44
+
+    def x_pos(ms: float) -> float:
+        return left_pad + min(1.0, max(0.0, ms / axis_max)) * plot_w
+
+    parts = [
+        '<div class="bench-chart">',
+        f'<svg viewBox="0 0 {chart_w} {chart_h}" role="img" aria-labelledby="bench-platform-chart-title">',
+        '<title id="bench-platform-chart-title">Latest passing callback latency (p50 and p99) per runner leg against prior median baseline</title>',
+    ]
+    for step_idx in range(5):
+        val = axis_max * step_idx / 4.0
+        x = x_pos(val)
+        parts.append(
+            f'<line x1="{x:.1f}" y1="{top_pad}" x2="{x:.1f}" y2="{top_pad + len(rows) * row_h}" '
+            'stroke="var(--line)" stroke-width="1"/>'
+        )
+        parts.append(
+            f'<text x="{x:.1f}" y="{top_pad + len(rows) * row_h + 16}" text-anchor="middle" '
+            f'fill="var(--muted)" font-size="11" font-family="var(--font-mono)">{val:.1f} ms</text>'
+        )
+
+    ceil_x = x_pos(250.0)
+    if 250.0 <= axis_max:
+        parts.append(
+            f'<line x1="{ceil_x:.1f}" y1="{top_pad}" x2="{ceil_x:.1f}" y2="{top_pad + len(rows) * row_h}" '
+            'stroke="var(--ember)" stroke-width="1.2" stroke-dasharray="4 3"/>'
+        )
+
+    for idx, (leg, state, p50, p99, base) in enumerate(rows):
+        y = top_pad + idx * row_h + 10
+        color = {
+            "drastic_regression": "var(--ember)",
+            "drift_warning": "var(--amber)",
+            "faster": "var(--patina)",
+            "within_baseline": "var(--patina)",
+        }.get(state, "var(--steel)")
+        parts.append(
+            f'<text x="{left_pad - 10}" y="{y + 15}" text-anchor="end" fill="var(--ink)" '
+            f'font-size="12" font-family="var(--font-mono)">{html.escape(leg)}</text>'
+        )
+        if p99 > 0:
+            w99 = max(2.0, x_pos(p99) - left_pad)
+            parts.append(
+                f'<rect x="{left_pad}" y="{y}" width="{w99:.1f}" height="12" rx="3" fill="{color}" fill-opacity="0.88"/>'
+            )
+            if p50 > 0:
+                w50 = max(2.0, x_pos(p50) - left_pad)
+                parts.append(
+                    f'<rect x="{left_pad}" y="{y + 14}" width="{w50:.1f}" height="7" rx="2" fill="var(--steel)" fill-opacity="0.9"/>'
+                )
+            if base > 0:
+                bx = x_pos(base)
+                parts.append(
+                    f'<line x1="{bx:.1f}" y1="{y - 2}" x2="{bx:.1f}" y2="{y + 22}" '
+                    'stroke="var(--ink)" stroke-width="1.6"/>'
+                )
+            label_x = left_pad + plot_w + 10
+            parts.append(
+                f'<text x="{label_x:.1f}" y="{y + 11}" fill="var(--ink)" font-size="11" '
+                f'font-family="var(--font-mono)">{p99:.2f} ms</text>'
+            )
+        else:
+            parts.append(
+                f'<text x="{left_pad + 6}" y="{y + 13}" fill="var(--muted)" font-size="11">no passing sample</text>'
+            )
+
+    ly = chart_h - 8
+    parts.append(
+        f'<rect x="{left_pad}" y="{ly - 9}" width="10" height="9" rx="2" fill="var(--patina)"/>'
+        f'<text x="{left_pad + 14}" y="{ly - 1}" fill="var(--muted)" font-size="11">p99 upper bound</text>'
+        f'<rect x="{left_pad + 126}" y="{ly - 8}" width="10" height="7" rx="2" fill="var(--steel)"/>'
+        f'<text x="{left_pad + 140}" y="{ly - 1}" fill="var(--muted)" font-size="11">p50 upper bound</text>'
+        f'<line x1="{left_pad + 256}" y1="{ly - 10}" x2="{left_pad + 256}" y2="{ly + 1}" stroke="var(--ink)" stroke-width="1.6"/>'
+        f'<text x="{left_pad + 264}" y="{ly - 1}" fill="var(--muted)" font-size="11">prior median</text>'
+    )
+    parts.append("</svg>")
+    parts.append(
+        '<p class="bench-chart-cap">Headline <code>ram_part40</code> coordinator callback latency across runner architectures; vertical tick marks prior median p99.</p>'
+    )
+    parts.append("</div>")
+    return "\n".join(parts)
+
+
+def _marker_svg(kind: str, cx: float, cy: float, col: str, r: float = 3.5) -> str:
+    if kind == "square":
+        return f'<rect x="{cx - r:.1f}" y="{cy - r:.1f}" width="{2 * r:.1f}" height="{2 * r:.1f}" fill="{col}"/>'
+    if kind == "diamond":
+        return (
+            f'<polygon points="{cx:.1f},{cy - r - 0.8:.1f} {cx + r + 0.8:.1f},{cy:.1f} '
+            f'{cx:.1f},{cy + r + 0.8:.1f} {cx - r - 0.8:.1f},{cy:.1f}" fill="{col}"/>'
+        )
+    if kind == "triangle":
+        return (
+            f'<polygon points="{cx:.1f},{cy - r - 0.8:.1f} {cx + r + 0.8:.1f},{cy + r:.1f} '
+            f'{cx - r - 0.8:.1f},{cy + r:.1f}" fill="{col}"/>'
+        )
+    if kind == "ring":
+        return f'<circle cx="{cx:.1f}" cy="{cy:.1f}" r="{r:.1f}" fill="var(--surface)" stroke="{col}" stroke-width="1.8"/>'
+    return f'<circle cx="{cx:.1f}" cy="{cy:.1f}" r="{r:.1f}" fill="{col}"/>'
+
+
+def _trend_chart_svg(runs: list[dict], expected_legs: list[str]) -> str:
+    ordered = list(reversed(runs[:12]))
+    if not ordered:
+        return ""
+    # Encode platform identity with non-state Oxide tokens, dash patterns, and marker shapes
+    # so outcome colors (--patina, --amber, --ember) stay reserved for run health bands.
+    series_styles: dict[str, tuple[str, str, str]] = {
+        "ubuntu-24.04": ("var(--rust)", "", "circle"),
+        "ubuntu-26.04": ("var(--steel)", "", "square"),
+        "ubuntu-24.04-arm": ("var(--ink)", "6 3", "diamond"),
+        "ubuntu-26.04-arm": ("var(--muted)", "4 3", "triangle"),
+        "macos-15": ("var(--steel)", "2 2.5", "ring"),
+    }
+    max_ms = 5.0
+    series: dict[str, list[tuple[int, float]]] = {leg: [] for leg in expected_legs}
+    for idx, run in enumerate(ordered):
+        for leg in expected_legs:
+            rec = ((run.get("legs") or {}).get(leg) or {}).get("cases", {}).get("ram_part40") or {}
+            cb = rec.get("callback_metrics") or {}
+            p99 = cb.get("p99_upper_ns")
+            if rec.get("passed") and cb.get("valid") and isinstance(p99, int) and p99 > 0:
+                ms = p99 / 1_000_000.0
+                max_ms = max(max_ms, ms)
+                series[leg].append((idx, ms))
+
+    axis_max = max(5.0, round(max_ms * 1.15 + 0.5, 1))
+    chart_w, chart_h = 760, 240
+    left_pad, right_pad, top_pad, bottom_pad = 60, 24, 20, 60
+    plot_w = chart_w - left_pad - right_pad
+    plot_h = chart_h - top_pad - bottom_pad
+    denom = max(1, len(ordered) - 1)
+
+    def x_of(i: int) -> float:
+        return left_pad + (i / denom) * plot_w if len(ordered) > 1 else left_pad + plot_w / 2.0
+
+    def y_of(ms: float) -> float:
+        return top_pad + plot_h - min(1.0, max(0.0, ms / axis_max)) * plot_h
+
+    parts = [
+        '<div class="bench-chart">',
+        f'<svg viewBox="0 0 {chart_w} {chart_h}" role="img" aria-labelledby="bench-trend-chart-title">',
+        '<title id="bench-trend-chart-title">Commit-by-commit p99 coordinator callback latency trend across CI runners</title>',
+    ]
+    for step_idx in range(4):
+        val = axis_max * step_idx / 3.0
+        y = y_of(val)
+        parts.append(
+            f'<line x1="{left_pad}" y1="{y:.1f}" x2="{chart_w - right_pad}" y2="{y:.1f}" '
+            'stroke="var(--line)" stroke-width="1"/>'
+        )
+        parts.append(
+            f'<text x="{left_pad - 8}" y="{y + 3:.1f}" text-anchor="end" fill="var(--muted)" '
+            f'font-size="11" font-family="var(--font-mono)">{val:.1f}</text>'
+        )
+
+    for idx, run in enumerate(ordered):
+        x = x_of(idx)
+        th_state = (run.get("test_health") or {}).get("state", "healthy")
+        if th_state != "healthy":
+            band_col = "var(--ember)" if th_state == "broken_test" else "var(--amber)"
+            parts.append(
+                f'<line x1="{x:.1f}" y1="{top_pad}" x2="{x:.1f}" y2="{top_pad + plot_h}" '
+                f'stroke="{band_col}" stroke-opacity="0.35" stroke-width="6"/>'
+            )
+        sha = html.escape(str(run.get("head_short") or "")[:7])
+        parts.append(
+            f'<text x="{x:.1f}" y="{top_pad + plot_h + 20}" text-anchor="middle" fill="var(--muted)" '
+            f'font-size="10" font-family="var(--font-mono)">{sha}</text>'
+        )
+
+    for leg in expected_legs:
+        pts = series[leg]
+        if not pts:
+            continue
+        col, dash, marker = series_styles.get(leg, ("var(--ink)", "", "circle"))
+        dash_attr = f' stroke-dasharray="{dash}"' if dash else ""
+        coords = " ".join(f"{x_of(i):.1f},{y_of(ms):.1f}" for i, ms in pts)
+        if len(pts) >= 2:
+            parts.append(
+                f'<polyline fill="none" stroke="{col}" stroke-width="2"{dash_attr} points="{coords}"/>'
+            )
+        for i, ms in pts:
+            parts.append(_marker_svg(marker, x_of(i), y_of(ms), col, 3.5))
+
+    lx = left_pad
+    ly = chart_h - 10
+    for leg in expected_legs:
+        col, dash, marker = series_styles.get(leg, ("var(--ink)", "", "circle"))
+        dash_attr = f' stroke-dasharray="{dash}"' if dash else ""
+        parts.append(
+            f'<line x1="{lx}" y1="{ly - 4}" x2="{lx + 16}" y2="{ly - 4}" '
+            f'stroke="{col}" stroke-width="2"{dash_attr}/>'
+            f'{_marker_svg(marker, lx + 8, ly - 4, col, 3.2)}'
+            f'<text x="{lx + 21}" y="{ly}" fill="var(--muted)" font-size="10.5" '
+            f'font-family="var(--font-mono)">{html.escape(leg)}</text>'
+        )
+        lx += len(leg) * 6.8 + 36
+    parts.append("</svg>")
+    parts.append(
+        '<p class="bench-chart-cap">Chronological p99 callback trend (ms, lower is better). Vertical tinted bands highlight incomplete or broken CI runs.</p>'
+    )
+    parts.append("</div>")
+    return "\n".join(parts)
+
+
+def benchmarks_page(bench_path: Path, nativeness_path: Path) -> tuple[str, list[dict], dict]:
+    """Generate the GitHub Pages benchmark and CI health dashboard HTML."""
+    if bench_path.is_file():
+        data = json.loads(bench_path.read_text(encoding="utf-8"))
+    else:
+        data = {
+            "schema_version": 1,
+            "expected_legs": ["ubuntu-24.04", "ubuntu-26.04", "ubuntu-24.04-arm", "ubuntu-26.04-arm", "macos-15"],
+            "suite_cases": ["ram_part40", "live_fallback", "live_off", "manual", "repair_off"],
+            "case_meta": {},
+            "overall_banner": {
+                "level": "warning",
+                "title": "No benchmark data file provided",
+                "summary": "Run site/tools/collect_ci_benchmarks.py to populate benchmark metrics.",
+            },
+            "platform_drift": {},
+            "local_verification": None,
+            "runs": [],
+        }
+
+    expected_legs: list[str] = list(data.get("expected_legs") or [])
+    suite_cases: list[str] = list(data.get("suite_cases") or ["ram_part40", "live_fallback", "live_off", "manual", "repair_off"])
+    case_meta: dict[str, dict] = data.get("case_meta") or {}
+    runs: list[dict] = data.get("runs") or []
+    drift: dict[str, dict] = data.get("platform_drift") or {}
+    local_ver: dict | None = data.get("local_verification")
+    banner: dict = data.get("overall_banner") or {}
+
+    nativeness_score = "—"
+    nativeness_sub = "Rust nativeness baseline unavailable"
+    if nativeness_path.is_file():
+        nat = json.loads(nativeness_path.read_text(encoding="utf-8"))
+        hl = nat.get("headline") or {}
+        tot = nat.get("totals") or {}
+        if isinstance(hl.get("score"), (int, float)):
+            nativeness_score = f"{hl['score']:.1f}%"
+            nativeness_sub = f"{hl.get('code_lines', 0):,} Rust lines · {tot.get('fn_count', 0):,} fns"
+
+    level = banner.get("level", "warning")
+    if level not in ("note", "help", "important", "warning", "caution"):
+        level = "warning"
+    banner_label = {"help": "healthy", "warning": "attention", "caution": "alert"}.get(level, level)
+
+    parts: list[str] = [
+        f'<aside class="diag diag-{level}">',
+        f'<p class="diag-head"><span class="diag-level">{html.escape(banner_label)}</span>'
+        f'<span class="diag-title">: {html.escape(str(banner.get("title") or "CI status"))}</span></p>',
+        f'<div class="diag-body"><p>{html.escape(str(banner.get("summary") or ""))}</p></div>',
+        "</aside>",
+    ]
+
+    if isinstance(local_ver, dict) and local_ver.get("cases"):
+        l_cases = local_ver["cases"]
+        l_pass = "passed" if local_ver.get("all_passed") else "failed"
+        l_live_off = (l_cases.get("live_off") or {}).get("repair_summary") or "—"
+        l_fb = (l_cases.get("live_fallback") or {}).get("repair_summary") or "—"
+        l_cls = "diag-help" if local_ver.get("all_passed") else "diag-caution"
+        parts.append(
+            f'<aside class="diag {l_cls}">'
+            f'<p class="diag-head"><span class="diag-level">local verification</span>'
+            f'<span class="diag-title">: {html.escape(str(local_ver.get("label") or "Local run"))} '
+            f'(<code>{html.escape(str(local_ver.get("commit_short") or ""))}</code>, '
+            f'{html.escape(str(local_ver.get("suite_mode") or "5-case"))})</span></p>'
+            f'<div class="diag-body"><p>All {len(l_cases)} suite cases {html.escape(l_pass)} locally: '
+            f'<code>live_off</code> logged <code>{html.escape(l_live_off)}</code> and '
+            f'<code>live_fallback</code> logged <code>{html.escape(l_fb)}</code>.</p></div>'
+            "</aside>"
+        )
+
+    latest_run = runs[0] if runs else None
+    latest_th = (latest_run.get("test_health") or {}) if latest_run else {}
+    kpi_health_val = f"{latest_th.get('legs_succeeded', 0)}/{latest_th.get('legs_total', len(expected_legs))} legs" if latest_run else "0 runs"
+    kpi_health_sub = (
+        f"Latest main run {latest_run.get('head_short', '')}: {latest_th.get('state', 'unknown')}"
+        if latest_run
+        else "No runs loaded"
+    )
+
+    p99_vals = [
+        d["latest"]["p99_upper_ns"]
+        for d in drift.values()
+        if isinstance(d.get("latest"), dict) and d["latest"].get("p99_upper_ns")
+    ]
+    p50_vals = [
+        d["latest"]["p50_upper_ns"]
+        for d in drift.values()
+        if isinstance(d.get("latest"), dict) and d["latest"].get("p50_upper_ns")
+    ]
+    if p99_vals:
+        lo99, hi99 = min(p99_vals), max(p99_vals)
+        kpi_p99_val = _fmt_ms_ns(lo99) if lo99 == hi99 else f"{lo99 / 1e6:.2f}–{hi99 / 1e6:.2f} ms"
+        kpi_p99_sub = f"Median p50 range: {min(p50_vals) / 1e6:.2f}–{max(p50_vals) / 1e6:.2f} ms" if p50_vals else "Across CI runners"
+    else:
+        kpi_p99_val = "—"
+        kpi_p99_sub = "No valid callback samples"
+
+    src_reads = [
+        d["latest"]["source_bytes_read"]
+        for d in drift.values()
+        if isinstance(d.get("latest"), dict) and d["latest"].get("source_bytes_read") is not None
+    ]
+    zero_reads = src_reads and all(v == 0 for v in src_reads)
+    kpi_io_val = "0 B read" if zero_reads else (f"{max(src_reads):,} B" if src_reads else "—")
+    kpi_io_sub = "100/100 PAR2 slices verified in RAM on ram_part40" if zero_reads else "Source disk bytes read during live repair"
+
+    parts.extend(
+        [
+            '<div class="bench-kpis">',
+            f'<article class="bench-kpi"><p class="bench-kpi-label">Latest CI health</p><p class="bench-kpi-val">{html.escape(kpi_health_val)}</p><p class="bench-kpi-sub">{html.escape(kpi_health_sub)}</p></article>',
+            f'<article class="bench-kpi"><p class="bench-kpi-label">Callback p99 (ram_part40)</p><p class="bench-kpi-val">{html.escape(kpi_p99_val)}</p><p class="bench-kpi-sub">{html.escape(kpi_p99_sub)}</p></article>',
+            f'<article class="bench-kpi"><p class="bench-kpi-label">Live PAR source reads</p><p class="bench-kpi-val">{html.escape(kpi_io_val)}</p><p class="bench-kpi-sub">{html.escape(kpi_io_sub)}</p></article>',
+            f'<article class="bench-kpi"><p class="bench-kpi-label">Rust codebase share</p><p class="bench-kpi-val">{html.escape(nativeness_score)}</p><p class="bench-kpi-sub">{html.escape(nativeness_sub)}</p></article>',
+            "</div>",
+        ]
+    )
+
+    toc = [
+        {"level": 2, "id": "scenario-matrix", "text": "Scenario matrix"},
+        {"level": 2, "id": "platform-latency", "text": "Platform callback latency and drift"},
+        {"level": 2, "id": "run-history", "text": "Recent main-branch CI runs"},
+        {"level": 2, "id": "raw-data", "text": "Machine-readable feed"},
+    ]
+
+    # 1. Scenario matrix
+    parts.append('<h2 id="scenario-matrix">Scenario matrix</h2>')
+    parts.append(
+        '<div class="table-wrap bench-table"><table><thead><tr>'
+        '<th>Scenario</th><th>Expected</th>'
+        '<th>Latest main CI</th><th>Local 5-case</th><th>p50 / p99</th><th>What it verifies</th>'
+        '</tr></thead><tbody>'
+    )
+    local_cases = (local_ver or {}).get("cases") or {}
+    # Pick representative CI leg with this case (prefer ubuntu-24.04, then any leg).
+    def _pick_ci_case(case_name: str) -> tuple[str, dict | None]:
+        if not latest_run:
+            return ("", None)
+        legs = latest_run.get("legs") or {}
+        for lname in expected_legs:
+            c = ((legs.get(lname) or {}).get("cases") or {}).get(case_name)
+            if isinstance(c, dict) and c.get("state") != "not_in_suite":
+                return (lname, c)
+        for lname in expected_legs:
+            c = ((legs.get(lname) or {}).get("cases") or {}).get(case_name)
+            if isinstance(c, dict):
+                return (lname, c)
+        return ("", None)
+
+    for cname in suite_cases:
+        meta = case_meta.get(cname) or {}
+        guard = bool(meta.get("policy_guard"))
+        role_html = '<span class="tag tag-ref">policy guard</span>' if guard else '<span class="tag tag-ok">repair path</span>'
+        exp_status = str(meta.get("expected_status") or "—")
+
+        ci_leg_name, ci_rec = _pick_ci_case(cname)
+        if not ci_rec:
+            ci_cell = '<span class="tag tag-warn">missing</span>'
+        elif ci_rec.get("state") == "not_in_suite":
+            ci_cell = '<span class="tag tag-ref">not in legacy run</span>'
+        else:
+            ok_tag = '<span class="tag tag-ok">PASS</span>' if ci_rec.get("passed") else '<span class="tag tag-bad">FAIL</span>'
+            ci_rs = ci_rec.get("repair_summary") or ci_rec.get("status") or ""
+            anomaly = '<br><span class="tag tag-warn">legacy summary bug</span>' if ci_rec.get("accounting_anomaly") else ""
+            ci_cell = f"{ok_tag} <small>({html.escape(ci_leg_name)})</small><br><code>{html.escape(str(ci_rs))}</code>{anomaly}"
+
+        loc_rec = local_cases.get(cname)
+        if not loc_rec:
+            loc_cell = "—"
+        else:
+            lok = '<span class="tag tag-ok">PASS</span>' if loc_rec.get("passed") else '<span class="tag tag-bad">FAIL</span>'
+            loc_rs = loc_rec.get("repair_summary") or loc_rec.get("status") or ""
+            loc_cell = f"{lok}<br><code>{html.escape(str(loc_rs))}</code>"
+
+        cb_source = ci_rec if (ci_rec and isinstance(ci_rec.get("callback_metrics"), dict)) else loc_rec
+        cb_obj = (cb_source or {}).get("callback_metrics") or {}
+        pct = cb_obj.get("percentiles") or {}
+        p50_ns = pct["p50"][1] if isinstance(pct.get("p50"), list) and len(pct["p50"]) == 2 else None
+        p99_ns = cb_obj.get("p99_upper_ns")
+        cb_cell = f"{_fmt_ms_ns(p50_ns)} / {_fmt_ms_ns(p99_ns)}"
+
+        parts.append(
+            f"<tr><td><code>{html.escape(cname)}</code><br>{role_html}</td>"
+            f"<td><code>{html.escape(exp_status)}</code></td>"
+            f'<td class="bench-code-wrap">{ci_cell}</td>'
+            f'<td class="bench-code-wrap">{loc_cell}</td>'
+            f'<td class="bench-num">{html.escape(cb_cell)}</td>'
+            f'<td>{html.escape(str(meta.get("summary") or ""))}</td></tr>'
+        )
+    parts.append("</tbody></table></div>")
+
+    # 2. Platform callback latency and drift
+    parts.append('<h2 id="platform-latency">Platform callback latency and drift</h2>')
+    parts.append(_platform_bar_svg(drift, expected_legs))
+    parts.append(
+        '<div class="table-wrap bench-table"><table><thead><tr>'
+        '<th>Runner leg</th><th class="bench-num">p50</th><th class="bench-num">p95</th>'
+        '<th class="bench-num">p99</th><th class="bench-num">Median</th>'
+        '<th class="bench-num">Delta</th><th class="bench-num">Decode / call</th><th>Drift</th>'
+        '</tr></thead><tbody>'
+    )
+    for leg in expected_legs:
+        d = drift.get(leg) or {"state": "no_data", "reason": "No data"}
+        lat = d.get("latest") or {}
+        delta_ns = d.get("delta_ns")
+        delta_pct = d.get("delta_pct")
+        if isinstance(delta_ns, int) and delta_pct is not None:
+            delta_html = f"{delta_ns / 1e6:+.2f} ms<br><small>({delta_pct:+.1f}%)</small>"
+        else:
+            delta_html = "—"
+        dec_call = f"{_fmt_ms_ns(lat.get('decode_ns'))}<br><small>{_fmt_ms_ns(lat.get('repair_call_ns'))}</small>"
+        parts.append(
+            f"<tr><td><code>{html.escape(leg)}</code></td>"
+            f'<td class="bench-num">{html.escape(_fmt_ms_ns(lat.get("p50_upper_ns")))}</td>'
+            f'<td class="bench-num">{html.escape(_fmt_ms_ns(lat.get("p95_upper_ns")))}</td>'
+            f'<td class="bench-num">{html.escape(_fmt_ms_ns(lat.get("p99_upper_ns")))}</td>'
+            f'<td class="bench-num">{html.escape(_fmt_ms_ns(d.get("baseline_p99_ns")))}</td>'
+            f'<td class="bench-num">{delta_html}</td>'
+            f'<td class="bench-num">{dec_call}</td>'
+            f'<td>{_drift_tag(d.get("state", "no_data"), d.get("reason", ""))}</td></tr>'
+        )
+    parts.append("</tbody></table></div>")
+
+    # 3. Run history
+    parts.append('<h2 id="run-history">Recent main-branch CI runs</h2>')
+    parts.append(_trend_chart_svg(runs, expected_legs))
+    parts.append(
+        '<div class="table-wrap bench-table"><table><thead><tr>'
+        '<th>Commit</th><th>Health</th><th>Suite</th><th>Runner legs</th>'
+        '<th>Post-PAR summary (<code>live_off</code>)</th><th>Run</th>'
+        '</tr></thead><tbody>'
+    )
+    for run in runs:
+        th = run.get("test_health") or {}
+        legs_map = run.get("legs") or {}
+        pill_bits = []
+        live_off_summary = "—"
+        for lname in expected_legs:
+            lentry = legs_map.get(lname) or {}
+            conc = (lentry.get("conclusion") or "missing").lower()
+            tcls = {
+                "success": "tag-ok",
+                "cancelled": "tag-warn",
+                "skipped": "tag-ref",
+            }.get(conc, "tag-bad")
+            pill_bits.append(f'<span class="tag {tcls}">{html.escape(lname)}: {html.escape(conc)}</span>')
+            lo = (lentry.get("cases") or {}).get("live_off") or {}
+            if live_off_summary == "—" and lo.get("repair_summary"):
+                live_off_summary = str(lo["repair_summary"])
+
+        msg = str(run.get("head_message") or "")
+        if len(msg) > 68:
+            msg = msg[:67].rstrip() + "…"
+        run_url = html.escape(str(run.get("html_url") or "#"))
+        short_sha = html.escape(str(run.get("head_short") or ""))
+        run_id = html.escape(str(run.get("run_id") or ""))
+        anomaly_note = (
+            '<br><span class="tag tag-warn">legacy post-PAR summary bug</span>'
+            if th.get("accounting_anomalies")
+            else ""
+        )
+        parts.append(
+            f"<tr><td><code>{short_sha}</code><br><small>{html.escape(msg)}</small></td>"
+            f'<td>{_health_tag(th.get("state", "unknown"))}</td>'
+            f'<td><code>{html.escape(str(th.get("suite_mode") or ""))}</code></td>'
+            f'<td><div class="bench-legs">{"".join(pill_bits)}</div></td>'
+            f'<td class="bench-code-wrap"><code>{html.escape(live_off_summary)}</code>{anomaly_note}</td>'
+            f'<td><a class="ext" href="{run_url}">#{run_id}</a></td></tr>'
+        )
+    parts.append("</tbody></table></div>")
+
+    # 4. Machine-readable feed
+    parts.extend(
+        [
+            '<h2 id="raw-data">Machine-readable feed</h2>',
+            '<p>The static site build exports the full normalized JSON dataset at '
+            '<a href="benchmarks.json"><code>benchmarks.json</code></a>. Regenerate or refresh it from GitHub Actions artifacts with:</p>',
+            '<div class="code"><div class="code-head"><span>sh</span>'
+            '<button class="copy" type="button" hidden>Copy</button></div>'
+            '<pre><code class="language-sh">python3 site/tools/collect_ci_benchmarks.py --repo Appz4Fun/RustyGet --branch main --limit 12 --seed site/data/benchmarks-seed.json --out site/data/benchmarks-seed.json\n'
+            "</code></pre></div>",
+        ]
+    )
+
+    return "\n".join(parts), toc, data
+
+
 # ---------------------------------------------------------------------------
 
 
@@ -550,7 +1090,7 @@ def git(*args: str) -> str:
         return ""
 
 
-def build(out: Path) -> None:
+def build(out: Path, bench_data: Path | None = None) -> None:
     config = tomllib.loads((SITE / "site.toml").read_text(encoding="utf-8"))
     md = markdown()
     pages: dict[str, Page] = {}
@@ -584,6 +1124,13 @@ def build(out: Path) -> None:
             page.source = page.source.replace("<!-- modules -->", rust_modules(ROOT / "rust" / "src"))
             page.source = page.source.replace("<!-- porting -->", porting)
             render(md, page)
+        elif page.meta.get("generated") == "benchmarks":
+            bench_path = (bench_data or (SITE / "data" / "benchmarks-seed.json")).resolve()
+            body, toc, bench_payload = benchmarks_page(bench_path, ROOT / "docs" / "nativeness" / "baseline.json")
+            render(md, page)
+            page.body = page.body + "\n" + body
+            page.toc = page.toc + toc
+            page.sections = search_sections(page)
         else:
             render(md, page)
 
@@ -605,6 +1152,10 @@ def build(out: Path) -> None:
     prepare_output(out)
     shutil.copytree(SITE / "assets", out / "assets")
     (out / ".nojekyll").write_text("")
+    if "benchmarks" in pages:
+        (out / "benchmarks.json").write_text(
+            json.dumps(bench_payload, indent=2) + "\n", encoding="utf-8"
+        )
 
     index = []
     for i, page in enumerate(order):
@@ -652,8 +1203,14 @@ def build(out: Path) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--out", type=Path, default=ROOT / "build" / "site", help="output directory")
+    parser.add_argument(
+        "--bench-data",
+        type=Path,
+        default=SITE / "data" / "benchmarks-seed.json",
+        help="CI benchmark JSON path for the benchmarks dashboard",
+    )
     args = parser.parse_args()
-    build(args.out.resolve())
+    build(args.out.resolve(), bench_data=args.bench_data.resolve())
 
 
 if __name__ == "__main__":

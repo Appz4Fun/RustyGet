@@ -540,3 +540,93 @@ a.card:hover { border-color: var(--line-strong); box-shadow: var(--shadow); }
 @media print {
   .settings-shot { max-height: none; overflow: visible; }
 }
+
+/* Benchmark & CI health dashboard components using Oxide tokens. */
+.bench-kpis {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(13rem, 1fr));
+  gap: .85rem;
+  margin: 1.25rem 0 1.75rem;
+}
+.bench-kpi {
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  padding: .95rem 1.1rem;
+  box-shadow: var(--shadow);
+}
+.bench-kpi-label {
+  font-size: .78rem;
+  font-weight: 600;
+  letter-spacing: .04em;
+  text-transform: uppercase;
+  color: var(--muted);
+  margin: 0 0 .35rem;
+}
+.bench-kpi-val {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 1.12rem;
+  font-weight: 700;
+  color: var(--ink);
+  margin: 0 0 .25rem;
+  line-height: 1.2;
+}
+.bench-kpi-sub {
+  font-size: .82rem;
+  color: var(--muted);
+  margin: 0;
+  line-height: 1.35;
+}
+.bench-num {
+  text-align: right;
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.bench-chart {
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--surface);
+  padding: 1rem 1.15rem;
+  margin: 1rem 0 1.5rem;
+  overflow-x: auto;
+}
+.bench-chart svg {
+  display: block;
+  width: 100%;
+  min-width: 540px;
+  height: auto;
+}
+.bench-chart-cap {
+  font-size: .82rem;
+  color: var(--muted);
+  margin: .6rem 0 0;
+}
+.bench-legs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: .3rem;
+}
+.bench-code-wrap {
+  word-break: break-word;
+}
+.bench-table table {
+  font-size: .82rem;
+  line-height: 1.4;
+}
+.bench-table th,
+.bench-table td {
+  padding: 8px 9px;
+}
+.bench-table td.bench-code-wrap code,
+.bench-table td .tag {
+  white-space: normal;
+}
+.bench-legs .tag {
+  font-size: .72rem;
+  padding: 2px 6px;
+}
+.bench-table a.ext {
+  white-space: nowrap;
+}

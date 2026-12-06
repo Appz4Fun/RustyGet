@@ -882,7 +882,7 @@ mod tests {
         let log_path = dir.join("nzbget.log");
         let _ = std::fs::write(&log_path, b"stale line\n");
 
-        let log_arc = install_log(false);
+        let log_arc = std::sync::Arc::new(NzbgetRsLog::with_debug_cb(false, None));
         let log = std::sync::Arc::as_ptr(&log_arc);
         unsafe {
             // Startup messages before Options exist:
@@ -973,7 +973,7 @@ mod tests {
         assert_eq!(screen[0].0, 2);
         assert_eq!(screen[1].0, 3);
 
-        uninstall_log(log_arc);
+        drop(log_arc);
         crate::options::release_options(opts_arc);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -995,7 +995,7 @@ mod tests {
             c"InfoTarget=both",
             c"LogBuffer=0",
         ];
-        let log_arc = install_log(false);
+        let log_arc = std::sync::Arc::new(NzbgetRsLog::with_debug_cb(false, None));
         let log = std::sync::Arc::as_ptr(&log_arc);
         let opts_arc = crate::options::test_options(&cmd_opts);
         let opts = std::sync::Arc::as_ptr(&opts_arc);
@@ -1058,7 +1058,7 @@ mod tests {
                 collect as *const () as usize,
                 0,
             );
-            uninstall_log(log_arc);
+            drop(log_arc);
             crate::options::release_options(opts_arc);
         }
         assert_eq!(screen.len(), 60, "LogBuffer 0 keeps every message");
@@ -1082,7 +1082,7 @@ mod tests {
             c"InfoTarget=log",
             c"LogRotations=2",
         ];
-        let log_arc = install_log(false);
+        let log_arc = std::sync::Arc::new(NzbgetRsLog::with_debug_cb(false, None));
         let log = std::sync::Arc::as_ptr(&log_arc);
         let opts_arc = crate::options::test_options(&cmd_opts);
         let opts = std::sync::Arc::as_ptr(&opts_arc);
@@ -1092,7 +1092,7 @@ mod tests {
                 let line = CString::new(format!("line {i:03} {}", "y".repeat(190))).unwrap();
                 nzbget_rs_log_emit(log, 0, opts, line.as_ptr());
             }
-            uninstall_log(log_arc);
+            drop(log_arc);
             crate::options::release_options(opts_arc);
         }
         let mut names: Vec<String> = std::fs::read_dir(&dir)

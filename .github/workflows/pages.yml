@@ -8,10 +8,15 @@ name: docs
 on:
   push:
     branches: [main]
+  workflow_run:
+    workflows: [build]
+    types: [completed]
+    branches: [main]
   workflow_dispatch:
 
 permissions:
   contents: read
+  actions: read
 
 concurrency:
   group: pages
@@ -62,8 +67,19 @@ jobs:
       - name: Check Settings pictures
         run: python site/tools/check-settings-captures.py
 
+      - name: Collect CI benchmark history
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python site/tools/collect_ci_benchmarks.py \
+            --repo "${{ github.repository }}" \
+            --branch "${{ github.event.repository.default_branch }}" \
+            --limit 12 \
+            --seed site/data/benchmarks-seed.json \
+            --out "$RUNNER_TEMP/ci-benchmarks.json"
+
       - name: Build the site
-        run: python site/build.py --out "$RUNNER_TEMP/site"
+        run: python site/build.py --bench-data "$RUNNER_TEMP/ci-benchmarks.json" --out "$RUNNER_TEMP/site"
 
       - name: Check links and pages
         run: python site/check.py "$RUNNER_TEMP/site"
@@ -75,7 +91,9 @@ jobs:
 
   deploy:
     needs: site
-    if: github.ref_name == github.event.repository.default_branch
+    if: >-
+      (github.event_name != 'workflow_run' && github.ref_name == github.event.repository.default_branch) ||
+      (github.event_name == 'workflow_run' && github.event.workflow_run.event == 'push' && github.event.workflow_run.head_branch == github.event.repository.default_branch)
     runs-on: home-linux
     permissions:
       pages: write

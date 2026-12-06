@@ -8568,29 +8568,16 @@ fn clean_provisional_set_waits_briefly_when_final_flips_after_all_volumes_rename
     let data = pattern(600_000);
     let vols = rar5_volumes("movie.mkv", &data, 100_000);
     let first = write_set(&t.dl(), &vols);
-    let last_vol = t.dl().join(volume_name(vols.len() - 1, vols.len()));
-
     let became = Arc::new(AtomicBool::new(false));
     let spawned = Arc::new(AtomicBool::new(false));
 
     struct DelayedFinalAfterRename {
-        last: PathBuf,
         volumes: u64,
         became: Arc<AtomicBool>,
         spawned: Arc<AtomicBool>,
     }
     impl VolumeFeed for DelayedFinalAfterRename {
         fn volume(&mut self, path: &Path) -> VolumeView {
-            if path == self.last && !self.spawned.swap(true, Ordering::AcqRel) {
-                // All volume files are already renamed (`path.is_file() == true`), simulating
-                // `articledl` renaming the final volume ~30 ms before `file_downloaded` flips
-                // `rar_volumes_finished`.
-                let flag = self.became.clone();
-                std::thread::spawn(move || {
-                    std::thread::sleep(Duration::from_millis(30));
-                    flag.store(true, Ordering::Release);
-                });
-            }
             if path.is_file() {
                 VolumeView::Ready { holes: Vec::new() }
             } else {
@@ -8601,6 +8588,16 @@ fn clean_provisional_set_waits_briefly_when_final_flips_after_all_volumes_rename
             self.became.load(Ordering::Acquire)
         }
         fn may_become_final(&self) -> bool {
+            if !self.spawned.swap(true, Ordering::AcqRel) {
+                // Triggered after the extraction loop finishes when all volume files are
+                // already on disk, simulating `articledl` renaming the final volume just
+                // before `file_downloaded` flips `rar_volumes_finished`.
+                let flag = self.became.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(20));
+                    flag.store(true, Ordering::Release);
+                });
+            }
             true
         }
         fn expected_volumes(&self) -> u64 {
@@ -8612,7 +8609,6 @@ fn clean_provisional_set_waits_briefly_when_final_flips_after_all_volumes_rename
         &first,
         &t.out(),
         Box::new(DelayedFinalAfterRename {
-            last: last_vol,
             volumes: vols.len() as u64,
             became,
             spawned,

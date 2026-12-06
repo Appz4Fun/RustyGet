@@ -70,3 +70,7 @@ The fleet features add work, so size them for your hardware:
 - `DupeStreamDecompress` unpacks compressed duplicates into a temporary folder, which costs CPU and disk space.
 
 See [Duplicate fleets](duplicate-fleets.md) for what each feature does.
+
+## Streaming PAR2 benchmarks and CI health
+
+The [Benchmarks and CI health](benchmarks.md) page tracks coordinator callback latency, live PAR2 vs post-download repair handoffs, and runner leg status across recent `main` builds.

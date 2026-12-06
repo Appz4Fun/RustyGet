@@ -2510,18 +2510,30 @@ pub fn unpack_controller_cleanup(
             let valid_name = crate::paths::make_valid_filename(&filename, false);
             let dst_file = [target_dest_dir, &[sep], &valid_name].concat();
 
-            if let Ok(dst_cstr) = std::ffi::CString::new(dst_file.clone()) {
-                let _ = crate::fsops::delete_file(&dst_cstr);
+            // A symlink there (the link StreamWhileUnpacking showed while the file was extracted)
+            // is replaced by a plain rename, so the name never goes missing for a reader. Only if
+            // that fails is it removed first: the copy fallback of `move_file` would write
+            // through it into the very file being moved.
+            let is_link = std::fs::symlink_metadata(crate::fsops::path(&dst_file))
+                .is_ok_and(|m| m.file_type().is_symlink());
+            let renamed = is_link
+                && std::fs::rename(crate::fsops::path(&src_file), crate::fsops::path(&dst_file))
+                    .is_ok();
+            if !renamed {
+                if let Ok(dst_cstr) = std::ffi::CString::new(dst_file.clone()) {
+                    let _ = crate::fsops::delete_file(&dst_cstr);
+                }
             }
 
             let hidden_file = filename.first() == Some(&b'.');
-            let moved = match (
-                std::ffi::CString::new(src_file.clone()),
-                std::ffi::CString::new(dst_file.clone()),
-            ) {
-                (Ok(s), Ok(d)) => crate::fsops::move_file(&s, &d),
-                _ => false,
-            };
+            let moved = renamed
+                || match (
+                    std::ffi::CString::new(src_file.clone()),
+                    std::ffi::CString::new(dst_file.clone()),
+                ) {
+                    (Ok(s), Ok(d)) => crate::fsops::move_file(&s, &d),
+                    _ => false,
+                };
             if !moved && !hidden_file {
                 let err_msg = crate::fsops::error_message(crate::fsops::last_errno());
                 let msg = [

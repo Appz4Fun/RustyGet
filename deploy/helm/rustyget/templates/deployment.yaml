@@ -1,0 +1,189 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "rustyget.fullname" . }}
+  labels:
+    {{- include "rustyget.labels" . | nindent 4 }}
+spec:
+  replicas: 1
+  # RustyGet keeps a lock file and its queue on disk: two pods must never run at once.
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "rustyget.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      annotations:
+        checksum/options: {{ toJson .Values.options | sha256sum | trunc 16 }}
+        {{- with .Values.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      labels:
+        {{- include "rustyget.selectorLabels" . | nindent 8 }}
+        {{- with .Values.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.podSecurityContext }}
+      securityContext:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      initContainers:
+        # Create rustyget.conf on first start and, when a servers Secret is
+        # given, replace every Server* line with the Secret's block.
+        - name: config
+          image: {{ include "rustyget.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command: ["/bin/sh", "-ec"]
+          args:
+            - |
+              conf=/config/rustyget.conf
+              if [ ! -f "$conf" ]; then
+                if [ -f /config/nzbget.conf ]; then
+                  cp /config/nzbget.conf "$conf"
+                  echo "created $conf from /config/nzbget.conf"
+                else
+                  cp /app/rustyget/share/rustyget/rustyget.conf "$conf"
+                  echo "created $conf from the template"
+                fi
+              fi
+              if [ -f /servers/servers.conf ]; then
+                grep -vE '^Server[0-9]+\.' "$conf" > "$conf.new" || true
+                printf '\n' >> "$conf.new"
+                cat /servers/servers.conf >> "$conf.new"
+                printf '\n' >> "$conf.new"
+                mv "$conf.new" "$conf"
+                echo "news servers set from the Secret ($(grep -cE '^Server[0-9]+\.Host=' "$conf") servers)"
+              fi
+              chown {{ .Values.puid }}:{{ .Values.pgid }} "$conf" /config || echo "warning: could not chown /config"
+              chmod 600 "$conf" || true
+          volumeMounts:
+            - name: config
+              mountPath: /config
+            {{- if .Values.servers.existingSecret }}
+            - name: servers
+              mountPath: /servers
+              readOnly: true
+            {{- end }}
+      containers:
+        - name: rustyget
+          image: {{ include "rustyget.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          {{- with .Values.securityContext }}
+          securityContext:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- $args := list }}
+          {{- range $k, $v := .Values.options }}
+          {{- $args = append $args "-o" }}
+          {{- if kindIs "float64" $v }}
+          {{- $args = append $args (printf "%s=%d" $k (int64 $v)) }}
+          {{- else }}
+          {{- $args = append $args (printf "%s=%v" $k $v) }}
+          {{- end }}
+          {{- end }}
+          {{- $args = concat $args .Values.extraArgs }}
+          {{- with $args }}
+          args:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          env:
+            - name: PUID
+              value: {{ .Values.puid | quote }}
+            - name: PGID
+              value: {{ .Values.pgid | quote }}
+            - name: TZ
+              value: {{ .Values.timezone | quote }}
+            {{- with .Values.auth.existingSecret }}
+            - name: RUSTYGET_USER
+              valueFrom:
+                secretKeyRef:
+                  name: {{ . }}
+                  key: {{ $.Values.auth.usernameKey }}
+            - name: RUSTYGET_PASS
+              valueFrom:
+                secretKeyRef:
+                  name: {{ . }}
+                  key: {{ $.Values.auth.passwordKey }}
+            {{- end }}
+            {{- with .Values.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          ports:
+            - name: http
+              containerPort: 6789
+              protocol: TCP
+              {{- with .Values.hostPort }}
+              hostPort: {{ . }}
+              {{- end }}
+          # The web UI asks for a login on every path, so the probes check the port.
+          startupProbe:
+            tcpSocket:
+              port: http
+            failureThreshold: {{ .Values.probes.startup.failureThreshold }}
+            periodSeconds: {{ .Values.probes.startup.periodSeconds }}
+          livenessProbe:
+            tcpSocket:
+              port: http
+            periodSeconds: {{ .Values.probes.liveness.periodSeconds }}
+            failureThreshold: {{ .Values.probes.liveness.failureThreshold }}
+          readinessProbe:
+            tcpSocket:
+              port: http
+            periodSeconds: {{ .Values.probes.readiness.periodSeconds }}
+          {{- with .Values.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          volumeMounts:
+            - name: config
+              mountPath: /config
+            - name: downloads
+              mountPath: {{ .Values.persistence.downloads.mountPath }}
+            {{- with .Values.extraVolumeMounts }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+      volumes:
+        - name: config
+          {{- if .Values.persistence.config.enabled }}
+          persistentVolumeClaim:
+            claimName: {{ include "rustyget.configClaim" . }}
+          {{- else }}
+          emptyDir: {}
+          {{- end }}
+        - name: downloads
+          {{- if .Values.persistence.downloads.enabled }}
+          persistentVolumeClaim:
+            claimName: {{ include "rustyget.downloadsClaim" . }}
+          {{- else }}
+          emptyDir: {}
+          {{- end }}
+        {{- with .Values.servers.existingSecret }}
+        - name: servers
+          secret:
+            secretName: {{ . }}
+            defaultMode: 0400
+            items:
+              - key: {{ $.Values.servers.serversKey }}
+                path: servers.conf
+        {{- end }}
+        {{- with .Values.extraVolumes }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}

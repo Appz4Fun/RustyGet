@@ -1,0 +1,150 @@
+# Default values for the RustyGet chart. Nothing here is specific to one site:
+# put host names, storage paths and secrets in your own values file.
+
+image:
+  # Build it from docker/Dockerfile and push it to a registry you control.
+  repository: rustyget
+  tag: ""          # defaults to the chart's appVersion
+  pullPolicy: IfNotPresent
+
+imagePullSecrets: []
+nameOverride: ""
+fullnameOverride: ""
+
+# User and group the daemon runs as (the image's entrypoint switches to them).
+# Files in the downloads volume are written with these ids.
+puid: 1000
+pgid: 1000
+timezone: UTC
+
+# Web UI / JSON-RPC login. Leave existingSecret empty to keep whatever
+# ControlUsername / ControlPassword the config file holds (the stock defaults
+# on first start). Otherwise name a Secret with the two keys below.
+auth:
+  existingSecret: ""
+  usernameKey: username
+  passwordKey: password
+
+# News servers. Name a Secret holding one key (serversKey) whose value is a
+# block of `ServerN.<Option>=<value>` lines, exactly as in rustyget.conf.
+# On every start an init container removes all Server* lines from the config
+# file and appends this block, so the Secret is the source of truth for
+# servers and credentials never live in the chart or a ConfigMap.
+servers:
+  existingSecret: ""
+  serversKey: servers.conf
+
+# Extra rustyget options, applied on every start with `-o Name=Value`.
+# They override the config file, so the same option changed in the web UI
+# has no effect while it is listed here.
+options: {}
+  # QueueDir: /config/queue
+  # DestDir: /downloads/completed
+
+# Extra arguments for rustyget after the options above.
+extraArgs: []
+
+extraEnv: []
+
+service:
+  type: ClusterIP
+  port: 6789
+  annotations: {}
+
+# Also publish the web UI / RPC port on the node's own address (hostPort), for
+# clients that reach RustyGet by host:port rather than through the Service.
+hostPort: null
+
+# Standard Kubernetes Ingress.
+ingress:
+  enabled: false
+  className: ""
+  annotations: {}
+  hosts:
+    - host: rustyget.example.com
+      paths:
+        - path: /
+          pathType: Prefix
+  tls: []
+
+# Gateway API HTTPRoute (for Envoy Gateway, Cilium, Istio and other Gateway API
+# implementations).
+httpRoute:
+  enabled: false
+  annotations: {}
+  parentRefs: []
+    # - name: my-gateway
+    #   namespace: gateway-system
+    #   sectionName: https
+  hostnames: []
+  # Request timeout. Large NZB uploads through the web UI can take a while.
+  timeout: 120s
+  # Also add a route on another listener that answers 301 to https.
+  httpsRedirect:
+    enabled: false
+    parentRefs: []
+
+persistence:
+  # rustyget.conf, the queue and other small state. Keep it on fast local storage.
+  config:
+    enabled: true
+    existingClaim: ""
+    storageClass: ""
+    accessMode: ReadWriteOnce
+    size: 2Gi
+  # MainDir: downloads, intermediate files, NZB drop folder and logs.
+  downloads:
+    enabled: true
+    # Where the volume appears in the container. The image's config sets
+    # MainDir=/downloads; when you mount it elsewhere, point MainDir there too.
+    mountPath: /downloads
+    # Use a claim you created yourself...
+    existingClaim: ""
+    # ...or let the chart create a static NFS PersistentVolume and its claim...
+    nfs:
+      server: ""
+      path: ""
+      mountOptions:
+        - nfsvers=4.2
+        - hard
+    # ...or, when both are empty, a dynamically provisioned claim.
+    storageClass: ""
+    accessMode: ReadWriteOnce
+    size: 500Gi
+
+# More volumes and mounts for the rustyget container, for example a second
+# folder for completed downloads:
+# extraVolumes:
+#   - name: completed
+#     nfs: {server: nas.example.com, path: /srv/completed}
+# extraVolumeMounts:
+#   - name: completed
+#     mountPath: /completed
+extraVolumes: []
+extraVolumeMounts: []
+
+podAnnotations: {}
+podLabels: {}
+podSecurityContext: {}
+securityContext: {}
+
+resources: {}
+  # requests:
+  #   cpu: 500m
+  #   memory: 512Mi
+  # limits:
+  #   memory: 4Gi
+
+nodeSelector: {}
+tolerations: []
+affinity: {}
+
+probes:
+  startup:
+    failureThreshold: 30
+    periodSeconds: 10
+  liveness:
+    periodSeconds: 30
+    failureThreshold: 5
+  readiness:
+    periodSeconds: 10

@@ -1,0 +1,13 @@
+apiVersion: v2
+name: rustyget
+description: RustyGet, a Usenet downloader (NZBGet rewritten in Rust), with its web UI and JSON-RPC API.
+type: application
+version: 0.1.0
+appVersion: "27.0"
+home: https://github.com/Appz4Fun/RustyGet
+sources:
+  - https://github.com/Appz4Fun/RustyGet
+keywords:
+  - usenet
+  - nzb
+  - downloader

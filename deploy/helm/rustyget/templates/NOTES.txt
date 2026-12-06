@@ -1,0 +1,20 @@
+RustyGet is starting in namespace {{ .Release.Namespace }}.
+
+{{- if .Values.httpRoute.enabled }}
+Web UI: {{ range .Values.httpRoute.hostnames }}https://{{ . }}/ {{ end }}
+{{- else if .Values.ingress.enabled }}
+Web UI: {{ range .Values.ingress.hosts }}http(s)://{{ .host }}/ {{ end }}
+{{- else }}
+Web UI: kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "rustyget.fullname" . }} 6789:{{ .Values.service.port }}
+        then open http://127.0.0.1:6789/
+{{- end }}
+{{- if not .Values.auth.existingSecret }}
+
+No auth Secret is set: the login is whatever rustyget.conf holds (the stock
+default on first start). Set auth.existingSecret before exposing the UI.
+{{- end }}
+{{- if not .Values.servers.existingSecret }}
+
+No servers Secret is set: add news servers in Settings > News-Servers, or set
+servers.existingSecret.
+{{- end }}

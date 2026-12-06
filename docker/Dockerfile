@@ -1,5 +1,8 @@
+# syntax=docker/dockerfile:1
 # build stage
-FROM alpine:3.22.2 AS build
+# rust/Cargo.toml needs Rust 1.100 or newer. glibc (Debian), not musl: some
+# dependencies only build against glibc's libc types.
+FROM rust:1.100-slim-trixie AS build
 
 ARG MAKE_JOBS=3
 ARG TARGETPLATFORM
@@ -7,12 +10,25 @@ ARG TARGETPLATFORM
 # install build packages
 RUN \
   echo "**** install build packages ****" && \
-  apk add --no-cache bash python3 pkgconf gcc git just cargo rust openssl-dev curl
+  apt-get update && \
+  apt-get install -y --no-install-recommends bash python3 pkg-config build-essential perl \
+    git just mold libssl-dev curl ca-certificates && \
+  rm -rf /var/lib/apt/lists/*
+
+ENV CARGO_NET_GIT_FETCH_WITH_CLI=true
 
 # build rustyget
+# Some git dependencies may be private. Pass a GitHub token as a BuildKit secret:
+#   GITHUB_TOKEN=... docker buildx build --secret id=github_token,env=GITHUB_TOKEN -f docker/Dockerfile .
+# The token is only visible to this RUN step and is not stored in any layer.
 COPY ./ /rustyget
-RUN \
+RUN --mount=type=secret,id=github_token,required=false \
   echo "**** build rustyget ****" && \
+  if [ -s /run/secrets/github_token ]; then \
+    export GIT_CONFIG_COUNT=1 \
+      GIT_CONFIG_KEY_0="url.https://x-access-token:$(cat /run/secrets/github_token)@github.com/.insteadOf" \
+      GIT_CONFIG_VALUE_0="https://github.com/"; \
+  fi && \
   mkdir -p /app/rustyget && \
   cd /rustyget && \
   just release "${MAKE_JOBS}" && \
@@ -25,7 +41,8 @@ RUN \
   cp /rustyget/rustyget.conf /app/rustyget/share/rustyget/rustyget.conf && \
   cp /rustyget/pubkey.pem /app/rustyget/pubkey.pem && \
   sh /rustyget/scripts/fetch-geoip.sh /app/rustyget/geoip && \
-  curl -o /app/rustyget/cacert.pem -L "https://curl.se/ca/cacert.pem"
+  curl -o /app/rustyget/cacert.pem -L "https://curl.se/ca/cacert.pem" && \
+  rm -rf /rustyget/build /usr/local/cargo/registry /usr/local/cargo/git
 
 # change default config values
 RUN \
@@ -45,7 +62,7 @@ RUN \
   cp /app/rustyget/share/rustyget/rustyget.conf /app/rustyget/webui/nzbget.conf.template
 
 # runtime stage
-FROM alpine:3.22.2
+FROM debian:trixie-slim
 ARG RUSTYGET_RELEASE=develop
 
 # labels
@@ -56,14 +73,17 @@ ENV TERM=linux
 COPY --from=build /app/rustyget/ /app/rustyget/
 RUN \
   echo "**** install packages ****" && \
-  apk add --no-cache --update libgcc shadow su-exec openssl tzdata && \
+  apt-get update && \
+  apt-get install -y --no-install-recommends gosu libssl3t64 ca-certificates tzdata && \
+  rm -rf /var/lib/apt/lists/* && \
+  ln -s /usr/sbin/gosu /usr/local/bin/su-exec && \
   ln -sf /app/rustyget /app/nzbget && \
   echo "**** cleanup ****" && \
   rm -rf /root/.cache /root/.cargo /tmp/*
 COPY docker/entrypoint.sh /entrypoint.sh
 RUN chmod +x /entrypoint.sh && \
   echo "**** create non-root user ****" && \
-  adduser -G users -D -u 1000 -h /config -s /bin/sh user && \
+  useradd -g users -u 1000 -d /config -M -s /bin/sh user && \
   mkdir -p /config && \
   mkdir -p /downloads && \
   chown -R user:users /app /config /downloads

@@ -1,0 +1,72 @@
+{{- $cfg := .Values.persistence.config }}
+{{- if and $cfg.enabled (not $cfg.existingClaim) }}
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ include "rustyget.configClaim" . }}
+  labels:
+    {{- include "rustyget.labels" . | nindent 4 }}
+  annotations:
+    helm.sh/resource-policy: keep
+spec:
+  accessModes: [{{ $cfg.accessMode }}]
+  {{- with $cfg.storageClass }}
+  storageClassName: {{ . | quote }}
+  {{- end }}
+  resources:
+    requests:
+      storage: {{ $cfg.size }}
+{{- end }}
+{{- $dl := .Values.persistence.downloads }}
+{{- if and $dl.enabled (not $dl.existingClaim) }}
+{{- if $dl.nfs.server }}
+---
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: {{ include "rustyget.downloadsClaim" . }}-{{ .Release.Namespace }}
+  labels:
+    {{- include "rustyget.labels" . | nindent 4 }}
+  annotations:
+    helm.sh/resource-policy: keep
+spec:
+  capacity:
+    storage: {{ $dl.size }}
+  accessModes: [ReadWriteMany]
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: ""
+  {{- with $dl.nfs.mountOptions }}
+  mountOptions:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  nfs:
+    server: {{ required "persistence.downloads.nfs.server" $dl.nfs.server | quote }}
+    path: {{ required "persistence.downloads.nfs.path" $dl.nfs.path | quote }}
+  claimRef:
+    namespace: {{ .Release.Namespace }}
+    name: {{ include "rustyget.downloadsClaim" . }}
+{{- end }}
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ include "rustyget.downloadsClaim" . }}
+  labels:
+    {{- include "rustyget.labels" . | nindent 4 }}
+  annotations:
+    helm.sh/resource-policy: keep
+spec:
+  {{- if $dl.nfs.server }}
+  accessModes: [ReadWriteMany]
+  storageClassName: ""
+  volumeName: {{ include "rustyget.downloadsClaim" . }}-{{ .Release.Namespace }}
+  {{- else }}
+  accessModes: [{{ $dl.accessMode }}]
+  {{- with $dl.storageClass }}
+  storageClassName: {{ . | quote }}
+  {{- end }}
+  {{- end }}
+  resources:
+    requests:
+      storage: {{ $dl.size }}
+{{- end }}

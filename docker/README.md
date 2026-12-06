@@ -1,8 +1,22 @@
-![NZBGet logo](https://nzbget.com/img/logo.svg)
+# RustyGet container image
 
-# NZBGet builds from [nzbgetcom/nzbget](https://github.com/nzbgetcom/nzbget) repository
+RustyGet is an efficient Usenet downloader: NZBGet rewritten in Rust. This image runs
+the daemon with its web UI on port 6789. Config lives in `/config/rustyget.conf`
+(an existing `/config/nzbget.conf` is copied on first start); downloads go to
+`/downloads`. Arguments given to the container are passed to `rustyget`, for example
+`-o QueueDir=/config/queue`. To run it on Kubernetes, see the Helm chart in
+[`deploy/helm/rustyget`](../deploy/helm/rustyget/README.md).
 
-NZBGet is an efficient, open-source Usenet software designed for downloading binary content from Usenet newsgroups.
+Build it yourself (some Cargo git dependencies may be private, so pass a token as a
+BuildKit secret; it is not stored in any layer):
+
+```
+GITHUB_TOKEN=$(gh auth token) docker buildx build \
+  --secret id=github_token,env=GITHUB_TOKEN -f docker/Dockerfile -t rustyget .
+```
+
+The rest of this page is the upstream NZBGet image documentation; `RUSTYGET_USER` and
+`RUSTYGET_PASS` work in place of `NZBGET_USER` and `NZBGET_PASS`.
 
 # Supported Architectures
 
